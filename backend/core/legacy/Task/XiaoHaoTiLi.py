@@ -118,6 +118,24 @@ class XiaoHaoTiLi(BaseTask):
         )
         return self.operationer.click_and_wait(fallback, match_text="扫荡")
 
+    def _click_material_submit_by_ocr(self) -> bool:
+        source = self.operationer.get_element("一键扫荡")
+        if source is None:
+            return False
+        fallback = Element(
+            name="提交_OCR",
+            scene_id=source.scene_id,
+            type=ElementType.OCR_AREA,
+            ratio_x=source.ratio_x,
+            ratio_y=source.ratio_y,
+            roi_x=source.roi_x,
+            roi_y=source.roi_y,
+            roi_width=source.roi_width,
+            roi_height=source.roi_height,
+            ocr_min_score=getattr(source, "ocr_min_score", None) or 0.6,
+        )
+        return self.operationer.click_and_wait(fallback, match_text="提交", full_match=True)
+
     def _material_sweep_area(self):
         """以「一键扫荡」元素为锚点构造整屏 OCR 区域（探测/关闭未知提示用）。"""
         anchor = self.operationer.get_element("一键扫荡")
@@ -174,6 +192,11 @@ class XiaoHaoTiLi(BaseTask):
             self.logger.debug("点击[合成]")
         elif self.operationer.click_and_wait("装备"):
             self.logger.debug("点击[装备]")
+        elif self._click_material_submit_by_ocr():
+            self.logger.info("已识别并点击材料详情[提交]")
+            self._material_sweep_count = 0
+            self._material_sweep_last_ts = None
+            return False
 
         # 第二次进来还没跳走，才开始整屏 OCR 找提示（省掉正常路径的额外识别）
         if self._material_sweep_count >= 2 and self._dismiss_level_locked_notice():
