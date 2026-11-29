@@ -48,6 +48,9 @@ class XiaoHaoTiLi(BaseTask):
         }
         self.check=False
         self.execute_order = task_execute_order[self.config.get_task_exe_param(self.task_name, "体力消耗方式", 0)].split(">")
+        # 「扫荡」连续点击却始终不推进的计数（见 _dismiss_level_locked_notice 的调用处）
+        self._material_sweep_count = 0
+        self._material_sweep_last_ts = None
         return super().run()
 
     @TransitionOn()
@@ -115,8 +118,54 @@ class XiaoHaoTiLi(BaseTask):
         )
         return self.operationer.click_and_wait(fallback, match_text="扫荡")
 
+    def _material_sweep_area(self):
+        """以「一键扫荡」元素为锚点构造整屏 OCR 区域（探测/关闭未知提示用）。"""
+        anchor = self.operationer.get_element("一键扫荡")
+        if anchor is None:
+            return None
+        return Element(
+            name="整屏OCR",
+            scene_id=anchor.scene_id,
+            type=ElementType.OCR_AREA,
+            roi_x=0,
+            roi_y=0,
+            roi_width=1600,
+            roi_height=900,
+            ocr_min_score=0.5,
+        )
+
+    def _dismiss_level_locked_notice(self) -> bool:
+        """点[扫荡]后若弹「关卡未开放」类提示，关闭它并返回 True。
+
+        低练度账号点击[扫荡]时，关卡未开放会弹提示且画面不跳转，导致
+        「装备-材料详情」处理函数被反复触发。此处只做「探测 + 关闭」，
+        是否跳过子任务由调用方决定。
+        """
+        area = self._material_sweep_area()
+        if area is None:
+            return False
+        texts = [item.text for item in self.operationer.ocr_recognize(area)]
+        if not any("未开放" in text or "暂未开放" in text for text in texts):
+            return False
+        for button in ("确定", "知道了", "关闭"):
+            if self.operationer.click_and_wait(area, match_text=button, max_time=0.4):
+                self.logger.info(f"已关闭[关卡未开放]提示（按钮[{button}]）")
+                return True
+        self.operationer.press_key("BACK")
+        self.logger.info("已通过返回键关闭[关卡未开放]提示")
+        return True
+
     @TransitionOn("装备-材料详情")
     def _(self):
+        # 本场景每次被触发都记一次：正常流程点完[扫荡]会跳到「材料详情-扫荡」
+        # 并在那里清零；只有一直跳不走（被「关卡未开放」提示挡住）才会累积。
+        now = datetime.now()
+        last = self._material_sweep_last_ts
+        if last is None or (now - last).total_seconds() > 20:
+            self._material_sweep_count = 0
+        self._material_sweep_last_ts = now
+        self._material_sweep_count += 1
+
         if self.operationer.click_and_wait("一键扫荡"):
             self.logger.debug("点击[一键扫荡]")
         elif self._click_material_sweep_by_ocr():
@@ -125,10 +174,30 @@ class XiaoHaoTiLi(BaseTask):
             self.logger.debug("点击[合成]")
         elif self.operationer.click_and_wait("装备"):
             self.logger.debug("点击[装备]")
+
+        # 第二次进来还没跳走，才开始整屏 OCR 找提示（省掉正常路径的额外识别）
+        if self._material_sweep_count >= 2 and self._dismiss_level_locked_notice():
+            self.logger.warning("当前关卡未开放，无法扫荡，已跳过该子任务")
+            self._material_sweep_count = 0
+            self._material_sweep_last_ts = None
+            self.__update_progress()
+            return self.__set_next_scene()
+        if self._material_sweep_count >= 3:
+            # OCR 始终没读到提示文案时的兜底：反复停留本场景按关卡未开放处理
+            self.logger.warning("连续点击[扫荡]后画面未跳转，判定关卡未开放，已跳过该子任务")
+            self.operationer.press_key("BACK")
+            self._material_sweep_count = 0
+            self._material_sweep_last_ts = None
+            self.__update_progress()
+            return self.__set_next_scene()
         return False
 
     @TransitionOn("材料详情-扫荡")
     def _(self):
+        # 能进到扫荡界面说明上一次点[扫荡]是成功的，清掉「连续点击未跳转」计数，
+        # 避免正常扫荡多次后被误判成关卡未开放
+        self._material_sweep_count = 0
+        self._material_sweep_last_ts = None
         match self.current_task:
             case "装备合成":
                 # 勾选自动停止
