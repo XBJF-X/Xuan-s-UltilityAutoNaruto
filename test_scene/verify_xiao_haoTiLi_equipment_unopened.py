@@ -1,0 +1,201 @@
+# -*- coding: utf-8 -*-
+"""验证「消耗体力」装备界面在材料「未开启」时切换合成目标装备。
+
+背景：低练度账号进入「装备」后，三个按钮[可装备][可合成][可扫荡]都匹配不到，
+材料状态栏显示「未开启」。原实现直接 return，任务反复停在原装备上空转。
+
+期望：
+1. 三个按钮都未命中后，才做「未开启」识别；
+2. 识别区域复用「可扫荡」按钮的模板 ROI，不新增硬编码坐标；
+3. 命中「未开启」后，在「武器/胸甲/忍之书/项链/戒指」中按顺序换一件，
+   跳过当前装备与已确认未开启的装备；
+4. 切换成功后把「合成目标装备」写回配置，避免下一轮切回原装备；
+5. 所有候选都未开启时跳过本次装备合成，不在候选之间死循环；
+6. 未出现「未开启」时不做任何额外动作。
+"""
+import ast
+import copy
+import logging
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+logging.basicConfig(level=logging.CRITICAL)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TASK_FILE = _PROJECT_ROOT / "backend" / "core" / "legacy" / "Task" / "XiaoHaoTiLi.py"
+
+ARMORS = ["武器", "头盔", "胸甲", "忍之书", "项链", "戒指"]
+
+
+def _load_task_class():
+    tree = ast.parse(TASK_FILE.read_text(encoding="utf-8"))
+    module_constants = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id.startswith("armor_"):
+                module_constants[target.id] = ast.literal_eval(node.value)
+    task_class = next(node for node in tree.body if isinstance(node, ast.ClassDef))
+    kept = []
+    for node in task_class.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        is_equipment_handler = any(
+            isinstance(decorator, ast.Call)
+            and getattr(decorator.func, "id", "") == "TransitionOn"
+            and decorator.args
+            and getattr(decorator.args[0], "value", None) == "装备"
+            for decorator in node.decorator_list
+        )
+        if node.name in ("_equipment_material_area", "_skip_when_materials_unopened") or is_equipment_handler:
+            method = copy.deepcopy(node)
+            method.decorator_list = []
+            if is_equipment_handler:
+                method.name = "handle_equipment"
+            kept.append(method)
+    isolated_class = copy.deepcopy(task_class)
+    isolated_class.bases = []
+    isolated_class.decorator_list = []
+    isolated_class.body = kept
+    namespace = {
+        "Element": lambda **kwargs: types.SimpleNamespace(**kwargs),
+        "ElementType": types.SimpleNamespace(OCR_AREA=2),
+        "armor_coordinates": module_constants["armor_coordinates"],
+        "armor_switch_candidates": module_constants["armor_switch_candidates"],
+    }
+    exec(compile(ast.Module(body=[isolated_class], type_ignores=[]), str(TASK_FILE), "exec"), namespace)
+    return namespace[task_class.name]
+
+
+class EquipmentUnopenedSwitchTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = TASK_FILE.read_text(encoding="utf-8")
+        cls.task_type = _load_task_class()
+
+    def _task(self, current_index=0, texts=(), clickable=(), unopened=()):
+        task = self.task_type()
+        task.operationer = Mock()
+        task.operationer.get_element.return_value = types.SimpleNamespace(
+            scene_id="scene-equipment",
+            ratio_x=0.5,
+            ratio_y=0.5,
+            roi_x=868,
+            roi_y=567,
+            roi_width=694,
+            roi_height=64,
+            ocr_min_score=0.6,
+        )
+        task.operationer.ocr_recognize.return_value = [
+            types.SimpleNamespace(text=text, score=0.99) for text in texts
+        ]
+        task.operationer.click_and_wait.side_effect = (
+            lambda element, **kwargs: element in clickable
+        )
+        task.operationer.detect_element.return_value = False
+        task.logger = Mock()
+        task.task_name = "消耗体力"
+        task._equipment_unopened = set(unopened)
+        task._material_sweep_count = 0
+        task._material_sweep_last_ts = None
+        task.execute_progress = {"装备合成": {"是否完成": False, "场景": "装备"}}
+        task.current_task = "装备合成"
+        task.config = Mock()
+        task.config.get_task_exe_param.return_value = current_index
+        task._XiaoHaoTiLi__update_progress = Mock()
+        task._XiaoHaoTiLi__set_next_scene = Mock(return_value=False)
+        return task
+
+    def test_region_reuses_button_roi(self):
+        task = self._task()
+        area = task._equipment_material_area("可扫荡")
+        self.assertEqual(area.type, 2)
+        self.assertEqual((area.roi_x, area.roi_y, area.roi_width, area.roi_height), (868, 567, 694, 64))
+        self.assertEqual(area.ocr_min_score, 0.6)
+
+    def test_switches_to_next_candidate_and_persists(self):
+        task = self._task(current_index=0, texts=["未开启"], clickable={"胸甲"})
+        self.assertFalse(task._skip_when_materials_unopened())
+        task.operationer.click_and_wait.assert_called_once_with("胸甲")
+        task.config.set_task_exe_param.assert_called_once_with("消耗体力", "合成目标装备", 2)
+
+    def test_rotation_order_excludes_headgear(self):
+        task = self._task(current_index=3, texts=["未开启"], clickable={"项链"})
+        self.assertFalse(task._skip_when_materials_unopened())
+        self.assertEqual(task.operationer.click_and_wait.call_args.args, ("项链",))
+        self.assertEqual(
+            task.config.set_task_exe_param.call_args.args,
+            ("消耗体力", "合成目标装备", 4),
+        )
+
+    def test_skips_already_unopened_candidates(self):
+        task = self._task(
+            current_index=0,
+            texts=["未开启"],
+            clickable={"胸甲", "忍之书"},
+            unopened={"胸甲"},
+        )
+        self.assertFalse(task._skip_when_materials_unopened())
+        task.operationer.click_and_wait.assert_called_once_with("忍之书")
+        self.assertEqual(task.config.set_task_exe_param.call_args.args[2], 3)
+
+    def test_marks_current_as_unopened(self):
+        task = self._task(current_index=4, texts=["未开启"], clickable={"武器"})
+        task._skip_when_materials_unopened()
+        self.assertIn("项链", task._equipment_unopened)
+
+    def test_all_candidates_unopened_skips_subtask(self):
+        task = self._task(
+            current_index=0,
+            texts=["未开启"],
+            clickable=set(),
+            unopened={"胸甲", "忍之书", "项链", "戒指"},
+        )
+        self.assertTrue(task._skip_when_materials_unopened())
+        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        task.config.set_task_exe_param.assert_not_called()
+
+    def test_no_unopened_text_does_nothing(self):
+        task = self._task(texts=["可扫荡", "一键添加"], clickable={"胸甲"})
+        self.assertFalse(task._skip_when_materials_unopened())
+        task.operationer.click_and_wait.assert_not_called()
+        task.config.set_task_exe_param.assert_not_called()
+        task._XiaoHaoTiLi__update_progress.assert_not_called()
+
+    def test_missing_anchor_does_nothing(self):
+        task = self._task(texts=["未开启"])
+        task.operationer.get_element.return_value = None
+        self.assertFalse(task._skip_when_materials_unopened())
+        task.operationer.ocr_recognize.assert_not_called()
+
+    def test_buttons_keep_original_priority(self):
+        for action in ("可装备", "可合成", "可扫荡"):
+            with self.subTest(action=action):
+                task = self._task(texts=["未开启"], clickable={action, "胸甲"})
+                self.assertFalse(task.handle_equipment())
+                task.operationer.ocr_recognize.assert_not_called()
+                task.config.set_task_exe_param.assert_not_called()
+
+    def test_handler_skips_when_all_unopened(self):
+        task = self._task(
+            current_index=0,
+            texts=["未开启"],
+            clickable=set(),
+            unopened={"胸甲", "忍之书", "项链", "戒指"},
+        )
+        task.handle_equipment()
+        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+
+    def test_no_hardcoded_level_or_device(self):
+        for node in ast.walk(ast.parse(self.source)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                self.assertNotRegex(
+                    node.value,
+                    r"(?i)(level|等级数值|机型)",
+                    "任务文件不应写入账号等级/设备判断",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -15,6 +15,9 @@ armor_coordinates = [
     "戒指"
 ]
 
+# 材料显示「未开启」时轮换的候选装备（头盔不参与轮换）
+armor_switch_candidates = ("武器", "胸甲", "忍之书", "项链", "戒指")
+
 task_execute_order = [
     "精英副本>装备合成>修罗副本",
     "精英副本>修罗副本>装备合成",
@@ -51,6 +54,8 @@ class XiaoHaoTiLi(BaseTask):
         # 「扫荡」连续点击却始终不推进的计数（见 _dismiss_level_locked_notice 的调用处）
         self._material_sweep_count = 0
         self._material_sweep_last_ts = None
+        # 本次任务里已确认材料「未开启」的装备，避免在候选之间反复空转
+        self._equipment_unopened = set()
         return super().run()
 
     @TransitionOn()
@@ -97,7 +102,59 @@ class XiaoHaoTiLi(BaseTask):
             self.logger.debug("存在[可合成]装备，将合成")
         elif self.operationer.click_and_wait("可扫荡"):
             self.logger.debug("点击[装备]")
+        elif self._skip_when_materials_unopened():
+            return self.__set_next_scene()
         return False
+
+    def _equipment_material_area(self, anchor_name: str):
+        """复用装备界面材料栏的模板 ROI，构造 OCR 区域读材料状态文案。"""
+        anchor = self.operationer.get_element(anchor_name)
+        if anchor is None:
+            return None
+        return Element(
+            name=f"{anchor_name}_OCR",
+            scene_id=anchor.scene_id,
+            type=ElementType.OCR_AREA,
+            ratio_x=anchor.ratio_x,
+            ratio_y=anchor.ratio_y,
+            roi_x=anchor.roi_x,
+            roi_y=anchor.roi_y,
+            roi_width=anchor.roi_width,
+            roi_height=anchor.roi_height,
+            ocr_min_score=getattr(anchor, "ocr_min_score", None) or 0.6,
+        )
+
+    def _skip_when_materials_unopened(self) -> bool:
+        """材料显示「未开启」时换装备，返回是否需要跳过本次装备合成。
+
+        当前装备材料未开启就再也合不出东西，停在原装备只会空转。按
+        armor_switch_candidates 换一件未确认未开启的装备，并把选择写回
+        「合成目标装备」，否则下一轮又会切回原装备。
+        """
+        area = self._equipment_material_area("可扫荡")
+        if area is None:
+            return False
+        texts = [item.text for item in self.operationer.ocr_recognize(area)]
+        if not any("未开启" in text for text in texts):
+            return False
+
+        current_index = self.config.get_task_exe_param(self.task_name, "合成目标装备", 0)
+        current_name = armor_coordinates[current_index]
+        self._equipment_unopened.add(current_name)
+
+        for name in armor_switch_candidates:
+            if name == current_name or name in self._equipment_unopened:
+                continue
+            next_index = armor_coordinates.index(name)
+            if not self.operationer.click_and_wait(name):
+                continue
+            self.config.set_task_exe_param(self.task_name, "合成目标装备", next_index)
+            self.logger.info(f"装备[{current_name}]材料未开启，已切换合成为[{name}]")
+            return False
+
+        self.logger.warning("候选装备的材料都未开启，跳过本次装备合成")
+        self.__update_progress()
+        return True
 
     def _click_material_sweep_by_ocr(self) -> bool:
         """模板没匹配到「一键扫荡」时，按同一 ROI 用 OCR 找界面上的「扫荡」。"""
