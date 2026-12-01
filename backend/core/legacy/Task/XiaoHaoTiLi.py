@@ -144,31 +144,23 @@ class XiaoHaoTiLi(BaseTask):
         if swept:
             self.logger.debug("点击[一键扫荡]")
         else:
-            swept = self.operationer.click_and_wait("材料详情按钮_OCR", match_text="扫荡")
+            swept = self.operationer.click_and_wait("扫荡",wait_time=0)
             if swept:
-                self.logger.info("未匹配到[一键扫荡]模板，已按 OCR 识别并点击[扫荡]")
+                self.logger.info("未匹配到[一键扫荡]模板，识别并点击到[扫荡]")
+                if self.operationer.detect_element("关卡未开放", max_time=0.5):
+                    self.logger.warning("当前关卡未开放，无法扫荡，已跳过装备合成")
+                    self.__update_progress()
+                    return self.__set_next_scene()
 
-        handled = swept
         if not swept:
             if self.operationer.click_and_wait("合成"):
                 self.logger.debug("点击[合成]")
-                handled = True
             elif self.operationer.click_and_wait("装备"):
                 self.logger.debug("点击[装备]")
-                handled = True
             elif self.operationer.click_and_wait(
                     "材料详情按钮_OCR", match_text="提交", full_match=True):
                 self.logger.info("已识别并点击材料详情[提交]")
-                handled = True
 
-        # 点完[扫荡]画面不跳 = 被「关卡未开放」提示挡住；本轮什么按钮都没点到时也确认一次
-        # （上一轮点[扫荡]弹出的提示可能还在）。命中即跳过整个装备合成子任务。
-        # 只用资源库模板元素做一次匹配，不做整屏 OCR，也不做连续点击计数兜底。
-        if swept or not handled:
-            if self.operationer.detect_element("关卡未开放", max_time=0.5):
-                self.logger.warning("当前关卡未开放，无法扫荡，已跳过装备合成")
-                self.__update_progress()
-                return self.__set_next_scene()
         return False
 
     @TransitionOn("材料详情-扫荡")
