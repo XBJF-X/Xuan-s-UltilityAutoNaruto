@@ -1,27 +1,26 @@
 # -*- coding: utf-8 -*-
-"""验证「消耗体力」材料详情分支在低等级账号下能识别「扫荡」按钮，并处理「关卡未开放」。
+"""验证「消耗体力」材料详情分支：低等级「扫荡」按钮 + 「关卡未开放」跳过。
 
 Issue #6：低等级账号材料详情按钮文案为「扫荡」，高等级账号为「一键扫荡」。
 原实现只做 IMG 模板匹配「一键扫荡」，低等级界面匹配失败后落到「合成/装备」。
 
-实现方式（全部走资源库元素，任务内不再手搓 OCR_AREA / 整屏 OCR）：
-- 扫荡：模板 `一键扫荡` 优先，失败后用 OCR 元素 `材料详情按钮_OCR`
-  （ROI 与「一键扫荡」一致，`match_text="扫荡"`）兜底；
-- 提交：同一 OCR 元素 + `match_text="提交"` + `full_match=True`；
-- 关卡未开放：点过[扫荡]后用模板元素 `关卡未开放` 判定（一次匹配），
-  命中即跳过整个装备合成子任务，不做 OCR、不做连续点击计数兜底。
+当前实现（全部走资源库元素，任务内不手搓 OCR_AREA）：
+- 扫荡：模板 `一键扫荡` 优先，失败后用模板元素 `扫荡` 兜底（低等级按钮文案）；
+- 关卡未开放：点过 `扫荡` 之后用模板元素 `关卡未开放` 判定（一次匹配），
+  命中即跳过整个装备合成子任务，提示自动消失、不点任何按钮；
+- 提交：OCR 元素 `材料详情按钮_OCR` + `match_text="提交"` + `full_match=True`。
 
 断言：
-1. 模板「一键扫荡」优先，OCR 兜底紧随其后；
-2. OCR 分支直接使用资源库元素名，源码里没有任何 `Element(...)` / `ElementType`；
-3. 「提交」用 `full_match=True`，避免误点「提交查看」之类的文本；
-4. 「超影扫荡」与装备界面原有调用未被改动；
-5. 「关卡未开放」用 `detect_element` 模板判定，且只在点过[扫荡]之后才判定；
-6. 已删除的整屏 OCR、退出游戏判断、BACK、20s 窗口 + 3 次计数不得回归；
-7. 隔离执行真实处理函数，验证分支优先级、关卡未开放的跳过行为与返回值。
+1. 模板「一键扫荡」优先，「扫荡」兜底紧随其后；
+2. 资源库里确实存在 `扫荡`/`关卡未开放`/`材料详情按钮_OCR` 三个元素（缺一个就跑不通）；
+3. 任务内没有任何 `Element(...)` / `ElementType` 构造，也没有整屏 OCR；
+4. 「关卡未开放」用 `detect_element` 模板判定，且在点过[扫荡]之后；
+5. 已删除的逻辑不回归：整屏 OCR、退出游戏判断、BACK、20s 窗口 + 3 次计数；
+6. 隔离执行真实处理函数，验证分支优先级、跳过行为与返回值。
 """
 import ast
 import logging
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -29,6 +28,7 @@ from unittest.mock import Mock
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TASK_FILE = _PROJECT_ROOT / "backend" / "core" / "legacy" / "Task" / "XiaoHaoTiLi.py"
+DB_FILE = _PROJECT_ROOT / "src" / "database.db"
 DETAIL_SCENE = "装备-材料详情"
 LEVEL_LOCKED = "关卡未开放"
 
@@ -69,17 +69,17 @@ def _load_handler_type():
 
 
 class _FakeOperationer:
-    """按 (元素名, match_text) 组合决定点击是否命中；detect 只认「关卡未开放」。"""
+    """按元素名决定点击是否命中；detect 只认「关卡未开放」。"""
 
     def __init__(self, hits=(), level_locked=False):
-        self.hits = {(name, match_text) for name, match_text in hits}
+        self.hits = set(hits)
         self.level_locked = level_locked
         self.calls = []
         self.detect_calls = []
 
     def click_and_wait(self, element, match_text="", full_match=False, **kwargs):
-        self.calls.append((element, match_text, full_match))
-        return (element, match_text) in self.hits
+        self.calls.append((element, match_text, full_match, dict(kwargs)))
+        return element in self.hits
 
     def detect_element(self, element, match_text="", full_match=False, **kwargs):
         self.detect_calls.append((element, kwargs))
@@ -95,20 +95,42 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         cls.handler = _detail_handler(cls.task_class)
         cls.handler_body = ast.unparse(cls.handler)
 
+    # ---------------- 资源库元素 ----------------
+
+    def test_resource_library_has_required_elements(self):
+        con = sqlite3.connect(str(DB_FILE))
+        try:
+            rows = con.execute(
+                """select e.name, e.type, e.symbol from element e
+                   join scene s on s.id = e.scene_id
+                   where s.name = ? and e.name in ('扫荡', '关卡未开放', '材料详情按钮_OCR')""",
+                (DETAIL_SCENE,)).fetchall()
+        finally:
+            con.close()
+        found = {name: (etype, symbol) for name, etype, symbol in rows}
+        self.assertIn("扫荡", found, "资源库缺少「扫荡」模板元素（低等级按钮文案）")
+        self.assertEqual(found["扫荡"][0], "IMG")
+        self.assertFalse(found["扫荡"][1], "「扫荡」不能是标志元素，否则高等级号识别不到本场景")
+        self.assertIn(LEVEL_LOCKED, found, "资源库缺少「关卡未开放」提示模板元素")
+        self.assertEqual(found[LEVEL_LOCKED][0], "IMG")
+        self.assertFalse(found[LEVEL_LOCKED][1])
+        self.assertIn("材料详情按钮_OCR", found, "资源库缺少「提交」用的 OCR 元素")
+        self.assertEqual(found["材料详情按钮_OCR"][0], "OCR_AREA")
+
     # ---------------- 源码/结构断言 ----------------
 
-    def test_material_detail_keeps_template_first(self):
-        # ast.unparse 会把字符串常量统一成单引号，这里按元素名比较位置
+    def test_template_first_then_sweep_element(self):
         self.assertLess(
             self.handler_body.index("一键扫荡"),
-            self.handler_body.index("材料详情按钮_OCR"),
-            "模板匹配必须优先于 OCR 兜底",
+            self.handler_body.index("扫荡'"),
+            "模板匹配必须优先于「扫荡」兜底",
         )
 
-    def test_material_detail_uses_resource_ocr_element(self):
-        self.assertIn('click_and_wait("材料详情按钮_OCR", match_text="扫荡")',
-                      self.source,
-                      "扫荡兜底应直接使用资源库元素 [材料详情按钮_OCR]")
+    def test_sweep_fallback_uses_template_element_not_ocr(self):
+        self.assertIn('click_and_wait("扫荡"', self.source,
+                      "低等级兜底应使用资源库「扫荡」模板元素")
+        self.assertNotIn('click_and_wait("材料详情按钮_OCR", match_text="扫荡"', self.source,
+                         "扫荡已改为模板元素，不应再走 OCR 兜底")
 
     def test_no_handmade_ocr_area_in_task(self):
         for node in ast.walk(self.tree):
@@ -123,13 +145,12 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         self.assertNotIn("from backend.tools.models import", self.source)
         self.assertNotIn("from backend.core.enums import", self.source)
 
-    def test_submit_uses_full_match(self):
+    def test_submit_uses_ocr_element_with_full_match(self):
         self.assertIn('"材料详情按钮_OCR", match_text="提交", full_match=True', self.source)
 
     def test_level_locked_uses_template_element(self):
         self.assertIn('detect_element("关卡未开放"', self.source,
                       "「关卡未开放」应使用资源库模板元素判定")
-        # 不允许退回整屏 OCR / 关闭弹窗的旧实现
         self.assertNotIn("_dismiss_level_locked_notice", self.source)
         self.assertNotIn('ocr_recognize("关卡未开放"', self.source)
 
@@ -187,76 +208,64 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         return result, op, task
 
     def test_template_success_keeps_original_priority(self):
-        result, op, task = self._run({("一键扫荡", "")})
+        result, op, task = self._run({"一键扫荡"})
         self.assertFalse(result)
-        self.assertEqual(op.calls, [("一键扫荡", "", False)])
+        self.assertEqual([call[0] for call in op.calls], ["一键扫荡"])
         task._XiaoHaoTiLi__update_progress.assert_not_called()
         task._XiaoHaoTiLi__set_next_scene.assert_not_called()
 
-    def test_sweep_ocr_fallback_after_template_miss(self):
-        result, op, _task = self._run({("材料详情按钮_OCR", "扫荡")})
+    def test_sweep_element_fallback_after_template_miss(self):
+        result, op, _task = self._run({"扫荡"})
         self.assertFalse(result)
-        self.assertEqual(op.calls, [
-            ("一键扫荡", "", False),
-            ("材料详情按钮_OCR", "扫荡", False),
-        ])
+        self.assertEqual([call[0] for call in op.calls], ["一键扫荡", "扫荡"])
+        self.assertEqual(op.calls[1][3].get("wait_time"), 0,
+                         "模板兜底点击不等画面稳定，直接进入提示判定")
+
+    def test_level_locked_skips_equipment_compose(self):
+        result, op, task = self._run({"扫荡"}, level_locked=True)
+        self.assertFalse(result)
+        self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED)
+        self.assertLessEqual(op.detect_calls[0][1].get("max_time"), 1.0,
+                             "提示判定应有短超时，不做长重试")
+        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+
+    def test_level_locked_not_skipped_when_hint_absent(self):
+        result, op, task = self._run({"扫荡"}, level_locked=False)
+        self.assertFalse(result)
+        self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED)
+        task._XiaoHaoTiLi__update_progress.assert_not_called()
 
     def test_composition_and_equipment_keep_original_priority(self):
         for action in ("合成", "装备"):
             with self.subTest(action=action):
-                result, op, _task = self._run({(action, "")})
+                result, op, _task = self._run({action})
                 self.assertFalse(result)
-                self.assertEqual(op.calls[-1][:2], (action, ""))
+                names = [call[0] for call in op.calls]
+                self.assertEqual(names[0], "一键扫荡")
+                self.assertEqual(names[1], "扫荡")
+                self.assertEqual(names[-1], action, f"[{action}]命中后不再往下尝试")
+                self.assertNotIn("材料详情按钮_OCR", names,
+                                 "命中[合成]/[装备]后不应再试[提交]")
                 self.assertEqual(op.detect_calls, [],
-                                 "没点[扫荡]时不该做「关卡未开放」判定")
+                                 "没点中[扫荡]时不做「关卡未开放」判定")
 
     def test_submit_is_last_fallback_with_full_match(self):
-        result, op, task = self._run({("材料详情按钮_OCR", "提交")})
+        result, op, task = self._run({"材料详情按钮_OCR"})
         self.assertFalse(result)
-        self.assertEqual(op.calls[-1], ("材料详情按钮_OCR", "提交", True))
-        self.assertEqual(len(op.calls), 5, "提交应排在最后一条兜底分支")
-        self.assertEqual(op.detect_calls, [], "没点[扫荡]时不做提示判定")
+        self.assertEqual([call[0] for call in op.calls],
+                         ["一键扫荡", "扫荡", "合成", "装备", "材料详情按钮_OCR"])
+        self.assertEqual(op.calls[-1][1:3], ("提交", True))
+        self.assertEqual(op.detect_calls, [])
         task._XiaoHaoTiLi__update_progress.assert_not_called()
 
     def test_nothing_matched_returns_false_without_skipping(self):
         result, op, task = self._run(set())
-        self.assertFalse(result, "全不命中时只返回 False，不自行跳过子任务")
+        self.assertFalse(result)
         self.assertEqual(len(op.calls), 5)
-        self.assertEqual([call[0] for call in op.calls],
-                         ["一键扫荡", "材料详情按钮_OCR", "合成", "装备",
-                          "材料详情按钮_OCR"])
-        self.assertEqual(len(op.detect_calls), 1,
-                         "本轮什么都没点到时也要确认一次「关卡未开放」")
+        self.assertEqual(op.detect_calls, [])
         task._XiaoHaoTiLi__update_progress.assert_not_called()
-
-    def test_level_locked_when_nothing_clicked(self):
-        """上一轮点[扫荡]弹的提示仍挡着、本轮按钮都点不到 → 命中提示后跳过。"""
-        result, op, task = self._run(set(), level_locked=True)
-        self.assertFalse(result)
-        self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED)
-        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
-        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
-
-    def test_level_locked_skips_equipment_compose(self):
-        result, op, task = self._run({("一键扫荡", "")}, level_locked=True)
-        self.assertFalse(result)
-        self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED,
-                         "应在点完[扫荡]后用模板元素判定「关卡未开放」")
-        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
-        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
-
-    def test_level_locked_after_ocr_sweep_too(self):
-        result, op, task = self._run({("材料详情按钮_OCR", "扫荡")}, level_locked=True)
-        self.assertFalse(result)
-        self.assertEqual(len(op.detect_calls), 1, "OCR 兜底点完后同样要判定提示")
-        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
-
-    def test_level_locked_uses_short_timeout(self):
-        """判定是「点完扫荡立刻确认」，不应长时间重试（区别于旧 OCR 兜底）。"""
-        _result, op, _task = self._run({("一键扫荡", "")}, level_locked=True)
-        max_time = op.detect_calls[0][1].get("max_time")
-        self.assertIsNotNone(max_time, "应显式指定 max_time 控制判定耗时")
-        self.assertLessEqual(max_time, 1.0)
+        task._XiaoHaoTiLi__set_next_scene.assert_not_called()
 
 
 if __name__ == "__main__":
