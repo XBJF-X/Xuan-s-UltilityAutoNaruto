@@ -1,20 +1,25 @@
 # -*- coding: utf-8 -*-
-"""验证「消耗体力」装备界面在材料「未开启」时切换合成目标装备。
+"""验证「消耗体力」装备界面的装备轮换逻辑（材料未开启 / 关卡未开放）。
 
-背景：低练度账号进入「装备」后，三个按钮[可装备][可合成][可扫荡]都匹配不到，
-材料状态栏显示「未开启」。原实现直接 return，任务反复停在原装备上空转。
+背景：低练度账号进入「装备」后三个按钮[可装备][可合成][可扫荡]都可能匹配不到，
+材料状态栏显示「未开启」；在材料详情点[扫荡]也可能弹「关卡未开放」。
+两种情况都说明"这件装备这次做不了事"，应换一件候选继续，全部候选都不行才
+放弃整个装备合成子任务。
 
-期望：
-1. 三个按钮都未命中后，才做「未开启」识别；
-2. 识别区域来自资源库「装备」场景的 OCR 元素 `可扫荡_OCR`（ROI 覆盖材料状态行），
-   任务内不再手搓坐标；
-3. 命中「未开启」后，在「武器/胸甲/忍之书/项链/戒指」中按顺序换一件，
-   跳过当前装备与已确认未开启的装备；
-4. 切换成功后把「合成目标装备」写回配置，避免下一轮切回原装备；
-5. 所有候选都未开启时跳过本次装备合成，不在候选之间死循环；
-6. 未出现「未开启」时不做任何额外动作；
-7. 「一键添加」模板点不到时用资源库 OCR 元素 `一键添加_OCR` 兜底，
-   只有真点到才记「已一键添加」，否则记 warning。
+实现：
+- `_skip_when_materials_unopened()`：OCR 元素 `可扫荡_OCR` 读到「未开启」→
+  把当前装备记进 `_equipment_unavailable`；
+- 材料详情里命中「关卡未开放」→ 同样记进该集合，并点 X 退出材料详情；
+- `_ensure_available_armor()`：配置里的装备已不可用时切到下一件候选（写回配置），
+  候选全都不可用 → 返回 False，由「装备」处理函数标记完成并推进子任务。
+
+断言：
+1. 识别区域来自资源库 OCR 元素，任务内不手搓坐标；
+2. 「未开启」只做标记，不再当场点装备/写配置（换装备统一交给 `_ensure_available_armor`）；
+3. 轮换顺序跳过已标记的候选，排除头盔，写回「合成目标装备」；
+4. 候选全不可用 → 跳过装备合成（update_progress + set_next_scene）；
+5. 「可装备」命中但「一键添加」点不到 → 继续尝试[可合成]/[可扫荡]（不留死路）；
+6. 原有优先级（已满阶 / 超影扫荡 / 进阶 / 三入口）不被改动。
 """
 import ast
 import copy
@@ -28,6 +33,12 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TASK_FILE = _PROJECT_ROOT / "backend" / "core" / "legacy" / "Task" / "XiaoHaoTiLi.py"
 
 ARMORS = ["武器", "头盔", "胸甲", "忍之书", "项链", "戒指"]
+HELPERS = {
+    "_current_armor_name",
+    "_ensure_available_armor",
+    "_mark_armor_unavailable",
+    "_skip_when_materials_unopened",
+}
 
 
 def _load_task_class():
@@ -50,7 +61,7 @@ def _load_task_class():
             and getattr(decorator.args[0], "value", None) == "装备"
             for decorator in node.decorator_list
         )
-        if node.name == "_skip_when_materials_unopened" or is_equipment_handler:
+        if node.name in HELPERS or is_equipment_handler:
             method = copy.deepcopy(node)
             method.decorator_list = []
             if is_equipment_handler:
@@ -69,13 +80,14 @@ def _load_task_class():
     return namespace[task_class.name]
 
 
-class EquipmentUnopenedSwitchTest(unittest.TestCase):
+class EquipmentRotationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = TASK_FILE.read_text(encoding="utf-8")
         cls.task_type = _load_task_class()
 
-    def _task(self, current_index=0, texts=(), clickable=(), unopened=()):
+    def _task(self, current_index=0, texts=(), clickable=(), unavailable=(),
+              ocr_raises=False):
         task = self.task_type()
         task.operationer = Mock()
         task.operationer.ocr_recognize.return_value = [
@@ -88,7 +100,7 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         task.operationer.detect_element.return_value = False
         task.logger = Mock()
         task.task_name = "消耗体力"
-        task._equipment_unopened = set(unopened)
+        task._equipment_unavailable = set(unavailable)
         task.execute_progress = {"装备合成": {"是否完成": False, "场景": "装备"}}
         task.current_task = "装备合成"
         task.config = Mock()
@@ -116,102 +128,129 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         self.assertNotIn("from backend.tools.models import", self.source)
         self.assertNotIn("from backend.core.enums import", self.source)
 
-    def test_rotation_order_excludes_headgear(self):
-        self.assertNotIn("头盔", self.source.split("armor_switch_candidates")[1].split(")")[0])
+    def test_rotation_candidates_exclude_headgear(self):
+        candidates = self.source.split("armor_switch_candidates")[1].split(")")[0]
+        self.assertNotIn("头盔", candidates, "头盔不参与轮换（它没有可合成的材料位）")
 
-    # ---------------- 材料未开启轮换 ----------------
+    # ---------------- 「未开启」只做标记 ----------------
 
-    def test_switches_to_next_candidate_and_persists(self):
-        task = self._task(current_index=0, texts=["未开启"], clickable={"胸甲"})
-        self.assertFalse(task._skip_when_materials_unopened())
-        task.operationer.click_and_wait.assert_called_once_with("胸甲")
-        task.config.set_task_exe_param.assert_called_once_with("消耗体力", "合成目标装备", 2)
-        task.operationer.ocr_recognize.assert_called_once_with("可扫荡_OCR")
-
-    def test_rotation_starts_after_current_armor(self):
-        task = self._task(current_index=3, texts=["未开启"], clickable={"项链"})
-        self.assertFalse(task._skip_when_materials_unopened())
-        self.assertEqual(task.operationer.click_and_wait.call_args.args, ("项链",))
-        self.assertEqual(
-            task.config.set_task_exe_param.call_args.args,
-            ("消耗体力", "合成目标装备", 4),
-        )
-
-    def test_skips_already_unopened_candidates(self):
-        task = self._task(
-            current_index=0,
-            texts=["未开启"],
-            clickable={"胸甲", "忍之书"},
-            unopened={"胸甲"},
-        )
-        self.assertFalse(task._skip_when_materials_unopened())
-        task.operationer.click_and_wait.assert_called_once_with("忍之书")
-        self.assertEqual(task.config.set_task_exe_param.call_args.args[2], 3)
-
-    def test_marks_current_as_unopened(self):
-        task = self._task(current_index=4, texts=["未开启"], clickable={"武器"})
-        task._skip_when_materials_unopened()
-        self.assertIn("项链", task._equipment_unopened)
-
-    def test_all_candidates_unopened_skips_subtask(self):
-        task = self._task(
-            current_index=0,
-            texts=["未开启"],
-            clickable=set(),
-            unopened={"胸甲", "忍之书", "项链", "戒指"},
-        )
+    def test_unopened_marks_armor_without_switching_here(self):
+        task = self._task(current_index=0, texts=["未开启"])
         self.assertTrue(task._skip_when_materials_unopened())
-        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        self.assertIn("武器", task._equipment_unavailable)
         task.config.set_task_exe_param.assert_not_called()
+        task.operationer.click_and_wait.assert_not_called()
+        task._XiaoHaoTiLi__update_progress.assert_not_called()
 
     def test_no_unopened_text_does_nothing(self):
-        task = self._task(texts=["可扫荡", "一键添加"], clickable={"胸甲"})
+        task = self._task(texts=["可扫荡", "一键添加"])
         self.assertFalse(task._skip_when_materials_unopened())
-        task.operationer.click_and_wait.assert_not_called()
+        self.assertEqual(task._equipment_unavailable, set())
         task.config.set_task_exe_param.assert_not_called()
-        task._XiaoHaoTiLi__update_progress.assert_not_called()
 
     def test_empty_ocr_result_does_nothing(self):
-        task = self._task(texts=(), clickable={"胸甲"})
+        task = self._task(texts=())
         self.assertFalse(task._skip_when_materials_unopened())
-        task.operationer.click_and_wait.assert_not_called()
-        task._XiaoHaoTiLi__update_progress.assert_not_called()
+        self.assertEqual(task._equipment_unavailable, set())
 
-    # ---------------- 处理函数优先级 ----------------
+    # ---------------- 换装备（_ensure_available_armor） ----------------
+
+    def test_available_armor_needs_no_switch(self):
+        task = self._task(current_index=3)
+        self.assertTrue(task._ensure_available_armor())
+        task.config.set_task_exe_param.assert_not_called()
+
+    def test_switches_to_next_candidate_and_persists(self):
+        task = self._task(current_index=0, unavailable={"武器"})
+        self.assertTrue(task._ensure_available_armor())
+        task.config.set_task_exe_param.assert_called_once_with("消耗体力", "合成目标装备", 2)
+        warns = [str(c) for c in task.logger.info.call_args_list]
+        self.assertTrue(any("胸甲" in w for w in warns))
+
+    def test_switch_skips_already_unavailable_candidates(self):
+        task = self._task(current_index=0, unavailable={"武器", "胸甲"})
+        self.assertTrue(task._ensure_available_armor())
+        self.assertEqual(task.config.set_task_exe_param.call_args.args, ("消耗体力", "合成目标装备", 3))
+
+    def test_switch_from_headgear_starts_at_first_candidate(self):
+        task = self._task(current_index=1, unavailable={"头盔"})
+        self.assertTrue(task._ensure_available_armor())
+        self.assertEqual(task.config.set_task_exe_param.call_args.args, ("消耗体力", "合成目标装备", 0))
+
+    def test_all_candidates_unavailable_returns_false(self):
+        task = self._task(current_index=0,
+                          unavailable={"武器", "胸甲", "忍之书", "项链", "戒指"})
+        self.assertFalse(task._ensure_available_armor())
+        task.config.set_task_exe_param.assert_not_called()
+
+    # ---------------- 「装备」处理函数 ----------------
+
+    def test_handler_skips_subtask_when_all_armor_unavailable(self):
+        task = self._task(current_index=0,
+                          unavailable={"武器", "胸甲", "忍之书", "项链", "戒指"})
+        task.handle_equipment()
+        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+        task.operationer.click_and_wait.assert_not_called()
+
+    def test_handler_clicks_configured_armor(self):
+        task = self._task(current_index=4, clickable={"可扫荡"})
+        task.handle_equipment()
+        self.assertEqual(task.operationer.click_and_wait.call_args_list[0].args, ("项链",))
 
     def test_buttons_keep_original_priority(self):
-        for action in ("可装备", "可合成", "可扫荡"):
+        for action in ("可合成", "可扫荡"):
             with self.subTest(action=action):
-                task = self._task(texts=["未开启"], clickable={action, "胸甲"})
+                task = self._task(clickable={action})
                 self.assertFalse(task.handle_equipment())
                 task.operationer.ocr_recognize.assert_not_called()
-                task.config.set_task_exe_param.assert_not_called()
+                self.assertNotIn("武器", task._equipment_unavailable,
+                                 "正常路径不应误标记装备不可用")
 
-    def test_handler_skips_when_all_unopened(self):
-        task = self._task(
-            current_index=0,
-            texts=["未开启"],
-            clickable=set(),
-            unopened={"胸甲", "忍之书", "项链", "戒指"},
-        )
-        task.handle_equipment()
-        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
-
-    def test_one_key_add_falls_back_to_resource_ocr(self):
+    def test_one_key_add_ocr_fallback(self):
         task = self._task(clickable={"可装备", "一键添加_OCR"})
         self.assertFalse(task.handle_equipment())
-        task.operationer.click_and_wait.assert_called_with(
+        task.operationer.click_and_wait.assert_any_call(
             "一键添加_OCR", match_text="一键添加", full_match=True)
-        warns = [str(call) for call in task.logger.warning.call_args_list]
+        warns = [str(c) for c in task.logger.warning.call_args_list]
         self.assertFalse(any("未能点击" in w for w in warns),
                          "OCR 兜底点到了就不该记 warning")
 
-    def test_handler_logs_warning_when_add_fails(self):
-        task = self._task(clickable={"可装备"})
+    def test_one_key_add_failure_keeps_trying_other_entries(self):
+        """P2：「可装备」命中但「一键添加」点不到 → 继续试[可合成]/[可扫荡]，不留死路。"""
+        task = self._task(clickable={"可装备", "可扫荡"})
         self.assertFalse(task.handle_equipment())
-        warns = [str(call) for call in task.logger.warning.call_args_list]
-        self.assertTrue(any("一键添加" in w for w in warns),
-                        "一键添加没点到时应记 warning，而不是谎报已添加")
+        names = [call.args[0] for call in task.operationer.click_and_wait.call_args_list]
+        self.assertEqual(names, ["武器", "超影扫荡", "进阶", "可装备", "一键添加",
+                                 "一键添加_OCR", "可合成", "可扫荡"])
+        warns = [str(c) for c in task.logger.warning.call_args_list]
+        self.assertTrue(any("继续尝试其它入口" in w for w in warns))
+
+    def test_one_key_add_failure_falls_back_to_unopened_check(self):
+        task = self._task(clickable={"可装备"}, texts=["未开启"])
+        self.assertFalse(task.handle_equipment())
+        self.assertIn("武器", task._equipment_unavailable)
+        self.assertFalse(task._XiaoHaoTiLi__update_progress.called,
+                         "只有候选全不可用时才跳过子任务")
+
+    def test_advanced_takes_precedence(self):
+        task = self._task(clickable={"进阶", "可装备"})
+        self.assertFalse(task.handle_equipment())
+        names = [call.args[0] for call in task.operationer.click_and_wait.call_args_list]
+        self.assertEqual(names, ["武器", "超影扫荡", "进阶"])
+
+    def test_super_shadow_takes_precedence(self):
+        task = self._task(clickable={"超影扫荡", "可装备"})
+        self.assertFalse(task.handle_equipment())
+        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+
+    def test_full_level_armor_skips_subtask(self):
+        task = self._task()
+        task.operationer.detect_element.return_value = True
+        self.assertFalse(task.handle_equipment())
+        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
+        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
 
     def test_no_hardcoded_level_or_device(self):
         for node in ast.walk(ast.parse(self.source)):

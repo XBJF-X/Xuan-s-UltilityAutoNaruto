@@ -202,6 +202,7 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         task.operationer = op
         task.logger = Mock()
         task.current_task = "装备合成"
+        task._mark_armor_unavailable = Mock()
         task._XiaoHaoTiLi__update_progress = Mock()
         task._XiaoHaoTiLi__set_next_scene = Mock(return_value=False)
         result = task.handle_material_detail()
@@ -211,8 +212,9 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         result, op, task = self._run({"一键扫荡"})
         self.assertFalse(result)
         self.assertEqual([call[0] for call in op.calls], ["一键扫荡"])
+        self.assertEqual(len(op.detect_calls), 1, "模板点击后也要判定提示")
+        task._mark_armor_unavailable.assert_not_called()
         task._XiaoHaoTiLi__update_progress.assert_not_called()
-        task._XiaoHaoTiLi__set_next_scene.assert_not_called()
 
     def test_sweep_element_fallback_after_template_miss(self):
         result, op, _task = self._run({"扫荡"})
@@ -221,20 +223,33 @@ class XiaoHaoTiLiSweepTest(unittest.TestCase):
         self.assertEqual(op.calls[1][3].get("wait_time"), 0,
                          "模板兜底点击不等画面稳定，直接进入提示判定")
 
-    def test_level_locked_skips_equipment_compose(self):
+    def test_level_locked_marks_armor_and_exits_detail(self):
+        """点过[扫荡]后命中「关卡未开放」→ 标记装备不可用 + 点 X 退出材料详情。"""
         result, op, task = self._run({"扫荡"}, level_locked=True)
         self.assertFalse(result)
         self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED)
         self.assertLessEqual(op.detect_calls[0][1].get("max_time"), 1.0,
                              "提示判定应有短超时，不做长重试")
-        task._XiaoHaoTiLi__update_progress.assert_called_once_with()
-        task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+        task._mark_armor_unavailable.assert_called_once_with("关卡未开放")
+        self.assertIn("X", [call[0] for call in op.calls],
+                      "命中提示后应退出材料详情，交给「装备」场景换一件再试")
+        task._XiaoHaoTiLi__update_progress.assert_not_called()
+        task._XiaoHaoTiLi__set_next_scene.assert_not_called()
 
-    def test_level_locked_not_skipped_when_hint_absent(self):
+    def test_level_locked_covered_on_template_branch_too(self):
+        """P1：高等级「一键扫荡」之后弹提示也要能判定（不再只在扫荡兜底分支）。"""
+        result, op, task = self._run({"一键扫荡"}, level_locked=True)
+        self.assertFalse(result)
+        task._mark_armor_unavailable.assert_called_once_with("关卡未开放")
+        self.assertIn("X", [call[0] for call in op.calls])
+
+    def test_level_locked_not_marked_when_hint_absent(self):
         result, op, task = self._run({"扫荡"}, level_locked=False)
         self.assertFalse(result)
         self.assertEqual(op.detect_calls[0][0], LEVEL_LOCKED)
-        task._XiaoHaoTiLi__update_progress.assert_not_called()
+        task._mark_armor_unavailable.assert_not_called()
+        self.assertNotIn("X", [call[0] for call in op.calls],
+                         "没有提示就不要退出材料详情")
 
     def test_composition_and_equipment_keep_original_priority(self):
         for action in ("合成", "装备"):

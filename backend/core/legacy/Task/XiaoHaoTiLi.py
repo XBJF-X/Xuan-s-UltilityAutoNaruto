@@ -49,8 +49,8 @@ class XiaoHaoTiLi(BaseTask):
         }
         self.check=False
         self.execute_order = task_execute_order[self.config.get_task_exe_param(self.task_name, "体力消耗方式", 0)].split(">")
-        # 本次任务里已确认材料「未开启」的装备，避免在候选之间反复空转
-        self._equipment_unopened = set()
+        # 本次任务里已确认不可用（材料未开启 / 关卡未开放）的装备，避免反复空转
+        self._equipment_unavailable = set()
         return super().run()
 
     @TransitionOn()
@@ -74,10 +74,14 @@ class XiaoHaoTiLi(BaseTask):
 
     @TransitionOn("装备")
     def _(self):
+        # 配置里选中的装备本轮已确认不可用 → 先换一件候选；候选都用完才放弃子任务
+        if not self._ensure_available_armor():
+            self.logger.warning("候选装备都不可用（材料未开启/关卡未开放），跳过本次装备合成")
+            self.__update_progress()
+            return self.__set_next_scene()
 
         # 点击配置设置中选中的装备
-        self.operationer.click_and_wait(
-            armor_coordinates[self.config.get_task_exe_param(self.task_name, "合成目标装备", 0)])
+        self.operationer.click_and_wait(self._current_armor_name())
         if self.operationer.detect_element("已满阶"):
             self.logger.warning("当前装备已满阶，请在配置设置中选择其他装备")
             self.__update_progress()
@@ -90,77 +94,92 @@ class XiaoHaoTiLi(BaseTask):
         if self.operationer.click_and_wait("进阶",max_time=0.5):
             self.logger.info("当前装备可进阶，已点击进阶")
             return False
+
+        # [可装备]→[一键添加]：「一键添加」点不到时不算处理完成，继续尝试后面两个入口
         if self.operationer.click_and_wait("可装备"):
-            # 「一键添加」模板实测只有 0.79（阈值 0.80）点不到，用同位置的 OCR 元素兜底
             if (self.operationer.click_and_wait("一键添加")
                     or self.operationer.click_and_wait(
                         "一键添加_OCR", match_text="一键添加", full_match=True)):
                 self.logger.info("存在[可装备]装备，已一键添加")
-            else:
-                self.logger.warning("识别到[可装备]但未能点击[一键添加]")
-        elif self.operationer.click_and_wait("可合成"):
+                return False
+            self.logger.warning("识别到[可装备]但未能点击[一键添加]，继续尝试其它入口")
+        if self.operationer.click_and_wait("可合成"):
             self.logger.debug("存在[可合成]装备，将合成")
-        elif self.operationer.click_and_wait("可扫荡"):
+            return False
+        if self.operationer.click_and_wait("可扫荡"):
             self.logger.debug("点击[装备]")
-        elif self._skip_when_materials_unopened():
-            return self.__set_next_scene()
+            return False
+        # 三个入口都没命中：可能是材料「未开启」→ 标记该装备不可用，下一轮换一件
+        self._skip_when_materials_unopened()
         return False
 
+    def _current_armor_name(self) -> str:
+        """配置「合成目标装备」当前指向的装备名。"""
+        return armor_coordinates[
+            self.config.get_task_exe_param(self.task_name, "合成目标装备", 0)]
+
+    def _ensure_available_armor(self) -> bool:
+        """确保配置里的装备本轮可用：已确认不可用时切到下一件候选。
+
+        返回 False 表示候选装备都不可用，调用方应跳过整个装备合成子任务。
+        """
+        if self._current_armor_name() not in self._equipment_unavailable:
+            return True
+        for name in armor_switch_candidates:
+            if name in self._equipment_unavailable:
+                continue
+            self.config.set_task_exe_param(
+                self.task_name, "合成目标装备", armor_coordinates.index(name))
+            self.logger.info(f"当前装备不可用，改用[{name}]继续合成")
+            return True
+        return False
+
+    def _mark_armor_unavailable(self, reason: str) -> None:
+        """把当前装备记为本次任务不可用（材料未开启 / 关卡未开放），供下一轮换装备。"""
+        name = self._current_armor_name()
+        if name not in self._equipment_unavailable:
+            self.logger.warning(f"装备[{name}]{reason}，将换一件继续合成")
+        self._equipment_unavailable.add(name)
+
     def _skip_when_materials_unopened(self) -> bool:
-        """材料显示「未开启」时换装备，返回是否需要跳过本次装备合成。
+        """材料显示「未开启」时把当前装备标记为不可用，返回是否命中。
 
         文案读取走资源库「装备」场景的 OCR 元素 `可扫荡_OCR`（覆盖材料状态行）。
-        当前装备材料未开启就再也合不出东西，停在原装备只会空转；按
-        armor_switch_candidates 换一件未确认未开启的装备，并把选择写回
-        「合成目标装备」，否则下一轮又会切回原装备。
+        当前装备材料未开启就再也合不出东西；标记后由 `_ensure_available_armor`
+        在下一轮换一件候选，候选都用完才会跳过整个装备合成子任务。
         """
         texts = [item.text for item in self.operationer.ocr_recognize("可扫荡_OCR")]
         if not any("未开启" in text for text in texts):
             return False
-
-        current_index = self.config.get_task_exe_param(self.task_name, "合成目标装备", 0)
-        current_name = armor_coordinates[current_index]
-        self._equipment_unopened.add(current_name)
-
-        for name in armor_switch_candidates:
-            if name == current_name or name in self._equipment_unopened:
-                continue
-            next_index = armor_coordinates.index(name)
-            if not self.operationer.click_and_wait(name):
-                continue
-            self.config.set_task_exe_param(self.task_name, "合成目标装备", next_index)
-            self.logger.info(f"装备[{current_name}]材料未开启，已切换合成为[{name}]")
-            return False
-
-        self.logger.warning("候选装备的材料都未开启，跳过本次装备合成")
-        self.__update_progress()
+        self._mark_armor_unavailable("材料未开启")
         return True
 
     @TransitionOn("装备-材料详情")
     def _(self):
-        # 「一键扫荡」图片模板优先；低等级账号按钮文案是「扫荡」，整颗按钮模板匹配不到，
-        # 用同位置的 OCR 元素 `材料详情按钮_OCR` 按文案兜底。
         swept = self.operationer.click_and_wait("一键扫荡")
         if swept:
             self.logger.debug("点击[一键扫荡]")
         else:
+            # 低等级账号按钮文案是「扫荡」，整颗按钮模板匹配不到，用同位置的模板元素兜底
             swept = self.operationer.click_and_wait("扫荡",wait_time=0)
             if swept:
-                self.logger.info("未匹配到[一键扫荡]模板，识别并点击到[扫荡]")
-                if self.operationer.detect_element("关卡未开放", max_time=0.5):
-                    self.logger.warning("当前关卡未开放，无法扫荡，已跳过装备合成")
-                    self.__update_progress()
-                    return self.__set_next_scene()
+                self.logger.info("未匹配到[一键扫荡]模板，已识别并点击[扫荡]")
 
-        if not swept:
-            if self.operationer.click_and_wait("合成"):
-                self.logger.debug("点击[合成]")
-            elif self.operationer.click_and_wait("装备"):
-                self.logger.debug("点击[装备]")
-            elif self.operationer.click_and_wait(
-                    "材料详情按钮_OCR", match_text="提交", full_match=True):
-                self.logger.info("已识别并点击材料详情[提交]")
+        if swept:
+            # 两种[扫荡]按钮之后都可能弹「关卡未开放」（提示会自动消失，不点它）。
+            # 命中就把当前装备记为不可用并退出材料详情，下一轮在「装备」场景换一件再试。
+            if self.operationer.detect_element("关卡未开放", max_time=0.5):
+                self._mark_armor_unavailable("关卡未开放")
+                self.operationer.click_and_wait("X")
+            return False
 
+        if self.operationer.click_and_wait("合成"):
+            self.logger.debug("点击[合成]")
+        elif self.operationer.click_and_wait("装备"):
+            self.logger.debug("点击[装备]")
+        elif self.operationer.click_and_wait(
+                "材料详情按钮_OCR", match_text="提交", full_match=True):
+            self.logger.info("已识别并点击材料详情[提交]")
         return False
 
     @TransitionOn("材料详情-扫荡")
