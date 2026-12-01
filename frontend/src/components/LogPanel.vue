@@ -71,7 +71,7 @@ const props = withDefaults(defineProps<{
   configId?: string | null  // 指定显示哪个 config_id 的日志，null/undefined 显示全部
   title?: string
 }>(), {
-  maxLines: 999999,
+  maxLines: 3000,
   configId: undefined,
   title: '实时日志',
 })
