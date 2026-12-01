@@ -32,7 +32,7 @@ from backend.core.legacy.Task.schedule import AnyTime  # noqa: E402
 class DefaultHandlersTest(unittest.TestCase):
 
     def test_all_default_handlers_registered(self):
-        self.assertEqual(len(DEFAULT_TRANSITION_HANDLERS), 21)
+        self.assertEqual(len(DEFAULT_TRANSITION_HANDLERS), 22)
         for scene, func in DEFAULT_TRANSITION_HANDLERS.items():
             with self.subTest(scene=scene):
                 self.assertIs(BaseTask.transition_func.get(scene), func,
@@ -43,10 +43,28 @@ class DefaultHandlersTest(unittest.TestCase):
             "二级密码", "升级", "公告", "登录界面-开始游戏", "登录奖励",
             "好友排名至X位", "重连提示", "响应超时", "安装包更新异常", "对方数据异常",
             "网络不畅通", "登录授权过期", "版本更新1", "版本更新2", "是否隐藏气泡",
-            "网络连接失败", "聊天频道", "网络异常重连失败", "未知含X场景",
-            "未知场景", "未注册场景",
+            "网络连接失败", "聊天频道", "网络异常重连失败", "退出游戏",
+            "未知含X场景", "未知场景", "未注册场景",
         }
         self.assertEqual(set(DEFAULT_TRANSITION_HANDLERS), expected)
+
+    def test_exit_game_handler_clicks_cancel_not_confirm(self):
+        """「退出游戏」默认处理必须点 X（取消），绝不能点「确定」直接退出。"""
+        func = DEFAULT_TRANSITION_HANDLERS["退出游戏"]
+        clicks = []
+
+        class FakeOperationer:
+            def click_and_wait(self, element, *args, **kwargs):
+                clicks.append(element)
+                return True
+
+        task = type("FakeTask", (), {
+            "operationer": FakeOperationer(),
+            "logger": logging.getLogger("fake"),
+        })()
+        self.assertFalse(func(task), "处理后应返回 False 继续任务")
+        self.assertEqual(clicks, ["X"], "只能点 X 取消，不能点「确定」")
+        self.assertNotIn("确定", clicks)
 
     def test_mro_merge_semantics(self):
         """复刻 BaseTask.__init__ 的合并逻辑：默认项 + 子类覆盖同时可用"""
