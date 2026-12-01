@@ -96,8 +96,10 @@ class XiaoHaoTiLi(BaseTask):
             self.logger.info("当前装备可进阶，已点击进阶")
             return False
         if self.operationer.click_and_wait("可装备"):
-            self.operationer.click_and_wait("一键添加")
-            self.logger.info("存在[可装备]装备，已一键添加")
+            if self.operationer.click_and_wait("一键添加") or self._click_one_key_add_by_ocr():
+                self.logger.info("存在[可装备]装备，已一键添加")
+            else:
+                self.logger.warning("识别到[可装备]但未能点击[一键添加]")
         elif self.operationer.click_and_wait("可合成"):
             self.logger.debug("存在[可合成]装备，将合成")
         elif self.operationer.click_and_wait("可扫荡"):
@@ -105,6 +107,17 @@ class XiaoHaoTiLi(BaseTask):
         elif self._skip_when_materials_unopened():
             return self.__set_next_scene()
         return False
+
+    def _click_one_key_add_by_ocr(self) -> bool:
+        """「一键添加」图片模板匹配不到时，用同一 ROI 的 OCR 兜底点击。
+
+        实测按钮图片匹配值只有 0.79（阈值 0.80），但 OCR 能稳定识别到
+        「一键添加」(0.99)，因此复用按钮 ROI 做精确文本匹配。
+        """
+        area = self._equipment_material_area("一键添加")
+        if area is None:
+            return False
+        return self.operationer.click_and_wait(area, match_text="一键添加", full_match=True)
 
     def _equipment_material_area(self, anchor_name: str):
         """复用装备界面材料栏的模板 ROI，构造 OCR 区域读材料状态文案。"""

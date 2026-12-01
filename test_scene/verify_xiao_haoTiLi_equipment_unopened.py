@@ -48,7 +48,8 @@ def _load_task_class():
             and getattr(decorator.args[0], "value", None) == "装备"
             for decorator in node.decorator_list
         )
-        if node.name in ("_equipment_material_area", "_skip_when_materials_unopened") or is_equipment_handler:
+        if node.name in ("_equipment_material_area", "_skip_when_materials_unopened",
+                         "_click_one_key_add_by_ocr") or is_equipment_handler:
             method = copy.deepcopy(node)
             method.decorator_list = []
             if is_equipment_handler:
@@ -91,7 +92,8 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
             types.SimpleNamespace(text=text, score=0.99) for text in texts
         ]
         task.operationer.click_and_wait.side_effect = (
-            lambda element, **kwargs: element in clickable
+            lambda element, match_text="", **kwargs:
+            (match_text if not isinstance(element, str) else element) in clickable
         )
         task.operationer.detect_element.return_value = False
         task.logger = Mock()
@@ -186,6 +188,31 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         )
         task.handle_equipment()
         task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
+
+    def test_one_key_add_ocr_fallback_clicks(self):
+        task = self._task(clickable={"一键添加"})
+        task.operationer.click_and_wait.reset_mock()
+        self.assertTrue(task._click_one_key_add_by_ocr())
+        call = task.operationer.click_and_wait.call_args
+        area = call.args[0]
+        self.assertEqual(area.type, 2)
+        self.assertEqual((area.roi_x, area.roi_y, area.roi_width, area.roi_height),
+                         (868, 567, 694, 64))
+        self.assertEqual(call.kwargs, {"match_text": "一键添加", "full_match": True})
+
+    def test_one_key_add_ocr_fallback_missing_anchor(self):
+        task = self._task()
+        task.operationer.get_element.return_value = None
+        self.assertFalse(task._click_one_key_add_by_ocr())
+        task.operationer.click_and_wait.assert_not_called()
+
+    def test_handler_logs_warning_when_add_fails(self):
+        task = self._task(clickable={"可装备"})
+        task._click_one_key_add_by_ocr = Mock(return_value=False)
+        task.handle_equipment()
+        warns = [str(c) for c in task.logger.warning.call_args_list]
+        self.assertTrue(any("一键添加" in w for w in warns),
+                        "一键添加没点到时应记 warning，而不是谎报已添加")
 
     def test_no_hardcoded_level_or_device(self):
         for node in ast.walk(ast.parse(self.source)):
