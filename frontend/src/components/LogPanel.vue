@@ -184,7 +184,11 @@ const filteredLogs = computed<LogEntry[]>(() => {
     entries = logMap.value[props.configId || ''] || []
   }
   const minRank = minLogRank.value
-  return entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
+  const visible = entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
+  // 长时间后台运行会积累大量日志；全量 v-for + deep watch 跳底会把主线程拖垮，
+  // 表现为页面一片空白。只渲染尾部 maxLines 条（复制/查看仍以缓存为准）。
+  const limit = props.maxLines > 0 ? props.maxLines : 3000
+  return visible.length > limit ? visible.slice(visible.length - limit) : visible
 })
 
 function formatTime(ts: number) {
