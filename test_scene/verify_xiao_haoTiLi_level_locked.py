@@ -86,10 +86,18 @@ class LevelLockedNoticeTest(unittest.TestCase):
         self.assertIn("确定", clicks)
         self.assertEqual(pressed, [], "点到按钮时不应再按返回键")
 
-    def test_fallback_to_back_key(self):
+    def test_no_back_key_when_buttons_missing(self):
         ok, clicks, pressed = self._run_dismiss(["关卡未开放"], set())
-        self.assertTrue(ok)
-        self.assertEqual(pressed, ["BACK"], "按钮都点不到时应回退返回键")
+        self.assertFalse(ok, "按钮都点不到时不应判定为已处理")
+        self.assertEqual(pressed, [], "绝不能按系统返回键：会在主场景弹出「是否退出游戏」")
+
+    def test_exit_game_dialog_is_not_clicked(self):
+        ok, clicks, pressed = self._run_dismiss(
+            ["是否退出游戏", "关卡未开放"], {"确定"}
+        )
+        self.assertFalse(ok, "出现退出游戏确认框时不能判定为已处理")
+        self.assertNotIn("确定", clicks, "点击「确定」会直接退出游戏")
+        self.assertEqual(pressed, [])
 
     def test_no_action_without_notice(self):
         ok, clicks, pressed = self._run_dismiss(["一键扫荡", "合成", "装备"], {"确定"})
@@ -123,6 +131,13 @@ class LevelLockedNoticeTest(unittest.TestCase):
                         body.index("_dismiss_level_locked_notice()"),
                         "应先尝试扫荡，再判定提示")
         self.assertIn("_material_sweep_count", body, "缺少连续点击兜底计数")
+
+    def test_no_system_back_key_in_task(self):
+        source = self.source
+        self.assertNotIn(
+            'press_key("BACK")', source,
+            "任务中禁止按系统返回键：会弹出「是否退出游戏」并被误点确定",
+        )
 
     def test_no_hardcoded_level_or_device(self):
         for node in ast.walk(self.tree):

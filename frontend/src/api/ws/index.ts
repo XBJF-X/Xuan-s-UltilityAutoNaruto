@@ -169,7 +169,11 @@ export function mergeHistory(configId: string, entries: LogEntry[]) {
   if (added.length === 0) return
   const merged = [...existing, ...added]
   merged.sort((a, b) => a.ts - b.ts)
-  logMap.value[cid] = merged
+  // 与实时日志共用同一上限：重连/刷新后历史补齐不能直接赋值膨胀，
+  // 否则后台久了日志数组无限增长，前端渲染卡死出现白屏。
+  logMap.value[cid] = merged.length > MAX_LOG_PER_CONFIG
+    ? merged.slice(merged.length - MAX_LOG_PER_CONFIG)
+    : merged
   syncGlobalLogs()
 }
 

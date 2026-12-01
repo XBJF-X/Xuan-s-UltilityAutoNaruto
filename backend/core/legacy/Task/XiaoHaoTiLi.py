@@ -222,13 +222,18 @@ class XiaoHaoTiLi(BaseTask):
         texts = [item.text for item in self.operationer.ocr_recognize(area)]
         if not any("未开放" in text or "暂未开放" in text for text in texts):
             return False
+        # 若画面其实是「是否退出游戏」确认框，绝不点「确定」，否则会直接退出游戏
+        if any("退出游戏" in text or "退出登录" in text for text in texts):
+            self.logger.warning("检测到退出游戏确认框，跳过自动点击以避免退出游戏")
+            return False
         for button in ("确定", "知道了", "关闭"):
             if self.operationer.click_and_wait(area, match_text=button, max_time=0.4):
                 self.logger.info(f"已关闭[关卡未开放]提示（按钮[{button}]）")
                 return True
-        self.operationer.press_key("BACK")
-        self.logger.info("已通过返回键关闭[关卡未开放]提示")
-        return True
+        # 不按系统返回键：场景识别可能慢半拍，画面实际已进入扫荡界面，
+        # 此时按 BACK 会退回主场景并弹出「是否退出游戏」，随后整屏匹配「确定」
+        # 又会把该确认框点掉，导致游戏被退出。
+        return False
 
     @TransitionOn("装备-材料详情")
     def _(self):
@@ -263,9 +268,10 @@ class XiaoHaoTiLi(BaseTask):
             self.__update_progress()
             return self.__set_next_scene()
         if self._material_sweep_count >= 3:
-            # OCR 始终没读到提示文案时的兜底：反复停留本场景按关卡未开放处理
+            # OCR 始终没读到提示文案时的兜底：反复停留本场景按关卡未开放处理。
+            # 不按系统返回键（会在主场景弹出「是否退出游戏」并误点确定），
+            # 直接标记完成并推进下一场景即可。
             self.logger.warning("连续点击[扫荡]后画面未跳转，判定关卡未开放，已跳过该子任务")
-            self.operationer.press_key("BACK")
             self._material_sweep_count = 0
             self._material_sweep_last_ts = None
             self.__update_progress()
