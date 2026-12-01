@@ -6,17 +6,19 @@
 
 期望：
 1. 三个按钮都未命中后，才做「未开启」识别；
-2. 识别区域复用「可扫荡」按钮的模板 ROI，不新增硬编码坐标；
+2. 识别区域来自资源库「装备」场景的 OCR 元素 `可扫荡_OCR`（ROI 覆盖材料状态行），
+   任务内不再手搓坐标；
 3. 命中「未开启」后，在「武器/胸甲/忍之书/项链/戒指」中按顺序换一件，
    跳过当前装备与已确认未开启的装备；
 4. 切换成功后把「合成目标装备」写回配置，避免下一轮切回原装备；
 5. 所有候选都未开启时跳过本次装备合成，不在候选之间死循环；
-6. 未出现「未开启」时不做任何额外动作。
+6. 未出现「未开启」时不做任何额外动作；
+7. 「一键添加」模板点不到时用资源库 OCR 元素 `一键添加_OCR` 兜底，
+   只有真点到才记「已一键添加」，否则记 warning。
 """
 import ast
 import copy
 import logging
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -48,8 +50,7 @@ def _load_task_class():
             and getattr(decorator.args[0], "value", None) == "装备"
             for decorator in node.decorator_list
         )
-        if node.name in ("_equipment_material_area", "_skip_when_materials_unopened",
-                         "_click_one_key_add_by_ocr") or is_equipment_handler:
+        if node.name == "_skip_when_materials_unopened" or is_equipment_handler:
             method = copy.deepcopy(node)
             method.decorator_list = []
             if is_equipment_handler:
@@ -60,12 +61,11 @@ def _load_task_class():
     isolated_class.decorator_list = []
     isolated_class.body = kept
     namespace = {
-        "Element": lambda **kwargs: types.SimpleNamespace(**kwargs),
-        "ElementType": types.SimpleNamespace(OCR_AREA=2),
         "armor_coordinates": module_constants["armor_coordinates"],
         "armor_switch_candidates": module_constants["armor_switch_candidates"],
     }
-    exec(compile(ast.Module(body=[isolated_class], type_ignores=[]), str(TASK_FILE), "exec"), namespace)
+    exec(compile(ast.Module(body=[isolated_class], type_ignores=[]), str(TASK_FILE), "exec"),
+         namespace)
     return namespace[task_class.name]
 
 
@@ -78,18 +78,8 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
     def _task(self, current_index=0, texts=(), clickable=(), unopened=()):
         task = self.task_type()
         task.operationer = Mock()
-        task.operationer.get_element.return_value = types.SimpleNamespace(
-            scene_id="scene-equipment",
-            ratio_x=0.5,
-            ratio_y=0.5,
-            roi_x=868,
-            roi_y=567,
-            roi_width=694,
-            roi_height=64,
-            ocr_min_score=0.6,
-        )
         task.operationer.ocr_recognize.return_value = [
-            types.SimpleNamespace(text=text, score=0.99) for text in texts
+            Mock(text=text, score=0.99) for text in texts
         ]
         task.operationer.click_and_wait.side_effect = (
             lambda element, match_text="", **kwargs:
@@ -99,8 +89,6 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         task.logger = Mock()
         task.task_name = "消耗体力"
         task._equipment_unopened = set(unopened)
-        task._material_sweep_count = 0
-        task._material_sweep_last_ts = None
         task.execute_progress = {"装备合成": {"是否完成": False, "场景": "装备"}}
         task.current_task = "装备合成"
         task.config = Mock()
@@ -109,20 +97,38 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         task._XiaoHaoTiLi__set_next_scene = Mock(return_value=False)
         return task
 
-    def test_region_reuses_button_roi(self):
-        task = self._task()
-        area = task._equipment_material_area("可扫荡")
-        self.assertEqual(area.type, 2)
-        self.assertEqual((area.roi_x, area.roi_y, area.roi_width, area.roi_height), (868, 567, 694, 64))
-        self.assertEqual(area.ocr_min_score, 0.6)
+    # ---------------- 源码/结构 ----------------
+
+    def test_unopened_text_comes_from_resource_ocr_element(self):
+        self.assertIn('ocr_recognize("可扫荡_OCR")', self.source,
+                      "「未开启」识别应使用资源库元素 [可扫荡_OCR]")
+        self.assertNotIn("_equipment_material_area", self.source)
+
+    def test_no_handmade_ocr_area_in_task(self):
+        tree = ast.parse(self.source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = getattr(func, "id", None) or getattr(func, "attr", None)
+                self.assertNotEqual(name, "Element", "任务内不应再手搓 OCR_AREA 元素")
+            if isinstance(node, ast.Attribute):
+                self.assertNotEqual(node.attr, "OCR_AREA")
+        self.assertNotIn("from backend.tools.models import", self.source)
+        self.assertNotIn("from backend.core.enums import", self.source)
+
+    def test_rotation_order_excludes_headgear(self):
+        self.assertNotIn("头盔", self.source.split("armor_switch_candidates")[1].split(")")[0])
+
+    # ---------------- 材料未开启轮换 ----------------
 
     def test_switches_to_next_candidate_and_persists(self):
         task = self._task(current_index=0, texts=["未开启"], clickable={"胸甲"})
         self.assertFalse(task._skip_when_materials_unopened())
         task.operationer.click_and_wait.assert_called_once_with("胸甲")
         task.config.set_task_exe_param.assert_called_once_with("消耗体力", "合成目标装备", 2)
+        task.operationer.ocr_recognize.assert_called_once_with("可扫荡_OCR")
 
-    def test_rotation_order_excludes_headgear(self):
+    def test_rotation_starts_after_current_armor(self):
         task = self._task(current_index=3, texts=["未开启"], clickable={"项链"})
         self.assertFalse(task._skip_when_materials_unopened())
         self.assertEqual(task.operationer.click_and_wait.call_args.args, ("项链",))
@@ -165,11 +171,13 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         task.config.set_task_exe_param.assert_not_called()
         task._XiaoHaoTiLi__update_progress.assert_not_called()
 
-    def test_missing_anchor_does_nothing(self):
-        task = self._task(texts=["未开启"])
-        task.operationer.get_element.return_value = None
+    def test_empty_ocr_result_does_nothing(self):
+        task = self._task(texts=(), clickable={"胸甲"})
         self.assertFalse(task._skip_when_materials_unopened())
-        task.operationer.ocr_recognize.assert_not_called()
+        task.operationer.click_and_wait.assert_not_called()
+        task._XiaoHaoTiLi__update_progress.assert_not_called()
+
+    # ---------------- 处理函数优先级 ----------------
 
     def test_buttons_keep_original_priority(self):
         for action in ("可装备", "可合成", "可扫荡"):
@@ -189,28 +197,19 @@ class EquipmentUnopenedSwitchTest(unittest.TestCase):
         task.handle_equipment()
         task._XiaoHaoTiLi__set_next_scene.assert_called_once_with()
 
-    def test_one_key_add_ocr_fallback_clicks(self):
-        task = self._task(clickable={"一键添加"})
-        task.operationer.click_and_wait.reset_mock()
-        self.assertTrue(task._click_one_key_add_by_ocr())
-        call = task.operationer.click_and_wait.call_args
-        area = call.args[0]
-        self.assertEqual(area.type, 2)
-        self.assertEqual((area.roi_x, area.roi_y, area.roi_width, area.roi_height),
-                         (868, 567, 694, 64))
-        self.assertEqual(call.kwargs, {"match_text": "一键添加", "full_match": True})
-
-    def test_one_key_add_ocr_fallback_missing_anchor(self):
-        task = self._task()
-        task.operationer.get_element.return_value = None
-        self.assertFalse(task._click_one_key_add_by_ocr())
-        task.operationer.click_and_wait.assert_not_called()
+    def test_one_key_add_falls_back_to_resource_ocr(self):
+        task = self._task(clickable={"可装备", "一键添加_OCR"})
+        self.assertFalse(task.handle_equipment())
+        task.operationer.click_and_wait.assert_called_with(
+            "一键添加_OCR", match_text="一键添加", full_match=True)
+        warns = [str(call) for call in task.logger.warning.call_args_list]
+        self.assertFalse(any("未能点击" in w for w in warns),
+                         "OCR 兜底点到了就不该记 warning")
 
     def test_handler_logs_warning_when_add_fails(self):
         task = self._task(clickable={"可装备"})
-        task._click_one_key_add_by_ocr = Mock(return_value=False)
-        task.handle_equipment()
-        warns = [str(c) for c in task.logger.warning.call_args_list]
+        self.assertFalse(task.handle_equipment())
+        warns = [str(call) for call in task.logger.warning.call_args_list]
         self.assertTrue(any("一键添加" in w for w in warns),
                         "一键添加没点到时应记 warning，而不是谎报已添加")
 
