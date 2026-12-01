@@ -158,6 +158,13 @@ def on_network_reconnect_failed(self):
     self.logger.warning("网络异常重连失败，已退出战斗")
     return False
 
+def on_exit_game(self):
+    """退出游戏"""
+    self.operationer.click_and_wait("X")
+    self.logger.warning("检测到退出游戏弹窗，自动取消")
+    return False
+
+
 
 def on_unknown_scene_with_x(self):
     """未知含 X 场景：依次尝试三种 X 元素关闭（只点一次）"""
@@ -209,6 +216,7 @@ DEFAULT_TRANSITION_HANDLERS: Dict[str, Callable] = {
     "网络连接失败": on_network_connect_failed,
     "聊天频道": on_chat_channel,
     "网络异常重连失败": on_network_reconnect_failed,
+    "退出游戏": on_exit_game,
     "未知含X场景": on_unknown_scene_with_x,
     "未知场景": on_unknown_scene,
     "未注册场景": on_unregistered_scene,
