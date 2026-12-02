@@ -161,7 +161,8 @@ class XiaoHaoTiLi(BaseTask):
             self.logger.debug("点击[一键扫荡]")
         else:
             # 低等级账号按钮文案是「扫荡」，整颗按钮模板匹配不到，用同位置的模板元素兜底
-            swept = self.operationer.click_and_wait("扫荡",wait_time=0)
+            swept = self.operationer.click_and_wait(
+                "材料详情按钮_OCR", match_text="扫荡", full_match=True,wait_time=0)
             if swept:
                 self.logger.info("未匹配到[一键扫荡]模板，已识别并点击[扫荡]")
 
@@ -209,6 +210,12 @@ class XiaoHaoTiLi(BaseTask):
 
     @TransitionOn("精英副本-便捷扫荡")
     def _(self):
+
+        if not self.operationer.detect_element("星级"):
+            self.logger.warning("不存在可扫荡的关卡，跳过精英副本扫荡")
+            self.__update_progress()
+            return self.__set_next_scene()
+
         self.logger.info("检查是否选择[勾选上次扫荡副本]")
         if self.operationer.click_and_wait("勾选上次扫荡副本-未选中"):
             self.logger.warning("未选中[勾选上次扫荡副本]，已自动选择")
