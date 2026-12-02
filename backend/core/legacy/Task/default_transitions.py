@@ -171,6 +171,10 @@ class DefaultTransitionHandlers:
     def _(self):
         self.operationer.click_and_wait("确定")
         return False
+    @TransitionOn("没有响应")
+    def _(self):
+        self.operationer.click_and_wait("等待")
+        return False
 
     @TransitionOn("未知含X场景")
     def _(self):
