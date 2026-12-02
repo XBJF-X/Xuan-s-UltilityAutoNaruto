@@ -22,9 +22,10 @@
 
 # ---------- 本地工具 / 文档（不共享仓库，保留本地） ----------
 .clineignore
-# .github 下仅保留 CI 工作流（其余为本地工具：hooks / copilot-instructions.md）
+# .github 下仅保留 CI 工作流与 PR 模板（其余为本地工具：hooks / copilot-instructions.md）
 .github/*
 !.github/workflows/
+!.github/pull_request_template.md
 V2-CHANGELOG.md
 memory-bank/
 version.json

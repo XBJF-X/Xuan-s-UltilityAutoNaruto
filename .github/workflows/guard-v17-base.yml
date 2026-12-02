@@ -1,0 +1,67 @@
+name: 分支守卫
+
+# 目的：v17 是稳定发布分支，只接受来自 dev 的发布合并。
+# 贡献者的功能/修复 PR 应该提给 dev；提给 v17 的 PR 会在这一步亮红并给出提示。
+#
+# 注意：这是「提示型」检查。要变成硬拦截，需要把本 job 加进 v17 的
+# required status checks（见 CONTRIBUTING.md「维护者备忘」）。
+
+on:
+  pull_request:
+    branches: ["v17"]
+    types: [opened, reopened, edited, synchronize, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-v17-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  base-branch:
+    name: v17 仅接受 dev 的发布合并
+    runs-on: ubuntu-latest
+    steps:
+      - name: 校验 PR 来源分支
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_LABEL: ${{ github.event.pull_request.head.label }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          echo "base=v17  head_ref=${HEAD_REF}  head_label=${HEAD_LABEL}  labels=${LABELS:-<none>}"
+
+          if [ "${HEAD_REF}" = "dev" ]; then
+            echo "::notice::来源分支为 dev，允许作为发布合并。"
+            exit 0
+          fi
+
+          # 例外通道：维护者确认过的紧急修复打上 hotfix 标签即可放行（事后仍需回流 dev）。
+          case ",${LABELS}," in
+            *,hotfix,*)
+              echo "::warning::来源分支为 ${HEAD_REF}，因带 hotfix 标签放行；请事后把改动回流 dev。"
+              exit 0
+              ;;
+          esac
+
+          echo "::error::v17 是稳定发布分支，只接受来自 dev 的发布合并（当前来源分支：${HEAD_REF}）。请把本 PR 的 base 改为 dev。"
+          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## ❌ base 选错了：`v17` 只接受来自 `dev` 的发布合并
+
+          本仓库的分支模型：
+
+          | 分支 | 作用 |
+          | :--- | :--- |
+          | `dev` | 集成分支，功能 / 修复 / 重构的 PR 一律提给这里 |
+          | `v17` | 稳定发布分支，仅由维护者在发版时从 `dev` 快进合并 |
+
+          **要做的事**：把本 PR 的 base 改成 `dev`（或重新向 `dev` 开一个 PR）。
+          `v17` 上的每次提交都会立刻热更新给所有用户，所以不能直接合入。
+
+          如果你只是想修 Bug 或加功能，请勿重复劳动：维护者会把改动合进 `dev`，
+          并在 PR 里留言说明——PR 会保持打开，等下次发版合入 `v17` 时自动变为 **Merged**。
+
+          详见 [CONTRIBUTING.md](../blob/dev/CONTRIBUTING.md)。
+          EOF
+          exit 1
