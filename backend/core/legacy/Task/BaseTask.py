@@ -8,7 +8,7 @@ from datetime import timedelta
 from enum import IntEnum
 from logging import Logger
 from pathlib import Path
-from typing import Dict, Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from backend.utils import get_real_path
@@ -22,7 +22,11 @@ from backend.core.legacy.Exceptions import (
     STUCK_STOP_REASONS,
 )
 from backend.core.legacy.Operationer import Operationer
+from backend.core.legacy.Task.default_transitions import DefaultTransitionHandlers
 from backend.core.legacy.Task.schedule import Daily, Schedule, ScheduleContext
+# 再导出：40+ 个任务模块仍写 `from ...Task.BaseTask import TransitionOn`（下沉到
+# transition_registry 以免 default_transitions 与本模块循环导入），故此处保留该名字。
+from backend.core.legacy.Task.transition_registry import TransitionOn  # noqa: F401
 from backend.core.scheduler.runtime import RuntimeContext
 
 
@@ -66,37 +70,6 @@ class TaskType(IntEnum):
     MONTHLY = 2
     PERIODIC = 3
     ACTIVITY = 4
-
-
-class TransitionOn:
-    scenes = []
-    funcs = []
-
-    def __init__(self, scene: str | list[str] | None = None):
-        self.__class__.scenes.append(scene)
-
-    def __call__(self, func):
-        if func.__name__ != "_":
-            self.__class__.scenes = []
-            self.__class__.funcs = []
-            raise Exception('TransitionOn装饰的函数名必须是"_"')
-        self.__class__.funcs.append(func)
-
-        return self
-
-    def __set_name__(self, owner, name):
-        if not hasattr(owner, "source_scene"):
-            raise Exception(f"{owner.__name__}没有设置source_scene属性")
-        owner.transition_func = {}
-        for scene, func in zip(self.scenes, self.funcs):
-            if scene is None:
-                scene = owner.source_scene
-            if not isinstance(scene, list):
-                scene = [scene]
-            for s in scene:
-                owner.transition_func[s] = func
-        self.__class__.scenes = []
-        self.__class__.funcs = []
 
 
 def handle_transition_exceptions(func):
@@ -239,10 +212,14 @@ def handle_task_exceptions(func):
     return wrapper
 
 
-class BaseTask:
+class BaseTask(DefaultTransitionHandlers):
+    """任务基类：继承 ``DefaultTransitionHandlers``，从而带上内置公共弹窗/独立场景处理函数。
 
-    transition_func: Dict[str, Callable] = {}
-    """场景名到处理函数的映射，由TransitionOn装饰器填充"""
+    ``transition_func``（场景名 → 处理函数）由 ``DefaultTransitionHandlers`` 的
+    ``@TransitionOn`` 描述符在类创建时填充；实例侧 ``__init__`` 仍按 MRO 合并，
+    子类同名场景覆盖默认实现。
+    """
+
     transition_return: str = ""
     """最近一次 transition 内场景处理函数的源码位置（file:line），用于调试与错误定位"""
     source_scene: str | None = None
@@ -1574,20 +1551,7 @@ class BaseTask:
         """重置任务执行进度参数，需要的任务自行重载"""
         return True
 
-    ############################################################################################
-    #                                 某些弹窗或独立场景的处理                                   #
-    ############################################################################################
-    # 阶段 3 外移：21 个公共弹窗/独立场景处理函数原先写在本类体内（全部以 `@TransitionOn`
-    # 装饰且方法名都是 `_`，靠描述符 __set_name__ 注册），现已集中到
-    # `Task/default_transitions.py` 的 DEFAULT_TRANSITION_HANDLERS 表中，并在本模块末尾
-    # 由 `install_default_handlers(BaseTask)` 装上。
-    # 语义完全一致：实例侧仍按 MRO 合并 transition_func，子类同名场景覆盖默认实现，
-    # 处理函数仍以 `func(self)` 调用。
-    transition_func: dict = {}
-
-
-# 装上内置的公共弹窗/独立场景处理函数（表见 Task/default_transitions.py）
-from backend.core.legacy.Task.default_transitions import install_default_handlers  # noqa: E402
-
-install_default_handlers(BaseTask, replace=True)
+    # 公共弹窗 / 独立场景的默认处理函数不在本类体内：见
+    # `Task/default_transitions.py::DefaultTransitionHandlers`（同样用 `@TransitionOn("场景名")`
+    # + `def _(self)` 注册），本类继承它后即可按 MRO 合并到 `transition_func`。
 
