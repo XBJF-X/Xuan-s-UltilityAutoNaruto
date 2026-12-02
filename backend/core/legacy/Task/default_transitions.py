@@ -162,9 +162,14 @@ class DefaultTransitionHandlers:
 
     @TransitionOn("退出游戏")
     def _(self):
-        """退出游戏：只点 X 取消（绝不能点「确定」直接退出）"""
+        """退出游戏：只点 X 取消"""
         self.operationer.click_and_wait("X")
         self.logger.warning("检测到退出游戏弹窗，自动取消")
+        return False
+    
+    @TransitionOn("恭喜获得新徽章")
+    def _(self):
+        self.operationer.click_and_wait("确定")
         return False
 
     @TransitionOn("未知含X场景")
