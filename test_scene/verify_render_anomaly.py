@@ -2,7 +2,7 @@
 """v0.18 忍界指引渲染异常检测与"重启一次后继续"回归（纯离线）。
 
 覆盖：
-1. 资源库：两个「忍界指引」场景都存在 `列表文本` OCR_AREA（ROI 初始值）；
+1. 资源库：两个「忍界指引」场景都存在 `列表文本` OCR_AREA（当前 ROI 为实机调优值）；
 2. `TransitionManager._verify_render_anomaly`：OCR 无文字 → 抛 SceneUnrenderableError；
    纯空白也算未渲染；有文字 → 不抛；元素缺失 / OCR 异常 → 只告警一次并跳过；
 3. `BaseTask._recover_render_anomaly`：本次运行第一次 → 重启游戏 + 冻结监视器；
@@ -33,8 +33,10 @@ TRANSITION_MANAGER = _PROJECT_ROOT / "backend/core/legacy/Scene/TransitionManage
 BASE_TASK = _PROJECT_ROOT / "backend/core/legacy/Task/BaseTask.py"
 
 EXPECTED_ROI = {
-    "忍界指引": (40, 170, 300, 200),
-    "重返木叶-忍界指引": (260, 230, 300, 200),
+    # 资源库里的当前 ROI（2026-12 用户按实机画面调优后的值；早期初始值分别是
+    # (40,170,300,200) 与 (260,230,300,200)，调优后列表文本框更贴文字，勿随意回退）
+    "忍界指引": (114, 109, 151, 234),
+    "重返木叶-忍界指引": (332, 167, 169, 210),
 }
 
 
