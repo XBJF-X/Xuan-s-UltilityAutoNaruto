@@ -1,4 +1,5 @@
 import logging
+import random
 import time
 from collections import deque
 from logging import Logger
@@ -393,30 +394,35 @@ class TransitionManager:
         @self.register("忍界指引", "组织争霸赛")
         def _(operationer: Operationer, *args, **kwargs):
             """主场景跳转分场景函数，滑动屏幕找到[传入的目标ID]并点击"""
-            operationer.search_and_detect(
-                ["装备"],
-                [
-                    {
-                        'swipe':
-                        {
-                            "start_coordinate": [200, 150],
-                            "end_coordinate": [200, 750],
-                            "duration": 0.3
-                        }
-                    }
-                ],
-                max_attempts=8,
-                wait_time=0,
-            )
-            # operationer.swipe_and_wait(
-            #     (200, 150),
-            #     (200, 750),
-            #     duration=0.3,
-            #     times=8,
-            #     wait_time=0.3
-            # )
+            max_swipe_times=9
+            for i in range(max_swipe_times):
+                if operationer.detect_element("装备",wait_time=0):
+                    break
+                if i == max_swipe_times-1:
+                    break
+                operationer.swipe_and_wait(
+                    (200, 150 + random.randint(-10, 10)),
+                    (200, 750),
+                    duration=0.3,
+                    wait_time=0.3
+                )
 
-            for i in range(8):
+            # operationer.search_and_detect(
+            #     ["装备"],
+            #     [
+            #         {
+            #             'swipe':
+            #             {
+            #                 "start_coordinate": [200, 150],
+            #                 "end_coordinate": [200, 750],
+            #                 "duration": 0.3
+            #             }
+            #         }
+            #     ],
+            #     max_attempts=9,
+            #     wait_time=0,
+            # )
+            for i in range(max_swipe_times):
                 if operationer.click_and_wait(
                     kwargs.get("target_id"),
                     max_time=0.4
@@ -427,10 +433,10 @@ class TransitionManager:
                         # stable_wait_for_new_scene=True
                     )
                     return
-                if i == 7:
+                if i == max_swipe_times-1:
                     break
                 operationer.swipe_and_wait(
-                    (200, 763),
+                    (200, 763+ random.randint(-10, 10)),
                     (200, 150),
                     duration=0.7,
                     wait_time=0.3
@@ -456,29 +462,34 @@ class TransitionManager:
         @self.register("重返木叶-忍界指引", "组织争霸赛")
         def _(operationer: Operationer, *args, **kwargs):
             """主场景跳转分场景函数，滑动屏幕找到[传入的目标ID]并点击"""
-            operationer.search_and_detect(
-                ["装备"],
-                [
-                    {
-                        'swipe':
-                        {
-                            "start_coordinate": [414, 214],
-                            "end_coordinate": [414, 736],
-                            "duration": 0.3
-                        }
-                    }
-                ],
-                max_attempts=8,
-                wait_time=0,
-            )
-            # operationer.swipe_and_wait(
-            #     (414, 214),
-            #     (414, 736),
-            #     duration=0.3,
-            #     times=8,
-            #     wait_time=0.1
+            max_swipe_times=9
+            for i in range(max_swipe_times):
+                if operationer.detect_element("装备",wait_time=0):
+                    break
+                if i == max_swipe_times-1:
+                    break
+                operationer.swipe_and_wait(
+                    (414, 214 + random.randint(-10, 10)),
+                    (414, 736),
+                    duration=0.3,
+                    wait_time=0.3
+                )
+            # operationer.search_and_detect(
+            #     ["装备"],
+            #     [
+            #         {
+            #             'swipe':
+            #             {
+            #                 "start_coordinate": [414, 214],
+            #                 "end_coordinate": [414, 736],
+            #                 "duration": 0.3
+            #             }
+            #         }
+            #     ],
+            #     max_attempts=8,
+            #     wait_time=0,
             # )
-            for i in range(8):
+            for i in range(max_swipe_times):
                 if operationer.click_and_wait(
                         kwargs.get("target_id")
                 ):
@@ -488,10 +499,10 @@ class TransitionManager:
                         stable_wait_for_new_scene=True
                     )
                     return
-                if i == 7:
+                if i == max_swipe_times-1:
                     break
                 operationer.swipe_and_wait(
-                    (414, 736),
+                    (414, 736 + random.randint(-10, 10)),
                     (414, 214),
                     duration=0.7,
                     wait_time=0.2
