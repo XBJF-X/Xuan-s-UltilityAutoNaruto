@@ -1,9 +1,12 @@
 """配置管理 API 路由"""
+import logging
 from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.services.config_service import shared_config_service as config_service
+
+logger = logging.getLogger("ConfigAPI")
 
 router = APIRouter()
 
@@ -127,4 +130,11 @@ async def delete_config(config_id: str):
     from backend.api.scheduler import destroy_scheduler
     destroy_scheduler(config_id)
     config_service.delete_config(config_id)
+    # 摘掉 System.log 的写入目标：注册表以 config_id 为键、从不移除，
+    # 反复增删配置会让旧 logger/用户名常驻（每个 config 一个 logger 实例）
+    try:
+        from backend.services.system_monitor import get_system_monitor
+        get_system_monitor().unregister_writer(config_id)
+    except Exception as e:
+        logger.debug("摘除 System.log 写入目标失败（忽略）: %s", e)
     return {"ok": True}

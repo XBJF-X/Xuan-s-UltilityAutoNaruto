@@ -142,6 +142,33 @@ class SystemMonitor:
                 writer["username"] = username
         self.logger.debug("System.log 写入已注册: config=%s user=%s", config_id, username)
 
+    def unregister_writer(self, config_id: str) -> None:
+        """摘除某个配置的 System.log 写入目标（配置被删除时调用）。
+
+        注册表以 config_id 为键且从不自动移除：用户反复增删配置时，旧 logger
+        （以及它身上挂的 System.log handler）会一直留在进程里。
+        这里只摘除 **本 logger 上的 handler 引用**，不关闭 handler —— 同一用户的
+        另一个配置可能还在用同一个 handler 对象（按 (用户名, 日期) 缓存）。
+        """
+        config_id = str(config_id or "")
+        if not config_id:
+            return
+        with self._lock:
+            writer = self._writers.pop(config_id, None)
+        if writer is None:
+            return
+        logger = writer.get("logger")
+        for handler in list(getattr(logger, "handlers", []) or []):
+            try:
+                handler.flush()
+            except Exception as e:
+                self.logger.debug("flush 被摘除配置的 System.log 失败（忽略）: %s", e)
+            try:
+                logger.removeHandler(handler)
+            except Exception as e:
+                self.logger.debug("移除 System.log handler 失败（忽略）: %s", e)
+        self.logger.debug("System.log 写入已摘除: config=%s", config_id)
+
     # ---------------- 采样 ----------------
 
     def sample(self, tag: str = "periodic") -> dict:

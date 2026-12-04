@@ -15,7 +15,7 @@ import re
 import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from backend.utils import get_real_path
 from backend.runtime.paths import safe_component
@@ -77,6 +77,9 @@ def bind_config_id(logger: logging.Logger, config_id: str) -> None:
 _config_file_handler_cache: dict[str, RotatingFileHandler] = {}
 # 多线程首次并发创建会得到两个 handler（同文件双写、句柄泄漏），故加锁
 _CONFIG_HANDLER_LOCK = threading.Lock()
+# 过期 handler 缓存引用的保留天数：与 log/<用户>/<日期> 目录 3 天保留策略对齐
+# （见 main._clean_old_logs）。只清缓存引用、不 close，避免误伤仍在写日志的 logger。
+_CONFIG_HANDLER_KEEP_DAYS = 3
 
 
 def setup_backend_logging():
@@ -151,6 +154,7 @@ def _get_rotating_handler(path: Path) -> RotatingFileHandler:
     """按绝对路径获取/创建 100MB×10 的轮转 handler（线程安全，同路径复用）。"""
     key = str(path)
     with _CONFIG_HANDLER_LOCK:
+        _drop_stale_handler_refs_locked()
         handler = _config_file_handler_cache.get(key)
         if handler is None:
             handler = RotatingFileHandler(
@@ -163,6 +167,39 @@ def _get_rotating_handler(path: Path) -> RotatingFileHandler:
             handler.setLevel(logging.DEBUG)
             _config_file_handler_cache[key] = handler
     return handler
+
+
+def _drop_stale_handler_refs_locked() -> int:
+    """丢掉"日期目录已过保留期"的 handler 缓存引用（**不 close**）。
+
+    缓存以 ``log/<用户名>/<日期>/Xuan.log`` 为键，用户改名/跨天后旧键只增不减 →
+    进程活很多天时会一直持有早已没人写的文件句柄（每项 ≈ 一个句柄 + 8KB 缓冲）。
+
+    这里只**移除缓存引用**、不 ``close()``：handler 可能仍挂在某个还在运行的
+    `SchedulerService` logger 上，close 会让那个 logger 之后的每条日志都报
+    "I/O operation on closed file"。移除引用后，只要没人再引用它，GC 会负责关文件。
+
+    调用方必须持有 ``_CONFIG_HANDLER_LOCK``。
+    """
+    cutoff = datetime.now() - timedelta(days=_CONFIG_HANDLER_KEEP_DAYS)
+    cutoff_date = cutoff.date()
+    dropped = 0
+    for key in list(_config_file_handler_cache):
+        try:
+            # key 形如 <log>/<用户名>/<YYYY-MM-DD>/Xuan.log（或 System.log）
+            date_dir = Path(key).parent.name
+            day = datetime.strptime(date_dir, "%Y-%m-%d").date()
+        except (ValueError, OSError, TypeError):
+            continue  # 非日期目录（自定义路径/测试）不动它
+        if day >= cutoff_date:
+            continue
+        _config_file_handler_cache.pop(key, None)
+        dropped += 1
+    if dropped:
+        logging.getLogger("LogSetup").debug(
+            "已释放 %d 个过期日志 handler 缓存引用（保留最近 %d 天）",
+            dropped, _CONFIG_HANDLER_KEEP_DAYS)
+    return dropped
 
 
 def get_config_log_handlers(username: str):
