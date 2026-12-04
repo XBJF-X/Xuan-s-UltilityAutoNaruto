@@ -100,7 +100,7 @@ const failedNames = computed(() => {
 const { startScheduler } = useSchedulerControl();
 
 // 通过 WebSocket 监听任务状态变化，自动刷新
-const { onMessage } = useWebSocket();
+const { onMessage, connected } = useWebSocket();
 const unsubTaskState = onMessage((msg) => {
   // scheduler_snapshot 已直接写入 AppStore，无需再拉取；
   // task_state / status 作为向后兼容（旧后端无 snapshot 推送）触发兜底刷新
@@ -109,14 +109,17 @@ const unsubTaskState = onMessage((msg) => {
   }
 });
 
-// 低频兜底轮询（WS snapshot 推送为主，轮询仅防 ws 断连/漏消息）
+// 兜底轮询：**只在 WebSocket 断线时**才拉取。
+// 之前是无条件每 5s 拉一次（与 WS 快照重复），既产生无谓的 JSON 解析/数组重建，
+// 也让渲染进程多攒垃圾；WS 健康时快照已经是实时的（docs/webview-memory-plan.md §4.3）。
 let _pollTimer: ReturnType<typeof setInterval> | null = null;
 function startPolling() {
   stopPolling();
-  if (appStore.activeConfigId) {
-    loadTaskStatus();
-    _pollTimer = setInterval(() => loadTaskStatus(), 5000);
-  }
+  if (!appStore.activeConfigId) return;
+  loadTaskStatus();
+  _pollTimer = setInterval(() => {
+    if (!connected.value) loadTaskStatus();
+  }, 5000);
 }
 function stopPolling() {
   if (_pollTimer) {

@@ -36,7 +36,11 @@
       @contextmenu.prevent="openCtxMenu"
       @scroll="ctxMenu.show = false"
     >
-      <div v-for="(line, i) in filteredLogs" :key="i" class="log-line" :class="'level-' + line.level.toLowerCase()">
+      <div v-if="hiddenCount > 0" class="log-more">
+        <n-text depth="3" style="font-size: 12px">更早的 {{ hiddenCount }} 行未展开</n-text>
+        <n-button text size="tiny" @click="expandMore">显示更多</n-button>
+      </div>
+      <div v-for="(line, i) in renderedLogs" :key="i" class="log-line" :class="'level-' + line.level.toLowerCase()">
         <span class="log-ts">{{ formatTime(line.ts) }}</span>
         <span class="log-level">[{{ line.level }}]</span>
         <span class="log-logger" v-if="line.logger_name">[{{ line.logger_name }}]</span>
@@ -105,7 +109,11 @@ async function fetchHistory() {
     const res = await utilsApi.logHistory(cid === '__global__' ? '' : cid, 1000)
     const data = res.data
     if (data?.ok) {
-      mergeHistory(data.config_id || cid, (data.entries || []).map((e: any) => ({
+      // 合并键必须与面板读取的键一致：全局日志在前端存于 ''，而后端返回的
+      // `config_id` 是 '__global__'。过去直接透传 `data.config_id`，历史就写进了
+      // '__global__' 桶、面板却读 ''，表现为"刷新/重连后全局日志历史永远不显示"
+      // （实测后端返回 574 条，面板仍是空的）。
+      mergeHistory(cid, (data.entries || []).map((e: any) => ({
         level: e.level || 'INFO',
         message: e.message || '',
         ts: e.ts ?? Date.now(),
@@ -184,14 +192,39 @@ const filteredLogs = computed<LogEntry[]>(() => {
     entries = logMap.value[props.configId || ''] || []
   }
   const minRank = minLogRank.value
-  const visible = entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
-  // 长时间后台运行会积累大量日志；全量 v-for + deep watch 跳底会把主线程拖垮，
-  // 表现为页面一片空白。只渲染尾部 maxLines 条（复制/查看仍以缓存为准）。
-  // 上限从 3000 降到 800：3000 行 DOM 在 WebView2 里就是几十 MB 的渲染开销，
-  // 而滚动查看更早的日志其实靠"复制/日志文件"更可靠（缓存仍然是 3000 条）。
-  const limit = props.maxLines > 0 ? props.maxLines : 800
-  return visible.length > limit ? visible.slice(visible.length - limit) : visible
+  return entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
 })
+
+// ===== 渲染窗口（内存优化）=====
+// 实测：每 600 个日志行 DOM 约占渲染进程 12MB（docs/webview-memory-plan.md §2）。
+// 过去一次渲染 maxLines(800) 行；现在默认只渲染最近 200 行，需要更早的日志时点
+// "显示更多"逐段展开（上限仍是 maxLines）。缓存（3000 条）不受影响，
+// "复制"复制的也是缓存里的全部条目，所以功能不缩水。
+const DEFAULT_RENDER_ROWS = 200
+const RENDER_STEP = 200
+const renderLimit = ref(DEFAULT_RENDER_ROWS)
+
+const hardLimit = computed(() => (props.maxLines > 0 ? props.maxLines : 800))
+const displayLimit = computed(() => Math.min(renderLimit.value, hardLimit.value))
+const renderedLogs = computed<LogEntry[]>(() => {
+  const list = filteredLogs.value
+  const limit = displayLimit.value
+  return list.length > limit ? list.slice(list.length - limit) : list
+})
+const hiddenCount = computed(() =>
+  Math.max(0, filteredLogs.value.length - renderedLogs.value.length))
+
+/** 展开更早的日志：保持视口内容不动（把新增高度补进 scrollTop） */
+async function expandMore() {
+  const body = bodyRef.value
+  const prevHeight = body?.scrollHeight ?? 0
+  const prevTop = body?.scrollTop ?? 0
+  renderLimit.value = Math.min(renderLimit.value + RENDER_STEP, hardLimit.value)
+  await nextTick()
+  if (body) {
+    body.scrollTop = prevTop + (body.scrollHeight - prevHeight)
+  }
+}
 
 function formatTime(ts: number) {
   const d = new Date(ts)
@@ -464,7 +497,10 @@ watch(() => props.configId, () => {
   fetchHistory()
 })
 
-watch(filteredLogs, async () => {
+// 新日志到达后自动跳底。用渲染窗口（renderedLogs）而不是 filteredLogs：
+// 后者的身份每次更新都会变（filter 产生新数组），对这个数组做 deep watch 会
+// 每次遍历上千个条目；renderedLogs 同样是新数组，普通 watch 就能命中。
+watch(renderedLogs, async () => {
   // 存在选区/正在拖选时不跳底，否则会打断"一边滚动一边选择"
   if (autoScroll.value && !autoScrollPaused.value) {
     await nextTick()
@@ -472,7 +508,7 @@ watch(filteredLogs, async () => {
       bodyRef.value.scrollTop = bodyRef.value.scrollHeight
     }
   }
-}, { deep: true })
+})
 
 onMounted(() => {
   loadSettings()
@@ -534,6 +570,18 @@ onBeforeUnmount(() => {
 .log-body ::selection {
   background: #3a5f8f;
   color: #fff;
+}
+/* "更早的 N 行未展开"提示条：吸附在顶部，不随日志滚动消失（视觉上仍是面板底色） */
+.log-more {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 12px 4px;
+  background: #1a1a2e;
+  border-bottom: 1px dashed #2a2a4a;
 }
 .log-line {
   padding: 1px 12px;

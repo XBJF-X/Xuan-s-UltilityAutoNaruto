@@ -92,5 +92,67 @@ class RenderCapTest(unittest.TestCase):
                       "缓存上限保持 3000（复制/查看靠它，不是靠渲染）")
 
 
+class RenderWindowTest(unittest.TestCase):
+    """第 2 档：默认只渲染 200 行 + "显示更多"逐段展开（2026-12-06）。
+
+    实测（`%TEMP%\\xuan_probe\\wv_inject_rows.py`）：每 600 行日志 DOM 约占渲染进程
+    12MB。800 行 ≈ 15MB，200 行 ≈ 4MB，所以默认窗口降到 200、需要时再展开。
+    """
+
+    def test_default_window_is_200(self):
+        src = _read(LOG_PANEL)
+        self.assertIn("DEFAULT_RENDER_ROWS = 200", src)
+        self.assertIn("RENDER_STEP = 200", src)
+        self.assertIn("renderLimit = ref(DEFAULT_RENDER_ROWS)", src)
+
+    def test_renders_window_not_full_list(self):
+        src = _read(LOG_PANEL)
+        self.assertIn('v-for="(line, i) in renderedLogs"', src,
+                      "模板必须渲染 renderedLogs（窗口），而不是 filteredLogs（全量）")
+        self.assertNotIn('v-for="(line, i) in filteredLogs"', src)
+        self.assertIn("const renderedLogs = computed", src)
+        self.assertIn("const hiddenCount = computed", src)
+
+    def test_expand_more_keeps_viewport(self):
+        src = _read(LOG_PANEL)
+        self.assertIn("async function expandMore", src)
+        body = src.split("async function expandMore", 1)[1][:600]
+        self.assertIn("renderLimit.value", body)
+        self.assertIn("scrollTop", body,
+                      "展开时必须补偿 scrollTop，否则视口会跳走")
+
+    def test_hint_bar_and_css_present(self):
+        src = _read(LOG_PANEL)
+        self.assertIn('class="log-more"', src)
+        self.assertIn("更早的", src)
+        self.assertIn("显示更多", src)
+        self.assertIn(".log-more {", src, "提示条需要自己的样式（sticky 置顶）")
+
+    def test_watch_is_not_deep(self):
+        src = _read(LOG_PANEL)
+        self.assertIn("watch(renderedLogs, async () => {", src)
+        self.assertNotIn("{ deep: true })", src.split("watch(renderedLogs", 1)[1][:400],
+                         "对新数组做 deep watch 会每次遍历上千条日志")
+
+    def test_global_history_uses_same_bucket(self):
+        src = _read(LOG_PANEL)
+        self.assertIn("mergeHistory(cid,", src,
+                      "全局日志在前端存于 ''，历史必须合并到同一个键"
+                      "（曾透传 data.config_id='__global__' → 历史永远不显示）")
+        self.assertNotIn("mergeHistory(data.config_id", src)
+
+
+class DashboardPollingTest(unittest.TestCase):
+    """WS 健康时不再每 5s 轮询任务状态（快照已是实时的）。"""
+
+    DASHBOARD = _PROJECT_ROOT / "frontend" / "src" / "views" / "Dashboard.vue"
+
+    def test_poll_gated_on_ws_connection(self):
+        src = _read(self.DASHBOARD)
+        self.assertIn("if (!connected.value) loadTaskStatus();", src,
+                      "轮询必须只在 WebSocket 断线时兜底")
+        self.assertIn("const { onMessage, connected } = useWebSocket();", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
