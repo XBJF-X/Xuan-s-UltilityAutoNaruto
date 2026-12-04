@@ -88,11 +88,39 @@ class AdbKeeperWarmUpTest(unittest.TestCase):
                 mock.patch.object(self.keeper, "adb_server_listening",
                                   lambda *a, **k: True), \
                 mock.patch.object(self.keeper, "collect_config_serials", lambda: []):
-            self.assertTrue(self.keeper.warm_up())
+            self.assertTrue(self.keeper.warm_up(wait_first_device=0))
             self.assertTrue(self.keeper.warm_up())  # 已预热：直接 True
 
         self.assertEqual(sum(1 for c in calls if c[0] == "start-server"), 1,
                          "已预热后不应重复 start-server")
+
+    def test_warm_up_waits_for_async_port_scan(self):
+        """刚起的 server 端口扫描是异步的：第一次 devices 可能为空，预热要等一次。"""
+        calls = []
+
+        def _fake_run(*args, timeout):
+            calls.append(args)
+            if args[0] == "devices":
+                # 第一次空、第二次才出现设备（本机实测就是这样）
+                if sum(1 for c in calls if c[0] == "devices") == 1:
+                    return subprocess.CompletedProcess(list(args), 0, "", "")
+                return subprocess.CompletedProcess(
+                    list(args), 0,
+                    "List of devices attached\nemulator-5560\tdevice\n", "")
+            return subprocess.CompletedProcess(list(args), 0, "", "")
+
+        with mock.patch.object(self.keeper, "_run_adb", _fake_run), \
+                mock.patch.object(self.keeper, "adb_server_listening",
+                                  lambda *a, **k: False), \
+                mock.patch.object(self.keeper, "collect_config_serials", lambda: []):
+            started = time.perf_counter()
+            self.assertTrue(self.keeper.warm_up(wait_first_device=3.0))
+            elapsed = time.perf_counter() - started
+
+        self.assertGreaterEqual(sum(1 for c in calls if c[0] == "devices"), 2,
+                                "设备列表为空时应再轮询一次")
+        self.assertLess(elapsed, 3.0, "等到设备后应立即结束，不应耗满预算")
+        self.assertIn("emulator-5560", self.keeper.snapshot()["devices"])
 
     def test_warm_up_without_adb_records_error_but_does_not_raise(self):
         def _fake_run(*args, timeout):

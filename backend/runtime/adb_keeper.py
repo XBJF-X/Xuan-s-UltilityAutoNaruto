@@ -169,7 +169,7 @@ def reset_for_tests() -> None:
 
 
 def warm_up(force: bool = False, connect_serials: bool = True,
-            timeout: float = 30.0) -> bool:
+            timeout: float = 30.0, wait_first_device: float = 6.0) -> bool:
     """同步预热 adb（幂等）。返回 True 表示 server 可用且设备列表已刷新。
 
     幂等性：已预热过直接返回 True；正在预热时第二次调用直接返回 False（不排队等），
@@ -180,6 +180,9 @@ def warm_up(force: bool = False, connect_serials: bool = True,
         connect_serials: 是否对 ``config/*.json`` 里的 ``ip:port`` 串口执行 adb connect
         timeout: 整个预热流程的软预算（秒）。超时后仍会写状态，只是记 WARNING；
             真正的子进程超时由 START_SERVER_TIMEOUT / DEVICES_TIMEOUT 控制。
+        wait_first_device: 设备列表为空时，最多再等多少秒让它出现。刚起的 adb server
+            端口扫描是**异步**的，``adb devices`` 可能立刻返回空列表（本机实测：
+            预热 2.7s 报"设备 0 个"，几秒后 ``emulator-5560`` 才出现）。0 表示不等。
     """
     global _warming, _warmed, _server_was_running
     global _last_error, _last_elapsed, _last_at, _last_devices
@@ -214,7 +217,7 @@ def warm_up(force: bool = False, connect_serials: bool = True,
             logger.warning("adb 预热失败：%s", error)
             return False
 
-        # 关键一步：devices 会返回"端口扫描完成后的结果"，冷启动的主要耗时在这里
+        # 关键一步：devices 让 server 开始/完成本机模拟器端口扫描
         try:
             result = _run_adb("devices", timeout=DEVICES_TIMEOUT)
             devices = parse_devices(result.stdout)
@@ -236,6 +239,16 @@ def warm_up(force: bool = False, connect_serials: bool = True,
                     logger.debug("adb connect %s（预热）", serial)
                 except Exception as e:
                     logger.debug("adb connect %s 失败（忽略）: %s", serial, e)
+
+        # 扫描是异步的：第一次 devices 可能是空列表，有界地再等一等，
+        # 让"预热"真的等到设备出现（否则用户点启动时还是要走重试路径）
+        deadline = time.monotonic() + max(0.0, float(wait_first_device))
+        while not devices and time.monotonic() < deadline:
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+            try:
+                devices = parse_devices(_run_adb("devices", timeout=DEVICES_TIMEOUT).stdout)
+            except Exception as e:
+                logger.debug("预热轮询 devices 失败（继续等）: %s", e)
 
         ok = True
         return True
