@@ -1,10 +1,12 @@
 # WebView 侧内存优化方案（含"改用浏览器"对比）
 
-> **状态**：只读测量 + 方案，**未修改任何代码**（本轮只新增本文件）。
+> **状态**：分析 + 方案；**第 1 档（启动参数）与第 2 档（前端增量）已实施**，见 §7。
+> 第 3~5 档（可见性降档 / 窗口解耦 / single-process）仍只是方案。
 > **测量日期**：2026-12-05 ~ 12-06 ｜ 基线 `0.18.1`（`77b3ec19`，dev）
 > **测量机**：Windows 10.0.26200 / pywebview **6.2.1** / WebView2 运行时 **159.0.4402.36**
-> **探针**：`%TEMP%\xuan_probe\wv_measure.py`、`wv_api_levers*.py`、`wv_low_verify.py`、
-> `edge_measure.py`、`edge_marginal.py`（仓库外，复现命令见附录 A）
+> **探针**：`%TEMP%\xuan_probe\wv_measure.py`、`wv_dom_measure.py`、`wv_inject_rows.py`、
+> `wv_api_levers*.py`、`wv_low_verify.py`、`wv_logpanel_func.py`、`edge_measure.py`、
+> `edge_marginal.py`（仓库外，复现命令见附录 A）
 
 ---
 
@@ -250,11 +252,75 @@ Edge 把之前预渲染的渲染进程换出/复用了，**边际甚至为负**�
 
 ---
 
+## 7. 第 1 / 2 档实施结果（2026-12-06）
+
+### 7.1 第 1 档：WebView2 启动参数（`launcher.py`）
+
+- 实现：新增 `WEBVIEW2_MEMORY_ARGS` 常量与 `_apply_webview_memory_flags()`，
+  在 `webview.create_window()` **之前**写入 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`；
+  已存在自定义值时保留不覆盖（调试/高级用户可自行覆盖）。
+- 参数：`--in-process-gpu` + 关 `AudioServiceOutOfProcess` / `CalculateNativeWinOcclusion` /
+  `SpareRendererForSitePerProcess` + `--disable-background-networking` /
+  `--disable-component-update` / `--disable-breakpad` + `--js-flags=--max-old-space-size=96`。
+- **实测**（同一前端、同一页面、各 3 次）：
+
+  | 组 | 三次测量 | 进程 | 结论 |
+  |---|---|---|---|
+  | 无参数 | 399.2 / 402.6 / 403.2MB | 6 | 基线 ~402MB |
+  | 本组参数 | 367.9 / 359.6 / 369.5MB | **5** | **~366MB，−36MB（−9%）** |
+
+  > 注意：本轮测到的 −36MB 比方案阶段在"几乎无日志"页面上测的 −56MB 小，原因是
+  > 现在页面默认多了 200 行日志 DOM（renderer 更大），且 GPU 进程并入 browser 后
+  > 两者之间的记账会出现 ±20MB 波动（`browser` 从 118→169~174、`gpu` 86→0）。
+  > 结构性收益是确定的：**少一个进程、GPU 的 86MB 消失**。
+- 参数确实到达 Chromium（实测 browser 进程命令行里同时有本组参数与 pywebview 自带的
+  `--disable-features=ElasticOverscroll`，两者会合并而不是互相覆盖）。
+- 回归：`test_scene/verify_webview_flags.py`（5 项）——参数清单、禁止 `--disable-gpu` /
+  `--single-process`、环境变量写入与"自定义值保留"、调用点在 `create_window` 之前。
+
+### 7.2 第 2 档：前端增量（日志面板 / 轮询）
+
+| 改动 | 位置 | 效果 |
+|---|---|---|
+| 默认只渲染最近 **200** 行，"更早的 N 行未展开 · 显示更多"逐段扩展（上限仍 800） | `LogPanel.vue` | DOM 行数 800 → 200；**实测每 600 行 ≈ 12MB 渲染进程内存**，故约省 **10~13MB** |
+| 自动跳底的 `watch` 去掉 `{ deep: true }` | `LogPanel.vue` | 每批日志不再深遍历上千条 |
+| 兜底轮询改为**仅 WS 断线时**才拉（5s 周期保留） | `Dashboard.vue` | WS 健康时不再每 5s 重复 JSON 解析/数组重建 |
+| （顺带修）全局日志历史永远不显示 | `LogPanel.vue` | 后端返回 574 条却写进 `__global__` 桶、面板读 `''` → 现在正确合并到同一键 |
+
+**功能验证**（`wv_logpanel_func.py`，真实页面）：
+
+```
+初始:        lines=200  hint="更早的 184 行未展开 显示更多"  dom=1156
+点显示更多:  clicked
+展开后:      lines=384  hint=""  dom=2060      ← 全量展开，提示条消失
+再点一次:    no-bar                            ← 已无更多，按钮不重复出现
+```
+
+**A/B（同机、同页、新前端）**：无参数 ~402MB → 有参数 ~366MB；
+老版本"几乎不显示历史日志"时是 384MB。也就是说：**在功能更多（历史日志可看、
+可展开）的前提下，整树反而少了约 18MB**；若与"同样显示 800 行"对比，约省 30MB。
+
+回归：`test_scene/verify_frontend_log_memory.py` 扩到 **14 项**（新增渲染窗口 200/200、
+模板用 `renderedLogs`、`expandMore` 补偿 scrollTop、提示条与 CSS、watch 非 deep、
+全局历史同键、Dashboard 轮询受 `connected` 门控）。
+
+### 7.3 仍未做（按方案顺序）
+
+- 第 3 档"可见性降档"（`MemoryUsageTargetLevel=Low` / `TrySuspendAsync`）：等**关闭到托盘**
+  这一交互确定后再做，否则用户一直看着窗口时反而会踩到冻结；
+- 第 4 档"窗口/后端解耦"（不看界面时省掉整块 380~480MB）：属于 launcher 生命周期重构；
+- 第 5 档 `--single-process` 低内存模式：需要真实机型验证输入法/崩溃恢复后再决定。
+
+---
+
 ## 附录 A：探针与复现
 
 | 脚本（`%TEMP%\xuan_probe\`） | 作用 |
 |---|---|
 | `wv_measure.py <url> [browser_args] [--seconds N]` | 用 pywebview 打开页面，按 profile 归属统计 WebView2 各进程 RSS |
+| `wv_dom_measure.py <url> [browser_args] [--seconds N]` | 同上 + 打印日志行数 / DOM 节点数 / JS 堆（A/B 用） |
+| `wv_inject_rows.py` | 注入 N 个日志行 DOM，量化"每行多少 MB"（= 12MB/600 行） |
+| `wv_logpanel_func.py` | 功能验证：200 行上限、点"显示更多"逐段展开、提示条文案 |
 | `wv_api_levers*.py` | 通过 `window.native.Controls → CoreWebView2` 试 `MemoryUsageTargetLevel` / 挂起（含 UI 线程 `Invoke` 写法） |
 | `wv_low_verify.py` / `wv_low_detail.py` | 复核 Low 档收益与"页面是否还活着"（后者暴露 `evaluate_js` 挂死） |
 | `edge_measure.py <url> [秒]` | 全新 Edge `--app` 窗口对比；只杀自己 profile 的进程 |
