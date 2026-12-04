@@ -4,6 +4,10 @@ from backend.core.legacy.Enums import KEY_INDEX
 from backend.core.legacy.Exceptions import TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 from backend.core.legacy.Task.schedule import Custom, Weekday, WeeklySlot
+from backend.core.legacy.Task.window_advance import (
+    advance_windows,
+    read_advance_seconds,
+)
 
 YS_list = [
     "火之要塞", "水之要塞", "土之要塞", "风之要塞", "雷之要塞", "汤之要塞", "田之要塞", "铁之要塞", "熊之要塞",
@@ -15,14 +19,18 @@ PARAM_PANREN_MINUTE = "本任务执行多少分钟后执行叛忍"
 
 
 def _saturday_slot(base, ctx):
-    """每周六 20:00 起的窗口；开启"执行结束后有叛忍"时终点改为 20:{N}（默认 20:30）。"""
+    """每周六 20:00 起的窗口；开启"执行结束后有叛忍"时终点改为 20:{N}（默认 20:30）。
+
+    起点可按任务参数「提前多少秒进入界面」整体提前（0~120 秒，默认 0），
+    用于"寻路到要塞界面较慢、怕错过入场时机"的情况；**终点不受该参数影响**。
+    """
     minute = 30
     if ctx is not None and ctx.param("要塞争夺战", PARAM_HAS_PANREN, False):
         running = ctx.param("要塞争夺战", PARAM_PANREN_MINUTE, 0)
         if running:
             minute = running
     slot = WeeklySlot(Weekday.SAT, datetime.time(20, 0), datetime.time(20, minute))
-    return slot.windows(base)
+    return advance_windows(slot.windows(base), read_advance_seconds(ctx, "要塞争夺战"))
 
 
 # Todo：适配跨服要塞战部分
@@ -32,7 +40,7 @@ class YaoSaiZhengDuoZhan(BaseTask):
     # 每周六 20:00 起的固定时段；窗口终点受"叛忍"联动参数影响
     schedule = Custom(_saturday_slot,
                       cycle=lambda base: base + datetime.timedelta(weeks=1),
-                      describe_text="每周六 20:00 起（终点受叛忍参数影响）")
+                      describe_text="每周六 20:00 起（起点可按参数提前，终点受叛忍参数影响）")
 
 
     def run(self):

@@ -6,6 +6,10 @@ from backend.core.legacy.Enums import KEY_INDEX
 from backend.core.legacy.Exceptions import TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 from backend.core.legacy.Task.schedule import Custom, Weekday, WeeklySlot
+from backend.core.legacy.Task.window_advance import (
+    advance_windows,
+    read_advance_seconds,
+)
 
 choose_dic = ["天之战场", "地之战场"]
 
@@ -14,14 +18,18 @@ PARAM_PANREN_MINUTE = "本任务执行多少分钟后执行叛忍"
 
 
 def _wednesday_slot(base, ctx):
-    """每周三 21:00 起的窗口；开启"执行结束后有叛忍"时终点改为 21:{N}（默认 21:30）。"""
+    """每周三 21:00 起的窗口；开启"执行结束后有叛忍"时终点改为 21:{N}（默认 21:30）。
+
+    起点可按任务参数「提前多少秒进入界面」整体提前（0~120 秒，默认 0），
+    用于"寻路到战场界面较慢、怕错过入场时机"的情况；**终点不受该参数影响**。
+    """
     minute = 30
     if ctx is not None and ctx.param("天地战场", PARAM_HAS_PANREN, False):
         running = ctx.param("天地战场", PARAM_PANREN_MINUTE, 0)
         if running:
             minute = running
     slot = WeeklySlot(Weekday.WED, datetime.time(21, 0), datetime.time(21, minute))
-    return slot.windows(base)
+    return advance_windows(slot.windows(base), read_advance_seconds(ctx, "天地战场"))
 
 
 # Todo：修复天地战场第二次上人时选人失误的问题
@@ -31,7 +39,7 @@ class TianDiZhanChang(BaseTask):
     # 每周三 21:00 起的固定时段；窗口终点受"叛忍"联动参数影响
     schedule = Custom(_wednesday_slot,
                       cycle=lambda base: base + timedelta(weeks=1),
-                      describe_text="每周三 21:00 起（终点受叛忍参数影响）")
+                      describe_text="每周三 21:00 起（起点可按参数提前，终点受叛忍参数影响）")
 
     def run(self):
         self.guwu_done = False

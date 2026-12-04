@@ -87,6 +87,7 @@ schedule = (WeeklySlot(Weekday.WED, time(21, 0), time(21, 30))
 
 ```python
 from backend.core.legacy.Task.schedule import Custom, Weekday, WeeklySlot
+from backend.core.legacy.Task.window_advance import advance_windows, read_advance_seconds
 
 PARAM_HAS_PANREN = "执行结束后是否有叛忍"
 PARAM_PANREN_MINUTE = "本任务执行多少分钟后执行叛忍"
@@ -98,14 +99,32 @@ def _wednesday_slot(base, ctx):
         running = ctx.param("天地战场", PARAM_PANREN_MINUTE, 0)
         if running:
             minute = running
-    return WeeklySlot(Weekday.WED, time(21, 0), time(21, minute)).windows(base)
+    slot = WeeklySlot(Weekday.WED, time(21, 0), time(21, minute))
+    # 「提前多少秒进入界面」（0~120，默认 0）：只前移起点，终点不变
+    return advance_windows(slot.windows(base),
+                           read_advance_seconds(ctx, "天地战场"))
 
 
 class TianDiZhanChang(BaseTask):
     schedule = Custom(_wednesday_slot,
                       cycle=lambda base: base + timedelta(weeks=1),
-                      describe_text="每周三 21:00 起（终点受叛忍参数影响）")
+                      describe_text="每周三 21:00 起（起点可按参数提前，终点受叛忍参数影响）")
 ```
+
+### 「窗口起点提前」偏移（`Task/window_advance.py`）
+
+固定时刻开启的活动（周三 21:00 / 周六 20:00）若严格等到开启时刻才寻路，模拟器/手机
+导航慢的用户会错过入场时机。公共工具提供两个纯函数，两个任务共用：
+
+| 函数 | 作用 |
+| --- | --- |
+| `read_advance_seconds(ctx, 任务名)` | 读参数「提前多少秒进入界面」，收敛到 `[0, MAX_ADVANCE_SECONDS=120]`；`ctx` 为 None / 非数字 / bool 一律按 0 |
+| `advance_windows(windows, 秒)` | 每个窗口**起点**前移，**终点不变**；`秒 <= 0` 原样返回（默认行为与引入前逐字一致） |
+
+`Custom.default_time()` 取首个窗口起点，因此**"下次执行时间"自动随之提前**，
+调度器无需任何改动；窗口校验（`_check_execute_window` / `probe_execute_window`）同理。
+参数上限与 `src/DefaultConfig.json` 的 `最大值` 必须一致（由
+`test_scene/verify_task_window_advance.py` 断言）。
 
 `ctx`（`ScheduleContext`）提供：
 `ctx.param(task_name, param_name, default)`、`ctx.now()`、`ctx.tz`、`ctx.last_run_time()`。
