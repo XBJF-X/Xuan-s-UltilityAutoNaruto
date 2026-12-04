@@ -124,15 +124,17 @@ class DefaultTransitionHandlers:
 
     @TransitionOn("版本更新1")
     def _(self):
-        """版本更新1：点重启游戏"""
-        self.operationer.click_and_wait("重启游戏")
+        """版本更新1：点重启游戏（更新重启期间冻结监视器，避免被判卡死）"""
+        with self.expect_restart("版本更新"):
+            self.operationer.click_and_wait("重启游戏")
         self.logger.warning("游戏出现版本更新，请重启游戏更新")
         return False
 
     @TransitionOn("版本更新2")
     def _(self):
-        """版本更新2：点重启"""
-        self.operationer.click_and_wait("重启")
+        """版本更新2：点重启（同上）"""
+        with self.expect_restart("版本更新"):
+            self.operationer.click_and_wait("重启")
         self.logger.warning("游戏出现版本更新，此更新必须重启")
         return False
 

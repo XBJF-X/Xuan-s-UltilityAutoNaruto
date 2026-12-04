@@ -1,14 +1,14 @@
 import datetime
 import functools
-import inspect
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from enum import IntEnum
 from logging import Logger
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Tuple
 from zoneinfo import ZoneInfo
 
 from backend.utils import get_real_path
@@ -274,22 +274,6 @@ class BaseTask(DefaultTransitionHandlers):
 
     task_max_duration: timedelta = timedelta(minutes=10)
     """任务最长执行时间（无DDL的情况下生效）"""
-
-    scene_stuck_seconds: Optional[float] = None
-    """场景停滞判定阈值（秒），由超时监视器（TimeoutWatchdog）读取，任务类可覆盖。
-
-    优先用**更精确的** `declare_waiting` / `wait_for` 声明"我在等"（等待期间自动改用
-    「超时检测-等待超时秒」，粒度到场景、且不会把真实卡死一起延后）；本属性只在需要
-    整体放宽某任务的停滞判定时才用。
-
-    - ``None``（默认）：沿用全局配置 ``超时检测-场景停滞秒数``（默认 180 秒），
-      即与旧行为逐字等价；
-    - ``> 0``：该任务在同一场景停留超过此秒数才判定「场景停滞」；
-    - ``<= 0``：该任务不做「场景停滞」判定（心跳失效时的临时关闭语义一致）。
-
-    仅作用于「场景停滞」，不影响画面静止类判定（游戏卡死/模拟器卡死），
-    也不影响全局配置项本身的语义；非法值（非数字/NaN）由监视器回退默认并告警。
-    """
 
     tz_info = ZoneInfo("Asia/Shanghai")
 
@@ -612,247 +596,61 @@ class BaseTask(DefaultTransitionHandlers):
         return self.operationer.stop_event.is_set()
 
     # ------------------------------------------------------------------ #
-    #                 卡死自救（告警先交给任务线程，调度器不抢设备）          #
+    #          冷启动原语（重启游戏/模拟器期间冻结监视器，避免误判）          #
     # ------------------------------------------------------------------ #
-    def _handle_recovery_request(self) -> None:
-        """消费超时监视器的卡死告警：在**任务线程内**执行自救动作。
+    @contextmanager
+    def expect_restart(self, reason: str = "restart"):
+        """声明"接下来要重启游戏/模拟器"：期间冻结监视器，结束后恢复计时。
 
-        分工原因：调度器线程直接操作设备会与任务线程争用同一个 Operationer/Device；
-        旧实现还"先置停止标志再救援"，而 ``_search_loop`` 首轮就 ``raise Stop``，
-        救援 100% 失败并每次留下一条 ERROR traceback。
+        典型用法（游戏版本更新弹窗 → 点"重启游戏"）::
 
-        现在的协议：监视器只挂"恢复请求" → 任务在每轮循环开头取走并执行
-        `recover_from_stuck` → **成功或失败都** `notify_recovery_done`（让调度器不必
-        再等满宽限期）→ 成功则继续执行，失败则抛 ``Stop``（清理后由调度器恢复流程接管）。
+            with self.expect_restart("版本更新"):
+                self.click_and_wait("重启游戏")
+
+        为什么需要：重启期间画面会长时间不变、场景也可能识别不出来；不冻结就会被
+        当成卡死再触发一轮恢复（甚至重启模拟器）。监视器看到第一个可识别画面会自动
+        解冻，这里退出上下文也会兜底恢复。
         """
-        watchdog = self.watchdog
-        consume = getattr(watchdog, "consume_recovery_request", None)
-        if not callable(consume):
-            return
-        event = consume()
-        if event is None:
-            return
-        level_name = getattr(getattr(event, "level", None), "name", "?")
-        scene_name = getattr(event, "scene_name", "") or ""
-        detail = getattr(event, "detail", "")
-        self.logger.warning(
-            f"收到卡死告警 [{level_name}]（场景={scene_name or '未知'}"
-            f"{'，' + detail if detail else ''}），尝试在任务内自行恢复")
-
-        recovered = False
-        failed = False
+        self.suspend_watchdog(reason)
         try:
-            recovered = bool(self.recover_from_stuck(scene_name))
-        except Stop:
-            # 停止请求优先（用户/调度器已要求停止），照常向上抛出
-            raise
-        except Exception as e:
-            failed = True
-            self.logger.error(f"✖ 卡死自救异常: {_format_exception(e)}",
-                              exc_info=True)
-        # 无论成功/失败/异常都要应答监视器，避免调度器白等满宽限期
-        self._notify_recovery_done(event)
+            yield
+        finally:
+            self.resume_watchdog(reason)
 
-        if not failed and recovered:
-            self.logger.info("卡死自救成功，继续执行任务")
-            self._clear_jump_stall()
-            self.last_unregistered_scene_time = None
-            return
-        reason = "自救异常" if failed else "自救未命中可退出元素"
-        self.logger.warning(f"卡死自救失败（{reason}），停止任务（交由调度器恢复流程）")
-        raise Stop(f"卡死自救失败（场景={scene_name or '未知'}）")
-
-    def _notify_recovery_done(self, event) -> None:
-        """应答监视器"本次告警已处理"（自救成功/失败都必须应答）。"""
-        notify = getattr(self.watchdog, "notify_recovery_done", None)
-        if not callable(notify):
+    def suspend_watchdog(self, reason: str = "restart") -> None:
+        """冻结监视器（无监视器/旧式实现时静默跳过，不影响任务）。"""
+        suspend = getattr(self.watchdog, "suspend", None)
+        if not callable(suspend):
             return
         try:
-            notify(getattr(event, "level", None))
+            suspend(reason)
         except Exception as e:
-            self.logger.warning(f"监视器恢复应答失败: {_format_exception(e)}")
-
-    def recover_from_stuck(self, scene_name: str) -> bool:
-        """卡死自救（默认实现：**按图回源 → 通用退出动作**）。
-
-        任务类可覆盖以定制脱困方式（例如返回某个安全场景、点"退出战斗"）。
-        返回 True 表示已执行脱困动作（监视器随即重新开始计时）；返回 False 表示
-        本次未能执行任何有效动作（任务会被停止，由调度器恢复流程接管）。
-        """
-        source = self.source_scene
-        if source and scene_name and scene_name != source:
-            try:
-                path = self.transition_manager.bfs_shortest_path(scene_name, source)
-            except Exception as e:
-                path = None
-                self.logger.warning(
-                    f"卡死自救：寻路失败（{_format_exception(e)}），改用通用退出动作")
-            if path and len(path) >= 2:
-                self.logger.warning(
-                    f"卡死自救：按图回源 {scene_name} -> {source}"
-                    f"（路径: {' -> '.join(path)}）")
-                self.operationer.next_scene = source
-                try:
-                    self.transition_manager.transition(self.operationer)
-                except Exception as e:
-                    self.logger.warning(
-                        f"卡死自救：回源跳转失败（{_format_exception(e)}），"
-                        f"改用通用退出动作")
-                    return self._escape_by_generic_clicks()
-                return True
-        return self._escape_by_generic_clicks()
-
-    def _escape_by_generic_clicks(self) -> bool:
-        """通用脱困：点 X / 返回（关闭卡住的弹窗或退出滞留界面），命中即视为已尝试。"""
-        elements = []
-        for name in ("X-普通", "X-广告-1", "X-广告-2"):
-            try:
-                element = self.operationer.get_element(name, "主场景")
-            except Exception as e:
-                # 元素表读取失败只影响这一个候选，继续尝试其余候选
-                self.logger.debug(f"卡死自救：读取元素 [{name}] 失败: {_format_exception(e)}")
-                element = None
-            if element is not None:
-                elements.append(element)
-        try:
-            if elements and self.operationer.search_and_click(
-                    elements, [], once_max_attempts=1, max_attempts=1):
-                self.logger.info("卡死自救：已点击 X 元素")
-                return True
-            back = self.operationer.get_element("返回", "主场景")
-            if back is not None and self.operationer.click_and_wait(back):
-                self.logger.info("卡死自救：已点击返回")
-                return True
-        except Stop:
-            raise
-        except Exception as e:
-            self.logger.warning(f"卡死自救点击失败: {_format_exception(e)}")
-        return False
-
-    # ------------------------------------------------------------------ #
-    #              显式等待（合法长等待不应被判"场景停滞"）                  #
-    # ------------------------------------------------------------------ #
-    def declare_waiting(self, desc: str = "") -> None:
-        """声明"任务正在有意等待"：本场景内的等待按「等待超时」判定，不再算场景停滞。
-
-        用于"等活动开启 / 等匹配 / 等对局结束"这类**合法长等待**——游戏何时响应不由任务
-        决定，停在同一场景十几分钟是正常的；旧办法是把整个任务的
-        ``scene_stuck_seconds`` 抬到几百秒，粒度粗且会一起延后真实卡死的发现。
-
-        声明作用域**限于当前场景**：场景切换或 `end_wait()` 后自动失效（否则新场景会被
-        一直当成"等待中"，反而漏判真卡死）。等待期间的阈值取全局配置
-        ``超时检测-等待超时秒``（默认 1800 秒）；画面静止类判定不受影响，真卡死仍能发现。
-        """
-        scene = self.__dict__.get("_current_scene_name")
-        text = desc or scene or "等待"
-        self.__dict__["_declared_waiting"] = {"scene": scene, "desc": text}
-        heartbeat = getattr(self.watchdog, "heartbeat", None)
-        if not callable(heartbeat):
-            return
-        try:
-            if self._watchdog_accepts_waiting():
-                heartbeat(scene, waiting=True, desc=text)
-            else:
-                heartbeat(scene)
-        except Exception as e:
-            self._log_once("watchdog-declare-wait-failed",
-                           f"等待声明上报失败: {_format_exception(e)}",
+            self._log_once("watchdog-suspend-failed",
+                           f"冻结超时监视器失败: {_format_exception(e)}",
                            logging.WARNING)
 
-    def end_wait(self) -> None:
-        """结束"有意等待"声明，恢复普通场景停滞判定。"""
-        self.__dict__.pop("_declared_waiting", None)
-        end = getattr(self.watchdog, "end_wait", None)
-        if not callable(end):
+    def resume_watchdog(self, reason: str = "") -> None:
+        """解冻监视器。"""
+        resume = getattr(self.watchdog, "resume", None)
+        if not callable(resume):
             return
         try:
-            end()
+            resume(reason)
         except Exception as e:
-            self._log_once("watchdog-end-wait-failed",
-                           f"等待结束上报失败: {_format_exception(e)}",
+            self._log_once("watchdog-resume-failed",
+                           f"解冻超时监视器失败: {_format_exception(e)}",
                            logging.WARNING)
 
-    def wait_for(self, desc: str, condition, timeout: float | None = None,
-                 interval: float = 1.0) -> bool:
-        """显式等待原语：等 `condition()` 成立；期间声明等待，不会被判场景停滞。
-
-        Args:
-            desc: 等待说明（写入日志与监视器，便于排查"卡在哪一步"）。
-            condition: 返回 True 表示等待目标达成。
-            timeout: 最长等待秒数；``None`` = 不设上限（仍受任务的
-                ``task_max_duration`` 与监视器的等待超时约束）。
-            interval: 轮询间隔（默认 1s）。
-
-        Returns:
-            True = 条件满足；False = 超时。收到停止请求时抛 ``Stop``。
-
-        场景轮询型等待（处理函数每轮都会被重新调用，如"叛忍来袭-即将开始"）只需在
-        处理函数里调 `declare_waiting`，不必用本方法。
-        """
-        deadline = None if timeout is None else time.perf_counter() + float(timeout)
-        while True:
-            if self._should_stop():
-                raise Stop("等待期间收到停止请求")
-            self.declare_waiting(desc)
-            try:
-                if condition():
-                    return True
-            except Exception as e:
-                # 条件检查失败不该把任务打死：记一条 WARNING 后继续等下一轮
-                self.logger.warning(f"等待「{desc}」条件检查异常: {_format_exception(e)}")
-            if deadline is not None and time.perf_counter() >= deadline:
-                self.logger.info(f"等待「{desc}」超时（{float(timeout):.0f}s）")
-                return False
-            time.sleep(max(0.05, float(interval)))
-
-    def _waiting_state(self, scene_name: str) -> tuple[bool, str]:
-        """本轮是否处于"有意等待"：(是否等待, 说明)。
-
-        - 任务显式声明（`declare_waiting`）：作用域限于声明时的场景，离开即失效；
-        - **连点进行中**：连点本身就是"任务在持续操作、有进展"的证据（画面因连点不断
-          变化、场景名却不变，如整局对局），同样按等待处理——否则一局几分钟的对局会被
-          普通的 180s 停滞阈值判死（这正是"更多玩法"当初抬高到 600s 的原因）。
-        """
-        declared = self.__dict__.get("_declared_waiting")
-        if declared:
-            if declared.get("scene") in (None, scene_name):
-                return True, declared.get("desc") or scene_name
-            # 已离开声明等待时所在的场景 → 声明失效（避免新场景被一直当作等待中）
-            self.__dict__.pop("_declared_waiting", None)
-        if self._clicker_running():
-            return True, "连点进行中"
-        return False, ""
-
-    def _clicker_running(self) -> bool:
-        """连点线程是否在运行（兼容旧式 Clicker：无 ``running`` 时看线程存活）。"""
-        clicker = getattr(self.operationer, "clicker", None)
-        if clicker is None:
+    def wait_recognizable(self, timeout: float = 180.0) -> bool:
+        """等待画面回到"可识别场景"（重启游戏后使用）；无监视器时返回 False。"""
+        wait = getattr(self.watchdog, "wait_recognizable", None)
+        if not callable(wait):
             return False
-        running = getattr(clicker, "running", None)
-        if running is not None:
-            return bool(running)
-        thread = getattr(clicker, "_thread", None)
-        return bool(thread is not None and getattr(thread, "is_alive", lambda: False)())
-
-    def _watchdog_accepts_waiting(self) -> bool:
-        """监视器的 ``heartbeat`` 是否支持等待声明参数（旧式实现只接受场景名）。
-
-        结果按方法对象缓存（每轮循环都会调用，避免重复解析签名）。
-        """
-        heartbeat = getattr(self.watchdog, "heartbeat", None)
-        if not callable(heartbeat):
-            return False
-        cache = self.__dict__.get("_watchdog_waiting_support")
-        if cache and cache[0] is heartbeat:
-            return cache[1]
         try:
-            params = inspect.signature(heartbeat).parameters
-        except (TypeError, ValueError):
-            params = {}
-        supported = "waiting" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        self.__dict__["_watchdog_waiting_support"] = (heartbeat, supported)
-        return supported
+            return bool(wait(timeout))
+        except Exception as e:
+            self.logger.warning(f"等待可识别画面失败: {_format_exception(e)}")
+            return False
 
     def _ensure_tz_aware(self, dt: datetime.datetime) -> datetime.datetime:
         """将datetime标准化为任务时区的有时区对象。"""
@@ -992,9 +790,6 @@ class BaseTask(DefaultTransitionHandlers):
             if self._should_stop():
                 raise Stop("任务被停止")
 
-            # 卡死告警（若监视器已发出）：在**本线程内**自行脱困
-            self._handle_recovery_request()
-
             current_time = datetime.datetime.now(self.tz_info)
             if not self._should_skip_window_check():
                 self._check_execute_window(current_time)
@@ -1037,26 +832,15 @@ class BaseTask(DefaultTransitionHandlers):
             self.logger.info(f"识别到场景: {scene_name}")
         else:
             self.logger.debug(f"识别到场景: {scene_name}")
-        # 向超时监视器上报当前场景（心跳），用于场景停滞/卡死检测。
-        # 监视器内部已对心跳失败留痕并临时关闭"场景停滞"判定；这里仅做兜底，
-        # 且必须提示（不再静默吞掉）——心跳失效会导致卡死判定失真。
-        # 注意不在此丢弃 self.watchdog：丢掉了也阻止不了监视器误判，真正有效的降级
-        # 在监视器侧（_scene_stuck_enabled），这里保留引用便于监视器继续被调度器收回。
-        # 留档本次识别的场景名：处理函数里的 declare_waiting() 需要知道"在哪个场景等待"
-        self.__dict__["_current_scene_name"] = scene_name
+        # 向超时监视器上报当前场景（心跳）：v0.18 只用于"无法识别"计时，
+        # 不再有场景停留/等待声明判定；上报失败只留 WARNING，不能影响任务执行。
         if self.watchdog is not None:
             try:
-                waiting, wait_desc = self._waiting_state(scene_name)
-                if self._watchdog_accepts_waiting():
-                    self.watchdog.heartbeat(scene_name, waiting=waiting,
-                                            desc=wait_desc)
-                else:
-                    # 旧式监视器只接受场景名（无等待声明能力）→ 退回旧调用
-                    self.watchdog.heartbeat(scene_name)
+                self.watchdog.heartbeat(scene_name)
             except Exception as e:
                 self._log_once(
                     "watchdog-heartbeat-failed",
-                    "超时监视器心跳上报失败（场景停滞判定可能失真）: "
+                    "超时监视器心跳上报失败（无法识别判定可能滞后）: "
                     f"{_format_exception(e)}",
                     logging.WARNING)
         # 如果设置了next_scene，优先跳转；_pending_jump_path 内含「跳转未推进保护」——

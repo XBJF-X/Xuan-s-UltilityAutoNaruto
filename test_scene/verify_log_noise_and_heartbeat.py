@@ -15,23 +15,18 @@ A. 日志降噪
  1. `_log_click`：同一任务连续点击同一元素只首条 INFO，其余 DEBUG；换元素/换任务重新 INFO；
  2. `search_and_click` / `search_and_detect` 的搜索清单降为 DEBUG（INFO 不再出现）；
  3. `LD.py` 的配置提示不再 5 连发（源码级断言，防回退）。
-B. 心跳健壮性
- 4. `heartbeat` 失败不外抛：首次失败记 ERROR（含 traceback）并临时关闭场景停滞判定；
- 5. 后续失败只计数（不重复刷屏）；`detach_task` 汇总 WARNING；
- 6. 心跳失效后跳过场景停滞判定（不误报卡死），画面静止类判定不受影响；
- 7. `attach_task` 重置心跳健康状态；
- 8. `BaseTask.transition()` 的心跳兜底只提示一次，且不影响任务流程（不静默）。
+B. 心跳语义（v0.18）
+ 4. `heartbeat` 只驱动"无法识别"计时：未知场景开始计时、已知场景清零；
+ 5. `attach_task` 重置计时（换任务/重跑不继承上一次的未知累计）；
+ 6. 冻结期间连续两帧已知场景才解冻（单帧防抖）；
+ 7. `BaseTask.transition()` 的心跳兜底只提示一次，且不影响任务流程（不静默）。
 """
 import logging
 import os
 import sys
-import time
 import unittest
-import unittest.mock
 from pathlib import Path
 from zoneinfo import ZoneInfo
-
-import numpy as np
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,10 +34,7 @@ sys.path.insert(0, _PROJECT_ROOT)
 
 from backend.core.legacy.Operationer import Operationer  # noqa: E402
 from backend.core.legacy.Task.BaseTask import BaseTask  # noqa: E402
-from backend.services.watchdog_service import (  # noqa: E402
-    FreezeLevel,
-    TimeoutWatchdog,
-)
+from backend.services.watchdog_service import TimeoutWatchdog  # noqa: E402
 
 TZ = ZoneInfo("Asia/Shanghai")
 LOG = "verify.lognoise"
@@ -125,7 +117,7 @@ class OperationerLogNoiseTest(unittest.TestCase):
 
 
 class WatchdogHeartbeatTest(unittest.TestCase):
-    """B. 超时监视器心跳健壮性"""
+    """B. 心跳语义（v0.18：只驱动"无法识别"计时，不再有场景停滞/等待声明）"""
 
     def setUp(self):
         self.watchdog = TimeoutWatchdog(
@@ -136,77 +128,31 @@ class WatchdogHeartbeatTest(unittest.TestCase):
         )
         self.task = _FakeTask()
 
-    def _fail_heartbeat(self):
-        """让 heartbeat 内部抛错（模拟监视器状态异常）"""
-        with unittest.mock.patch(
-                "backend.services.watchdog_service.time.monotonic",
-                side_effect=RuntimeError("monotonic 故障")):
-            return self.watchdog.heartbeat("主场景")
-
-    def test_first_failure_logs_error_and_disables_scene_stuck(self):
+    def test_unknown_scene_starts_timer_and_known_clears(self):
         self.watchdog.attach_task(self.task)
-        with self.assertLogs(LOG, level=logging.ERROR) as cm:
-            self._fail_heartbeat()          # 不外抛（不破坏任务流程）
-        self.assertIn("心跳上报失败", "\n".join(cm.output))
-        self.assertEqual(self.watchdog._heartbeat_fail_count, 1)
-        self.assertFalse(self.watchdog._scene_stuck_enabled,
-                         "心跳失效后必须关闭场景停滞判定（避免误判卡死）")
+        self.watchdog.heartbeat("未知场景")
+        self.assertIsNotNone(self.watchdog._unknown_since)
+        self.watchdog.heartbeat("主场景")
+        self.assertIsNone(self.watchdog._unknown_since)
 
-    def test_repeated_failures_do_not_spam(self):
+    def test_attach_resets_unknown_timer(self):
         self.watchdog.attach_task(self.task)
-        with self.assertLogs(LOG, level=logging.ERROR):
-            self._fail_heartbeat()
-        with self.assertNoLogs(LOG, level=logging.DEBUG):
-            self._fail_heartbeat()
-            self._fail_heartbeat()
-        self.assertEqual(self.watchdog._heartbeat_fail_count, 3,
-                         "后续失败只计数，不重复输出日志（避免刷屏）")
-
-    def test_detach_reports_failure_summary(self):
+        self.watchdog.heartbeat("未知场景")
         self.watchdog.attach_task(self.task)
-        with self.assertLogs(LOG, level=logging.ERROR):
-            self._fail_heartbeat()
-        with self.assertLogs(LOG, level=logging.WARNING) as cm:
-            self.watchdog.detach_task(self.task)
-        self.assertIn("心跳上报失败 1 次", "\n".join(cm.output))
+        self.assertIsNone(self.watchdog._unknown_since,
+                          "换任务/重跑必须重新计时")
 
-    def test_attach_resets_heartbeat_state(self):
+    def test_heartbeat_without_task_is_noop(self):
+        self.watchdog.heartbeat("未知场景")
+        self.assertIsNone(self.watchdog._unknown_since)
+
+    def test_suspend_resumes_after_two_known_heartbeats(self):
         self.watchdog.attach_task(self.task)
-        with self.assertLogs(LOG, level=logging.ERROR):
-            self._fail_heartbeat()
-        self.watchdog.attach_task(self.task)
-        self.assertEqual(self.watchdog._heartbeat_fail_count, 0)
-        self.assertTrue(self.watchdog._scene_stuck_enabled)
-
-    def test_scene_stuck_skipped_when_heartbeat_failed(self):
-        """心跳失效后跳过场景停滞判定；画面静止类判定不受影响"""
-        frame = np.zeros((10, 10, 3), dtype=np.uint8)
-        self.watchdog._capture_frame = lambda: frame
-        events = []
-        self.watchdog._raise = lambda level, detail="": events.append(level)
-
-        def _prepare(enabled: bool):
-            now = time.monotonic()
-            with self.watchdog._lock:
-                self.watchdog._current_task = self.task
-                self.watchdog._awaiting_recovery = False
-                self.watchdog._grace_until = 0.0
-                self.watchdog._last_scene = "主场景"
-                self.watchdog._scene_since = now - 1000     # 远超 180s 阈值
-                self.watchdog._last_frame = None            # 首帧 → 静止秒数 0
-                self.watchdog._static_since = now
-                self.watchdog._scene_stuck_enabled = enabled
-
-        _prepare(True)
-        self.watchdog._check_once()
-        self.assertEqual(events, [FreezeLevel.SCENE_STUCK],
-                         "正常情况应能判定场景停滞")
-
-        events.clear()
-        _prepare(False)
-        self.watchdog._check_once()
-        self.assertEqual(events, [],
-                         "心跳失效后不得再判定场景停滞（避免误判卡死→重启游戏/模拟器）")
+        self.watchdog.suspend("game-restart")
+        self.watchdog.heartbeat("主场景")
+        self.assertTrue(self.watchdog.is_suspended(), "单帧不足以防抖")
+        self.watchdog.heartbeat("主场景")
+        self.assertFalse(self.watchdog.is_suspended())
 
 
 class _FailingWatchdog:

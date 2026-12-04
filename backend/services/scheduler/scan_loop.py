@@ -134,6 +134,10 @@ class ScanLoop:
             service.stop(stop_reason)
             return
 
+        # v0.18：卡死恢复进行中 —— 不启动新任务（救援流程正在占用设备）
+        if getattr(service, "recovery_in_progress", False):
+            return
+
         self.scanning = True
         try:
             if service.run_once:

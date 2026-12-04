@@ -357,42 +357,43 @@ source, ignore_window)`：
   同时重置"长时间未识别到注册场景"计时（场景已注册时该计时会立刻被清空）。
 - 「15s 未识别到注册场景 → 强制回源」分支同样走这道保护：回源连续跳不动时放弃并交回
   "未注册场景"处理函数；顺带修掉旧实现在"无路径"时把未注册画面名直接拿去取
-  `transition_func[...]` 导致的 `KeyError`（未捕获异常 → 冷却重试）。
+  `transition_func[...]` 导致的 `KeyError`（未捕获异常按框架级处理：留痕 + 停止调度器）。
 - 触发源收敛：任务侧不要在"对局 / 流程进行中"回源——`GengDuoWanFa` 的
   `@TransitionOn("未注册场景")` 现在只在 `bool_click=False`（尚未进入匹配 / 对局）时挂回源目标。
 - 验证：`test_scene/verify_transition_stall_guard.py`（8 项：放弃后恢复连点、到达即清空、
   多跳不被打断、无路径保持原行为、强制回源纳入保护、回源无路径不再 KeyError、
   更多玩法对局中不回源 / 未进入对局才回源）。
 
-### 卡死告警的自救下沉任务线程（2026-09-16）
+### 卡死恢复：监视器只发信号，调度器统一接管（v0.18）
 
-现场（叛忍来袭 2026-09-16 21:10~21:15）：调度器收到 `[SCENE_STUCK]` 后**先** `stop_task`
-（置 `operationer.stop_event`）**再**调用 `_handle_scene_stuck` 点 X 脱困，而
-`Operationer._search_loop` 首轮就 `if self._should_stop(): raise Stop` —— 救援 100% 失败，
-每次告警都留下一条 ERROR traceback；任务被停止后"下次执行时间"仍是过去时刻，
-只要任务仍处于启用状态就会被调度器按扫描间隔立刻重跑。
+> 旧版"任务线程自救 / 等待声明 / 场景停滞"已全部删除，原因见下一节。
+> 设计背景见 `docs/v18开发计划.md` §4。
 
-现在的协议是「**监视器只发信号，任务线程执行自救**」：
-
-| 环节 | 行为 |
-| --- | --- |
-| 监视器 `_raise` | 挂"恢复请求"（`consume_recovery_request` 一次性取走）后再通知调度器 |
-| 任务 `_execute` 循环 | 每轮开头 `_handle_recovery_request()`：取请求 → `recover_from_stuck(scene)` |
-| 任务自救 | **成功** → `notify_recovery_done` 并继续执行（顺带清空跳转未推进计数与未注册计时）；**失败/异常** → 先 `notify_recovery_done` 再抛 `Stop` |
-| 调度器 `_process_freeze_event` | 先等任务应答（`task_recovery_grace()`，配置 `超时检测-任务自恢复宽限秒`，默认 60s）；**未应答**才 `stop_task(reason=...)` + 兜底脱困 |
-| 兜底脱困 `_handle_scene_stuck` | 包在 `Operationer.ignoring_stop()` 内执行（退出时原样恢复停止标志），`Stop` 只记 INFO |
-
-- 默认自救策略 `BaseTask.recover_from_stuck`：**按图回源**（`bfs_shortest_path` 有路 →
-  挂 `next_scene=source_scene` 走 `TransitionManager.transition`）→ 回不了源则
-  **通用退出点击**（X-普通 / X-广告-1 / X-广告-2 → 返回）。任务可覆盖该方法定制脱困方式。
-- 停止原因（`Exceptions.STOP_REASON_*`）：`TaskExecutor.stop_task(task, reason)` →
-  `BaseTask.stop(reason)`；**卡死类**（`STUCK` / `FROZEN`）在 `Stop` 分支走
-  `on_stuck(current_time)`（默认 = `error_retry_delay` 冷却重试，与步骤失败一致），
+- 监视器只判三类事故：
+  - **无法识别（UNRECOGNIZED）**：`未知场景` / `未知含X场景` 连续 60s，且（画面最近 30s
+    静止 **或** 未知已超过 180s）。后者避免把长加载动画当成卡死；
+  - **画面停滞（PICTURE_FROZEN）**：帧差无变化 ≥「超时检测-画面静止秒数」（默认 60s）
+    → 探针点击（X_探针1/2、返回）→ 仍静止才告警；
+  - **模拟器冻结（EMULATOR_FROZEN）**：截图连续失败达到「超时检测-截图失败上限」。
+- 告警后调度器**先停止当前任务**（`STOP_REASON_STUCK` / `STOP_REASON_FROZEN`），再在
+  独立线程里按固定升级链恢复：
+  1. **L1 脱困**：X-普通/X-广告 模板 → 固定坐标 X → 返回；每一步都做"动作 → 等待 →
+     帧差"判定，画面有响应且能识别到已知场景才算成功；
+  2. **L2 重启游戏**：冻结监视器 → `app_restart()` → 等回前台 → 等可识别画面；
+  3. **L3 启停模拟器**：按「模拟器类型」关闭实例 → 等退出 → 启动 → `Device.reconnect()`
+     → 拉起游戏；其它模拟器退化为 adb reboot；
+  4. **L4 通知用户**：写系统条幅 + 桌面通知 + 停止调度器（不会自动重启）。
+- 恢复期间 `recovery_in_progress` 置位，扫描循环不启动新任务（避免抢设备）；恢复结束
+  自动清门闩，任务在下一轮扫描继续。
+- 连续 3 次"画面都有响应、但始终恢复不了"且从未触发重启 → 判定为 XUAN 自身问题
+  （通知 + 停调度器），不再盲目重启模拟器。
+- 任务侧只需要 `BaseTask.expect_restart()`：重启游戏/模拟器期间冻结监视器，看到第一个
+  可识别画面自动解冻（"版本更新1/2"已接入）。
+- 停止原因仍走 `TaskExecutor.stop_task(task, reason)` → `BaseTask.stop(reason)`；
   普通停止（抢占 / 手动）保持"按原下次执行时间继续"不变。
-- 旧式对象兼容：只接受无参 `stop()` 的替身 / 第三方实现由 `_request_stop` 按签名判定后无参调用。
-- 验证：`test_scene/verify_task_recovery.py`（原因透传、`ignoring_stop` 恢复语义、
-  兜底脱困在停止标志下仍执行、监视器请求/等待/清理契约、任务自救四种状态、
-  默认自救策略、卡死停止重排期、真实 `_execute` 循环端到端）。
+- 验证：`test_scene/verify_watchdog_incidents.py`（判定矩阵、冻结/解冻、升级链、门闩、
+  XUAN 判定）与 `test_scene/verify_restart_primitive.py`（`expect_restart`、源码防回退）。
+
 
 ### 未注册场景的两类分流与循环退避（2026-09-16）
 
@@ -435,48 +436,28 @@ source, ignore_window)`：
 - 验证：`test_scene/verify_pending_scene_edges.py`（清单去重/维护/重建收敛、
   `peek` 不构建、API 全部应用 / 子集应用 / 400 / 409 / 空清单 no-op）。
 
-### 显式等待与「无进展」卡死判定（2026-09-16）
+### 已删除的旧机制：场景停滞 / 等待声明 / 任务自救（v0.18）
 
-现场：叛忍来袭在「叛忍来袭-即将开始」合法等待活动开启，停在同场景超过 180 秒被判
-`[SCENE_STUCK]` → 停任务。当时的临时办法是任务级阈值（叛忍 350s / 更多玩法 600s）——
-粒度粗（整个任务一起放宽）、靠人工调参、真实卡死也被一起延后。
+v0.17 的卡死判定以"同一场景停留超过 N 秒"（`SCENE_STUCK`）为主，并用
+`declare_waiting` / `wait_for` / 任务级 `scene_stuck_seconds` 给合法长等待"打补丁"。
+实机证明这套机制三方俱伤：合法等待被误杀、真实卡死发现得晚、阈值靠人工调参。
 
-现在判据是**无进展**而不是"场景名未变"：
+v0.18 全部删除，替换为"**只判无法识别与画面真的静止**"：
 
-| 情形 | 判定阈值 |
+| 旧机制 | 现状 |
 | --- | --- |
-| 普通状态（无等待声明、连点未运行） | 任务类 `scene_stuck_seconds` > 全局「超时检测-场景停滞秒数」 > 180s |
-| 任务声明等待（`declare_waiting` / `wait_for`） | 「超时检测-等待超时秒」（默认 1800s） |
-| **连点进行中**（`Clicker.running`） | 同上 —— 连点＝任务在持续操作、画面在变，是"有进展"的直接证据 |
+| `FreezeLevel.SCENE_STUCK` / 场景停留计时 | **删除**（停留多久都正常，任务自身 `task_max_duration` 兜底） |
+| `declare_waiting` / `end_wait` / `wait_for` / 连点视为等待 | **删除**（不再需要声明"我在等"） |
+| `BaseTask.scene_stuck_seconds` / 全局「超时检测-场景停滞秒数」/「等待超时秒」 | **删除**（配置项不再读取） |
+| `BaseTask.recover_from_stuck` / 任务线程自救 / 恢复宽限 | **删除**（改由 `RecoveryController` 统一处置） |
+| `timeout_watchdog.consume_recovery_request` / `wait_recovery_done` | **删除** |
 
-- 任务侧 API：
-  - `declare_waiting(desc)` / `end_wait()`：显式声明"我在等"；**作用域限于当前场景**，
-    场景切换或 `end_wait()` 后自动失效（避免新场景被一直当成等待中而漏判真卡死）。
-    场景轮询型等待（处理函数每轮都会被重新调用，如"叛忍来袭-即将开始"）用它即可；
-  - `wait_for(desc, condition, timeout=None, interval=1.0)`：自带循环的等待
-    （每轮声明等待 + 检查条件；超时返回 False；收到停止请求抛 `Stop`）。
-- 监视器：`heartbeat(scene, waiting=..., desc=...)`，等待信息进 `get_status()`；
-  场景切换 / `end_wait` / 告警处理完毕 / attach / detach / stop 都会清除等待声明；
-  旧式监视器（`heartbeat` 只接受场景名）自动退回旧调用。
-- 真实卡死不会被"等待"掩盖：等待期间的**画面静止类判定照旧**（静止 60s → 探针 →
-  GAME_FROZEN；截图连续失败 → EMULATOR_FROZEN），等待超过「等待超时」也照样告警。
-- 已撤销任务级补丁：`GengDuoWanFa.scene_stuck_seconds = 600` 与
-  `PanRenLaiXi.scene_stuck_seconds = 350` 均删除（更多玩法靠"连点进行中"＋
-  匹配中/匹配成功声明等待；叛忍来袭靠"即将开始"声明等待）。`scene_stuck_seconds`
-  属性本身保留，供确有需要的任务整体放宽。
-- **叛忍来袭「自动参战」也是合法长等待（2026-11-25）**：开启自动参战后由游戏侧自动匹配叛忍，
-  停在「叛忍来袭-内部」数分钟属正常（实测 180s 被判 `[SCENE_STUCK]` → 任务自救点 X 退出，
-  把刚开启的自动参战打断）。`PanRenLaiXi` 的「叛忍来袭-内部」处理函数在 `self.auto` 分支调
-  `declare_waiting("自动参战叛忍")`（并用 `_log_once` 留一条 INFO 说明），手动挑战分支**不声明**
-  ——真卡死仍按普通停滞阈值发现。声明随场景切换失效，进入战斗/结算后恢复普通判定；
-  画面静止类判定与任务最长时长全程不受影响。回归：
-  `test_scene/verify_wait_and_progress.py` 的 `RealTaskWaitingTest`（自动参战声明等待 /
-  手动挑战不声明）。
+任务侧唯一保留的相关 API 是 `expect_restart()`：重启游戏/模拟器前冻结监视器，
+避免重启期间被判定为卡死。
 
-- 验证：`test_scene/verify_wait_and_progress.py`（等待阈值/可配性/非法值回退、
-  非等待仍 180s、等待期间静止仍判 GAME_FROZEN、等待声明六种清除时机、
-  连点进展信号、`wait_for` 四态、真实任务类声明）；
-  阈值规则回归 `test_scene/verify_task_scene_stuck_param.py`。
+- 验证：`test_scene/verify_watchdog_incidents.py`、`verify_restart_primitive.py`；
+  旧脚本 `verify_task_recovery.py` / `verify_task_scene_stuck_param.py` /
+  `verify_wait_and_progress.py` 已随机制删除。
 
 ### 场景识别去抖：已移除（2026-09-16 引入，2026-09-17 移除）
 
@@ -493,10 +474,8 @@ source, ignore_window)`：
 - **移除的代价（原先要抑制的问题会回来，需知悉）**：
   - 场景名抖动（「组织」↔「主场景-组织」、「叛忍来袭-即将开始」↔「-进行中」）时，任务会在
     两条流程之间来回跳；
-  - `declare_waiting` 的等待保护与监视器的"停滞计时"都以**场景名变化**为界
-    （`Watchdog.heartbeat()`：`scene_name != _last_scene` → 结束等待 + `_scene_since = now`），
-    抖动一帧就可能让等待声明失效、把停滞计时清零（合法长等待有被判 `SCENE_STUCK` 的风险）；
-  - 「图内已知→立刻回源」要求连续 `graph_known_scene_confirm_frames` 帧命中，也易被抖动打断。
+  - `declare_waiting` 的等待保护已随 v0.18 整体删除，场景名抖动不再影响卡死判定；
+    仅「图内已知→立刻回源」的连续 `graph_known_scene_confirm_frames` 帧确认仍可能被打断。
   - 若后续复现这类问题，**优先从识别侧收敛抖动**（标志元素 / ROI / 阈值 / 底图），
     而不是在路由层做多帧确认（那会让路由与元素解析脱节）。
 - 注意：`graph_known_scene_confirm_frames`（图内已知回源的连续确认帧数，见上文）**与本次移除无关**，保留。

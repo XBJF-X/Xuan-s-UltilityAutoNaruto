@@ -28,6 +28,8 @@ from backend.services.scheduler.activation_manager import ActivationManager
 from backend.services.scheduler.scan_loop import ScanLoop
 # 阶段 4.6：卡死告警处理（先自救、后强制 + 兜底脱困）
 from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
+# v0.18：卡死恢复流程（脱困 → 重启游戏 → 启停模拟器 → 通知）
+from backend.services.scheduler.recovery import RecoveryController
 # 阶段 4.7：任务状态存储（快照读写 + 推送 + 订阅）
 from backend.services.scheduler.task_state_store import TaskStateStore
 # v0.18：任务/框架级错误记录（总览条幅 + 调度过滤）
@@ -203,6 +205,8 @@ class SchedulerService:
         # 框架级错误请求停止：由任务/救援线程置位，扫描线程消费后真正 stop()
         # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
         self._framework_stop_reason = ""
+        # v0.18：卡死恢复进行中（扫描循环暂停启动新任务，避免和救援动作抢设备）
+        self._recovery_in_progress = False
 
         # 桌面通知（仅 Windows）：预设跑完 / 账号配置模式告一段落时提醒用户
         # 去抖标记 _idle_notified 自阶段 4.3 起由 IdleNotifier 持有（同名 property）
@@ -617,6 +621,11 @@ class SchedulerService:
         return self._collaborator("_freeze_handler_instance", FreezeIncidentHandler)
 
     @property
+    def recovery_controller(self) -> RecoveryController:
+        """卡死恢复流程（v0.18：L1 脱困 → L2 重启游戏 → L3 启停模拟器 → L4 通知）"""
+        return self._collaborator("_recovery_controller_instance", RecoveryController)
+
+    @property
     def scan_loop(self) -> ScanLoop:
         """扫描循环：后台线程 + 三态推进 + 抢占（阶段 4.5）"""
         return self._collaborator("_scan_loop_instance", ScanLoop)
@@ -822,6 +831,8 @@ class SchedulerService:
             if not self.running:
                 return False
             self.running = False
+            # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
+            self._recovery_in_progress = False
         # 清空未处理的待激活任务登记（调度器已停止，无需再激活）
         self._pending_activate_tasks.clear()
         # 临时启用的任务必须在停机时**恢复原状态**：登记项 `False` 表示"原本未激活"，
@@ -1288,11 +1299,7 @@ class SchedulerService:
         return self.activation_manager.skip_expired_activation(task, now)
 
     # ================================================================
-    # 超时监视器：告警信号处理
-    # ================================================================
-
-    # ================================================================
-    # 超时监视器：告警信号处理（实现见 services/scheduler/freeze_handler.py，阶段 4.6 抽出）
+    # 超时监视器：告警信号处理（实现见 services/scheduler/freeze_handler.py）
     # ================================================================
 
     def _on_watchdog_freeze(self, event):
@@ -1300,20 +1307,29 @@ class SchedulerService:
         return self.freeze_handler.on_watchdog_freeze(event)
 
     def _process_freeze_event(self, event):
-        """处理卡死事件（先自救、后强制 + 兜底脱困）——实现见 FreezeIncidentHandler"""
+        """处理卡死事件（脱困 → 重启游戏 → 启停模拟器 → 通知）——见 RecoveryController"""
         return self.freeze_handler.process_freeze_event(event)
 
-    def _handle_scene_stuck(self, event):
-        """场景停滞兜底脱困——实现见 FreezeIncidentHandler"""
-        return self.freeze_handler.handle_scene_stuck(event)
+    # ================================================================
+    # v0.18：恢复流程门闩（恢复期间不启动新任务）
+    # ================================================================
 
-    def _handle_game_frozen(self, event):
-        """游戏卡死处理：重启游戏——实现见 FreezeIncidentHandler"""
-        return self.freeze_handler.handle_game_frozen(event)
+    def begin_recovery(self) -> bool:
+        """尝试进入"恢复中"状态；已有恢复流程在执行时返回 False。"""
+        with self._lock:
+            if self._recovery_in_progress:
+                return False
+            self._recovery_in_progress = True
+            return True
 
-    def _handle_emulator_frozen(self, event):
-        """模拟器卡死处理：重启模拟器——实现见 FreezeIncidentHandler"""
-        return self.freeze_handler.handle_emulator_frozen(event)
+    def end_recovery(self) -> None:
+        with self._lock:
+            self._recovery_in_progress = False
+
+    @property
+    def recovery_in_progress(self) -> bool:
+        with self._lock:
+            return self._recovery_in_progress
 
     def _wait_device_ready(self, timeout: int = 120):
         """等待设备重新就绪（轮询截图能力，间隔 5s）——实现见 DeviceRuntime"""

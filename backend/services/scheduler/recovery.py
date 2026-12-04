@@ -1,0 +1,366 @@
+"""卡死/无法识别的恢复流程（v0.18）：L1 脱困 → L2 重启游戏 → L3 启停模拟器 → L4 通知。
+
+与 v0.17 的区别（见 docs/v18开发计划.md §4）：
+
+- 不再"先让任务自救"：任务被停止后，由本控制器在**独立线程**里操作设备
+  （`operationer.ignoring_stop()` 内），每一步都做"动作 → 等待 → 帧差"的响应判定；
+- **场景停留不是卡死**：只有"长时间无法识别"才走 L1；画面停滞（全局判定）直接 L2；
+- 升级链固定：L1（X 模板 → 固定坐标 X → 返回）→ L2（重启游戏）→
+  L3（关闭模拟器实例 → 启动 → 重连 → 拉起游戏）→ L4（通知 + 停调度器）；
+- 恢复期间置 `service.recovery_in_progress`，扫描循环不启动新任务（避免抢设备）；
+- 连续多次"画面都有响应但始终恢复不了" → 判 XUAN 自身问题（通知 + 停调度器）。
+
+阈值全部是代码常量（用户确认不进 UI）。
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from backend.core.legacy.Exceptions import STOP_REASON_FROZEN, STOP_REASON_STUCK
+from backend.services.watchdog_service import FreezeLevel, _level_name
+
+# 重启游戏后等回前台的上限
+GAME_FRONT_TIMEOUT = 120.0
+# 重启游戏/模拟器后等"可识别场景"的上限
+T_RECOVER = 180.0
+# 等模拟器进程退出/设备就绪
+EMU_STOP_TIMEOUT = 60.0
+DEVICE_READY_TIMEOUT = 120.0
+# 连续恢复失败达到该次数（且每次都"画面有响应"、从未触发重启）→ 判 XUAN 自身问题
+RECOVERY_STREAK_LIMIT = 3
+
+
+class RecoveryController:
+    """把一次事故从"检测"推进到"恢复/通知"的状态机。"""
+
+    def __init__(self, service: Any):
+        self.service = service
+        self._streak = 0            # 连续进入恢复流程的次数
+        self._responsive_streak = 0  # 其中"画面始终有响应"的次数
+        self._restart_issued = 0    # 触发过 L2/L3 的次数（用于区分游戏/模拟器问题）
+        self._last_result = ""
+
+    # ---------------- 依赖读取 ----------------
+
+    @property
+    def logger(self):
+        return self.service.logger
+
+    @property
+    def watchdog(self):
+        return getattr(self.service, "watchdog", None)
+
+    @property
+    def device(self):
+        return getattr(self.service, "device", None)
+
+    @property
+    def operationer(self):
+        return getattr(self.service, "operationer", None)
+
+    # ---------------- 入口 ----------------
+
+    def handle(self, event) -> bool:
+        """处理一次事故（在冻结告警线程里调用）；返回是否恢复成功。"""
+        if not self.service.begin_recovery():
+            self.logger.warning(
+                "[恢复] 已有恢复流程在执行，忽略本次告警 [%s]", _level_name(event.level))
+            return False
+        watchdog = self.watchdog
+        self._streak += 1
+        self.logger.warning(
+            "[恢复] 开始处理 [%s] 任务=%s 场景=%s 详情=%s",
+            _level_name(event.level), getattr(event, "task_name", ""),
+            getattr(event, "scene_name", ""), getattr(event, "detail", ""))
+        try:
+            self._stop_running_tasks(event)
+            recovered = self._recover(event)
+            if recovered:
+                self._streak = 0
+                self._responsive_streak = 0
+                self._restart_issued = 0
+                self._last_result = "recovered"
+                if watchdog is not None:
+                    watchdog.resume("recovery-done")
+                self.logger.info("[恢复] 已恢复，任务将在下一轮扫描继续")
+            else:
+                self._last_result = "failed"
+            return recovered
+        except Exception as e:
+            # 恢复流程自身异常：记录后按 L4 处理（绝不静默）
+            self.logger.error("[恢复] 恢复流程异常: %s", e, exc_info=True)
+            self._fail(f"恢复流程异常：{e}")
+            self._last_result = "exception"
+            return False
+        finally:
+            self.service.end_recovery()
+            if watchdog is not None:
+                try:
+                    watchdog.notify_recovery_done(event.level)
+                except Exception as e:
+                    self.logger.warning("[恢复] 通知监视器失败: %s", e)
+            self.logger.info("[恢复] 处理结束（结果=%s）", self._last_result)
+
+    # ---------------- 停止任务 ----------------
+
+    def _stop_running_tasks(self, event) -> None:
+        """停止当前正在执行的任务，并等连点/任务线程收尾（释放设备）。"""
+        running = []
+        try:
+            running = self.service.task_queue.get_tasks_by_status(0)
+        except Exception as e:
+            self.logger.warning("[恢复] 读取执行中任务失败: %s", e)
+        reason = (STOP_REASON_STUCK
+                  if event.level == FreezeLevel.UNRECOGNIZED
+                  else STOP_REASON_FROZEN)
+        for task in running:
+            self.logger.warning("[恢复] 停止任务 [%s]（原因=%s）",
+                                getattr(task, "task_name", "?"), reason)
+            try:
+                self.service.executor.stop_task(task, reason=reason)
+            except Exception as e:
+                self.logger.warning("[恢复] 停止任务失败: %s", e)
+        if running:
+            try:
+                self.service._wait_clicker_stopped(running[0])
+                self.service._join_task_threads(running, timeout=5.0)
+            except Exception as e:
+                self.logger.warning("[恢复] 等待任务线程收尾失败（继续恢复）: %s", e)
+
+    # ---------------- 恢复主流程 ----------------
+
+    def _recover(self, event) -> bool:
+        level = event.level
+        if level == FreezeLevel.UNRECOGNIZED:
+            recovered, any_response = self._escape_sequence()
+            if recovered:
+                return True
+            if not any_response:
+                # 所有脱困动作都没换来画面变化 → 等同于画面停滞
+                self.logger.warning("[恢复] 脱困各步均无画面响应，按画面停滞处理")
+            else:
+                self._responsive_streak += 1
+            level = FreezeLevel.PICTURE_FROZEN
+
+        if level in (FreezeLevel.UNRECOGNIZED, FreezeLevel.PICTURE_FROZEN,
+                     FreezeLevel.GAME_FROZEN):
+            if self._restart_game():
+                return True
+            self._responsive_streak += 1
+            level = FreezeLevel.EMULATOR_FROZEN
+
+        if level == FreezeLevel.EMULATOR_FROZEN:
+            if self._restart_emulator():
+                return True
+
+        self._fail(self._failure_reason(event, level))
+        return False
+
+    def _failure_reason(self, event, level) -> str:
+        if (self._streak >= RECOVERY_STREAK_LIMIT
+                and self._responsive_streak >= RECOVERY_STREAK_LIMIT
+                and self._restart_issued == 0):
+            # 连续多次"画面有响应但始终无法推进"，且从未需要重启游戏/模拟器 → XUAN 自身问题
+            return (f"连续 {self._streak} 次自动恢复失败（画面始终有响应，未触发重启），"
+                    f"判断为 XUAN 自身问题，请收集日志反馈")
+        return (f"自动恢复失败（级别 {_level_name(level)}）："
+                f"{getattr(event, 'detail', '') or '未知原因'}")
+
+    # ---------------- L1 脱困 ----------------
+
+    def _escape_sequence(self) -> tuple[bool, bool]:
+        """依次尝试 X 模板 / 固定坐标 X / 返回；返回 (是否恢复, 是否有响应)。"""
+        any_response = False
+        steps = (
+            ("S1 点主场景 X 模板", self._tap_x_templates),
+            ("S2 点固定坐标 X", self._tap_fixed_x),
+            ("S3 点返回", self._tap_back),
+        )
+        for label, action in steps:
+            responded = self._act_and_detect(action)
+            any_response = any_response or responded
+            if responded:
+                self.logger.info("[脱困] %s → 有响应", label)
+                if self._is_recognizable():
+                    self.logger.info("[脱困] 画面已可识别，恢复成功")
+                    return True, any_response
+            else:
+                self.logger.info("[脱困] %s → 无响应", label)
+        return False, any_response
+
+    def _act_and_detect(self, action) -> bool:
+        """执行动作并判定画面是否有响应（两次取帧，避免过渡动画误判）。"""
+        watchdog = self.watchdog
+        before = watchdog.capture_small() if watchdog is not None else None
+        try:
+            with self.operationer.ignoring_stop():
+                action()
+        except Exception as e:
+            self.logger.warning("[脱困] 动作执行失败: %s", e)
+            return False
+        time.sleep(float(self.service.config.get_config(
+            "超时检测-探针等待秒", 3) or 3))
+        after = watchdog.capture_small() if watchdog is not None else None
+        if watchdog is not None and watchdog.changed(before, after):
+            return True
+        time.sleep(1.0)
+        after2 = watchdog.capture_small() if watchdog is not None else None
+        return bool(watchdog is not None and watchdog.changed(before, after2))
+
+    def _tap_x_templates(self) -> None:
+        self.operationer.search_and_click(
+            [
+                self.operationer.get_element("X-普通", "主场景"),
+                self.operationer.get_element("X-广告-1", "主场景"),
+                self.operationer.get_element("X-广告-2", "主场景"),
+            ],
+            [],
+            max_attempts=2,
+            once_max_attempts=1,
+            wait_time=0,
+        )
+
+    def _tap_fixed_x(self) -> None:
+        element = self.operationer.get_element("X", "主场景")
+        if element is not None:
+            self.operationer.click_and_wait(element, wait_time=0)
+
+    def _tap_back(self) -> None:
+        element = self.operationer.get_element("返回", "主场景")
+        if element is not None:
+            self.operationer.click_and_wait(element, wait_time=0)
+
+    def _is_recognizable(self) -> bool:
+        watchdog = self.watchdog
+        return bool(watchdog is not None and watchdog.is_recognizable())
+
+    # ---------------- L2 重启游戏 ----------------
+
+    def _restart_game(self) -> bool:
+        self._restart_issued += 1
+        self.logger.warning("[恢复] L2 重启游戏")
+        watchdog = self.watchdog
+        if watchdog is not None:
+            watchdog.suspend("game-restart")
+        try:
+            with self.operationer.ignoring_stop():
+                self.operationer.app_restart()
+        except Exception as e:
+            self.logger.error("[恢复] 重启游戏失败: %s", e)
+            return False
+        if not self._wait_front(GAME_FRONT_TIMEOUT):
+            self.logger.warning("[恢复] 重启后游戏未回到前台")
+        recovered = bool(watchdog is not None
+                         and watchdog.wait_recognizable(T_RECOVER))
+        if recovered:
+            self.logger.info("[恢复] 重启游戏后画面已恢复")
+        return recovered
+
+    def _wait_front(self, timeout: float) -> bool:
+        """等游戏回到前台（用包名比较，兼容 dict/元组两种 current_app 返回）。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if self.device.current_app_package == self.device.package_name:
+                    return True
+            except Exception as e:
+                self.logger.debug("[恢复] 查询前台应用失败: %s", e)
+            time.sleep(5.0)
+        return False
+
+    # ---------------- L3 启停模拟器 ----------------
+
+    def _restart_emulator(self) -> bool:
+        self._restart_issued += 1
+        self.logger.warning("[恢复] L3 启停模拟器")
+        watchdog = self.watchdog
+        if watchdog is not None:
+            watchdog.suspend("emulator-restart")
+        stopped = False
+        try:
+            with self.operationer.ignoring_stop():
+                stopped = bool(self.device.stop_emulator())
+        except Exception as e:
+            self.logger.error("[恢复] 关闭模拟器失败: %s", e)
+        if stopped:
+            self._wait_device_gone(EMU_STOP_TIMEOUT)
+            try:
+                with self.operationer.ignoring_stop():
+                    started = bool(self.device.start_emulator())
+            except Exception as e:
+                self.logger.error("[恢复] 启动模拟器失败: %s", e)
+                started = False
+            if not started:
+                self.logger.error("[恢复] 模拟器启动指令失败")
+                return False
+        else:
+            # 其它模拟器：没有单独关闭能力，退化为 adb reboot
+            self.logger.warning("[恢复] 当前模拟器不支持按实例关闭，改用 adb 重启")
+            try:
+                with self.operationer.ignoring_stop():
+                    if not self.device.restart_emulator():
+                        return False
+            except Exception as e:
+                self.logger.error("[恢复] adb 重启模拟器失败: %s", e)
+                return False
+        self._wait_device_ready(DEVICE_READY_TIMEOUT)
+        try:
+            if not self.device.reconnect():
+                self.logger.error("[恢复] 模拟器重连失败")
+                return False
+            with self.operationer.ignoring_stop():
+                self.operationer.app_start()
+        except Exception as e:
+            self.logger.error("[恢复] 模拟器重连/启动游戏失败: %s", e)
+            return False
+        recovered = bool(watchdog is not None
+                         and watchdog.wait_recognizable(T_RECOVER))
+        if recovered:
+            self.logger.info("[恢复] 模拟器重启后画面已恢复")
+        return recovered
+
+    def _wait_device_gone(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.device.screen_cap() is None:
+                return
+            time.sleep(2.0)
+        self.logger.warning("[恢复] 等待模拟器退出超时（%.0fs）", timeout)
+
+    def _wait_device_ready(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if self.device.screen_cap() is not None:
+                    return True
+            except Exception as e:
+                self.logger.debug("[恢复] 等待设备就绪: %s", e)
+            time.sleep(2.0)
+        self.logger.warning("[恢复] 等待设备就绪超时（%.0fs）", timeout)
+        return False
+
+    # ---------------- L4 通知用户 ----------------
+
+    def _fail(self, reason: str) -> None:
+        self.logger.error("[恢复] %s", reason)
+        try:
+            self.service.failure_store.record_system(
+                "system", "自动恢复失败", reason, self._last_result)
+        except Exception as e:
+            self.logger.warning("[恢复] 记录系统条幅失败: %s", e)
+        try:
+            self.service._notify_user("Xuan 自动恢复失败", reason)
+        except Exception as e:
+            self.logger.warning("[恢复] 发送桌面通知失败: %s", e)
+        try:
+            self.service._push_snapshot()
+        except Exception as e:
+            self.logger.warning("[恢复] 推送快照失败: %s", e)
+        self.service.request_stop(f"自动恢复失败：{reason}")
+
+
+__all__ = [
+    "RecoveryController", "RECOVERY_STREAK_LIMIT",
+    "GAME_FRONT_TIMEOUT", "T_RECOVER", "EMU_STOP_TIMEOUT", "DEVICE_READY_TIMEOUT",
+]
