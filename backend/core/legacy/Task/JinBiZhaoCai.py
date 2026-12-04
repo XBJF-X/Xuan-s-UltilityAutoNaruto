@@ -4,6 +4,26 @@ import re
 from backend.core.legacy.Exceptions import TaskCompleted, StepFailedError
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 
+# 「第1/8轮，累积投币：0/10」这类文本里的数字对（轮次 x/y、投币 x/y）
+_NUMBER_PAIR_RE = re.compile(r'(\d+)\s*/\s*(\d+)')
+
+
+def extract_number_pairs(ocr_list) -> list:
+    """从 OCR 结果里提取所有「数字/数字」对（顺序 = OCR 返回顺序）。"""
+    pairs = []
+    if not ocr_list:
+        return pairs
+    for item in ocr_list:
+        for m in _NUMBER_PAIR_RE.findall(item.text):
+            pairs.append((int(m[0]), int(m[1])))
+    return pairs
+
+
+def single_number_pair(ocr_list):
+    """单区域识别：必须正好一个数字对，否则返回 None（归属不明就不猜）。"""
+    pairs = extract_number_pairs(ocr_list)
+    return pairs[0] if len(pairs) == 1 else None
+
 
 class JinBiZhaoCai(BaseTask):
     source_scene = "招财"
@@ -17,28 +37,11 @@ class JinBiZhaoCai(BaseTask):
 
     @TransitionOn()
     def _(self):
-        pattern = re.compile(r'(\d+)\s*/\s*(\d+)')
-
-        def extract_pairs(ocr_list):
-            """从 OCR 结果中提取所有数字对"""
-            pairs = []
-            if not ocr_list:
-                return pairs
-            for item in ocr_list:
-                for m in pattern.findall(item.text):
-                    pairs.append((int(m[0]), int(m[1])))
-            return pairs
-
-        def try_single(region_name):
-            """单区域识别，要求唯一数字对，否则返回 None"""
-            pairs = extract_pairs(self.operationer.ocr_recognize(region_name))
-            return pairs[0] if len(pairs) == 1 else None
-
         round_pair = None
         coin_pair = None
 
         # ---------- 第一层：识别合并区域 ----------
-        combined_pairs = extract_pairs(self.operationer.ocr_recognize("已招财次数"))
+        combined_pairs = extract_number_pairs(self.operationer.ocr_recognize("已招财次数"))
         if len(combined_pairs) == 2:
             # 合并区域通常按 y 坐标从上到下返回，即 轮次在前、投币在后
             round_pair, coin_pair = combined_pairs[0], combined_pairs[1]
@@ -49,9 +52,9 @@ class JinBiZhaoCai(BaseTask):
 
         # ---------- 第二层：单区域兜底 ----------
         if round_pair is None:
-            round_pair = try_single("招财轮次")
+            round_pair = single_number_pair(self.operationer.ocr_recognize("招财轮次"))
         if coin_pair is None:
-            coin_pair = try_single("累积投币")
+            coin_pair = single_number_pair(self.operationer.ocr_recognize("累积投币"))
 
         if round_pair is None or coin_pair is None:
             self.logger.error(f"轮次数字对: {round_pair}, 投币数字对: {coin_pair}")

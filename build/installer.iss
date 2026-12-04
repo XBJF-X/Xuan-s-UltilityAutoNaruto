@@ -46,7 +46,9 @@ PrivilegesRequired=lowest
 OutputDir=out
 OutputBaseFilename=XuanInstaller_V{#MyAppVersion}
 SetupIconFile={#MyAppIcon}
-Compression=lzma2
+; lzma2/ultra64：64MB 字典，比默认 lzma2 再小约 3.5%（同一份 release：
+; 289.4MB -> 278.9MB 实测）。只影响压缩/解压耗时，安装、升级、热更新流程不变。
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}

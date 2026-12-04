@@ -10,7 +10,11 @@ from backend.core.legacy.OnnxOcr.onnx_paddleocr import ONNXPaddleOcr
 class OnnxOcr:
     """基于ONNX的OCR识别器，使用PaddleOCR模型进行文本检测和识别"""
 
-    # OCR 模型已从 utils/ 迁移至 bin/ppocrv5（随 Release 包分发，避免热更新重复下载）
+    # OCR 模型已从 utils/ 迁移至 bin/ppocrv5（随 Release 包分发，避免热更新重复下载）。
+    # 目录名/文件名保留 ppocrv5 是**故意**的：热更新不携带模型，老安装包里的
+    # bin/ppocrv5 仍是旧模型，代码按同一路径读取即可继续工作（模型与字典始终成对来自
+    # 同一个安装包，不会与代码版本错配）。0.18.1 起这三份文件的实际内容是 PP-OCRv6 small，
+    # 来源/校验值见 docs/ocr-models.md。
     det_model=get_real_path("bin/ppocrv5/det.onnx")
     rec_model=get_real_path("bin/ppocrv5/rec.onnx")
     rec_dict=get_real_path("bin/ppocrv5/ppocrv5_dict.txt")

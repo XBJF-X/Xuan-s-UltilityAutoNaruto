@@ -111,7 +111,219 @@ def step_runtime():
     # 7. v0.18 起 System.log 依赖 psutil：运行时缺库时直接让构建失败，
     #    避免把「装完就 ImportError」的包发出去（热更新不携带依赖）
     _check_runtime_psutil()
+    # 8. 运行时瘦身：删掉运行期确定用不到的文件（构建工具 / stdlib 测试套件 /
+    #    OpenCV 视频编解码与 Haar 数据 / pywin32 IDE），并做导入自检兜底。
+    _prune_runtime()
+    _verify_runtime()
     log("  可移植运行时完成 -> build/runtime")
+
+
+# ============================================================
+# 运行时瘦身（安装包体积）
+# ============================================================
+# 说明：这些都是「运行期确定不会被 import」的内容，删掉不影响安装/热更新流程
+# （热更新只替换 backend / frontend / src 等源码目录，从不触碰 _internal/venv）。
+# 每项 = (相对 build/runtime 的 glob, 原因)。删除前后都打印体积便于审计。
+RUNTIME_PRUNE_PATTERNS = [
+    # --- CPython 自带的开发/测试/教学内容 ---
+    ("Lib/test", "CPython 测试套件（约 27MB，运行期不用）"),
+    ("Lib/idlelib", "IDLE 编辑器（GUI 开发工具）"),
+    ("Lib/lib2to3", "lib2to3（Python 2 迁移工具）"),
+    ("Lib/ensurepip", "ensurepip 内置 pip 引导包（安装版不装依赖）"),
+    ("Lib/pydoc_data", "pydoc 文档数据"),
+    ("Lib/turtledemo", "turtle 示例"),
+    ("Lib/tkinter", "tkinter 标准库（图形界面由 PyInstaller 自带的 tkinter 提供）"),
+    ("DLLs/_tkinter.pyd", "tkinter 的 C 扩展（图形界面由 PyInstaller 自带的一份提供）"),
+    ("DLLs/tcl86t.dll", "Tcl 运行时（仅 tkinter 需要）"),
+    ("DLLs/tk86t.dll", "Tk 运行时（仅 tkinter 需要）"),
+    ("DLLs/_testcapi.pyd", "测试用 C 扩展"),
+    ("DLLs/python_lib.cat", "标准库目录签名清单（运行期不校验）"),
+    # --- 构建期工具（只服务于「打安装包」，运行期没有任何模块 import 它们）---
+    ("Lib/site-packages/pip", "pip（运行期不安装依赖）"),
+    ("Lib/site-packages/pip-*.dist-info", "pip 元数据"),
+    ("Lib/site-packages/setuptools", "setuptools（无模块 import pkg_resources）"),
+    ("Lib/site-packages/setuptools-*.dist-info", "setuptools 元数据"),
+    ("Lib/site-packages/_distutils_hack", "setuptools 的 distutils 劫持"),
+    ("Lib/site-packages/distutils-precedence.pth", "setuptools 的 distutils 劫持（随 setuptools 一起删）"),
+    ("Lib/site-packages/PyInstaller", "PyInstaller（手机器上用于打 exe，不随包运行）"),
+    ("Lib/site-packages/pyinstaller-*.dist-info", "PyInstaller 元数据"),
+    ("Lib/site-packages/_pyinstaller_hooks_contrib", "PyInstaller hooks 扩展"),
+    ("Lib/site-packages/pyinstaller_hooks_contrib-*.dist-info", "PyInstaller hooks 元数据"),
+    ("Lib/site-packages/altgraph", "PyInstaller 依赖（图分析）"),
+    ("Lib/site-packages/altgraph-*.dist-info", "altgraph 元数据"),
+    ("Lib/site-packages/pefile.py", "PyInstaller 依赖（PE 解析）"),
+    ("Lib/site-packages/pefile-*.dist-info", "pefile 元数据"),
+    ("Lib/site-packages/ordlookup", "pefile 的序数表"),
+    ("Lib/site-packages/win32ctypes", "PyInstaller 依赖（win32 API 代理）"),
+    ("Lib/site-packages/pywin32_ctypes-*.dist-info", "win32ctypes 元数据"),
+    # --- onnxruntime 的依赖 sympy（仅 symbolic_shape_infer 工具用，OCR 推理不用）---
+    ("Lib/site-packages/sympy", "sympy（onnxruntime 的 shape 推断工具依赖，OCR 不 import）"),
+    ("Lib/site-packages/sympy-*.dist-info", "sympy 元数据"),
+    ("Lib/site-packages/mpmath", "sympy 的数值依赖"),
+    ("Lib/site-packages/mpmath-*.dist-info", "mpmath 元数据"),
+    # --- OpenCV：只做图像解码/模板匹配，不读视频、不跑 Haar 分类器 ---
+    ("Lib/site-packages/cv2/opencv_videoio_ffmpeg*.dll", "OpenCV 视频编解码后端（只用图像 I/O）"),
+    ("Lib/site-packages/cv2/data", "OpenCV Haar 级联分类器数据（未使用）"),
+    # --- pywin32：程序只用 win32ui 取窗口 DC，不用 Pythonwin IDE ---
+    ("Lib/site-packages/PyWin32.chm", "pywin32 离线文档（2.5MB）"),
+    ("Lib/site-packages/pythonwin/scintilla.dll", "Pythonwin 编辑器控件"),
+    ("Lib/site-packages/pythonwin/Pythonwin.exe", "Pythonwin IDE 可执行文件"),
+    ("Lib/site-packages/pythonwin/pywin", "Pythonwin IDE 的 Python 代码"),
+    ("Lib/site-packages/pythonwin/win32uiole.pyd", "win32ui 的 OLE 扩展（未使用）"),
+    ("Lib/site-packages/pythonwin/dde.pyd", "win32ui 的 DDE 扩展（未使用）"),
+]
+
+# 静默批量清理：数量多、单个体积小，只汇总成一条日志（避免刷屏）。
+RUNTIME_PRUNE_GLOBS = [
+    ("Lib/**/__pycache__", "构建机产生的 .pyc 缓存（与源码重复）"),
+]
+
+# 瘦身后必须仍可导入的运行时依赖（与 backend/ 的实际 import 对齐）。
+# 少一个就说明瘦身删过头了 —— 构建失败，避免发「装完就 ImportError」的包。
+RUNTIME_SMOKE_IMPORTS = (
+    "cv2", "numpy", "onnxruntime", "PIL.Image", "sqlalchemy", "sqlmodel",
+    "fastapi", "starlette", "uvicorn", "websockets", "aiofiles", "multipart",
+    "adbutils", "uiautomator2", "minidevice", "pyminitouch", "psutil",
+    "requests", "pydantic", "shapely", "pyclipper", "lxml.etree", "loguru",
+    "tzdata", "comtypes", "win32gui", "win32ui", "win32com", "webview",
+)
+
+
+def _path_size(path: Path) -> int:
+    """文件或目录的字节数（目录递归累加）。"""
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            continue  # 统计失败只影响日志里的体积数字，不影响删除决策
+    return total
+
+
+def _prune_runtime() -> None:
+    """按 RUNTIME_PRUNE_PATTERNS / RUNTIME_PRUNE_GLOBS 删除运行时里的死重量。"""
+    log("  运行时瘦身 ...")
+    freed = 0
+    removed = 0
+
+    def _drop(target: Path) -> int:
+        """删除单个目标，返回释放字节数；失败记 WARN 并返回 0。"""
+        size = _path_size(target)
+        rel = target.relative_to(RUNTIME).as_posix()
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError as e:
+            log(f"  WARN 瘦身跳过 {rel}: {e}")
+            return 0
+        log(f"    - {rel}  {size / 1048576:.1f} MB")
+        return size
+
+    for pattern, reason in RUNTIME_PRUNE_PATTERNS:
+        for target in sorted(RUNTIME.glob(pattern)):
+            if not target.exists():
+                continue
+            size = _drop(target)
+            if size:
+                freed += size
+                removed += 1
+                log(f"      （{reason}）")
+
+    # 批量项：数量多、单个体积小，只打一条汇总
+    for pattern, reason in RUNTIME_PRUNE_GLOBS:
+        targets = [t for t in sorted(RUNTIME.glob(pattern)) if t.exists()]
+        batch = 0
+        for target in targets:
+            batch += _drop(target)
+        if batch:
+            freed += batch
+            removed += len(targets)
+            log(f"    - {pattern}  ×{len(targets)}  {batch / 1048576:.1f} MB（{reason}）")
+
+    if removed:
+        log(f"  瘦身完成：删除 {removed} 项，释放 {freed / 1048576:.1f} MB")
+    else:
+        log("  瘦身完成：没有可删除项（清单里的目标都不存在，可能是已瘦身过的运行时）")
+
+
+def _verify_runtime() -> None:
+    """瘦身后的导入自检：运行时必须仍能导入全部后端依赖 + 查到 DML 提供器。"""
+    py = RUNTIME / "python.exe"
+    if not py.exists():
+        raise SystemExit(f"运行时导入自检失败：找不到解释器 {py}（runtime 步骤没跑完？）")
+    script = (
+        "import importlib\n"
+        f"mods = {list(RUNTIME_SMOKE_IMPORTS)!r}\n"
+        "bad = []\n"
+        "for m in mods:\n"
+        "    try:\n"
+        "        importlib.import_module(m)\n"
+        "    except Exception as e:\n"
+        "        bad.append(f'{m}: {type(e).__name__}: {e}')\n"
+        "print('BAD=' + repr(bad))\n"
+        "import onnxruntime\n"
+        "print('PROVIDERS=' + ','.join(onnxruntime.get_available_providers()))\n"
+    )
+    try:
+        result = subprocess.run(
+            [str(py), "-B", "-c", script], cwd=str(ROOT), capture_output=True,
+            text=True, encoding="utf-8", errors="ignore",
+        )
+    except OSError as e:
+        raise SystemExit(f"运行时导入自检失败：无法执行 {py}：{e}") from e
+    out = (result.stdout or "")
+    if result.returncode != 0 or "BAD=[]" not in out:
+        raise SystemExit(
+            "运行时瘦身后导入自检失败（删掉了运行期需要的文件？）：\n"
+            f"stdout: {out[:1500]}\n"
+            f"stderr: {(result.stderr or '')[:1500]}\n"
+            "修复：在 build/build_release.py 的 RUNTIME_PRUNE_PATTERNS 里去掉对应项，"
+            "或重新执行 runtime 步骤重建 build/runtime。")
+    if "DmlExecutionProvider" not in out:
+        raise SystemExit(
+            "运行时瘦身后 OCR GPU 提供器缺失（DirectML）：\n" + out[:800] +
+            "\n检查 onnxruntime-directml 是否完整（含 capi/DirectML.dll）。")
+    log("  导入自检通过：" + ", ".join(RUNTIME_SMOKE_IMPORTS[:6]) + " 等 "
+        f"{len(RUNTIME_SMOKE_IMPORTS)} 个模块 + DirectML 提供器")
+
+
+def _ocr_models_size_text(model_dir: Path) -> str:
+    """OCR 模型目录的体积摘要（写构建日志用）。"""
+    total = sum(p.stat().st_size for p in model_dir.glob("*") if p.is_file())
+    parts = []
+    for name in ("det.onnx", "rec.onnx"):
+        p = model_dir / name
+        if p.is_file():
+            parts.append(f"{name} {p.stat().st_size / 1048576:.1f}MB")
+    return f"{', '.join(parts)}，合计 {total / 1048576:.1f}MB"
+
+
+def _check_ocr_models() -> Path:
+    """自检：随包分发的 OCR 模型必须齐全（det / rec / 字典）。
+
+    ``bin/ppocrv5`` 不纳入 git，构建机若缺文件会静默打出一个「OCR 不可用」的包
+    （热更新同样不带模型，用户无法自救）→ 这里直接让构建失败。
+    """
+    model_dir = ROOT / "bin" / "ppocrv5"
+    missing = [n for n in ("det.onnx", "rec.onnx") if not (model_dir / n).is_file()]
+    dicts = sorted(p for p in model_dir.glob("*.txt") if p.is_file())
+    if missing or not dicts:
+        raise SystemExit(
+            "缺少 OCR 模型，无法组装安装包：\n"
+            f"  目录: {model_dir}\n"
+            f"  缺失: {missing or '无（det/rec 都在）'}"
+            f"{'；字典 txt 缺失' if not dicts else ''}\n"
+            "模型下载地址与校验值见 docs/ocr-models.md（模型不进 git，需本机放置）。")
+    for p in [model_dir / "det.onnx", model_dir / "rec.onnx", *dicts]:
+        if p.stat().st_size <= 0:
+            raise SystemExit(f"OCR 模型文件为空: {p}")
+    log(f"  OCR 模型自检通过：{_ocr_models_size_text(model_dir)}")
+    return model_dir
 
 
 def _pinned_psutil_version() -> str:
@@ -133,8 +345,9 @@ def _check_runtime_psutil() -> None:
     py = RUNTIME / "python.exe"
     if not py.exists():
         raise SystemExit(f"可移植运行时缺少解释器：{py}")
+    # -B：自检不写 .pyc（否则构建机导入一次就在运行时里留下十几 MB 字节码缓存）
     result = subprocess.run(
-        [str(py), "-c", "import psutil; print(psutil.__version__)"],
+        [str(py), "-B", "-c", "import psutil; print(psutil.__version__)"],
         cwd=str(ROOT), capture_output=True, text=True,
         encoding="utf-8", errors="ignore",
     )
@@ -207,10 +420,11 @@ def step_assemble():
     log("  复制 src 必要文件")
 
     # 5. OCR 模型（随包分发，避免热更新重复下载；不纳入 git）
-    ocr_src = ROOT / "bin" / "ppocrv5"
-    if ocr_src.exists():
-        shutil.copytree(ocr_src, RELEASE / "bin" / "ppocrv5")
-        log("  复制 OCR 模型")
+    #    模型文件不在版本库里，缺失时必须在构建阶段就失败 —— 否则会发出
+    #    「装完 OCR 全挂」的安装包（热更新也不携带模型，用户无法自救）。
+    ocr_src = _check_ocr_models()
+    shutil.copytree(ocr_src, RELEASE / "bin" / "ppocrv5")
+    log(f"  复制 OCR 模型（{_ocr_models_size_text(ocr_src)}）")
 
     # 6. 版本号随包分发（大更新/版本对比用，后端读取 _version.py）
     src_version = ROOT / "_version.py"

@@ -39,6 +39,10 @@ scripts/*
 # 分支工作流任务脚本（开发工具，由 .vscode/tasks.json 调用）
 !scripts/git_push_dev.py
 !scripts/git_merge_dev_into_v17.py
+# 安装包体积 / OCR 模型分析工具（发版与换模型时复现用，见 docs/installer-size-analysis.md）
+!scripts/analyze_installer_size.py
+!scripts/ocr_model_bench.py
+!scripts/ocr_task_check.py
 docs/scheduler-architecture-review.md
 .cline/
 # Cline 规则（本地开发约束，不共享仓库状态；文件保留在本地工作区）
@@ -98,3 +102,9 @@ xuan.pid
 .aider*
 test.py
 docs/pr7-review-and-test-report.md
+
+# ---------- 安装包瘦身 / OCR 模型对比的本地实验产物 ----------
+# （server 模型备份 ~172MB、bench 报告 JSON，只在本机复现用，不进版本库）
+/build/ocr_eval/
+/build/out_exp/
+/build/size_analysis.json
