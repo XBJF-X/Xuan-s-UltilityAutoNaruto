@@ -9,8 +9,8 @@
 | :--- | ---: |
 | 瘦身前（V0.18.0 原始） | **285.4 MB** |
 | 0.18.0（v5 mobile + 运行时瘦身 + lzma2/ultra64） | 115.8 MB |
-| 0.18.1（v6 small 换回更大一档的 rec，换取数字对稳定性） | **≈123 MB**（实测值见 `build/out` 与下节） |
-| 相对最初 | **≈−57%** |
+| 0.18.1（v6 small 换回更大一档的 rec，换取数字对稳定性） | **123.1 MB**（123,105,000 B） |
+| 相对最初 | **−162.3 MB（−56.9%）** |
 
 措施与各自贡献（实测）：
 
@@ -19,7 +19,7 @@
 | OCR 模型换 PP-OCRv5 **mobile**（172.5 MB → 21.4 MB） | **−130 MB** | 0.18.0 采用；数字对稳定性偏弱，0.18.1 起改用 v6 small |
 | 可移植 Python 运行时瘦身（删构建工具/测试套件/无用数据） | **−30 MB** | 无（构建时做导入自检兜底） |
 | 安装包压缩档位 `lzma2` → `lzma2/ultra64` | **−10 MB** | 无（只影响压缩/解压耗时） |
-| OCR 模型换 PP-OCR**v6 small**（21.4 MB → 31.1 MB，+9.7 MB） | **+10 MB** | 精度更好（数字对一致 28/39→36/39、ROI 丢数字 8→3），见 [ocr-models.md](ocr-models.md) |
+| OCR 模型换 PP-OCR**v6 small**（21.4 MB → 31.1 MB） | **+7.3 MB** | 精度更好（数字对一致 28/39→36/39、ROI 丢数字 8→3），见 [ocr-models.md](ocr-models.md) |
 
 安装、升级、卸载、热更新链路**一行未改**：热更新只替换 `backend / frontend/dist / src`
 等源码目录（`update_service.UPDATE_EXCLUDE_DIRS`），从不触碰 `_internal/venv` 与 `bin/`。
@@ -94,7 +94,7 @@
 | 回归脚本 `test_scene/verify_installer_size_trim.py`（15 项） | 全 PASS |
 | 回归脚本 `test_scene/verify_ocr_model_bundle.py`（12 项） | 全 PASS |
 | 后端全量回归批处理 | 57/58 PASS（唯一失败 `verify_render_anomaly.py` 由**本次之前**本地 `src/database.db` 的 ROI 改动引起，与本轮无关） |
-| 安装包实测（V0.18.1） | 见 `build/out/XuanInstaller_V0.18.1.exe`（约 123 MB） |
+| 安装包实测（V0.18.1） | **123,105,000 B（123.1 MB）**，相对最初 285.4 MB 减少 162.3 MB（−56.9%） |
 
 > 未覆盖：`Xuan.exe` GUI 窗口启动（本机自动化 `Start-Process` 会被安全软件卡住，未能在脚本内验证）。
 > launcher 代码与 PyInstaller 打包参数本轮未改，`_internal/venv` 内容已由上面「真实启动后端」+

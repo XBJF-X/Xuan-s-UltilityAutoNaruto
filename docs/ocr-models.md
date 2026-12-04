@@ -65,7 +65,7 @@ PaddleOCR 3.7 起提供 PP-OCRv6，官方直接发 ONNX。体积为「模型 + �
 | PP-OCRv5 mobile（0.18.0 现用，已退役） | 4.8 MB | 16.6 MB | 21.4 MB | 18.3 MB | 115.8 MB（实测） |
 | PP-OCRv6 tiny | 1.8 MB | 4.5 MB | 6.2 MB | 5.6 MB | ≈103 MB |
 | PP-OCRv6 tiny det + small rec（混搭） | 1.8 MB | 21.2 MB | 23.0 MB | 19.8 MB | ≈117 MB |
-| **PP-OCRv6 small（当前采用）** | 9.9 MB | 21.2 MB | 31.0 MB | 25.6 MB | **见下节实测** |
+| **PP-OCRv6 small（当前采用）** | 9.9 MB | 21.2 MB | 31.0 MB | 25.6 MB | **123.1 MB（实测）** |
 | PP-OCRv6 medium | 62.0 MB | 76.6 MB | 138.6 MB | — | ≈260 MB（未测） |
 
 | 方案 | 整图相似 | 行召回 | 真实文字行完全一致 | ROI 字符相似 | ROI 丢数字 | 数字对个数一致 | 速度 |
@@ -140,6 +140,6 @@ Copy-Item build\ocr_eval\server_backup\ppocrv5_dict.txt bin\ppocrv5\ppocrv5_dict
 | :--- | ---: |
 | 最初（v5 server，未做任何瘦身） | 285.4 MB |
 | 0.18.0（v5 mobile + 运行时瘦身 + lzma2/ultra64） | 115.8 MB |
-| 0.18.1（v6 small + 运行时瘦身 + lzma2/ultra64） | 见构建实测（`docs/installer-size-analysis.md` 同源记录） |
+| **0.18.1（v6 small + 运行时瘦身 + lzma2/ultra64）** | **123.1 MB**（123,105,000 B；相对最初 −56.9%） |
 
 详见 [installer-size-analysis.md](installer-size-analysis.md)。
