@@ -163,8 +163,9 @@ class UpdateGuardsTest(unittest.TestCase):
             us.UPDATE_STATUS.update({"running": False})
             result = us.start_apply_update("ABCDEF1")
             self.assertTrue(result["ok"])
-            # 参数顺序：目标提交 + 生效分支（未指定时回退 v17 稳定分支）
-            self.assertEqual(captured["args"], ("abcdef1", "v17"))
+            # 参数顺序：目标提交 + 生效分支（未指定时回退当前版本线的默认分支）
+            expected_branch = us.default_branch_for_line(us.client_line())
+            self.assertEqual(captured["args"], ("abcdef1", expected_branch))
         finally:
             us.threading.Thread = saved
             us.UPDATE_STATUS.update(saved_status)
