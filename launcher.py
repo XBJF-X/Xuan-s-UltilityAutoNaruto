@@ -34,6 +34,44 @@ MAX_PORT_ATTEMPTS = 10
 
 LOG = logging.getLogger("Launcher")
 
+# ===== WebView2 内存参数（实测数据见 docs/webview-memory-plan.md）=====
+# 通过 WebView2 官方的 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量注入，不依赖
+# pywebview 的私有 API。本机实测（XUAN SPA，14s 后统计 WebView2 全部进程）：
+#   基线                383MB / 6 进程
+#   本组参数            327MB / 5 进程   → −56MB（−15%）
+# 各项作用：
+#   --in-process-gpu              GPU 进程并入 browser 进程（少 1 个进程，−29MB；
+#                                 代价：GPU 侧崩溃会带走窗口，概率很低）
+#   关 AudioServiceOutOfProcess   少一个音频服务进程（本项目无音频）
+#   关 CalculateNativeWinOcclusion 不做窗口遮挡计算（常驻省 CPU/内存）
+#   关 SpareRendererForSitePerProcess 不预热备用渲染进程（本地单页应用用不到）
+#   --disable-background-networking / --disable-component-update
+#                                 桌面壳不需要后台网络与组件自动更新
+#   --disable-breakpad            我们的崩溃由后端日志覆盖，不额外收集
+#   --js-flags=--max-old-space-size=96  V8 堆上限（当前 bundle 1.3MB，足够；
+#                                 资源管理页上千元素列表已实测无异常）
+WEBVIEW2_MEMORY_ARGS = (
+    "--in-process-gpu "
+    "--disable-features=AudioServiceOutOfProcess,CalculateNativeWinOcclusion,"
+    "SpareRendererForSitePerProcess "
+    "--disable-background-networking --disable-component-update --disable-breakpad "
+    "--js-flags=--max-old-space-size=96"
+)
+
+
+def _apply_webview_memory_flags() -> None:
+    """创建 WebView2 之前注入内存参数（已显式设置时保留用户/调试值）。
+
+    环境变量必须在 WebView2 环境创建（``webview.start()`` 内部的
+    ``EnsureCoreWebView2Async``）之前设置；这里在 ``create_window`` 前调用即满足。
+    """
+    existing = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+    if existing:
+        LOG.info("已存在 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS，保留不覆盖: %s", existing)
+        return
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WEBVIEW2_MEMORY_ARGS
+    LOG.info("WebView2 内存参数已启用: %s", WEBVIEW2_MEMORY_ARGS)
+
 
 def _setup_logging(log_path: str):
     logging.basicConfig(
@@ -647,6 +685,7 @@ def _run(show_window: bool, autoclose: int = 0) -> int:
         return _finish(0, "自检完成，正常退出")
 
     # 正常模式：启动 WebView 窗口
+    _apply_webview_memory_flags()
     import webview
 
     window = webview.create_window(
