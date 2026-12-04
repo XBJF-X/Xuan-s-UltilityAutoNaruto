@@ -695,6 +695,12 @@ class TimeoutWatchdog:
             # 挂上"恢复请求"：由任务线程在下一轮循环里取走并自救（调度器只发信号）
             self._recovery_request = event
         self.logger.warning(f"[{FreezeLevel(level).name}] {detail}")
+        # v0.18：卡死告警时立刻落一条系统资源快照（便于事后判断是内存/CPU 还是游戏本身）
+        try:
+            from backend.services.system_monitor import get_system_monitor
+            get_system_monitor().sample(f"watchdog:{_level_name(level)}")
+        except Exception as e:
+            self.logger.debug("卡死告警的资源快照失败: %s", e)
         if self.on_freeze:
             try:
                 self.on_freeze(event)

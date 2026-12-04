@@ -95,7 +95,22 @@ class ConfigService:
                 parent_logger=self.logger,
                 config_path=cfg_path,
             )
+            self._register_system_monitor(self._instances[config_id])
         return self._instances[config_id]
+
+    def _register_system_monitor(self, cfg: Config) -> None:
+        """把配置注册为 System.log 的写入目标（v0.18）。
+
+        放在 services 层而不是 `Config` 内部：core 不得反向依赖 services
+        （verify_layering_rules 会拦），而 System.log 的采样器属于 services。
+        """
+        try:
+            from backend.services.system_monitor import get_system_monitor
+            get_system_monitor().register_writer(
+                cfg.config_path.stem,
+                cfg.setting_dics.get("用户名") or "unknown")
+        except Exception as e:
+            self.logger.warning(f"注册 System.log 监控失败（不影响任务）: {e}")
 
     def get_config(self, config_id: str) -> Optional[Config]:
         try:
@@ -183,6 +198,7 @@ class ConfigService:
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(config_data, f, ensure_ascii=False, indent=2)
         self._instances[config_id] = Config(parent_logger=self.logger, config_path=cfg_path)
+        self._register_system_monitor(self._instances[config_id])
         return config_id
 
     def duplicate_config(self, config_id: str) -> Optional[str]:
@@ -218,6 +234,7 @@ class ConfigService:
             self.logger.error(f"写入副本配置失败: {e}")
             return None
         self._instances[new_id] = Config(parent_logger=self.logger, config_path=new_path)
+        self._register_system_monitor(self._instances[new_id])
         self._instances[new_id].logger.info(f"已复制配置 {config_id} → {new_id}")
         return new_id
 

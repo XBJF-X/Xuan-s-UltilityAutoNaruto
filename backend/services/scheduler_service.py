@@ -214,6 +214,12 @@ class SchedulerService:
         self._config_file_handler = get_config_file_handler(username)
         if self._config_file_handler not in self.logger.handlers:
             self.logger.addHandler(self._config_file_handler)
+        # v0.18：也把本配置注册为 System.log 写入目标（与 Config 侧注册幂等）
+        try:
+            from backend.services.system_monitor import get_system_monitor
+            get_system_monitor().register_writer(config.config_path.stem, username)
+        except Exception as e:
+            self.logger.warning("注册 System.log 监控失败（不影响任务）: %s", e)
         # 前端实时日志推送：旁路 handler 由组合根 main.py 注册到 runtime.log_sinks
         # （阶段 3.4：services 不再反向 import api.ws）
         registered_sinks = get_handlers()
@@ -783,6 +789,7 @@ class SchedulerService:
             self._sync_task_state(task_instance)
 
         self.logger.info(f"调度器启动完成，共 {len(self.task_queue.heap)} 个任务")
+        self._system_sample("sched:start")
         self.logger.debug(f"当前执行模式：[{"预设模式" if self.run_once else "持久模式"}]")
         # 临时预设：生成按序待执行任务列表；未勾选任何任务则不启动
         if self.run_once:
@@ -898,6 +905,7 @@ class SchedulerService:
         # 临时预设：运行结束后重置执行进度/下次执行时间，避免污染预设文件
         if self.run_once:
             self._reset_once_progress()
+        self._system_sample("sched:stop")
         self.logger.info("调度器已完全停止")
         if self.on_status_change:
             self.on_status_change({"running": False})
@@ -1197,6 +1205,7 @@ class SchedulerService:
         self.logger.error(
             "✖ 任务已关闭（本次运行）：%s | 类别=%s | 累计=%d 次 | 原因=%s",
             task.task_name, entry["label"], entry["count"], entry["reason"])
+        self._system_sample(f"task-fail:{task.task_name}")
         if self.run_once:
             # 临时预设：只从本次待执行队列移除，不写预设文件（重启后自然恢复）
             try:
@@ -1214,6 +1223,7 @@ class SchedulerService:
         self.logger.error(
             "✖ 框架级错误，调度器即将停止：%s | 原因=%s",
             entry["label"], entry["reason"])
+        self._system_sample("framework-fail")
         try:
             self._notify_user(
                 "Xuan 已停止调度器",
@@ -1249,6 +1259,14 @@ class SchedulerService:
     def task_failures(self) -> list[dict]:
         """当前错误条目（供 API 兜底读取；前端以快照为准）。"""
         return self.task_failure_store.snapshot()
+
+    def _system_sample(self, tag: str) -> None:
+        """落一条系统资源快照（监控失败绝不影响调度/任务）。"""
+        try:
+            from backend.services.system_monitor import get_system_monitor
+            get_system_monitor().sample(tag)
+        except Exception as e:
+            self.logger.debug("系统资源快照失败（%s）: %s", tag, e)
 
     def _on_task_activate_request(self, task_name: str,
                                   next_execute_time=None):

@@ -114,6 +114,14 @@ async def lifespan(app: FastAPI):
     # 1. 初始化文件日志系统（Main.log 10MB 轮转）
     setup_backend_logging()
 
+    # 1-0. v0.18：系统资源监控（每 30s 写 log/<用户名>/<日期>/System.log；
+    #      只写文件、不进日志面板；写入目标由各 Config 挂载日志时注册）
+    from backend.services.system_monitor import get_system_monitor
+    try:
+        get_system_monitor().start()
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("系统资源监控启动失败: %s", e)
+
     # 1-1. 记录启动横幅（启动时间/客户端版本/Commit/构建时间），
     #      写入 Main.log，并 print 到 stdout（生产环境由 launcher 重定向到 backend.log）
     from backend.runtime_info import build_start_banner
@@ -165,6 +173,13 @@ async def lifespan(app: FastAPI):
     # 再释放数据库引擎；否则任务线程会被硬杀在连点批次中途，设备端 evdev MT slot
     # 停在按下态（表现为"之后点一下屏幕就同时触发所有预设坐标"）。
     _shutdown_schedulers()
+    # v0.18：退出前落一条资源快照并停掉监控线程（flush 所有 System.log）
+    try:
+        _monitor = get_system_monitor()
+        _monitor.sample("app:stop")
+        _monitor.stop()
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("系统资源监控停止失败: %s", e)
     _dispose_resource_db()
     # 记录退出横幅（退出时间/原因），写入 Main.log 并 print 到 stdout（backend.log）
     from backend.runtime_info import build_exit_banner

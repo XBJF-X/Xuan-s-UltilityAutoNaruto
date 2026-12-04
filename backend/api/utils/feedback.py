@@ -38,13 +38,17 @@ def feedback_options(config_id: str = "", date: str = ""):
 async def feedback_package(payload: dict):
     """后台打包反馈压缩包（实现见 feedback_service.start_package）
 
-    body: {config_id, date, task_names: [str], save_path: str}
+    body: {config_id, date, task_names: [str], save_path: str,
+           include_system_log: bool}
+    ``include_system_log``（v0.18，默认 False）为 True 时额外打包 System.log*
+    （含进程名/内存占用，前端必须显式勾选并二次确认隐私提示）。
     """
     return start_package(
         payload.get("config_id", ""),
         payload.get("date", ""),
         payload.get("task_names") or [],
         payload.get("save_path", ""),
+        bool(payload.get("include_system_log", False)),
     )
 
 

@@ -39,14 +39,16 @@ class Config:
         logger 名含 Config_N（parent_logger.getChild(config_id)），
         供 WebSocketLogHandler 按 config_id 归类。
         """
-        from backend.log_setup import get_config_file_handler, bind_config_id
+        from backend.log_setup import get_config_log_handlers, bind_config_id
         from backend.runtime.log_sinks import get_handlers
 
         # 显式绑定 config_id（副本配置 id 形如 Config_1_副本，靠 logger 名正则会被错判成
         # 源配置；绑定后 WebSocket 推送直接读 record.config_id，正则仅作兜底）
         bind_config_id(self.logger, self.config_path.stem)
         username = self.setting_dics.get("用户名") or "unknown"
-        file_handler = get_config_file_handler(username)
+        # v0.18：Xuan.log 与 System.log 成对创建（"有 Xuan.log 就有 System.log"）。
+        # 写入注册由 services 层完成（core 不得反向依赖 services，见 verify_layering_rules）
+        file_handler, _system_handler = get_config_log_handlers(username)
         if file_handler not in self.logger.handlers:
             self.logger.addHandler(file_handler)
         # 旁路 handler（前端实时日志推送）由组合根 main.py 注册到 runtime.log_sinks；

@@ -135,13 +135,21 @@ def get_config_file_handler(username: str) -> RotatingFileHandler:
     用户名来自配置（可经 `PUT /api/configs/{id}/rename` 改动）→ 进路径前统一清洗，
     否则 `..\\..` 之类的名字会把日志写到 log/ 之外。
     """
-    log_root = Path(get_real_path("log"))
-    user_dir = log_root / safe_component(username, fallback="unknown")
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    date_dir = user_dir / date_str
-    date_dir.mkdir(parents=True, exist_ok=True)
+    return get_config_log_handlers(username)[0]
 
-    key = str(date_dir / "Xuan.log")
+
+def get_config_system_handler(username: str) -> RotatingFileHandler:
+    """获取/创建 config 专属的 System.log 处理器（与 Xuan.log **完全同构**）。
+
+    v0.18 起 System.log 记录 CPU/内存/进程采样：同目录、同 100MB×10 轮转、同日期目录，
+    因此"有 Xuan.log 就有 System.log"，3 天目录清理（main._clean_old_logs）会一起删。
+    """
+    return get_config_log_handlers(username)[1]
+
+
+def _get_rotating_handler(path: Path) -> RotatingFileHandler:
+    """按绝对路径获取/创建 100MB×10 的轮转 handler（线程安全，同路径复用）。"""
+    key = str(path)
     with _CONFIG_HANDLER_LOCK:
         handler = _config_file_handler_cache.get(key)
         if handler is None:
@@ -155,3 +163,17 @@ def get_config_file_handler(username: str) -> RotatingFileHandler:
             handler.setLevel(logging.DEBUG)
             _config_file_handler_cache[key] = handler
     return handler
+
+
+def get_config_log_handlers(username: str):
+    """成对返回 ``(Xuan.log handler, System.log handler)``（同目录、同轮转参数）。
+
+    两者一起创建，保证 "有 Xuan.log 就有 System.log"（用户的明确要求）。
+    """
+    log_root = Path(get_real_path("log"))
+    user_dir = log_root / safe_component(username, fallback="unknown")
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    date_dir = user_dir / date_str
+    date_dir.mkdir(parents=True, exist_ok=True)
+    return (_get_rotating_handler(date_dir / "Xuan.log"),
+            _get_rotating_handler(date_dir / "System.log"))

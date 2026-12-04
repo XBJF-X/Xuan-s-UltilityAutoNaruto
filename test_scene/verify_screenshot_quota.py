@@ -479,13 +479,16 @@ class ServiceIntegrationTest(unittest.TestCase):
         import backend.services.scheduler_service as sched_mod
         sched_mod.get_real_path = self._sched_get_real_path
         # Windows 上日志文件仍被 handler 持有 → 不摘除会 PermissionError 导致临时目录清理失败
+        # v0.18：Xuan.log 与 System.log 成对创建，两者都要关闭
         try:
-            from backend.log_setup import get_config_file_handler
-            handler = get_config_file_handler("verify_user")
-            if handler is not None:
+            from backend.log_setup import get_config_log_handlers
+            for handler in get_config_log_handlers("verify_user"):
                 handler.close()
                 self.sched.logger.removeHandler(handler)
                 self.sched.config.logger.removeHandler(handler)
+            # clear 缓存：避免后续用例拿到已 close 的 handler
+            from backend import log_setup as _log_setup
+            _log_setup._config_file_handler_cache.clear()
         except Exception:
             pass
         self.tmp.cleanup()

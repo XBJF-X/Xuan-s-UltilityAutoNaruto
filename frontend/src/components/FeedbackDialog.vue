@@ -87,6 +87,27 @@
             <n-button @click="browse" :loading="browsing">选择...</n-button>
           </n-input-group>
         </n-form-item>
+
+        <!-- 系统资源日志（v0.18，默认不勾选；勾选需二次确认隐私提示） -->
+        <n-form-item label="系统资源日志">
+          <n-space align="center">
+            <n-checkbox
+              :checked="includeSystemLog"
+              :disabled="isPackaging"
+              @update:checked="requestSystemLog"
+            >
+              包含 System.log（CPU / 内存 / 进程列表）
+            </n-checkbox>
+            <n-text depth="3" style="font-size: 12px">
+              如果是程序/电脑卡死，请勾选该项
+            </n-text>
+          </n-space>
+          <template #feedback>
+            <n-text depth="3" style="font-size: 12px">
+              该日志含进程名与内存占用信息，可能涉及隐私；勾选会弹出授权确认
+            </n-text>
+          </template>
+        </n-form-item>
       </n-form>
 
       <!-- 打包进度 -->
@@ -108,6 +129,36 @@
           <n-text depth="3" class="phase-msg">{{ progress.message }}</n-text>
         </n-card>
       </template>
+
+      <!-- System.log 隐私授权确认（必须手动关闭；3 秒后才可点"同意并继续"） -->
+      <n-modal
+        v-model:show="systemLogConfirm.show"
+        preset="card"
+        title="包含系统资源日志（System.log）？"
+        style="width: min(520px, calc(100vw - 48px))"
+        :mask-closable="false"
+        :closable="false"
+        :close-on-esc="false"
+      >
+        <n-alert type="warning" :show-icon="true">
+          注意：该日志包含进程名和内存占用信息，可能涉及隐私，勾选代表您同意授权开发者查看，开发者保证只用于 Debug
+        </n-alert>
+        <template #footer>
+          <n-space justify="end">
+            <n-button size="small" @click="cancelSystemLog">取消</n-button>
+            <n-button
+              size="small"
+              type="primary"
+              :disabled="systemLogConfirm.countdown > 0"
+              @click="confirmSystemLog"
+            >
+              {{ systemLogConfirm.countdown > 0
+                ? `请等待 ${systemLogConfirm.countdown} 秒`
+                : '同意并继续' }}
+            </n-button>
+          </n-space>
+        </template>
+      </n-modal>
 
     </template>
 
@@ -161,6 +212,43 @@ const starting = ref(false)
 const progress = ref<{ running: boolean; phase: string; percent: number; message: string; error: string }>({
   running: false, phase: '', percent: 0, message: '', error: '',
 })
+
+// v0.18：System.log 默认不打包；勾选必须先过隐私授权确认（3 秒倒计时，只能手动关闭）
+const includeSystemLog = ref(false)
+const SYSTEM_LOG_CONFIRM_SECONDS = 3
+const systemLogConfirm = ref({ show: false, countdown: 0 })
+let systemLogTimer: ReturnType<typeof setInterval> | null = null
+
+function stopSystemLogTimer() {
+  if (systemLogTimer) { clearInterval(systemLogTimer); systemLogTimer = null }
+}
+
+function requestSystemLog(checked: boolean) {
+  if (!checked) {
+    includeSystemLog.value = false
+    return
+  }
+  stopSystemLogTimer()
+  systemLogConfirm.value = { show: true, countdown: SYSTEM_LOG_CONFIRM_SECONDS }
+  systemLogTimer = setInterval(() => {
+    const left = systemLogConfirm.value.countdown - 1
+    systemLogConfirm.value.countdown = left > 0 ? left : 0
+    if (left <= 0) stopSystemLogTimer()
+  }, 1000)
+}
+
+function cancelSystemLog() {
+  stopSystemLogTimer()
+  systemLogConfirm.value = { show: false, countdown: 0 }
+  includeSystemLog.value = false
+}
+
+function confirmSystemLog() {
+  if (systemLogConfirm.value.countdown > 0) return
+  stopSystemLogTimer()
+  systemLogConfirm.value = { show: false, countdown: 0 }
+  includeSystemLog.value = true
+}
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -263,6 +351,7 @@ async function startPackage() {
       date: selectedDate.value,
       task_names: selectedTasks.value,
       save_path: savePath.value,
+      include_system_log: includeSystemLog.value,
     })
     if (!res.data?.ok) {
       message.error(res.data?.message || '启动打包失败')
@@ -305,6 +394,9 @@ async function startPackage() {
 
 function reset() {
   stopPolling()
+  stopSystemLogTimer()
+  includeSystemLog.value = false
+  systemLogConfirm.value = { show: false, countdown: 0 }
   loadingOptions.value = false
   dateOptions.value = []
   taskOptions.value = []
@@ -394,7 +486,10 @@ watch(selectedDate, async (date) => {
   }
 })
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  stopSystemLogTimer()
+})
 </script>
 
 <style scoped>

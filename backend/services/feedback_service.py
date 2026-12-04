@@ -129,11 +129,13 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
     return result
 
 
-def start_package(config_id: str, date: str, task_names: list[str], save_path: str) -> dict:
+def start_package(config_id: str, date: str, task_names: list[str], save_path: str,
+                  include_system_log: bool = False) -> dict:
     """启动后台打包（原 `POST /feedback/package` 的逻辑）
 
     打包内容：Main.log* + launcher.log* + backend.log* + log/<用户名>/<日期>/Xuan.log* +
-    screenshot/<任务名>/*
+    screenshot/<任务名>/*；``include_system_log=True`` 时额外包含同目录的 System.log*
+    （含进程名与内存占用，需用户显式勾选并二次确认）。
     输出：XuanFeedBook_{用户名}_{YYYYMMDD}.zip
     """
     if not config_id or not date:
@@ -153,13 +155,14 @@ def start_package(config_id: str, date: str, task_names: list[str], save_path: s
         })
     threading.Thread(
         target=run_package,
-        args=(config_id, date, task_names, save_path),
+        args=(config_id, date, task_names, save_path, include_system_log),
         daemon=True,
     ).start()
     return {"ok": True, "message": "打包任务已启动"}
 
 
-def run_package(config_id: str, date: str, task_names: list[str], save_path: str) -> None:
+def run_package(config_id: str, date: str, task_names: list[str], save_path: str,
+                include_system_log: bool = False) -> None:
     """打包线程体（原 `_do_feedback_package`）"""
     try:
         # 打包前兜底写回所有日志 handler，确保实时日志落盘后一并打包
@@ -194,6 +197,11 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
         # 2. 所选日期的 Xuan.log*
         if date_dir.exists():
             for fp in sorted(date_dir.glob("Xuan.log*"), key=lambda p: p.name):
+                files.append((fp, f"{username}/{date}/{fp.name}"))
+
+        # 2-1. 系统资源日志 System.log*（v0.18，需用户显式勾选：含进程名/内存占用）
+        if include_system_log and date_dir.exists():
+            for fp in sorted(date_dir.glob("System.log*"), key=lambda p: p.name):
                 files.append((fp, f"{username}/{date}/{fp.name}"))
 
         # 3. screenshot/<任务名>/*
