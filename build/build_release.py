@@ -14,6 +14,7 @@ Xuan Release 构建脚本
 注意：long-running，建议以分离后台方式运行并轮询 build/release.log。
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -107,7 +108,46 @@ def step_runtime():
     # 6. embeddable 风格 _pth：相对 exe 目录解析，彻底摆脱注册表/环境变量/构建机路径
     (RUNTIME / "python312._pth").write_text(
         "Lib\nLib/site-packages\nDLLs\nimport site\n", encoding="utf-8")
+    # 7. v0.18 起 System.log 依赖 psutil：运行时缺库时直接让构建失败，
+    #    避免把「装完就 ImportError」的包发出去（热更新不携带依赖）
+    _check_runtime_psutil()
     log("  可移植运行时完成 -> build/runtime")
+
+
+def _pinned_psutil_version() -> str:
+    """从 backend/requirements.txt 读取 psutil 的固定版本（构建自检用）。"""
+    text = (ROOT / "backend" / "requirements.txt").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^psutil==(\S+)$", text)
+    return match.group(1) if match else ""
+
+
+def _check_runtime_psutil() -> None:
+    """自检：可移植运行时里必须装好 psutil，且版本与 backend/requirements.txt 一致。
+
+    失败信息直接给出修复命令，避免有人只改了 requirements 就打包。
+    """
+    pinned = _pinned_psutil_version()
+    if not pinned:
+        raise SystemExit(
+            "backend/requirements.txt 缺少 `psutil==<版本>`：v0.18 起 System.log 依赖它")
+    py = RUNTIME / "python.exe"
+    if not py.exists():
+        raise SystemExit(f"可移植运行时缺少解释器：{py}")
+    result = subprocess.run(
+        [str(py), "-c", "import psutil; print(psutil.__version__)"],
+        cwd=str(ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="ignore",
+    )
+    got = (result.stdout or "").strip()
+    if result.returncode != 0 or got != pinned:
+        raise SystemExit(
+            "可移植运行时 psutil 自检失败：期望 %s，实际 %s。\n"
+            "修复：.venv-build\\Scripts\\pip install psutil==%s\n"
+            "stdout: %s\nstderr: %s"
+            % (pinned, got or "未安装", pinned,
+               (result.stdout or "").strip()[:500],
+               (result.stderr or "").strip()[:1500]))
+    log(f"  psutil 自检通过：{got}")
 
 
 def step_frontend():

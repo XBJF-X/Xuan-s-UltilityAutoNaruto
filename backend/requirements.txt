@@ -25,3 +25,7 @@ requests==2.32.4
 pywebview==6.2.1
 pythonnet==3.1.0
 tzdata==2025.2
+# v0.18 起 System.log 资源监控依赖（CPU/内存/进程列表）。
+# 注意：热更新只替换代码、不安装依赖，因此升到 v0.18 必须走安装包；
+# build/build_release.py 会在构造运行时后自检该版本是否装进 .venv-build。
+psutil==7.2.2
