@@ -152,6 +152,17 @@ async def lifespan(app: FastAPI):
     else:
         logging.getLogger("WebSocket").warning("ws 模块导入失败，跳过 WebSocket 日志推送")
 
+    # 2-0. adb server 预热（后台线程，不阻塞启动）：程序退出时会 adb kill-server
+    #      （issue #4），下次首次访问 adb 要付 3~5.5s 冷启动；若等到用户点「启动调度器」
+    #      才开始拉起，预检的 5s 预算常常不够 → 假报"串口未在 adb 设备列表中发现"。
+    #      这里在用户操作之前先起 server + 触发端口扫描（见 backend/runtime/adb_keeper.py）。
+    try:
+        from backend.runtime.adb_keeper import warm_up_async
+        if warm_up_async():
+            logging.getLogger("WebSocket").info("adb server 预热已开始（后台）")
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("adb 预热启动失败（忽略）: %s", e)
+
     # 2-1. 把主事件循环注入调度器 API 层：阻塞型端点（start/stop/precheck…）改由
     #      FastAPI 线程池执行后，后台线程推送状态必须用显式注入的 loop，不能再靠
     #      `asyncio.get_event_loop()`（3.12 下工作线程会抛 RuntimeError 并丢推送）。

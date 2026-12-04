@@ -77,7 +77,8 @@ def _try_rescan_adb_server(adb, serial: str, log) -> None:
 
 def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
                       poll_interval: float = DEFAULT_POLL_INTERVAL,
-                      allow_rescan: bool = True) -> bool:
+                      allow_rescan: bool = True,
+                      allow_rescan_when_empty: bool = True) -> bool:
     """等待 ``serial`` 在 adb 设备列表中处于 ``device`` 状态。
 
     :param serial: 目标串口（``emulator-5560`` / ``127.0.0.1:5555``）
@@ -85,7 +86,11 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
     :param timeout: 最长等待秒数（超时返回 False）
     :param poll_interval: 轮询间隔秒数
     :param allow_rescan: 本机模拟器串口长时间未出现时，是否允许重启 adb server
-        强制重扫端口。**预检等只读场景传 False**，避免影响其他正在运行的配置。
+        强制重扫端口。**只读场景可传 False**，避免影响其他正在运行的配置。
+    :param allow_rescan_when_empty: 仅当 ``allow_rescan=False`` 时有意义：
+        设备列表**完全为空**（adb 冷启动/尚未扫到任何模拟器的特征）时仍然允许重启一次。
+        空列表意味着当前没有任何实例连着 adb，重扫不会打断别人；而列表非空却缺少
+        目标串口时多半是配置/端口问题，重扫也没用，此时应保持禁止。
     :return: True=设备已就绪；False=超时未就绪（调用方应给出明确报错）
     """
     serial = normalize_serial(serial)
@@ -130,7 +135,8 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
             _try_connect(adb, serial, log)
 
         # 本机模拟器串口：等待一段时间仍未出现 → 重启一次 server 强制重扫端口
-        if (allow_rescan and not rescan_done and elapsed >= RESCAN_AFTER
+        rescan_allowed = allow_rescan or (allow_rescan_when_empty and not states)
+        if (rescan_allowed and not rescan_done and elapsed >= RESCAN_AFTER
                 and _LOCAL_EMULATOR_RE.match(serial)):
             rescan_done = True
             _try_rescan_adb_server(adb, serial, log)

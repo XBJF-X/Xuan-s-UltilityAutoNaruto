@@ -21,9 +21,16 @@ _schedulers: dict[str, object] = {}
 # 无法停止的孤儿（同串口双连接）。
 _schedulers_lock = threading.RLock()
 
-# precheck 结果 TTL 缓存（秒）：避免短时间内重复启动触发多次 adb 查询
-_PRECheck_TTL = 5.0
+# precheck 结果 TTL 缓存（秒）：避免短时间内重复启动触发多次 adb 查询。
+# 只缓存**通过**的结果：失败结果若也缓存，用户在 5s 内重试会直接复用旧错误
+# （"再点一次启动还是失败"），把一次瞬态失败放大成连续失败。
+_PRECHECK_TTL = 5.0
 _precheck_cache: dict[str, tuple[float, dict]] = {}
+
+# 预检里等待 adb 就绪的时长（秒）。冷启动实测 3.0~5.5s：给 5s 让常见情况直接判定成功；
+# 即使超时也**不再拦截启动**——"设备列表完全为空"是瞬态（adb 刚起来还没扫到模拟器），
+# 交给 start() 的等待/重试与 MiniTouch 自己的等待兜底。
+_PRECHECK_ADB_TIMEOUT = 5.0
 
 # 存储主循环事件循环引用（用于后台线程安全地推送异步事件）。
 # 由 lifespan 在启动时显式注入（`bind_main_loop`）：把阻塞端点挪到线程池后，
@@ -234,17 +241,25 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         from backend.api.device import get_adb_serials
         # 冷启动竞态：程序退出会 adb kill-server，下次首次查询时 adb server 刚启动、
         # 本机模拟器端口尚未扫描完，此时直接查询会把在线设备误报为"不在列表中"。
-        # 这里短暂等待（不允许重启 server，避免影响其他运行中的配置）后再枚举。
+        # 这里短暂等待。**只有设备列表完全为空时才允许重启一次 server 强制重扫**：
+        # 空列表说明当前没有任何实例连着 adb，重扫不会打断别人；列表非空却缺目标串口
+        # 多半是串口填错/端口不对，重扫也没用，保持禁止（不影响其他运行中的配置）。
         try:
             from backend.core.legacy.Control.adb_bootstrap import ensure_adb_device
-            ensure_adb_device(serial, _logger, timeout=5.0, allow_rescan=False)
+            ensure_adb_device(serial, _logger, timeout=_PRECHECK_ADB_TIMEOUT,
+                              allow_rescan=False, allow_rescan_when_empty=True)
         except Exception as e:
             _logger.debug(f"adb 就绪等待失败（继续按当前设备列表判断）: {e}")
         serials = get_adb_serials()
         if serial not in serials:
             msg = f"串口 {serial} 未在 adb 设备列表中发现（当前已连接：{', '.join(serials) or '无'}）"
             mode = cfg.get_config("截图模式", 2)
-            if mode in (3, 4):
+            if not serials:
+                # adb 冷启动尚未扫到任何设备：**瞬态**，实测 3~5.5s 自愈。
+                # 不能在这里拦截启动，否则就是"第一次点启动必失败、过一会再点就好"。
+                # 交给 start() 的设备就绪等待（有界重试）处理。
+                warnings.append(msg + "（adb 正在冷启动/扫描本机模拟器端口，调度器会自动等待就绪）")
+            elif mode in (3, 4):
                 warnings.append(msg + "（MuMu/雷电 设备可能不会出现在 adb devices 中，将继续尝试连接）")
             else:
                 errors.append(msg)
@@ -300,14 +315,18 @@ def precheck_scheduler(config_id: str):
 
     目的：在进入耗时的设备连接前把常见参数问题暴露给用户，避免长时间阻塞界面。
     串口同一时刻只能被一个调度器连接（占用检查）。
-    结果带 5s TTL 缓存，避免短时间内重复请求重复触发 adb 查询。
+    结果带 5s TTL 缓存（**只缓存通过的结果**，失败不缓存，便于用户立即重试）。
 
-    同步路由：内部有 `ensure_adb_device(timeout=5.0)` 与 `adb devices` 子进程调用，
+    只有"确定的参数问题"（串口格式/被占用/截图路径缺失/串口不在非空设备列表里）
+    才进 ``errors`` 拦下启动；adb 冷启动导致的"设备列表为空"降级为警告，由
+    ``start()`` 的设备就绪等待兜底——这是"第一次点启动必失败"的根因。
+
+    同步路由：内部有 `ensure_adb_device()` 与 `adb devices` 子进程调用，
     不能跑在事件循环线程上。
     """
     now = time.monotonic()
     cached = _precheck_cache.get(config_id)
-    if cached and now - cached[0] < _PRECheck_TTL:
+    if cached and now - cached[0] < _PRECHECK_TTL:
         return cached[1]
 
     cfg = _config_service.get_config(config_id)
@@ -326,7 +345,11 @@ def precheck_scheduler(config_id: str):
         "errors": errors,
         "warnings": warnings,
     }
-    _precheck_cache[config_id] = (now, result)
+    if result["ok"]:
+        _precheck_cache[config_id] = (now, result)
+    else:
+        # 失败结果不缓存（5s 内重点启动时不该复用旧错误）
+        _precheck_cache.pop(config_id, None)
     return result
 
 
@@ -334,11 +357,16 @@ def precheck_scheduler(config_id: str):
 def start_scheduler(config_id: str):
     """启动调度器。
 
-    注意是**同步** `def`：`sched.start()` 会做秒级阻塞工作（`_lazy_init` 建设备、
-    环境预检里的 `subprocess.run(timeout=15)`、adb 残留触点自检、共享 SceneGraph
-    首次解码 ~845 张图）。旧的 `async def` 会把这些跑在事件循环线程上，冻结整个
-    服务（含 WS 日志 30ms 批量推送）——用户感受为"点启动后界面卡死、日志停更"。
-    同步路由由 FastAPI 自动投递到 anyio 线程池。
+    注意是**同步** `def`：`sched.start_with_outcome()` 会做秒级阻塞工作（`_lazy_init`
+    建设备、环境预检里的 `subprocess.run(timeout=15)`、adb 残留触点自检、共享
+    SceneGraph 首次解码，以及**设备未就绪时的有界重试**）。旧的 `async def` 会把这些
+    跑在事件循环线程上，冻结整个服务（含 WS 日志 30ms 批量推送）——用户感受为
+    "点启动后界面卡死、日志停更"。同步路由由 FastAPI 自动投递到 anyio 线程池。
+
+    返回语义（区分"正在启动中"与"真失败"，避免假报错）：
+    - 200：启动成功；
+    - 409：调度器已在启动/运行中（用户重复点击，或另一处入口正在启动）；
+    - 400：真失败，``detail`` 里带具体原因（版本被拦 / 设备未就绪 / 环境检测未通过）。
     """
     # 依赖库版本硬拦截：本 commit 需要的最旧依赖库 ReleaseTag（MIN_RELEASE_TAG）不满足时
     # 禁止启动调度器——热更新只替换代码、不携带依赖库（OCR 模型/DLL 等），若本地 _version.py
@@ -355,10 +383,16 @@ def start_scheduler(config_id: str):
         )
 
     sched = _get_scheduler(config_id)
-    ok = sched.start()
-    if not ok:
-        raise HTTPException(status_code=400, detail="启动失败，请检查设备连接")
-    return {"ok": True}
+    outcome = sched.start_with_outcome()
+    if outcome.ok:
+        # 启动成功后失效预检缓存：下次启动应重新检查（例如换了串口/模拟器）
+        _precheck_cache.pop(config_id, None)
+        return {"ok": True}
+    if outcome.already_running:
+        raise HTTPException(status_code=409, detail=outcome.detail or "调度器正在启动中，请稍候")
+    raise HTTPException(
+        status_code=400,
+        detail=outcome.detail or "启动失败，请检查设备连接")
 
 
 @router.post("/stop/{config_id}", response_model=OkResponse)

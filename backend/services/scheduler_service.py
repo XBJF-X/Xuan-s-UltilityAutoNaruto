@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Callable, List, TypeVar, Generic, Dict, TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -126,6 +127,47 @@ class PriorityQueue(Generic[T]):
 
     def get_tasks_by_status(self, status: int) -> List[T]:
         return [task for task in self.heap if task.current_status == status]
+
+
+# ===== 设备就绪等待（start 的有界重试）=====
+# 程序退出会 adb kill-server，下次启动第一次点「启动调度器」时 adb 还在冷启动
+# （实测 3.0~5.5s），旧实现在 `device.device_ready == False` 上直接 400，用户只能
+# 等几秒再点一次——这就是"第一次启动必失败、过一会又正常"的假报错。
+DEVICE_READY_MAX_ATTEMPTS = 3
+DEVICE_READY_RETRY_INTERVAL = 3.0
+# 硬预算：无论多少次尝试，超过这个总时长就放弃
+DEVICE_READY_TIMEOUT = 60.0
+# "快失败"判据：单次 `_lazy_init` 用时超过它说明已经把该等的都等过了
+# （MiniTouch 内部有 15+6+6s 的等待+重试），再重试只是让用户多等，直接失败。
+DEVICE_READY_FAST_FAIL_SECONDS = 10.0
+
+# StartOutcome 的原因码（前端/日志据此区分"正在启动中"与"真失败"）
+START_CODE_STARTED = "started"
+START_CODE_ALREADY_RUNNING = "already_running"
+START_CODE_VERSION_BLOCKED = "version_blocked"
+START_CODE_INIT_FAILED = "init_failed"
+START_CODE_DEVICE_NOT_READY = "device_not_ready"
+START_CODE_ENV_FAILED = "env_failed"
+START_CODE_PRESET_EMPTY = "preset_empty"
+
+
+@dataclass
+class StartOutcome:
+    """`start_with_outcome()` 的返回值。
+
+    Attributes:
+        ok: 是否真的启动成功
+        code: 原因码（START_CODE_*），用于区分同一种"启动失败"提示背后的不同原因
+        detail: 面向用户的一句话（API 层直接作为 400/409 的 detail）
+    """
+
+    ok: bool
+    code: str = START_CODE_STARTED
+    detail: str = ""
+
+    @property
+    def already_running(self) -> bool:
+        return self.code == START_CODE_ALREADY_RUNNING
 
 
 class SchedulerService:
@@ -693,9 +735,22 @@ class SchedulerService:
     # ================================================================
 
     def start(self) -> bool:
+        """启动调度器（兼容旧调用：只关心成功/失败）。
+
+        需要区分"正在启动中 / 版本被拦 / 设备未就绪 / 环境检测未通过"时用
+        :meth:`start_with_outcome`（API 层据此返回 409 或带原因的 400）。
+        """
+        return self.start_with_outcome().ok
+
+    def start_with_outcome(self) -> StartOutcome:
         with self._lock:
             if self.running:
-                return False
+                # 已在启动/运行中：与"启动失败"是两件事。旧实现同样返回 False，
+                # 于是用户点第二下会看到"启动失败，请检查设备连接"——而调度器其实
+                # 正在初始化、随后会正常跑起来（"假报错"的来源之一）。
+                return StartOutcome(
+                    ok=False, code=START_CODE_ALREADY_RUNNING,
+                    detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
             self.running = True
             # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
             self.task_failure_store.reset()
@@ -705,10 +760,10 @@ class SchedulerService:
         # 保证任何入口都不会在依赖库版本不满足时启动调度器）
         try:
             from backend.core.version_info import (  # 阶段 3.4：服务层不再依赖 api 层
-    read_client_version as _read_local_version,
-    read_min_release_tag as _read_min_release_tag,
-    version_gt as _version_gt,
-)
+                read_client_version as _read_local_version,
+                read_min_release_tag as _read_min_release_tag,
+                version_gt as _version_gt,
+            )
             local_version = _read_local_version()
             required_tag, required_version = _read_min_release_tag()
             if required_version and local_version and _version_gt(required_version, local_version):
@@ -716,29 +771,22 @@ class SchedulerService:
                     "当前版本 %s 低于本版本要求的最低版本 %s，依赖库不完整，禁止启动调度器。"
                     "请前往 Release 下载最新安装包更新。", local_version, required_tag)
                 self.running = False
-                return False
+                return StartOutcome(
+                    ok=False, code=START_CODE_VERSION_BLOCKED,
+                    detail=(f"当前版本 {local_version} 低于本版本要求的最低版本 "
+                            f"{required_tag}，请前往 Release 下载最新安装包更新"))
         except Exception:
             pass  # 版本检查异常不阻塞启动，避免误伤正常用户
 
         self.logger.info("正在启动调度器...")
-        try:
-            TASK_TYPE_MAP, BaseTask, TaskType = self._lazy_init()
-        except Exception as e:
-            import traceback
-            tb = traceback.format_exc()
-            self.logger.error(f"设备初始化失败: {e}\n{tb}")
-            # 依赖模块缺失（如热更新后代码依赖新版安装包中的 Python 包/DLL）时给出明确指引
-            if isinstance(e, (ModuleNotFoundError, ImportError)):
-                self.logger.error(
-                    "检测到依赖模块缺失（%s）：热更新只替换代码、不携带依赖库。"
-                    "请前往 GitHub Release 下载最新安装包更新后再启动调度器。", e)
+        init_result = self._init_device_with_retry()
+        if init_result is None:
             self.running = False
-            return False
-
-        if not self.device.device_ready:
-            self.logger.warning("设备未就绪，请检查[助手设置]中串口和截图模式方案设置")
-            self.running = False
-            return False
+            return StartOutcome(
+                ok=False, code=START_CODE_DEVICE_NOT_READY,
+                detail=("设备未就绪（已等待并重试）：请确认模拟器已启动、"
+                        "[助手设置] 中的串口与截图模式正确（详见日志）"))
+        TASK_TYPE_MAP, BaseTask, TaskType = init_result
 
         # 残留触点自检/自愈（v0.17.46）：上一轮连点若在触点按下期间被终止，设备端
         # evdev 的 MT slot 会永久停在按下态（此后任何一次点击都会同时触发这些坐标，
@@ -752,7 +800,10 @@ class SchedulerService:
                 self.logger.error(msg)
             self.logger.error("环境检测未通过，调度器不启动。请先修正[助手设置]中的截图配置。")
             self.running = False
-            return False
+            self._release_device()
+            return StartOutcome(
+                ok=False, code=START_CODE_ENV_FAILED,
+                detail="环境检测未通过：" + "；".join(str(m) for m in env_msgs))
         for msg in env_msgs:
             self.logger.info(msg)
 
@@ -806,7 +857,9 @@ class SchedulerService:
             if not self.pending_once_tasks:
                 self.logger.warning("预设未勾选任何任务，调度器不启动")
                 self.stop("预设未勾选任何任务")
-                return False
+                return StartOutcome(
+                    ok=False, code=START_CODE_PRESET_EMPTY,
+                    detail="预设未勾选任何任务，调度器未启动")
         if self.on_status_change:
             self.on_status_change({
                 "running": True,
@@ -824,7 +877,110 @@ class SchedulerService:
 
         # 启动后台扫描循环
         self._start_scan_loop()
-        return True
+        return StartOutcome(ok=True, code=START_CODE_STARTED)
+
+    # ----------------------------------------------------------------
+    # 设备初始化（含就绪等待与有界重试）
+    # ----------------------------------------------------------------
+
+    def _init_device_with_retry(self):
+        """初始化设备；未就绪时在有界预算内重试。
+
+        为什么需要重试（现场证据见 docs/optimization-plan-memory-ocr-adb.md §3）：
+        - 程序退出会 `adb kill-server`，下次首次访问 adb 要付 3.0~5.5s 冷启动；
+          adb 没扫到设备时 `Device.device_ready` 为 False（`ScreenManager`/`MiniTouch`
+          的初始化也会因此**快速**失败）；
+        - 旧实现在这里直接 `return False` → API 400 "启动失败，请检查设备连接"，
+          用户等几秒再点一次就正常了（"假报错"）。
+
+        策略（避免把用户的等待时间拖长）：
+        - 最多 ``DEVICE_READY_MAX_ATTEMPTS`` 次、总时长不超过 ``DEVICE_READY_TIMEOUT``；
+        - 若单次初始化已经花掉 ``DEVICE_READY_FAST_FAIL_SECONDS`` 以上（说明 MiniTouch
+          内部 15+6+6s 的等待重试都试过了，是真连不上），不再重试，立即报错；
+        - 依赖模块缺失（热更新缺依赖库）属永久性错误，不重试。
+
+        Returns:
+            ``(TASK_TYPE_MAP, BaseTask, TaskType)``；失败返回 None。
+        """
+        deadline = time.monotonic() + max(0.0, float(DEVICE_READY_TIMEOUT))
+        last_error = ""
+        attempt = 0
+        while True:
+            attempt += 1
+            started = time.monotonic()
+            modules = None
+            try:
+                modules = self._lazy_init()
+            except (ModuleNotFoundError, ImportError) as e:
+                # 热更新只替换代码、不携带依赖库：重试无意义，给出明确指引后失败
+                self.logger.error(f"设备初始化失败: {e}")
+                self.logger.error(
+                    "检测到依赖模块缺失（%s）：热更新只替换代码、不携带依赖库。"
+                    "请前往 GitHub Release 下载最新安装包更新后再启动调度器。", e)
+                return None
+            except Exception as e:
+                import traceback
+                self.logger.error(f"设备初始化失败: {e}\n{traceback.format_exc()}")
+                last_error = f"{type(e).__name__}: {e}"
+
+            if modules is not None and self.device is not None \
+                    and self.device.device_ready:
+                if attempt > 1:
+                    self.logger.info("设备已就绪（第 %d 次尝试成功）", attempt)
+                return modules
+
+            if modules is not None and self.device is not None:
+                # Device 现在会把初始化异常记在 init_error 上（如"截图模式配置非法"）
+                init_error = str(getattr(self.device, "init_error", "") or "")
+                last_error = init_error or "设备未就绪（device_ready=False）"
+
+            attempt_cost = time.monotonic() - started
+            remaining = deadline - time.monotonic()
+            can_retry = (
+                attempt < DEVICE_READY_MAX_ATTEMPTS
+                and remaining > 0
+                and attempt_cost < DEVICE_READY_FAST_FAIL_SECONDS
+            )
+            if not can_retry:
+                self.logger.error(
+                    "设备未就绪，请检查[助手设置]中串口和截图模式方案设置（已尝试 %d 次）",
+                    attempt)
+                return None
+
+            wait = min(DEVICE_READY_RETRY_INTERVAL, remaining)
+            self.logger.warning(
+                "设备未就绪（%s），%.1fs 后重试初始化（第 %d/%d 次，剩余 %.0fs）",
+                last_error, wait, attempt, DEVICE_READY_MAX_ATTEMPTS, remaining)
+            # 上一轮的半初始化实例必须先释放：否则 MiniTouch/截图实例会在设备端
+            # 累积 minitouch 进程与 adb forward
+            self._release_device()
+            time.sleep(wait)
+
+    def _release_device(self) -> None:
+        """释放当前设备/控制/截图/监视器引用（失败重试与退出共用）。"""
+        watchdog = self.watchdog
+        self.watchdog = None
+        if watchdog is not None:
+            try:
+                watchdog.stop()
+            except Exception as e:
+                self.logger.debug(f"释放超时监视器失败（忽略）: {e}")
+            try:
+                self.executor.set_watchdog(None)
+            except Exception as e:
+                self.logger.debug(f"解绑超时监视器失败（忽略）: {e}")
+        device = self.device
+        self.device = None
+        if device is not None:
+            for name in ("control_manager", "screen_manager"):
+                manager = getattr(device, name, None)
+                release = getattr(manager, "release", None)
+                if not callable(release):
+                    continue
+                try:
+                    release()
+                except Exception as e:
+                    self.logger.debug(f"释放 {name} 失败（忽略）: {e}")
 
     def stop(self, reason: str = "") -> bool:
         with self._lock:

@@ -11,16 +11,34 @@ class Device:
     def __init__(self, config: Config, parent_logger=None):
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
         self.package_name = "com.tencent.KiHan"
+        # 两个子管理器都**先置 None**：任何一边构造抛异常时，device_ready / screen_cap
+        # 必须能安全判空。旧实现只 `self.logger.error(e)`，属性根本没被赋值 →
+        # `device.device_ready` 属性访问抛 AttributeError → /scheduler/start 变 500，
+        # 用户只看到"服务器内部错误"而看不到真正原因（例如截图模式配置非法）。
+        self.control_manager = None
+        self.screen_manager = None
+        # 初始化失败原因（供调度器 start_with_outcome 的错误提示使用）
+        self.init_error = ""
         try:
             self.control_manager = ControlManager(config, self.logger)
+        except Exception as e:
+            self.init_error = f"控制实例初始化异常: {type(e).__name__}: {e}"
+            self.logger.error(self.init_error)
+        try:
             self.screen_manager = ScreenManager(config, self.logger)
         except Exception as e:
-            self.logger.error(e)
+            msg = f"截图实例初始化异常: {type(e).__name__}: {e}"
+            if isinstance(e, ValueError):
+                msg += "（通常是[助手设置]的截图模式取值非法，应为 0~4）"
+            self.init_error = f"{self.init_error}；{msg}" if self.init_error else msg
+            self.logger.error(msg)
         self.logger.debug("Device初始化完成...")
 
     @property
     def device_ready(self):
         # print(self.control_manager.ready, self.screen_manager.ready)
+        if self.control_manager is None or self.screen_manager is None:
+            return False
         return self.control_manager.ready and self.screen_manager.ready
 
     @property
@@ -37,6 +55,8 @@ class Device:
 
     @property
     def rotated(self):
+        if self.control_manager is None:
+            return False
         return self.control_manager.rotated
 
     def regularize_coordinate(self, coordinate_x, coordinate_y):
@@ -51,9 +71,15 @@ class Device:
         return x, y
 
     def screen_cap(self):
+        if self.screen_manager is None:
+            # 截图实例构造失败（如截图模式配置非法）：返回 None 让上层按"截图为空"处理，
+            # 而不是抛 AttributeError 把 /scheduler/start 变成 500
+            return None
         return self.screen_manager.screencap()
 
     def click(self, coordinate_x, coordinate_y, times=1):
+        if self.control_manager is None:
+            return False
         x, y = self.regularize_coordinate(coordinate_x, coordinate_y)
         success = True
         for _ in range(times):
@@ -63,6 +89,8 @@ class Device:
 
 
     def swipe(self, start_coordinate, end_coordinate, duration=0.5, times=1):
+        if self.control_manager is None:
+            return False
         x1, y1 = self.regularize_coordinate(start_coordinate[0], start_coordinate[1])
         x2, y2 = self.regularize_coordinate(end_coordinate[0], end_coordinate[1])
         success = True

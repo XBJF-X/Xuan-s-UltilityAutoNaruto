@@ -47,7 +47,15 @@ export function useSchedulerControl() {
       await schedulerApi.start(appStore.activeConfigId)
       schedulerRunning.value = true
     } catch (e: any) {
-      message.error(e?.response?.data?.detail || '启动失败')
+      const status = e?.response?.status
+      const detail = e?.response?.data?.detail
+      // 409 = 调度器已在启动/运行中（用户重复点击，或另一处入口正在启动）。
+      // 这不是错误：启动过程本身可能仍在进行（设备就绪等待最长 60s），提示即可。
+      if (status === 409) {
+        message.warning(detail || '调度器正在启动中，请稍候')
+        return
+      }
+      message.error(detail || '启动失败')
     } finally {
       schedulerStarting.value = false
     }
