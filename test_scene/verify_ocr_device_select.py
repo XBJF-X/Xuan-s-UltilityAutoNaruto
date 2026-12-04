@@ -319,7 +319,12 @@ class EndpointAndDefaultsTest(unittest.TestCase):
     def test_inspect_adapters_shape(self):
         adapters = [_adapter(0, gpu.VENDOR_INTEL, 128, "Intel UHD"),
                     _adapter(1, gpu.VENDOR_NVIDIA, 10240, "RTX 3080")]
-        with mock.patch.object(gpu, "list_adapters", lambda: adapters), \
+        # 必须打桩设置：真实 setting.ini 是**用户配置**（可能已经把 OCR 改成 cpu /
+        # 开了低内存模式），用例不能依赖它，否则用户一改设置这里就红。
+        settings = {gpu.KEY_ENABLED: "True", gpu.KEY_DEVICE: "auto",
+                    gpu.KEY_LOW_MEMORY: "False"}
+        with mock.patch.object(gpu, "_read_settings", lambda: settings), \
+                mock.patch.object(gpu, "list_adapters", lambda: adapters), \
                 mock.patch.object(gpu, "probe_dml", lambda idx, model_path=None: idx == 1), \
                 mock.patch.object(gpu, "_load_cache", lambda fp: None), \
                 mock.patch.object(gpu, "_save_cache", lambda fp, ch: None):
