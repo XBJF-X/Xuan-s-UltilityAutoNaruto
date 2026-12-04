@@ -186,8 +186,13 @@ def resource_status():
 # ===== 全量批量读取（前端初始化） =====
 @router.get("/full")
 def get_full():
-    """一次性全量读取所有场景及其元素概要（不含二进制图像），供前端初始化"""
-    scenes = _db.get_all_scenes()
+    """一次性全量读取所有场景及其元素概要（不含二进制图像），供前端初始化
+
+    `include_images=False`：只读元数据（`defer(element.bgra)`），不搬运图片字节——
+    本接口从一开始就"不含二进制图像"，加载它纯属浪费（实测一次 349MB 的重复图片，
+    换成 selectinload + defer 后峰值 453MB → 4MB）。
+    """
+    scenes = _db.get_all_scenes(include_images=False)
     return {
         "scenes": [_scene_detail(s) for s in scenes],
     }
@@ -196,8 +201,8 @@ def get_full():
 # ===== 场景 CRUD =====
 @router.get("/scenes")
 def list_scenes():
-    """全量场景列表（不包含元素）"""
-    scenes = _db.get_all_scenes()
+    """全量场景列表（不包含元素，也不读图片字节）"""
+    scenes = _db.get_all_scenes(include_images=False)
     return {"scenes": [_scene_summary(s) for s in scenes]}
 
 

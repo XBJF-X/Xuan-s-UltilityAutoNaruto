@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional, List
 
 from sqlalchemy import create_engine, exc, inspect, text
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import defer, joinedload, selectinload
 from sqlmodel import SQLModel, Session, select
 
 from backend.utils import get_real_path
@@ -140,16 +140,34 @@ class ResourceDBManager:
             self.logger.error(f"场景更名失败: {str(e)}")
             return False
 
-    def get_all_scenes(self) -> List[Scene]:
+    def get_all_scenes(self, include_images: bool = True) -> List[Scene]:
+        """全量场景 + 元素（SceneGraph 构建、资源页初始化共用）。
+
+        **性能要点（不要改回 joinedload）**：多个*集合*关系同时 `joinedload` 时，
+        SQLAlchemy 只能发一条多表外连接，行数会被乘开。当前资源库实测：
+        962 个元素 × 两条边关系 → **35,232 行**，其中 `element.bgra` 被重复搬运
+        **349MB**（库里只有 8.1MB）→ 首次构建峰值 453MB、耗时 3.6s、常驻 +105MB。
+        换成 `selectinload`（每个关系一条独立查询，无笛卡尔积）后：
+        峰值 13MB、耗时 0.16s、常驻 +13MB。
+
+        Args:
+            include_images: 是否加载 `element.bgra`（图片字节）。
+                资源页只序列化坐标/阈值/名称，传 ``False`` 可再省一次图片搬运。
+                **注意**：``False`` 用 `defer` 实现，返回的对象在 Session 关闭后
+                访问 ``element.bgra`` 会抛 ``DetachedInstanceError``，
+                因此该模式下的返回值**禁止读取 bgra**（当前仅 scene_graph 需要图片）。
+        """
         try:
+            options = [
+                selectinload(Scene.out_edges).joinedload(SceneEdge.target_scene),
+                selectinload(Scene.in_edges).joinedload(SceneEdge.source_scene),
+            ]
+            elements_option = selectinload(Scene.elements)
+            if not include_images:
+                elements_option = elements_option.options(defer(Element.bgra))
+            options.insert(0, elements_option)
             with Session(self.engine) as session:
-                return session.exec(
-                    select(Scene).options(
-                        joinedload(Scene.elements),
-                        joinedload(Scene.out_edges).joinedload(SceneEdge.target_scene),
-                        joinedload(Scene.in_edges).joinedload(SceneEdge.source_scene)
-                    )
-                ).unique().all()
+                return session.exec(select(Scene).options(*options)).unique().all()
         except exc.SQLAlchemyError as e:
             self.logger.error(f"查询所有场景失败: {str(e)}")
             return []
