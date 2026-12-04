@@ -1,7 +1,7 @@
 # 优化方案：内存占用 / OCR 加速设备 / 首次启动调度器假失败
 
-> **状态**：只读分析 + 设计方案。**没有改动任何既有代码/配置/数据**——仓库里唯一的改动是
-> 新增本报告文件（`git status` 只多这一行），其余全部探针脚本都在 `%TEMP%\xuan_probe\`。
+> **状态**：分析 + 设计方案 + **已全部实施**（2026-12-05 第二轮）。实施结果见 §5。
+> 分析阶段没有改动任何既有代码；实施阶段按 P0→P1→P2 逐个提交，每项都带离线回归。
 > **分析日期**：2026-12-05 ｜ 基线版本：`0.18.1`（`c7d2b57b`，dev）
 > **探针脚本**：全部放在 `%TEMP%\xuan_probe\`（仓库外），复现命令见附录 A。
 > **现场环境**：Windows 10.0.26200 / Python 3.12.6 / onnxruntime-directml 1.24.4 /
@@ -18,6 +18,8 @@
 | 3 | 首次启动调度器假失败 | **属实，且有 3 个叠加闸门**：①`launcher` 退出时 `adb kill-server`、启动时不预热 → adb 冷启动实测 **3.0~5.5s**；②预检只等 **5s** 且 `allow_rescan=False`，还会把失败结果**缓存 5s**；③`start()` 在 `device_ready=False` 时**零重试直接返回 False**，API 一律回 `400 启动失败，请检查设备连接`。真实日志：`Main.log` 里 `在 5.xs 内未就绪（当前 adb 设备：无）` **54 次**、其中 44 次是"设备列表完全为空"、`400 启动失败` **31 次** | 消除 5~35s 的假错窗口；首启动成功率≈100% | launcher/后端各 1 处预热 + 预检语义 + start 重试 |
 
 **一句话**：三个问题里，#1 和 #3 都是**低成本高收益**（合计约 20 行改动、常驻内存 −100MB、启动快 3.4s、假失败清零）；#2 是**中等成本、必须做**，因为它同时影响速度、CPU 与内存。
+
+> ✅ **以上均已实施并逐个提交**（6 个提交，全量回归 63/63），实施明细与实测收益见 **§5**。
 
 ---
 
@@ -283,7 +285,7 @@ function syncGlobalLogs() {
 | `backend/core/legacy/OnnxOcr/__init__.py:22-30` | `OnnxOcr.__init__` **不传 gpu_id** → 永远 0 |
 | `backend/core/legacy/OnnxOcr/__init__.py:147-164` | 只读 `[助手设置] OCR加速`（布尔） |
 | `src/DefaultSetting.ini:17-18` | `OCR加速 = True`，无设备项 |
-| 前端 | **没有"选设备"的 UI**；`Settings.vue` 是通用 ini 编辑器，`OCR加速` 只能手打 `True/False`。唯一的 OCR 相关提示是启动时的 `useStartupChecks.ts:68`，且只在 `needs_notice`（=包装里没有 DML）时弹，**看不到"选错设备/静默回落 CPU"** |
+| 前端 | 没有"选设备"的 UI（`OCR加速` 因为值是 `True/False`，被通用编辑器渲染成**开关**；`OCR加速设备` 这种"多选一"的值只能手打）。唯一的 OCR 相关提示是启动时的 `useStartupChecks.ts:68`，且只在 `needs_notice`（=包装里没有 DML）时弹，**看不到"选错设备/静默回落 CPU"** |
 | `backend/api/utils/deps.py:103-163` | 自检只看 `"DmlExecutionProvider" in get_available_providers()`，**与选中哪块设备无关** |
 
 ### 2.2 为什么"默认就是用核显"（属实）
@@ -638,6 +640,55 @@ while True:
 | **P1-2** | 前端删 `logMessages`、`shallowRef`、日志渲染上限 | `api/ws/index.ts` / `LogPanel.vue` | 去掉 5×/s 的 1.8 万条 sort + Proxy 重建 | 低 |
 | **P1-3** | `OCR低内存模式` 设置项 | `OnnxOcr/__init__.py` + `DefaultSetting.ini` | 8GB/核显机器 OCR 内存 298MB→70MB | 低 |
 | **P2** | `Device.__init__` 属性缺失修复、`start()` 三态、句柄缓存回收、内存回归脚本 | 小 | 消掉一类 500 + 把内存指标钉住 | 低 |
+
+---
+
+## 5. 实施结果（2026-12-05，逐个提交）
+
+| 提交 | 内容 | 关键改动 |
+|---|---|---|
+| `a48d76d8` | **P0-1 场景图查询去笛卡尔积** | `resource_db.get_all_scenes(include_images=True)` 三条集合改 `selectinload`；`/resource/full`、`/resource/scenes` 传 `include_images=False`（`defer(bgra)`） |
+| `d91ea0bf` | **P0-2 首启动假失败** | 新增 `backend/runtime/adb_keeper.py` + lifespan 预热；预检空列表降级为警告、只缓存通过结果、允许"空列表时重扫一次"；`start()` 拆出 `start_with_outcome()`（409/400/200）+ 设备就绪有界重试；`Device` 判空与 `init_error` |
+| `f4adb6f4` | **P1-1/P1-3 OCR 加速设备 + 低内存模式** | 新增 `backend/runtime/gpu_adapters.py`（DXGI 枚举/分类/推荐/探测/缓存）+ `backend/api/utils/ocr.py`（两个端点）；`OnnxOcr(gpu_id=…)` 透传、`get_shared_onnx_ocr()` 按设置解析、`reset_shared_onnx_ocr()`；`Recognizer` 每轮取共享单例；`DefaultSetting.ini` 新增 `OCR加速设备` / `OCR低内存模式`；设置页下拉 + 重新探测 |
+| `5af840ce` | **P1-2 前端日志内存** | 删 `logMessages`/`syncGlobalLogs`；`logMap` → `shallowRef` + `triggerRef`；日志面板渲染上限 3000→800 行 |
+| `617e7f07` | **P2 句柄/注册表回收** | 过期日期目录的 handler 缓存引用（只丢不 close）；`SystemMonitor.unregister_writer()` + 删配置时调用 |
+| `8188ec05` | **修正：预热要等设备出现** | 真机复测发现 `adb devices` 在 server 刚起时**异步返回空**，`warm_up` 增加有界轮询（实测冷启动 7.8s 拿到 `emulator-5560`） |
+
+### 5.1 实测收益（同一台机器，改前 → 改后）
+
+| 指标 | 改前 | 改后 | 依据 |
+|---|---|---|---|
+| 首次启动调度器的场景图构建 | 3.57s / 峰值 453MB / 常驻 +105MB | **0.38s / 峰值 26MB / 常驻 +33MB** | `scene_ab_probe2.py`、`verify_scene_graph_memory` |
+| 资源页 `/resource/full` | 3.6s / 峰值 453MB | **0.078s / 339KB JSON** | 直接调用端点函数 |
+| OCR 设备选择 | 恒定 `device_id=0`（笔记本上多为核显；指到软件适配器会静默回落 CPU） | 自动优先独显 / 用户自选下标 / 低内存模式 | 真机枚举：`#0..#3` 独显、`#4` 软件渲染；`#4` 探测失败并回落 |
+| 首启动假失败 | 预检 5s 硬拦 + 失败缓存 + `start()` 零重试 | 空列表降级警告 + 预热 + 有界重试（≤3 次/≤60s）+ 409 区分 | `Main.log`：`adb server 预热已开始` → `adb server 已预热（2.7s…）` |
+| 前端日志 | 每 200ms 合并排序 1.8 万条并整体替换深 ref | 删除该逻辑；浅引用 + 一次 `triggerRef` | `verify_frontend_log_memory`（7 项） |
+
+### 5.2 验证
+
+- **全量回归**：`test_scene/_run_verify_batch.py` → **63/63 PASS**（新增 5 个回归脚本：
+  `verify_scene_graph_memory`(9) / `verify_adb_ready_retry`(25) /
+  `verify_ocr_device_select`(32) / `verify_frontend_log_memory`(7) / `verify_handle_cleanup`(6)）；
+- `ruff check backend` 全绿、`compileall backend` 绿；
+- 前端 `tsc -p tsconfig.typecheck.json` 无错、`vite build` 通过（`frontend/dist` 已同步提交）；
+- **真机联调**（`uvicorn backend.main:app --port 4299`，避开用户正在跑的 4199 实例）：
+  - 启动即触发预热：`adb server 预热已开始` → `ADBKeeper | adb server 已预热（2.7s，设备 0 个）`；
+  - `GET /api/utils/ocr-devices` 返回 5 块适配器、`recommended=0`、只探测 `#0`（`dml=true`），
+    其余为 `null`（避免逐块建 DirectML 设备）；
+  - `POST /api/utils/ocr-engine/rebuild` → `{ok:true}`；
+  - `GET /api/utils/dependency-check?include_ocr=1` 的 `ocr_accel.device` 带
+    `pref/predicted/adapters/suggest_discrete`，日志开始打印 `设备=NVIDIA GeForce GTX 1050 Ti`；
+  - 冷启动复测：`kill-server` 后 `warm_up()` **7.8s 后拿到 `emulator-5560`**（改前 2.7s 就返回空列表）。
+
+### 5.3 已知边界 / 未做
+
+- **DirectML 显存不归还**：切换设备或销毁引擎后 RSS 只回落约 5MB（实测），
+  所以"改设备立刻省内存"仍需重启程序——设置页文案已写明；
+- **OCR 低内存模式**只是开关（默认关），没有做"按可用内存自动切换"；
+- OCR 模型量化（int8）未做（收益需要 `scripts/ocr_model_bench.py` 全量回归，风险高于本轮范围）；
+- WebView2 那 535MB 只做了"日志"这一块（最大嫌疑），**没有再逐项量化**：
+  资源管理页的图片预览等仍可能占不少，建议后续用 Electron/WebView2 的 performance 面板按路由测；
+- `verify_ocr_accel_check.py`（HEAVY，CI 默认不跑）未随本轮字段扩展更新断言，下次跑 `--full` 时需复核。
 
 ---
 
