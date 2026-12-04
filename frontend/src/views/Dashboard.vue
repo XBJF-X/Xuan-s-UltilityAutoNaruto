@@ -1,57 +1,65 @@
 <template>
-  <div class="dashboard">
-    <div class="panel-left">
-      <div class="custom-card">
-        <div class="custom-card-header">
-          <span>任务状态</span>
-          <n-button
-            size="tiny"
-            @click="loadTaskStatus"
-            :loading="loadingTasks"
-            :disabled="!appStore.activeConfigId"
-            >刷新</n-button
-          >
-        </div>
-        <div class="custom-card-body">
-          <div v-if="!appStore.activeConfigId" class="card-empty">
-            <n-empty description="请先在左侧选择配置" />
-          </div>
-          <div v-else-if="sortedTaskList.length === 0" class="card-empty">
-            <n-empty description="无任务数据" />
-          </div>
-          <div v-else class="task-list">
-            <div
-              v-for="t in sortedTaskList"
-              :key="t.name"
-              class="task-item"
-              :class="['status-' + t.status, { failed: !!failedTasks[t.name] }]"
+  <div class="dashboard-page">
+    <!-- v0.18 错误条幅：任务级（本次运行内已关闭）/ 框架级（调度器已停止）
+         数据来自调度器快照的 alerts；每个配置独立（只读 activeConfigId 的快照） -->
+    <TaskAlertBanner
+      :alerts="alerts"
+      @dismiss="dismissAlert"
+      @restart="restartScheduler"
+    />
+    <div class="dashboard">
+      <div class="panel-left">
+        <div class="custom-card">
+          <div class="custom-card-header">
+            <span>任务状态</span>
+            <n-button
+              size="tiny"
+              @click="loadTaskStatus"
+              :loading="loadingTasks"
+              :disabled="!appStore.activeConfigId"
+              >刷新</n-button
             >
-              <div class="task-left">
-                <div class="task-row1">
-                  <span class="task-priority-tag" :class="'tag-' + t.status">{{
-                    t.status === 0 ? "执行" : t.status === 1 ? "就绪" : "等待"
-                  }}</span>
-                  <span class="task-priority">{{
-                    padPriority(t.priority)
-                  }}</span>
-                  <span class="task-name">{{ t.name }}</span>
-                  <span v-if="failedTasks[t.name]" class="task-failed-tag" :title="failedTasks[t.name]">失败</span>
-                </div>
-                <div class="task-time">{{ formatNextExecute(t) }}</div>
-              </div>
-              <button
-                class="task-execute-btn"
-                @click="handleExecuteNow(t.name)"
+          </div>
+          <div class="custom-card-body">
+            <div v-if="!appStore.activeConfigId" class="card-empty">
+              <n-empty description="请先在左侧选择配置" />
+            </div>
+            <div v-else-if="sortedTaskList.length === 0" class="card-empty">
+              <n-empty description="无任务数据" />
+            </div>
+            <div v-else class="task-list">
+              <div
+                v-for="t in sortedTaskList"
+                :key="t.name"
+                class="task-item"
+                :class="'status-' + t.status"
               >
-                执行
-              </button>
+                <div class="task-left">
+                  <div class="task-row1">
+                    <span class="task-priority-tag" :class="'tag-' + t.status">{{
+                      t.status === 0 ? "执行" : t.status === 1 ? "就绪" : "等待"
+                    }}</span>
+                    <span class="task-priority">{{
+                      padPriority(t.priority)
+                    }}</span>
+                    <span class="task-name">{{ t.name }}</span>
+                  </div>
+                  <div class="task-time">{{ formatNextExecute(t) }}</div>
+                </div>
+                <button
+                  class="task-execute-btn"
+                  @click="handleExecuteNow(t.name)"
+                >
+                  执行
+                </button>
+              </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
-    <div class="panel-right">
-      <LogPanel :config-id="appStore.activeConfigId" title="实时日志" />
+      <div class="panel-right">
+        <LogPanel :config-id="appStore.activeConfigId" title="实时日志" />
+      </div>
     </div>
   </div>
 </template>
@@ -62,6 +70,8 @@ import { useMessage, useDialog } from "naive-ui";
 import { useAppStore } from "@/stores/app";
 import { schedulerApi } from "@/api/client";
 import LogPanel from "@/components/LogPanel.vue";
+import TaskAlertBanner from "@/components/TaskAlertBanner.vue";
+import { useSchedulerControl } from "@/composables/useSchedulerControl";
 import { useWebSocket } from "@/api/ws";
 
 const appStore = useAppStore();
@@ -73,20 +83,25 @@ const taskList = computed(() => {
   const snap = appStore.schedulerSnapshots[appStore.activeConfigId as string];
   return snap?.tasks || [];
 });
-const failedTasks = ref<Record<string, string>>({});
+/** 错误条幅（任务级 / 框架级）：由后端 TaskFailureStore 推送，本次运行内有效 */
+const alerts = computed<any[]>(
+  () =>
+    appStore.schedulerSnapshots[appStore.activeConfigId as string]?.alerts || [],
+);
+/** 本次运行内已因错误关闭的任务名：从任务列表里隐藏（配置里的 是否启用 没变） */
+const failedNames = computed(() => {
+  const names = new Set<string>();
+  for (const alert of alerts.value) {
+    if (alert?.scope === "task" && alert?.task_name) names.add(alert.task_name);
+  }
+  return names;
+});
+
+const { startScheduler } = useSchedulerControl();
 
 // 通过 WebSocket 监听任务状态变化，自动刷新
 const { onMessage } = useWebSocket();
 const unsubTaskState = onMessage((msg) => {
-  if (msg.type === "task_state" && msg.config_id === appStore.activeConfigId) {
-    if (msg.action === "complete" && msg.name) {
-      if (msg.error) {
-        failedTasks.value[msg.name] = msg.error;
-      } else {
-        delete failedTasks.value[msg.name];
-      }
-    }
-  }
   // scheduler_snapshot 已直接写入 AppStore，无需再拉取；
   // task_state / status 作为向后兼容（旧后端无 snapshot 推送）触发兜底刷新
   if (msg.type === "task_state" || msg.type === "status") {
@@ -132,7 +147,9 @@ function compareTasks(a: any, b: any) {
 }
 
 const sortedTaskList = computed(() =>
-  [...taskList.value].filter((t) => t.activated !== false).sort(compareTasks),
+  [...taskList.value]
+    .filter((t) => t.activated !== false && !failedNames.value.has(t.name))
+    .sort(compareTasks),
 );
 
 /** 调试用：打印每次 API 返回的原始数据 */
@@ -172,13 +189,43 @@ async function loadTaskStatus() {
     const res = await schedulerApi.getTasks(appStore.activeConfigId);
     const raw = res.data || [];
     // 统一写入 AppStore 快照（ws scheduler_snapshot 持续覆盖，本轮询仅作兜底）
-    // 阶段 5：走唯一写入口；mergeTasks 只覆盖 tasks，保留 WS 推送的 running/mode
+    // 阶段 5：走唯一写入口；mergeTasks 只覆盖 tasks，保留 WS 推送的 running/mode/alerts
     appStore.applySnapshot(appStore.activeConfigId, { tasks: raw },
       { mergeTasks: true, source: "poll" });
   } catch {
     // 拉取失败保留现有快照，不覆盖
   } finally {
     loadingTasks.value = false;
+  }
+}
+
+/** 关闭单条错误条幅（不改变任务启用状态；任务级关闭需到任务配置里重新启用） */
+async function dismissAlert(key: string) {
+  if (!appStore.activeConfigId) return;
+  try {
+    const res = await schedulerApi.dismissTaskFailure(appStore.activeConfigId, key);
+    const data: any = res.data || {};
+    if (data.ok === false) {
+      message.warning("该条错误已被移除或调度器未运行");
+      return;
+    }
+    appStore.applySnapshot(
+      appStore.activeConfigId,
+      { alerts: data.alerts || [] },
+      { mergeTasks: true, source: "poll" },
+    );
+  } catch (e: any) {
+    message.error(e?.response?.data?.detail || e?.message || "关闭失败");
+  }
+}
+
+/** 框架级错误后一键重启调度器（启动成功后后端会清空 alerts 并推送快照） */
+async function restartScheduler() {
+  try {
+    await startScheduler();
+    message.success("已请求启动调度器");
+  } catch (e: any) {
+    message.error(e?.message || "启动失败");
   }
 }
 
@@ -238,11 +285,19 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.dashboard {
+.dashboard-page {
   height: 100%;
   display: flex;
-  gap: 12px;
+  flex-direction: column;
   padding: 8px;
+  gap: 8px;
+  overflow: hidden;
+}
+.dashboard {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
   overflow: hidden;
 }
 .panel-left {
@@ -320,21 +375,6 @@ onUnmounted(() => {
 }
 .task-item.status-2 {
   border-left-color: #bbb;
-}
-.task-item.failed {
-  border-left-color: #e53935;
-  background: #fff1f0;
-}
-.task-failed-tag {
-  font-size: 11px;
-  font-weight: 700;
-  color: #fff;
-  background: #e53935;
-  padding: 1px 6px;
-  border-radius: 8px;
-  flex-shrink: 0;
-  cursor: help;
-  margin-left: 6px;
 }
 .task-left {
   display: flex;

@@ -30,6 +30,8 @@ from backend.services.scheduler.scan_loop import ScanLoop
 from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
 # 阶段 4.7：任务状态存储（快照读写 + 推送 + 订阅）
 from backend.services.scheduler.task_state_store import TaskStateStore
+# v0.18：任务/框架级错误记录（总览条幅 + 调度过滤）
+from backend.services.scheduler.failure_store import TaskFailureStore
 # 截图运行守卫（本次运行计数 / 完全重复画面跳过 / 超限提醒）
 from backend.services.scheduler.screenshot_guard import ScreenshotGuard
 # 每日截图配额（内存索引 + 批量删最早，见 services/screenshot_quota.py）
@@ -198,6 +200,9 @@ class SchedulerService:
         # 调度器启动时间 / 停止原因（供停止横幅与问题定位）
         self.started_at: Optional[datetime] = None
         self._stop_reason = ""
+        # 框架级错误请求停止：由任务/救援线程置位，扫描线程消费后真正 stop()
+        # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
+        self._framework_stop_reason = ""
 
         # 桌面通知（仅 Windows）：预设跑完 / 账号配置模式告一段落时提醒用户
         # 去抖标记 _idle_notified 自阶段 4.3 起由 IdleNotifier 持有（同名 property）
@@ -586,6 +591,11 @@ class SchedulerService:
         return self._collaborator("_task_state_store_instance", TaskStateStore)
 
     @property
+    def task_failure_store(self) -> TaskFailureStore:
+        """任务/框架级错误记录（v0.18：总览条幅 + 调度过滤，仅本次运行）"""
+        return self._collaborator("_task_failure_store_instance", TaskFailureStore)
+
+    @property
     def state(self) -> "SchedulerState":
         """内存状态快照（阶段 4.7 起由 TaskStateStore 持有；既有读写不变）"""
         return self.task_state_store.state
@@ -672,6 +682,9 @@ class SchedulerService:
             if self.running:
                 return False
             self.running = True
+            # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
+            self.task_failure_store.reset()
+            self._framework_stop_reason = ""
 
         # 依赖库版本拦截（兜底：API 层 start_scheduler 已拦截，这里防止绕过 API 直接调用，
         # 保证任何入口都不会在依赖库版本不满足时启动调度器）
@@ -972,6 +985,11 @@ class SchedulerService:
             self.logger.error(f"任务 {task_name} 不存在")
             return {"ok": False, "reason": f"任务 {task_name} 不存在",
                     "window_state": None, "schedule": None}
+        if self.task_failure_store.is_failed(task_name):
+            # v0.18：错误关闭只在本次运行内生效；前端列表已隐藏，这里防 API 直调
+            return {"ok": False,
+                    "reason": "任务本次运行内已关闭（需在任务配置里重新启用）",
+                    "window_state": None, "schedule": None}
         if source == SOURCE_MANUAL and not ignore_window:
             rejected = self._reject_manual_execute_outside_window(task)
             if rejected is not None:
@@ -1103,7 +1121,12 @@ class SchedulerService:
     # ================================================================
 
     def _execute_done_callback(self, task):
-        """任务完成回调（与原版 _on_task_finished 逻辑一致）"""
+        """任务完成回调（完成 / 停止 / 失败统一出口）。
+
+        v0.18：任务失败按 `task.last_failure["scope"]` 分流——
+        - `task` / `render`：本次运行内关闭该任务 + 任务条幅（不写配置）；
+        - `framework`：记系统条幅 + 通知，并请求停止调度器。
+        """
         # 任务已执行过（无论结果），清除"立即执行"标记
         task.force_execute_now = False
         # 任务结束（完成/停止/超时），交还超时监视器
@@ -1112,6 +1135,9 @@ class SchedulerService:
         if not self.running:
             self.logger.debug(f"调度器已停止，忽略任务 {task.task_name} 的完成信号")
             return
+
+        # v0.18：先按失败分级处置（关闭任务 / 请求停调度器），再走原有收尾流程
+        self._handle_task_failure(task)
 
         # 记一次“已执行完任务”，供账号配置模式的告一段落通知判定使用
         self._completed_count += 1
@@ -1147,6 +1173,82 @@ class SchedulerService:
         self._notify_account_idle(datetime.now(ZoneInfo("Asia/Shanghai")))
         # 推送完整状态快照（任务回到等待态）
         self._push_snapshot()
+
+    # ================================================================
+    # v0.18：错误分级处置（任务级 → 关任务；框架级 → 停调度器）
+    # ================================================================
+
+    def _handle_task_failure(self, task) -> None:
+        """按 `task.last_failure` 的级别分流处置（无失败则什么都不做）。"""
+        failure = getattr(task, "last_failure", None)
+        if not failure:
+            return
+        scope = failure.get("scope", "")
+        if scope == "framework":
+            self._record_framework_failure(task, failure)
+        elif scope in ("task", "render"):
+            self._close_failed_task(task, failure)
+
+    def _close_failed_task(self, task, failure: dict) -> None:
+        """任务级失败：本次运行内关闭该任务（内存标记，不写 `是否启用`）。"""
+        entry = self.task_failure_store.record_task(
+            task.task_name, failure.get("kind", ""), failure.get("label", ""),
+            failure.get("reason", ""), failure.get("detail", ""))
+        self.logger.error(
+            "✖ 任务已关闭（本次运行）：%s | 类别=%s | 累计=%d 次 | 原因=%s",
+            task.task_name, entry["label"], entry["count"], entry["reason"])
+        if self.run_once:
+            # 临时预设：只从本次待执行队列移除，不写预设文件（重启后自然恢复）
+            try:
+                pending = self.preset_runner.pending_tasks
+                if task.task_name in pending:
+                    pending.remove(task.task_name)
+            except Exception as e:
+                self.logger.warning("从预设待执行列表移除失败任务时出错: %s", e)
+
+    def _record_framework_failure(self, task, failure: dict) -> None:
+        """框架级失败：系统条幅 + 桌面通知 + 请求停止调度器（不自动重启）。"""
+        entry = self.task_failure_store.record_system(
+            failure.get("kind", ""), failure.get("label", ""),
+            failure.get("reason", ""), failure.get("detail", ""))
+        self.logger.error(
+            "✖ 框架级错误，调度器即将停止：%s | 原因=%s",
+            entry["label"], entry["reason"])
+        try:
+            self._notify_user(
+                "Xuan 已停止调度器",
+                f"{entry['label']}：{str(failure.get('reason', ''))[:180]}")
+        except Exception as e:
+            self.logger.warning("框架级错误通知发送失败: %s", e)
+        self.request_stop(f"框架级错误：{entry['label']}")
+        self._push_snapshot()
+
+    def request_stop(self, reason: str) -> None:
+        """请求停止调度器（非阻塞）。
+
+        `stop()` 会 join 任务线程，在任务/救援线程里直接调会等自己；因此这里只置标记，
+        由扫描线程在下一轮 `scan()` 开头消费并真正 `stop()`。
+        """
+        with self._lock:
+            self._framework_stop_reason = str(reason or "框架级错误")
+        self.logger.warning("已请求停止调度器：%s", reason)
+
+    def _take_framework_stop_request(self) -> str:
+        """取走框架级停止请求（返回空串表示没有请求）。"""
+        with self._lock:
+            reason = getattr(self, "_framework_stop_reason", "")
+            self._framework_stop_reason = ""
+        return reason
+
+    def dismiss_task_failure(self, key: str) -> dict:
+        """用户点条幅「关闭」：移除单条并推送快照。"""
+        removed = self.task_failure_store.dismiss(key)
+        self._push_snapshot()
+        return {"ok": removed, "alerts": self.task_failure_store.snapshot()}
+
+    def task_failures(self) -> list[dict]:
+        """当前错误条目（供 API 兜底读取；前端以快照为准）。"""
+        return self.task_failure_store.snapshot()
 
     def _on_task_activate_request(self, task_name: str,
                                   next_execute_time=None):

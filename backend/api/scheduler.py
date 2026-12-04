@@ -427,3 +427,31 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
         return {"ok": True, "synced": False}
     sched.toggle_task_activation(task_name, state)
     return {"ok": True, "synced": True}
+
+
+# ============================================================
+# v0.18：错误条幅（任务级 / 框架级）
+# ============================================================
+@router.get("/task-failures/{config_id}")
+async def get_task_failures(config_id: str):
+    """错误条幅列表（只读，不创建调度器实例）。
+
+    条目 `scope="task"` 表示该任务本次运行内已被关闭（需手动重新启用）；
+    `scope="system"` 表示调度器已因框架级错误停止（条幅上可一键重启）。
+    """
+    sched = peek_scheduler(config_id)
+    if sched is None:
+        return {"ok": True, "alerts": []}
+    return {"ok": True, "alerts": sched.task_failures()}
+
+
+@router.post("/task-failures/{config_id}/{key}/dismiss")
+async def dismiss_task_failure(config_id: str, key: str):
+    """关闭单条错误条幅（key = 任务名或 `system`）。
+
+    只移除提示，不改变任务启用状态：任务级关闭仍需用户到任务配置里重新启用。
+    """
+    sched = peek_scheduler(config_id)
+    if sched is None:
+        raise HTTPException(status_code=404, detail="调度器未运行，没有可关闭的错误条幅")
+    return sched.dismiss_task_failure(key)

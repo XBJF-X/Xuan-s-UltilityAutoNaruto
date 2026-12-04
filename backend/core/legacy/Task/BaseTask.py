@@ -13,14 +13,19 @@ from zoneinfo import ZoneInfo
 
 from backend.utils import get_real_path
 from backend.core.legacy.Exceptions import (
+    SceneUnrenderableError,
     StepFailedError,
     TimeOutDeadLineError,
     TimeOutMaxDurationError,
     Stop,
     TaskCompleted,
+    TaskError,
+    TaskExecutionError,
     TooEarlyToRun,
+    TransitionFailedError,
     STUCK_STOP_REASONS,
 )
+from backend.core.task_failure import build_failure
 from backend.core.legacy.Operationer import Operationer
 from backend.core.legacy.Task.default_transitions import DefaultTransitionHandlers
 from backend.core.legacy.Task.schedule import Daily, Schedule, ScheduleContext
@@ -92,23 +97,20 @@ def handle_transition_exceptions(func):
 
 
 def handle_task_exceptions(func):
-    """任务执行装饰器：统一"开始 → 分类处理 → 结束汇总"的执行日志与收尾动作。
+    """任务执行装饰器：统一"开始 → 分级处理 → 结束汇总"的执行日志与收尾动作。
 
     每次执行固定输出：一行开始摘要（INFO）→ 按需的分支日志 → 一行结束汇总（INFO）。
 
-    异常 → 结果 / 级别 / 收尾动作：
+    v0.18 起**取消冷却重试**，异常按"谁的责任"分两级（实现见 `core/task_failure.py`）：
 
-    - TaskCompleted        完成         INFO  清理 + 重排期（任务未自行写入时）
-    - TooEarlyToRun        未到执行时间  INFO  清理 + 重排期
-    - StepFailedError      步骤失败     ERROR 错误截图 + 清理 + 冷却重试
-    - Stop                 被停止       WARN  仅清理（被抢占任务按原下次执行时间继续）
-    - TimeOutDeadLineError 窗口超时     ERROR 错误截图 + 清理 + 重排期
-    - TimeOutMaxDuration   执行超时     ERROR 错误截图 + 清理 + 重排期
-    - Exception            未捕获异常   ERROR 错误截图（含 traceback）+ 清理 + 冷却重试
-
-    说明：StepFailedError / 未捕获异常过去既不清理也不重排期，而"下次执行时间"仍是
-    过期时刻、会被调度器立刻判为到期，导致按扫描间隔（默认 1s）无限重试；现改为
-    冷却重试（``error_retry_delay``，任务类可覆盖）。
+    - **任务级**（`StepFailedError` 及子类 / `TimeOutMaxDurationError` /
+      处理函数里的未知异常 `TaskExecutionError` / `SceneUnrenderableError` 兜底）：
+      错误截图 + 清理 + 写 `last_failure`，**不重排期**；由调度器关闭该任务
+      （本次运行内存标记）+ 总览条幅。
+    - **框架级**（`TransitionFailedError` / 处理函数之外逃出的未捕获异常）：
+      错误截图 + 清理 + 写 `last_failure`；由调度器停止调度器 + 系统条幅 + 通知。
+    - **流程控制**（`TaskCompleted` / `TooEarlyToRun` / `TimeOutDeadLineError` / `Stop`）：
+      不是错误，按原逻辑排期/清理。
 
     场景处理函数的返回值约定（见 `BaseTask.declare_next_scene`）：
 
@@ -124,6 +126,7 @@ def handle_task_exceptions(func):
         self._reset_execute_log_state()
         self.logger.info(self._describe_execute_start())
         self.last_execute_error = None
+        self.last_failure = None
         before_next_execute_ts = self.config.get_task_base_config(
             self.task_name, "下次执行时间")
         reason, detail = "结束", ""
@@ -149,25 +152,61 @@ def handle_task_exceptions(func):
             self._cleanup_on_too_early()
             self.schedule_next_on_too_early()
         except StepFailedError as e:
-            reason = "步骤失败"
+            # 任务级：元素/配置缺失、OCR 失败等 —— 关闭任务（由调度器执行）
+            reason = "任务失败"
             self.last_execute_error = str(e)
+            self._record_failure(e)
             self._log_execute_error(
-                "步骤执行失败", e,
-                self._auto_screenshot(SCREENSHOT_REASON_STEP_FAILED),
-                self._describe_retry())
+                "任务执行失败", e,
+                self._auto_screenshot(SCREENSHOT_REASON_STEP_FAILED))
             self._cleanup_on_error()
-            self.schedule_next_with_delay(self.error_retry_delay)
+        except TimeOutMaxDurationError as e:
+            # 任务级：执行超时 —— 关闭任务（下次大概率还是超时）
+            reason = "执行超时"
+            self.last_execute_error = str(e)
+            self._record_failure(e)
+            max_duration = _format_duration(self.task_max_duration.total_seconds())
+            self._log_execute_error(
+                f"执行超时（超过最长执行时长 {max_duration}）", e,
+                self._auto_screenshot(SCREENSHOT_REASON_MAX_DURATION))
+            self._cleanup_on_error()
+        except TaskExecutionError as e:
+            # 任务级：处理函数里抛出的 KeyError/TypeError 等（任务代码问题）
+            reason = "任务代码异常"
+            self.last_execute_error = str(e)
+            self._record_failure(e)
+            self._log_execute_error(
+                "任务代码异常", e,
+                self._auto_screenshot(SCREENSHOT_REASON_UNKNOWN),
+                with_traceback=True)
+            self._cleanup_on_error()
+        except SceneUnrenderableError as e:
+            # 兜底（正常由 _execute 捕获并重启游戏后继续）：真漏到这里按任务级关闭
+            reason = "界面渲染异常"
+            self.last_execute_error = str(e)
+            self._record_failure(e)
+            self._log_execute_error(
+                "界面渲染异常", e,
+                self._auto_screenshot(SCREENSHOT_REASON_UNKNOWN))
+            self._cleanup_on_error()
+        except TransitionFailedError as e:
+            # 框架级：跳转失败（场景图/路由假设被破坏）
+            reason = "框架错误"
+            self.last_execute_error = str(e)
+            self._record_failure(e)
+            self._log_execute_error(
+                "框架错误（跳转失败）", e,
+                self._auto_screenshot(SCREENSHOT_REASON_UNKNOWN))
+            self._cleanup_on_error()
         except Stop:
             reason = "被停止"
             if getattr(self, "stop_reason", "") in STUCK_STOP_REASONS:
-                # 卡死类停止（任务自救失败 / 监视器兜底后强制停止）：
-                # 必须重新排期，否则"下次执行时间"仍停在过去时刻，会被调度器按扫描
-                # 间隔立刻重跑并反复截图。默认与步骤失败一致（冷却重试），任务可覆盖 on_stuck。
+                # 过渡保护（P3 由 recovery 门闩取代）：卡死停止后避让 60s，
+                # 避免救援线程还在操作设备时任务被扫描立刻重跑。
                 reason = "卡死停止"
-                self.logger.warning(
-                    "收到卡死类停止请求（自救失败），按 on_stuck 重新排期")
+                self.logger.warning("收到卡死类停止请求，60s 后再允许重跑（恢复流程接管）")
                 self._cleanup_on_stop()
-                self.schedule_next_on_stuck()
+                self.schedule_next_with_delay(timedelta(seconds=60))
             else:
                 self.logger.warning(
                     "收到停止请求，正在清理（被抢占/被停止的任务按原下次执行时间继续）")
@@ -180,24 +219,16 @@ def handle_task_exceptions(func):
                 self._auto_screenshot(SCREENSHOT_REASON_DEADLINE))
             self._cleanup_on_timeout()
             self.schedule_next_on_timeout_deadline()
-        except TimeOutMaxDurationError as e:
-            reason = "执行超时"
-            self.last_execute_error = str(e)
-            max_duration = _format_duration(self.task_max_duration.total_seconds())
-            self._log_execute_error(
-                f"执行超时（超过最长执行时长 {max_duration}）", e,
-                self._auto_screenshot(SCREENSHOT_REASON_MAX_DURATION))
-            self._cleanup_on_timeout()
-            self.schedule_next_on_timeout_max_duration()
         except Exception as e:
+            # 框架级：处理函数之外逃出的未捕获异常
             reason = "未捕获异常"
             self.last_execute_error = str(e)
+            self._record_failure(e)
             self._log_execute_error(
                 "未捕获异常", e,
                 self._auto_screenshot(SCREENSHOT_REASON_UNKNOWN),
-                self._describe_retry(), with_traceback=True)
+                with_traceback=True)
             self._cleanup_on_error()
-            self.schedule_next_with_delay(self.error_retry_delay)
         finally:
             try:
                 self.bool_click = False
@@ -243,13 +274,6 @@ class BaseTask(DefaultTransitionHandlers):
 
     task_max_duration: timedelta = timedelta(minutes=10)
     """任务最长执行时间（无DDL的情况下生效）"""
-
-    error_retry_delay: timedelta = timedelta(minutes=5)
-    """步骤失败 / 未捕获异常后的冷却重试间隔（任务类可覆盖）。
-
-    过去这两类失败既不清理也不重排期，"下次执行时间"仍是过期时刻，会被调度器
-    立刻判为到期 → 按扫描间隔（默认 1s）无限重试并反复截图；改为冷却重试。
-    """
 
     scene_stuck_seconds: Optional[float] = None
     """场景停滞判定阈值（秒），由超时监视器（TimeoutWatchdog）读取，任务类可覆盖。
@@ -350,7 +374,11 @@ class BaseTask(DefaultTransitionHandlers):
         self._jump_stall = None
         # 最后一次执行是否出错（供调度器向前端透传失败标记）
         self.last_execute_error = None
-        # 停止原因（Exceptions.STOP_REASON_*）：卡死类停止会让 Stop 分支走 on_stuck 重排期
+        # 最后一次执行的"失败分级"（core/task_failure.build_failure 的产物）：
+        # 调度器据此决定"关任务"还是"停调度器"；正常结束为 None。
+        self.last_failure = None
+        # 停止原因（Exceptions.STOP_REASON_*）：卡死类停止由 recovery 流程接管，
+        # Stop 分支只做清理（不再按原因重排期）
         self.stop_reason = ""
 
         # 超时监视器（由调度器在任务开始执行前注入，任务结束后收回）
@@ -513,10 +541,14 @@ class BaseTask(DefaultTransitionHandlers):
         parts.append(f"下次执行={self._describe_next_execute()}")
         return " | ".join(parts)
 
-    def _describe_retry(self) -> str:
-        """冷却重试提示（与 error_retry_delay 对应，追加到错误日志）。"""
-        delay = _format_duration(self.error_retry_delay.total_seconds())
-        return f"冷却重试={delay}后"
+    def _record_failure(self, exc: BaseException) -> None:
+        """把异常按"任务级/框架级"记到 ``last_failure``（调度器据此决定处置）。
+
+        正常流程类异常（完成/未到时间/窗口结束/停止）不会被记录（build_failure 返回 None）。
+        """
+        failure = build_failure(exc, self.transition_return)
+        if failure:
+            self.last_failure = failure
 
     def _log_execute_error(self, title: str, exc: BaseException,
                            screenshot_saved: bool = False, extra: str = "",
@@ -525,8 +557,8 @@ class BaseTask(DefaultTransitionHandlers):
 
         - 位置取自 ``transition_return``（本轮场景处理函数的源码位置），便于直接定位
           出错步骤；
-        - with_traceback=True 仅用于未捕获异常（业务异常如 StepFailedError 由任务
-          主动抛出且消息明确，不需要 traceback）。
+        - with_traceback=True 用于未捕获异常 / 任务代码异常（TaskExecutionError 的
+          __cause__ 是原始异常，traceback 里能看到真正出错的行）。
         """
         parts = [f"✖ {title}: {_format_exception(exc)}"]
         if self.transition_return:
@@ -567,9 +599,9 @@ class BaseTask(DefaultTransitionHandlers):
     def stop(self, reason: str = ""):
         """发出停止请求（非阻塞）。
 
-        ``reason`` 取 ``Exceptions.STOP_REASON_*``：卡死类停止（STUCK / FROZEN）会让
-        ``Stop`` 分支改走 ``on_stuck`` 冷却重试，而不是把"下次执行时间"留在过去时刻
-        （那会被调度器按扫描间隔立刻重跑）。
+        ``reason`` 取 ``Exceptions.STOP_REASON_*``：卡死类停止（STUCK / FROZEN）只做
+        原因标注，Stop 分支统一清理、不重排期；后续"继续还是升级"由调度器的
+        recovery 流程接管（见 docs/v18开发计划.md §4）。
         """
         self.stop_reason = reason or ""
         self.logger.info(f"正在请求停止任务: {self.task_name}")
@@ -591,7 +623,7 @@ class BaseTask(DefaultTransitionHandlers):
 
         现在的协议：监视器只挂"恢复请求" → 任务在每轮循环开头取走并执行
         `recover_from_stuck` → **成功或失败都** `notify_recovery_done`（让调度器不必
-        再等满宽限期）→ 成功则继续执行，失败则抛 ``Stop`` 交给 ``on_stuck`` 重排期。
+        再等满宽限期）→ 成功则继续执行，失败则抛 ``Stop``（清理后由调度器恢复流程接管）。
         """
         watchdog = self.watchdog
         consume = getattr(watchdog, "consume_recovery_request", None)
@@ -627,7 +659,7 @@ class BaseTask(DefaultTransitionHandlers):
             self.last_unregistered_scene_time = None
             return
         reason = "自救异常" if failed else "自救未命中可退出元素"
-        self.logger.warning(f"卡死自救失败（{reason}），停止任务并按 on_stuck 重排期")
+        self.logger.warning(f"卡死自救失败（{reason}），停止任务（交由调度器恢复流程）")
         raise Stop(f"卡死自救失败（场景={scene_name or '未知'}）")
 
     def _notify_recovery_done(self, event) -> None:
@@ -645,7 +677,7 @@ class BaseTask(DefaultTransitionHandlers):
 
         任务类可覆盖以定制脱困方式（例如返回某个安全场景、点"退出战斗"）。
         返回 True 表示已执行脱困动作（监视器随即重新开始计时）；返回 False 表示
-        本次未能执行任何有效动作（任务会被停止并按 ``on_stuck`` 重排期）。
+        本次未能执行任何有效动作（任务会被停止，由调度器恢复流程接管）。
         """
         source = self.source_scene
         if source and scene_name and scene_name != source:
@@ -696,10 +728,6 @@ class BaseTask(DefaultTransitionHandlers):
         except Exception as e:
             self.logger.warning(f"卡死自救点击失败: {_format_exception(e)}")
         return False
-
-    def on_stuck(self, current_time: datetime.datetime) -> datetime.datetime:
-        """卡死自救失败被停止 → 返回下一次执行时间（默认：冷却重试，同步骤失败）。"""
-        return self.on_delay(current_time, self.error_retry_delay)
 
     # ------------------------------------------------------------------ #
     #              显式等待（合法长等待不应被判"场景停滞"）                  #
@@ -825,11 +853,6 @@ class BaseTask(DefaultTransitionHandlers):
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
         self.__dict__["_watchdog_waiting_support"] = (heartbeat, supported)
         return supported
-
-    def schedule_next_on_stuck(self) -> tuple[bool, datetime.datetime | None]:
-        current_time = datetime.datetime.now(self.tz_info)
-        next_execute_time = self.on_stuck(current_time)
-        return self._save_next_execute_time(next_execute_time)
 
     def _ensure_tz_aware(self, dt: datetime.datetime) -> datetime.datetime:
         """将datetime标准化为任务时区的有时区对象。"""
@@ -1050,6 +1073,11 @@ class BaseTask(DefaultTransitionHandlers):
             # 记录处理函数源码位置（出错日志/调试日志据此定位步骤），异常也要记录
             try:
                 result = func(self)
+            except TaskError:
+                raise
+            except Exception as e:
+                # 任务代码异常（KeyError/TypeError…）→ 任务级，避免误判成框架级
+                raise TaskExecutionError(e) from e
             finally:
                 self._record_transition_source(func)
             return self._normalize_handler_result(result)
@@ -1098,6 +1126,10 @@ class BaseTask(DefaultTransitionHandlers):
         # 执行派生类的场景处理函数（异常也要记录位置，便于定位出错步骤）
         try:
             result = func(self)
+        except TaskError:
+            raise
+        except Exception as e:
+            raise TaskExecutionError(e) from e
         finally:
             self._record_transition_source(func)
         return self._normalize_handler_result(result)

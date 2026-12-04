@@ -22,4 +22,9 @@ export const schedulerApi = {
   // 无实例→只写配置，不创建实例）
   toggleActivation: (configId: string, taskName: string, state: boolean) =>
     client.put(`/scheduler/tasks/${configId}/${taskName}/activation?state=${state}`),
+  // v0.18 错误条幅（scope=task：任务本次运行内已关闭；scope=system：调度器已停止）
+  getTaskFailures: (configId: string) =>
+    client.get(`/scheduler/task-failures/${configId}`),
+  dismissTaskFailure: (configId: string, key: string) =>
+    client.post(`/scheduler/task-failures/${configId}/${encodeURIComponent(key)}/dismiss`),
 }

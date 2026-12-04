@@ -90,8 +90,12 @@ class TaskStateStore:
         """推送完整状态快照到前端（WS scheduler_snapshot，前端据此零轮询）。
 
         顺序：先回调服务构造参数里的 `on_snapshot`（既有 WS 契约与顺序），再通知订阅者。
+
+        v0.18：快照额外携带 `alerts`（任务级/框架级错误条幅，见 TaskFailureStore）。
+        它不放进 `SchedulerState`（状态真相）而在这里拼装，避免状态类持有失败语义。
         """
         snapshot = self.state.get_snapshot()
+        snapshot["alerts"] = self._alerts()
         callback = getattr(self.service, "on_snapshot", None)
         if callback:
             callback(snapshot)
@@ -101,6 +105,17 @@ class TaskStateStore:
             except Exception as e:
                 # 单个订阅者异常不得影响调度循环与其它订阅者
                 self.logger.warning(f"快照订阅者回调失败（继续其它订阅者）: {e}")
+
+    def _alerts(self) -> list[dict]:
+        """读取错误条幅条目（取不到/异常时返回空表，绝不阻塞快照推送）。"""
+        try:
+            store = getattr(self.service, "task_failure_store", None)
+            if store is None:
+                return []
+            return store.snapshot()
+        except Exception as e:
+            self.logger.warning(f"读取错误条幅失败（本轮按空表推送）: {e}")
+            return []
 
     def subscribe_snapshot(self, callback: Callable[[dict], None]) -> Callable[[dict], None]:
         """订阅完整快照（返回 callback 便于链式/幂等注册）"""

@@ -44,6 +44,15 @@ class ActivationManager:
     def config(self):
         return getattr(self.service, "config", None)
 
+    def _is_failed(self, task_name: str) -> bool:
+        """任务是否在本次运行内被错误关闭（v0.18，见 TaskFailureStore）。"""
+        store = getattr(self.service, "task_failure_store", None)
+        try:
+            return bool(store is not None and store.is_failed(task_name))
+        except Exception as e:
+            self.logger.warning("查询任务失败状态出错（按未关闭处理）: %s", e)
+            return False
+
     # ---------------- 临时启用 ----------------
 
     def ensure_runnable(self, task_name: str) -> bool:
@@ -51,9 +60,17 @@ class ActivationManager:
 
         仅"本次因跨任务激活而启用"的任务会被登记（原本已启用则不做任何改动）。
 
+        v0.18：本次运行内因错误被关闭的任务**拒绝**临时启用，否则别的任务一激活
+        就把它拉起来，条幅与"已关闭"状态就失去意义（用户必须手动重新启用）。
+
         Returns:
             bool: 本次是否执行了临时启用
         """
+        if self._is_failed(task_name):
+            self.logger.warning(
+                "[%s] 本次运行内已因错误关闭，拒绝跨任务激活（需用户手动重新启用）",
+                task_name)
+            return False
         if self.config.get_task_base_config(task_name, "是否启用", False):
             return False
         self.config.set_task_base_config(task_name, "是否启用", True)
@@ -129,6 +146,12 @@ class ActivationManager:
         """切换启用/禁用（与原版 toggle_task_activation 一致）"""
         service = self.service
         self.config.set_task_base_config(task_name, "是否启用", state)
+        if state:
+            # v0.18：用户手动重新启用 → 清除"本次运行内已关闭"的条幅，恢复正常调度
+            try:
+                service.task_failure_store.clear(task_name)
+            except Exception as e:
+                self.logger.warning("清除任务错误条幅失败（继续启用）: %s", e)
         # 用户手动设置优先：清除临时启用登记，避免任务结束后又被恢复为未激活
         self.temp_activated_tasks.pop(task_name, None)
         temp_task = service.task_queue.get_task(task_name)

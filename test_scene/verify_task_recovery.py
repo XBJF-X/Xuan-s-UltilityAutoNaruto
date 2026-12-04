@@ -20,11 +20,12 @@
    `wait_recovery_done` 在任务应答后返回 True、未应答时按宽限超时返回 False；
    `detach_task` 清理残留请求；`task_recovery_grace` 读配置 / 非法值回退并告警一次；
 5. `BaseTask._handle_recovery_request`：自救成功 → 应答监视器并继续执行；
-   自救失败/异常 → 应答监视器后抛 `Stop`（交给 on_stuck 重排期）；
+   自救失败/异常 → 应答监视器后抛 `Stop`（v0.18：清理后由调度器恢复流程接管）；
    无监视器 / 无告警 → 零副作用直接返回；
 6. `BaseTask.recover_from_stuck` 默认实现：场景图有路 → 按图回源；无路 → 通用退出
    点击（X / 返回）；都不可行 → False；
-7. 卡死类停止原因 → `on_stuck` 冷却重试（写入下次执行时间），普通停止保持原排期；
+7. 卡死类停止原因 → 走**过渡保护**（60s 后才允许重跑，P3 由 recovery 门闩取代），
+   普通停止保持原排期 —— v0.18 已取消 "on_stuck 冷却重试"；
 8. 端到端：真实 `_execute` 循环里消费恢复请求 → 自救成功后任务继续跑到完成。
 
 运行：.venv\\Scripts\\python.exe -X utf8 test_scene\\verify_task_recovery.py
@@ -150,6 +151,7 @@ def _make_task_attrs(task, config=None):
     task.ignore_time_window = True
     task.is_temp = False
     task.last_execute_error = None
+    task.last_failure = None
     task.watchdog = None
     task.transition_return = ""
     task.last_unregistered_scene_time = None
@@ -574,7 +576,7 @@ class DefaultRecoverFromStuckTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-#            7. 卡死类停止原因 → on_stuck 冷却重试（不再是过去时刻）            #
+#      7. 卡死类停止 → 过渡保护（60s 后才允许重跑；P3 由 recovery 门闩取代）      #
 # --------------------------------------------------------------------------- #
 class _StopTask(BaseTask):
     source_scene = SOURCE_SCENE
@@ -597,7 +599,7 @@ class _StopTask(BaseTask):
 
 
 class StuckStopRescheduleTest(unittest.TestCase):
-    """卡死类停止必须重排期；普通停止保持原排期（回归保护）。"""
+    """卡死类停止走 60s 过渡保护；普通停止保持原排期（回归保护）。"""
 
     def _run(self, stop_reason):
         task = _StopTask(stop_reason)
@@ -605,7 +607,7 @@ class StuckStopRescheduleTest(unittest.TestCase):
             task._execute()
         return task, "\n".join(cm.output)
 
-    def test_stuck_reason_reschedules_with_cooldown(self):
+    def test_stuck_reason_short_delay_before_recovery_gate(self):
         for reason in (STOP_REASON_STUCK, STOP_REASON_FROZEN):
             with self.subTest(reason=reason):
                 task, logs = self._run(reason)
@@ -614,9 +616,9 @@ class StuckStopRescheduleTest(unittest.TestCase):
                 delay = (task.config.base["下次执行时间"]
                          - datetime.now(TZ).timestamp())
                 self.assertAlmostEqual(
-                    delay, task.error_retry_delay.total_seconds(), delta=10,
-                    msg="卡死停止必须按 on_stuck 写入冷却重试时间"
-                        "（否则下次执行时间留在过去 → 被立刻重跑）")
+                    delay, 60, delta=10,
+                    msg="卡死停止需留出 60s 给 recovery 流程（P3 由门闩取代，"
+                        "不再写 5 分钟冷却）")
 
     def test_plain_stop_keeps_original_schedule(self):
         task, logs = self._run("")

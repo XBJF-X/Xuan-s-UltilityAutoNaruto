@@ -1,21 +1,26 @@
 # -*- coding: utf-8 -*-
-"""验证 BaseTask 任务执行日志与失败重试节流。
+"""验证 BaseTask 任务执行日志与"失败分级"收尾（v0.18）。
 
 背景：任务执行的日志原先集中在 handle_task_exceptions / handle_transition_exceptions
-两个装饰器里，存在这些问题——超时分支丢弃异常详情、未知异常没有 traceback、错误截图
-原因未透传（走了"保存截图"开关且文件名不含原因）、跳过窗口与场景日志每轮循环重复刷屏、
-步骤失败/未知异常后不重排期（按扫描间隔默认 1s 无限重试）。
+两个装饰器里。v0.18 起取消"冷却 5 分钟重试"，异常按"谁的责任"两级处置：
+
+- **任务级**（StepFailedError 及子类 / 执行超时 / 处理函数里的未知异常）：
+  错误截图 + 清理 + 写 `last_failure`（scope=task），**不重排期**；调度器会关闭该任务；
+- **框架级**（TransitionFailedError / 处理函数之外的未捕获异常）：
+  同样留痕，但调度器会停止调度器 + 通知。
 
 本脚本覆盖（全部离线，不依赖设备/配置/模拟器）：
 1. 装饰器保留函数名（functools.wraps）；
 2. 开始日志：触发方式（正常排期 / 立即执行 / 预设顺序）+ 排期规则 + 最长执行时长；
 3. 结束汇总：结果 / 详情 / 耗时 / 下次执行时间；
-4. 步骤失败：ERROR 含类型+消息+位置+截图标记，清理并冷却重试；
-5. 窗口超时 / 执行超时：ERROR 保留异常详情；
-6. 未捕获异常：ERROR 含 traceback，且同样冷却重试；
-7. 被停止：WARNING + 不写下次执行时间（被抢占任务按原排期继续）；
-8. 未到执行时间：结果=未到执行时间 + 重排期；
-9. 真实 _execute 循环：跳过窗口说明与场景日志去重（同一场景只输出一条 INFO）。
+4. 步骤失败：ERROR 含类型+消息+位置+截图标记，写 scope=task 的 last_failure 且不重排期；
+5. 执行超时：ERROR 保留异常详情 + scope=task；
+6. 未捕获异常：ERROR 含 traceback + scope=framework（不重排期）；
+7. 处理函数里的 KeyError/ValueError：包装为 TaskExecutionError → scope=task；
+8. TransitionFailedError：scope=framework；
+9. 被停止：WARNING + 不写下次执行时间（被抢占任务按原排期继续）；
+10. 未到执行时间：结果=未到执行时间 + 重排期；
+11. 真实 _execute 循环：跳过窗口说明与场景日志去重（同一场景只输出一条 INFO）。
 """
 import logging
 import os
@@ -36,6 +41,7 @@ from backend.core.legacy.Exceptions import (  # noqa: E402
     TimeOutDeadLineError,
     TimeOutMaxDurationError,
     TooEarlyToRun,
+    TransitionFailedError,
 )
 from backend.core.legacy.Task.BaseTask import (  # noqa: E402
     BaseTask,
@@ -103,6 +109,7 @@ def _make_attrs(task, config=None, save_recorder=None, force=False, ignore=False
     task.ignore_time_window = ignore
     task.is_temp = False
     task.last_execute_error = None
+    task.last_failure = None
     task.watchdog = None
     task.transition_return = ""
     task.last_unregistered_scene_time = None
@@ -182,8 +189,8 @@ class ExecutionLogTest(unittest.TestCase):
         self.assertIn("结果=完成", logs)
         self.assertIn("详情=组织争霸任务暂未实现", logs)
 
-    def test_step_failed_error_and_cooldown(self):
-        """步骤失败：ERROR 带类型/消息/截图标记，清理并冷却重试（不再 1s 级无限重试）"""
+    def test_step_failed_error_closes_task(self):
+        """步骤失败：ERROR 带类型/消息/截图标记，写 scope=task 且不重排期（交由调度器关任务）"""
         shots = []
 
         def recorder(task_name, reason=""):
@@ -191,17 +198,19 @@ class ExecutionLogTest(unittest.TestCase):
 
         task, logs = self._run(_raise(StepFailedError("元素 [确定] 未定义")),
                                save_recorder=recorder)
-        self.assertIn("✖ 步骤执行失败: StepFailedError: 元素 [确定] 未定义", logs)
+        self.assertIn("✖ 任务执行失败: StepFailedError: 元素 [确定] 未定义", logs)
         self.assertIn("错误截图=已保存", logs)
-        self.assertIn("冷却重试=5m00s后", logs)
+        self.assertNotIn("冷却重试", logs, "v0.18 已取消冷却重试")
         self.assertEqual(shots, [("编号任务", "StepFailedError")],
                          "错误截图必须透传 reason（决定开关与文件名）")
         self.assertEqual(task.last_execute_error, "元素 [确定] 未定义")
         self.assertEqual(task.reset_calls, 1, "失败时应复位进度")
-        delay = task.config.base["下次执行时间"] - datetime.now(TZ).timestamp()
-        self.assertAlmostEqual(delay, 300, delta=10,
-                               msg="失败后应写入约 5 分钟的冷却重试时间")
-        self.assertIn("结果=步骤失败", logs)
+        self.assertIsNotNone(task.last_failure)
+        self.assertEqual(task.last_failure["scope"], "task")
+        self.assertEqual(task.last_failure["kind"], "data")
+        self.assertEqual(task.config.base["下次执行时间"], 0,
+                         "任务级失败不重排期（由调度器关闭任务）")
+        self.assertIn("结果=任务失败", logs)
 
     def test_deadline_timeout_keeps_detail(self):
         """窗口超时：ERROR 必须保留异常里的 DDL 时刻（旧实现丢弃了 e）"""
@@ -214,24 +223,38 @@ class ExecutionLogTest(unittest.TestCase):
         self.assertGreater(task.config.base["下次执行时间"], 0)
 
     def test_max_duration_timeout_keeps_detail(self):
-        """执行超时：ERROR 必须保留异常里的当前时刻"""
+        """执行超时：ERROR 必须保留异常里的当前时刻，且按任务级关闭（不重排期）"""
         msg = "[MaxDuration]任务执行超时:2026-09-10 14:00:00"
         task, logs = self._run(_raise(TimeOutMaxDurationError(msg)))
         self.assertIn("✖ 执行超时（超过最长执行时长 10m00s）: "
                       f"TimeOutMaxDurationError: {msg}", logs)
         self.assertIn("结果=执行超时", logs)
         self.assertEqual(task.last_execute_error, msg)
+        self.assertEqual(task.last_failure["scope"], "task")
+        self.assertEqual(task.last_failure["kind"], "timeout")
+        self.assertEqual(task.config.base["下次执行时间"], 0,
+                         "执行超时按任务级关闭，不重排期")
 
     def test_unknown_exception_has_traceback(self):
-        """未捕获异常：ERROR 必须带 traceback（旧实现只有一行"未知错误"）"""
+        """处理函数之外的未捕获异常：ERROR 带 traceback，按框架级处理"""
         task, logs = self._run(_raise(ValueError("boom")))
         self.assertIn("✖ 未捕获异常: ValueError: boom", logs)
         self.assertIn("Traceback (most recent call last)", logs)
-        self.assertIn("冷却重试=5m00s后", logs)
+        self.assertNotIn("冷却重试", logs)
         self.assertEqual(task.last_execute_error, "boom")
         self.assertEqual(task.reset_calls, 1, "未捕获异常也应复位进度")
-        delay = task.config.base["下次执行时间"] - datetime.now(TZ).timestamp()
-        self.assertAlmostEqual(delay, 300, delta=10)
+        self.assertEqual(task.last_failure["scope"], "framework",
+                         "框架级：由调度器停调度器 + 通知")
+        self.assertEqual(task.config.base["下次执行时间"], 0,
+                         "框架级失败同样不重排期")
+
+    def test_transition_failure_is_framework_scope(self):
+        """TransitionFailedError → 框架级（场景图/路由被破坏）"""
+        task, logs = self._run(_raise(TransitionFailedError("无 忍界指引 → 丰饶之间 的跳转路径")))
+        self.assertIn("✖ 框架错误（跳转失败）", logs)
+        self.assertEqual(task.last_failure["scope"], "framework")
+        self.assertEqual(task.last_failure["kind"], "transition")
+        self.assertIn("结果=框架错误", logs)
 
     def test_stop_warns_and_keeps_schedule(self):
         """被停止（抢占/调度器停止/卡死处理）：只清理，不写下次执行时间"""
@@ -304,6 +327,11 @@ def _handler_step_failed(task):
     raise StepFailedError("元素 [确定] 未定义")
 
 
+def _handler_crash(task):
+    task.handler_calls += 1
+    raise ValueError("bad key")
+
+
 class LoopExecutionLogTest(unittest.TestCase):
     """真实 _execute 循环：日志去重 + 错误日志带处理函数位置"""
 
@@ -334,15 +362,27 @@ class LoopExecutionLogTest(unittest.TestCase):
         self.assertIn("■ 执行结束", logs)
 
     def test_error_log_contains_handler_location(self):
-        """步骤失败日志给出出错场景处理函数的源码位置，便于直接定位"""
+        """任务失败日志给出出错场景处理函数的源码位置，便于直接定位"""
         task = self._make_task(_handler_step_failed)
         with self.assertLogs("verify.task", level=logging.DEBUG) as cm:
             task._execute()
         logs = "\n".join(cm.output)
-        self.assertIn("✖ 步骤执行失败: StepFailedError: 元素 [确定] 未定义", logs)
+        self.assertIn("✖ 任务执行失败: StepFailedError: 元素 [确定] 未定义", logs)
         self.assertIn("位置=", logs)
         self.assertIn("verify_task_execution_logging.py", logs)
-        self.assertIn("冷却重试=5m00s后", logs)
+        self.assertNotIn("冷却重试", logs)
+        self.assertEqual(task.last_failure["scope"], "task")
+
+    def test_handler_crash_wrapped_as_task_execution_error(self):
+        """处理函数里的 ValueError → TaskExecutionError（任务级），不停调度器"""
+        task = self._make_task(_handler_crash)
+        with self.assertLogs("verify.task", level=logging.DEBUG) as cm:
+            task._execute()
+        logs = "\n".join(cm.output)
+        self.assertIn("✖ 任务代码异常: TaskExecutionError: ValueError: bad key", logs)
+        self.assertIn("Traceback (most recent call last)", logs)
+        self.assertEqual(task.last_failure["scope"], "task")
+        self.assertEqual(task.last_failure["kind"], "task_code")
 
 
 class RealTaskCompatibilityTest(unittest.TestCase):

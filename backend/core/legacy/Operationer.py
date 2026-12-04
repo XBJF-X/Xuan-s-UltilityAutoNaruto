@@ -10,7 +10,10 @@ from backend.core.legacy.Clicker import Clicker
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Device import Device
 from backend.core.legacy.Enums import ElementType
-from backend.core.legacy.Exceptions import StepFailedError, Stop
+from backend.core.legacy.Exceptions import (
+    ElementNotDefinedError,
+    Stop,
+)
 from backend.core.legacy.OcrText import OcrResultList, OcrText
 from backend.core.legacy.Recognizer import Recognizer
 from backend.core.legacy.Scene.SceneGraph import SceneGraph
@@ -165,7 +168,8 @@ class Operationer:
         if scene_name:
             return self.scene_graph.get_element(scene_name, element_name)
         if self.current_scene is None:
-            raise StepFailedError(f"当前场景未设置，无法获取元素 [{element_name}]")
+            raise ElementNotDefinedError(
+                f"当前场景未设置，无法获取元素 [{element_name}]")
         return self.scene_graph.get_element(self.current_scene.name,
                                             element_name)
 
@@ -743,12 +747,12 @@ class Operationer:
         return False
 
     def _resolve_element(self, element) -> Element:
-        """将元素名解析为 Element 对象；解析失败抛出 StepFailedError"""
+        """将元素名解析为 Element 对象；解析失败抛出 ElementNotDefinedError"""
         if isinstance(element, str):
             element_name = element
             element = self.get_element(element)
             if element is None:
-                raise StepFailedError(f"元素 [{element_name}] 未定义")
+                raise ElementNotDefinedError(f"元素 [{element_name}] 未定义")
         return element
 
     def _extract_stable_kwargs(self, kwargs) -> dict:

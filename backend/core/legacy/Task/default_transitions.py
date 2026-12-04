@@ -14,7 +14,10 @@
 """
 import time
 
-from backend.core.legacy.Exceptions import StepFailedError
+from backend.core.legacy.Exceptions import (
+    ConfigInvalidError,
+    ElementNotDefinedError,
+)
 from backend.core.legacy.Task.transition_registry import TransitionOn
 
 
@@ -33,11 +36,11 @@ class DefaultTransitionHandlers:
         self.logger.info("出现二级密码窗口")
         password = self.config.get_config("二级密码")
         if len(password) != 6:
-            raise StepFailedError("请检查二级密码！")
+            raise ConfigInvalidError("请检查二级密码！")
         # 输入操作
         input_el = self.operationer.get_element("输入框")
         if input_el is None:
-            raise StepFailedError("未找到二级密码输入框")
+            raise ElementNotDefinedError("未找到二级密码输入框")
         self.operationer.click_and_input(input_el, password)
         # 点击二级密码-确定
         confirm_el = self.operationer.get_element("确定")

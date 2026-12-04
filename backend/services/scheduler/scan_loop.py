@@ -40,6 +40,17 @@ class ScanLoop:
         self.scanning = False
         self.thread = None
 
+    @staticmethod
+    def _is_failed(service: Any, task_name: str) -> bool:
+        """任务是否在本次运行内被错误关闭（兼容不带 failure_store 的测试替身）。"""
+        store = getattr(service, "task_failure_store", None)
+        if store is None:
+            return False
+        try:
+            return bool(store.is_failed(task_name))
+        except Exception:
+            return False
+
     @property
     def logger(self) -> logging.Logger:
         return self.service.logger
@@ -114,6 +125,15 @@ class ScanLoop:
         if self.scanning:
             return
 
+        # v0.18：框架级错误请求停机 —— 在扫描线程里真正 stop()（stop 会 join 任务线程，
+        # 不能在任务线程里调）
+        take_stop = getattr(service, "_take_framework_stop_request", None)
+        stop_reason = take_stop() if callable(take_stop) else ""
+        if stop_reason:
+            self.logger.warning("按框架级错误停止调度器：%s", stop_reason)
+            service.stop(stop_reason)
+            return
+
         self.scanning = True
         try:
             if service.run_once:
@@ -144,15 +164,20 @@ class ScanLoop:
         commands: list[tuple] = []
 
         # ---- 1. 等待队列(2) → 就绪队列(1)：先判定，不落状态 ----
+        # v0.18：本次运行内因错误关闭的任务直接跳过（内存标记，不写 是否启用）
         due_tasks = []
         for task in service.task_queue.get_tasks_by_status(2):
+            if self._is_failed(service, task.task_name):
+                continue
             # TaskPlanner 纯逻辑判断：已启用且下次执行时间已到
             if service.planner.is_due(task, now):
                 due_tasks.append(task)
                 commands.append(("mark_ready", task))
 
         # ---- 2. 就绪队列(1) → 执行(0)：模拟迁移后的就绪集合 ----
-        ready_tasks = list(service.task_queue.get_tasks_by_status(1)) + due_tasks
+        ready_tasks = [task for task in service.task_queue.get_tasks_by_status(1)
+                       if not self._is_failed(service, task.task_name)]
+        ready_tasks += due_tasks
         # TaskPlanner 选择：优先立即执行标记，否则按优先级取最高
         next_task = service.planner.pick_next(ready_tasks)
         if next_task is not None:
@@ -227,6 +252,9 @@ class ScanLoop:
             task_name = service.preset_runner.pop_next()
             task = service.task_queue.get_task(task_name)
             if task is None:
+                continue
+            if self._is_failed(service, task_name):
+                self.logger.info(f"预设任务本次运行内已因错误关闭，跳过: {task_name}")
                 continue
             if not task.is_activated:
                 self.logger.info(f"预设任务未勾选，跳过: {task_name}")

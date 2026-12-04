@@ -10,6 +10,7 @@
 from backend.services.scheduler.activation_manager import ActivationManager
 from backend.services.scheduler.constants import IDLE_NOTIFY_THRESHOLD
 from backend.services.scheduler.device_runtime import DeviceRuntime
+from backend.services.scheduler.failure_store import TaskFailureStore
 from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
 from backend.services.scheduler.idle_notifier import IdleNotifier
 from backend.services.scheduler.preset_runner import PresetRunner
@@ -17,4 +18,4 @@ from backend.services.scheduler.scan_loop import ScanLoop
 from backend.services.scheduler.task_state_store import TaskStateStore
 
 __all__ = ["ActivationManager", "DeviceRuntime", "IdleNotifier", "PresetRunner",
-           "ScanLoop", "IDLE_NOTIFY_THRESHOLD"]
+           "ScanLoop", "TaskFailureStore", "IDLE_NOTIFY_THRESHOLD"]
