@@ -165,14 +165,22 @@ class CheckUpdateGateTest(unittest.TestCase):
 
 
 class NoNewEndpointsTest(unittest.TestCase):
-    """本改动不新增 REST 端点（verify_layering_rules 断言 /api/utils 恰好 16 个）。"""
+    """端点数量守卫：防止改版本线闸门时顺手多挂端点。
+
+    基线会随"有意的功能新增"上调，改这里必须同时改 `verify_layering_rules`
+    的 `test_endpoints_preserved`（两处数字保持一致）：
+    - 13 原有 + 3 离线回滚（v0.17.82）
+    - + 2 OCR 加速设备（ocr-devices / ocr-engine/rebuild，v0.18.2）
+    """
+
+    _EXPECTED_UTILS_ENDPOINTS = 18
 
     def test_utils_endpoint_count_unchanged(self):
         import backend.main as main_module
         spec = main_module.app.openapi()
         utils_paths = [p for p in spec["paths"] if p.startswith("/api/utils")]
-        self.assertEqual(len(utils_paths), 16,
-                         f"utils 端点数变化（本次只改分支闸门）：{sorted(utils_paths)}")
+        self.assertEqual(len(utils_paths), self._EXPECTED_UTILS_ENDPOINTS,
+                         f"utils 端点数变化（改动需同步两处基线）：{sorted(utils_paths)}")
 
 
 if __name__ == "__main__":

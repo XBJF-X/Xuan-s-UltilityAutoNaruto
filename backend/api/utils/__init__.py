@@ -130,8 +130,15 @@ from backend.api.utils.feedback import (
 )
 from backend.api.utils import feedback  # noqa: F401
 
+from backend.api.utils.ocr import (
+    get_ocr_devices,
+    rebuild_ocr_engine,
+)
+from backend.api.utils import ocr  # noqa: F401
+
 router = APIRouter()
 router.include_router(logs.router)
 router.include_router(update.router)
 router.include_router(feedback.router)
 router.include_router(system.router)
+router.include_router(ocr.router)

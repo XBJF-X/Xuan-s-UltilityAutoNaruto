@@ -454,9 +454,10 @@ class Recognizer:
             self.logger.warning(f"[{ocr_area.name}] 不是 OcrArea 类型，跳过 OCR 识别")
             return []
 
-        # 惰性获取全局共享 OCR 识别器（所有配置复用同一份 ONNX 模型，避免多开内存翻倍）
-        if self._onnx_ocr is None:
-            self._onnx_ocr = get_shared_onnx_ocr()
+        # 惰性获取全局共享 OCR 识别器（所有配置复用同一份 ONNX 模型，避免多开内存翻倍）。
+        # 每次都向共享单例取（而不是只取一次并缓存）：设置页切换加速设备/重建引擎后，
+        # 已经创建过的 Recognizer 也能立即用上新引擎；命中已是单例，开销只是一次函数调用。
+        self._onnx_ocr = get_shared_onnx_ocr()
 
         # 第 1 级：原图链路（与历史行为一致：原 ROI + 必要预放大 + 原图识别）
         primary = self._ocr_roi_once(scene_img, ocr_area)

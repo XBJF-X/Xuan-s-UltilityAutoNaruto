@@ -80,6 +80,12 @@ export const utilsApi = {
   // mode: 'mumu' | 'ld'；返回 { ok, dll_ok, manager_ok, missing: string[] }
   validateInstallPath: (mode: 'mumu' | 'ld', path: string) =>
     client.post('/utils/install-path', { mode, path }),
+  // OCR 加速设备清单（DXGI 枚举；index 即 DirectML 的 device_id），
+  // refresh=true 时清掉探测缓存重新探测。返回 { ok, adapters, recommended, pref, resolved, accel }
+  ocrDevices: (refresh = false) =>
+    client.get('/utils/ocr-devices', { params: refresh ? { refresh: 1 } : {} }),
+  // 按当前设置重建共享 OCR 引擎（改完 OCR加速设备/OCR低内存模式后调用）
+  rebuildOcrEngine: () => client.post('/utils/ocr-engine/rebuild'),
 }
 
 // ===== 健康检查 =====

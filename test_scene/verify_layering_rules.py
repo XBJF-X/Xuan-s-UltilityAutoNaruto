@@ -116,11 +116,16 @@ class UtilsPackageTest(unittest.TestCase):
         utils_paths = sorted(p for p in spec["paths"] if p.startswith("/api/utils"))
         # 13（原有）+ 3（离线回滚：update-packages / rollback / rollback-status，
         # 由 backend/api/recovery.py 独立注册，见 v0.17.82）
-        self.assertEqual(len(utils_paths), 16, f"utils 端点数变化: {utils_paths}")
+        # + 2（OCR 加速设备：ocr-devices / ocr-engine/rebuild，v0.18.2，见
+        #      docs/optimization-plan-memory-ocr-adb.md §2）
+        self.assertEqual(len(utils_paths), 18, f"utils 端点数变化: {utils_paths}")
         self.assertIn("/api/utils/log-history", utils_paths)
         self.assertIn("/api/utils/check-update", utils_paths)
         self.assertIn("/api/utils/feedback/package", utils_paths)
         self.assertIn("/api/utils/open-log-dir", utils_paths)
+        # OCR 加速设备（全局设置下拉 + 改完重建引擎）
+        self.assertIn("/api/utils/ocr-devices", utils_paths)
+        self.assertIn("/api/utils/ocr-engine/rebuild", utils_paths)
         # 回滚入口必须存在，且不能挂在 utils 包内（否则更新链路坏掉时一起失效）
         self.assertIn("/api/utils/update-packages", utils_paths)
         self.assertIn("/api/utils/rollback", utils_paths)

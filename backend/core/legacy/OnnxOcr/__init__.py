@@ -19,15 +19,22 @@ class OnnxOcr:
     rec_model=get_real_path("bin/ppocrv5/rec.onnx")
     rec_dict=get_real_path("bin/ppocrv5/ppocrv5_dict.txt")
 
-    def __init__(self,parent_logger=None,use_gpu=False):
+    def __init__(self,parent_logger=None,use_gpu=False,gpu_id=None):
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
-        self.engine = ONNXPaddleOcr(
-        use_gpu=use_gpu,
-        use_angle_cls=False,
-        det_model_dir=str(self.det_model),
-        rec_model_dir=str(self.rec_model),
-        rec_char_dict_path=str(self.rec_dict),
-    )
+        # gpu_id = DirectML 的 device_id（= DXGI 枚举序）。None 表示沿用旧默认值 0。
+        # 选择逻辑在 backend/runtime/gpu_adapters.py（自动优先独显 / 用户自选），
+        # 这里只负责把它透传给 onnxruntime（args.gpu_id 由 predict_* 读取）。
+        self.gpu_id = gpu_id
+        engine_kwargs = dict(
+            use_gpu=use_gpu,
+            use_angle_cls=False,
+            det_model_dir=str(self.det_model),
+            rec_model_dir=str(self.rec_model),
+            rec_char_dict_path=str(self.rec_dict),
+        )
+        if gpu_id is not None:
+            engine_kwargs["gpu_id"] = int(gpu_id)
+        self.engine = ONNXPaddleOcr(**engine_kwargs)
         # 共享单例并发安全：OCR 推理串行化
         self._lock = threading.Lock()
         # 是否已处于 CPU 兜底模式：DirectML 推理失败自动重建 CPU 引擎后置 True，
@@ -142,24 +149,80 @@ class OnnxOcr:
 # 所有配置/Recognizer 复用同一份，避免多配置多开时各自加载一份导致内存按配置数翻倍。
 _shared_onnx_ocr: "OnnxOcr | None" = None
 _shared_onnx_ocr_lock = threading.Lock()
+# 上次解析出的设备选择（供 /api/utils/dependency-check 汇报，避免重复探测）
+_shared_device_choice = None
+
+
+def _resolve_device_choice():
+    """解析 OCR 设备（自动选独显 / 用户自选 / 低内存模式），失败回落 CPU。
+
+    隔离在独立函数里，便于回归脚本打桩（不真正建 DirectML 会话）。
+    """
+    from backend.runtime.gpu_adapters import resolve_ocr_device
+    return resolve_ocr_device()
 
 
 def get_shared_onnx_ocr() -> "OnnxOcr":
     """获取全局共享 OnnxOcr 实例（惰性创建，线程安全）。
 
-    默认启用 GPU（DirectML）加速，可通过 [助手设置] OCR加速 关闭；
-    GPU 不可用（无 DX12/驱动问题）时 onnxruntime 自动回退 CPU。
+    设备选择见 ``backend/runtime/gpu_adapters.py``：
+    - ``[助手设置] OCR低内存模式=True`` → 强制 CPU；
+    - ``[助手设置] OCR加速=False`` → CPU；
+    - ``[助手设置] OCR加速设备=cpu`` → CPU；
+    - ``OCR加速设备=<下标>`` → 用该 DXGI 适配器（探测不通过则回落到自动）；
+    - ``OCR加速设备=auto``（默认）→ 推荐独显 → 核显 → CPU。
+    过去的实现固定 ``device_id=0``，在双显卡笔记本上通常就是核显（甚至虚拟显示适配器，
+    onnxruntime 还会静默回落 CPU）。
     """
-    global _shared_onnx_ocr
+    global _shared_onnx_ocr, _shared_device_choice
     if _shared_onnx_ocr is None:
         with _shared_onnx_ocr_lock:
             if _shared_onnx_ocr is None:
-                use_gpu = True
+                choice = None
                 try:
-                    from backend.core.settings_store import SettingsService
-                    use_gpu = SettingsService().getboolean(
-                        "助手设置", "OCR加速", default=True)
-                except Exception:
-                    use_gpu = True
-                _shared_onnx_ocr = OnnxOcr(use_gpu=use_gpu)
+                    choice = _resolve_device_choice()
+                except Exception as e:
+                    # 设备解析属于增强能力：失败只降级，不影响 OCR 可用性
+                    logging.getLogger("OnnxOcr").warning(
+                        "OCR 加速设备解析失败，回落 CPU: %s", e, exc_info=e)
+                if choice is None:
+                    from backend.runtime.gpu_adapters import OcrDeviceChoice
+                    choice = OcrDeviceChoice(
+                        use_gpu=False, index=None, name="CPU", kind="cpu",
+                        reason="resolve_failed", detail="设备解析异常，按 CPU 运行")
+                try:
+                    from backend.runtime.gpu_adapters import describe
+                    logging.getLogger("OnnxOcr").info(describe(choice))
+                except Exception as e:
+                    logging.getLogger("OnnxOcr").debug("OCR 设备日志输出失败: %s", e)
+                _shared_device_choice = choice
+                _shared_onnx_ocr = OnnxOcr(
+                    use_gpu=choice.use_gpu,
+                    gpu_id=choice.index if choice.use_gpu else None)
     return _shared_onnx_ocr
+
+
+def reset_shared_onnx_ocr() -> None:
+    """丢弃共享 OCR 引擎（设置页改设备后调用，下次 OCR 时按新设置重建）。
+
+    注意：旧的 DirectML 设备/显存**不会归还**（DirectML 设备是进程级的，实测销毁
+    引擎后 RSS 只回落 5MB），所以"改完立刻省内存"需要重启程序；这里只保证
+    新设置能对后续识别生效。
+    """
+    global _shared_onnx_ocr, _shared_device_choice
+    with _shared_onnx_ocr_lock:
+        _shared_onnx_ocr = None
+        _shared_device_choice = None
+
+
+def get_ocr_device_status() -> dict:
+    """当前 OCR 设备状态（不探测、不建引擎，供依赖自检汇报）。
+
+    Returns:
+        dict: ``{"engine_loaded": bool, "choice": {...} | None}``
+    """
+    choice = _shared_device_choice
+    return {
+        "engine_loaded": _shared_onnx_ocr is not None,
+        "choice": choice.as_dict() if choice is not None else None,
+    }

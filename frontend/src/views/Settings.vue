@@ -52,6 +52,23 @@
                 >
               </div>
             </template>
+            <!-- OCR 加速设备：下拉选择（auto / cpu / 具体 DXGI 适配器编号）。
+                 DirectML 的 device_id 就是 DXGI 枚举序，0 通常是"接主显示的那块"，
+                 双显卡笔记本上往往就是核显——所以不能再用固定 0。 -->
+            <template v-else-if="isOcrDeviceKey(section, key)">
+              <div class="param-control ocr-device-control">
+                <n-select
+                  :value="normalizeOcrValue(val)"
+                  :options="ocrDeviceOptions"
+                  :loading="ocrDevicesLoading"
+                  style="width: 380px"
+                  @update:value="(v: string) => onOcrDeviceChange(v)"
+                />
+                <n-button size="small" :loading="ocrDevicesLoading" @click="refreshOcrDevices">
+                  重新探测
+                </n-button>
+              </div>
+            </template>
             <div v-else class="param-control">
               <n-switch
                 v-if="isBool(val)"
@@ -108,6 +125,20 @@
           >
             {{ installHint }}
           </div>
+          <!-- OCR 加速设备提示：显示当前解析结果 + 核显风险 + 低内存模式说明 -->
+          <div
+            v-if="section === '助手设置' && ocrDeviceHint"
+            class="install-hint"
+            :class="'hint-' + ocrHintType"
+          >
+            {{ ocrDeviceHint }}
+          </div>
+          <div v-if="section === '助手设置'" class="install-hint hint-default">
+            OCR 加速设备：auto = 自动优先独显（跳过核显/虚拟显示/软件渲染适配器）；
+            指定编号则用该适配器，探测不通过会自动回落到 auto。核显跑 DirectML 占用的是
+            系统共享内存（会和模拟器抢），所以装了独显建议保持 auto 或指定独显。
+            切换设备后旧设备占用的显存要重启程序才会释放。
+          </div>
         </div>
       </div>
     </div>
@@ -115,7 +146,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { NIcon, useMessage } from 'naive-ui'
 import { RefreshOutlined } from '@vicons/material'
 import { settingsApi, utilsApi } from '@/api/client'
@@ -243,10 +274,132 @@ async function onSet(section: string, key: string, value: string) {
     if (settings.value[section]) {
       settings.value[section][key] = value
     }
+    // OCR 相关开关改动后：按新设置重建共享 OCR 引擎，并刷新"当前解析结果"
+    if (section === '助手设置' && OCR_SETTING_KEYS.includes(key)) {
+      await rebuildOcrEngine()
+      await refreshOcrDevices()
+    }
   } catch (e) {
     console.error('保存全局设置失败:', e)
     message.error(`保存 ${key} 失败`)
     load()
+  }
+}
+
+// ===== OCR 加速设备（DirectML 的 device_id = DXGI 枚举序）=====
+const OCR_DEVICE_KEY = 'OCR加速设备'
+const OCR_LOW_MEMORY_KEY = 'OCR低内存模式'
+const OCR_ENABLED_KEY = 'OCR加速'
+const OCR_SETTING_KEYS = [OCR_ENABLED_KEY, OCR_DEVICE_KEY, OCR_LOW_MEMORY_KEY]
+
+const OCR_KIND_CN: Record<string, string> = {
+  discrete: '独显',
+  integrated: '核显',
+  virtual: '虚拟显示',
+  software: '软件渲染',
+  unknown: '未知',
+  cpu: 'CPU',
+}
+
+const ocrDevicesLoading = ref(false)
+const ocrAdapters = ref<any[]>([])
+const ocrResolved = ref<any>(null)
+const ocrRecommended = ref<number | null>(null)
+const ocrHintType = ref<'default' | 'success' | 'warning' | 'error'>('default')
+const ocrDeviceHint = ref('')
+
+function isOcrDeviceKey(section: string, key: string): boolean {
+  return section === '助手设置' && key === OCR_DEVICE_KEY
+}
+
+/** 设置值规范化：空 → auto；数字 → 去前导零；其它 → 小写 */
+function normalizeOcrValue(v: string): string {
+  const s = (v ?? '').trim().toLowerCase()
+  if (!s) return 'auto'
+  if (/^\d+$/.test(s)) return String(parseInt(s, 10))
+  return s
+}
+
+const ocrDeviceOptions = computed(() => {
+  const options: { label: string; value: string; disabled?: boolean }[] = [
+    { label: '自动（推荐：优先独显）', value: 'auto' },
+    { label: '不用 GPU（纯 CPU 推理，最省内存）', value: 'cpu' },
+  ]
+  for (const adapter of ocrAdapters.value) {
+    const kind = OCR_KIND_CN[adapter.kind] ?? adapter.kind
+    const vram = adapter.vram_mb ? `${adapter.vram_mb}MB` : '共享内存'
+    const mark = adapter.recommended ? '  ← 推荐' : ''
+    options.push({
+      label: `#${adapter.index} ${adapter.name}（${kind}，${vram}）${mark}`,
+      value: String(adapter.index),
+      // 软件渲染/虚拟显示适配器选了也没用（DirectML 会静默回落 CPU），直接禁选
+      disabled: adapter.kind === 'software' || adapter.kind === 'virtual',
+    })
+  }
+  return options
+})
+
+async function refreshOcrDevices(refresh = false) {
+  ocrDevicesLoading.value = true
+  try {
+    const res = await utilsApi.ocrDevices(refresh)
+    const data = res.data ?? {}
+    ocrAdapters.value = data.adapters ?? []
+    ocrResolved.value = data.resolved ?? null
+    ocrRecommended.value = data.recommended ?? null
+    updateOcrDeviceHint(data)
+  } catch (e) {
+    console.error('获取 OCR 加速设备失败:', e)
+    ocrDeviceHint.value = '获取 OCR 加速设备失败（可点「重新探测」重试）'
+    ocrHintType.value = 'error'
+  } finally {
+    ocrDevicesLoading.value = false
+  }
+}
+
+function updateOcrDeviceHint(data: any) {
+  const items = settings.value['助手设置'] ?? {}
+  if (String(items[OCR_ENABLED_KEY] ?? '').trim().toLowerCase() === 'false') {
+    ocrDeviceHint.value = '[助手设置] OCR加速 已关闭：OCR 使用 CPU 推理（功能正常，速度较慢）。'
+    ocrHintType.value = 'default'
+    return
+  }
+  if (String(items[OCR_LOW_MEMORY_KEY] ?? '').trim().toLowerCase() === 'true') {
+    ocrDeviceHint.value = '已开启 OCR 低内存模式：强制 CPU 推理，约省 230MB 常驻内存，代价是识别变慢。'
+    ocrHintType.value = 'default'
+    return
+  }
+  const resolved = data?.resolved ?? ocrResolved.value
+  if (!resolved) {
+    ocrDeviceHint.value = '尚未解析出 OCR 加速设备（首次识别时自动确定）。'
+    ocrHintType.value = 'default'
+    return
+  }
+  const accel = data?.accel ?? {}
+  const predicted = accel?.device?.predicted ?? {}
+  let text = `当前将使用：${resolved.label ?? ''}`
+  if (predicted?.kind === 'integrated' || accel?.device?.suggest_discrete) {
+    text += '。检测到本机有独显，建议改为「自动」或指定独显：核显跑 OCR 会占用系统共享内存并更慢。'
+    ocrHintType.value = 'warning'
+  } else if (resolved.use_gpu === false) {
+    ocrHintType.value = 'default'
+  } else {
+    ocrHintType.value = 'success'
+  }
+  ocrDeviceHint.value = text
+}
+
+async function onOcrDeviceChange(value: string) {
+  await onSet('助手设置', OCR_DEVICE_KEY, normalizeOcrValue(value))
+  message.success('已切换 OCR 加速设备（旧设备占用的显存需重启程序才释放）')
+}
+
+async function rebuildOcrEngine() {
+  try {
+    await utilsApi.rebuildOcrEngine()
+  } catch (e) {
+    console.error('重建 OCR 引擎失败:', e)
+    message.warning('OCR 引擎重建失败，改动将在下次识别时生效')
   }
 }
 
@@ -330,6 +483,8 @@ async function checkInstallPath(key: string) {
 
 onMounted(() => {
   load()
+  // OCR 加速设备清单：只有全局设置页需要（会建一次 DirectML 会话做探测，故不放在启动路径）
+  refreshOcrDevices()
 })
 </script>
 

@@ -3,6 +3,7 @@
 阶段 3.4：由 backend/api/utils.py 拆分而来；
 模块级 logger 名为 "backend.api.utils"（与拆分前一致，保证日志连续性与
 既有测试的 assertLogs("backend.api.utils") 继续有效）。"""
+import sys
 import threading
 
 import logging
@@ -93,10 +94,97 @@ def _ocr_accel_enabled() -> bool:
         return True
 
 
+def _read_ocr_setting(key: str, default: str = "") -> str:
+    """读一个 OCR 相关设置项（失败按默认值，不抛异常）。"""
+    try:
+        from backend.services.settings_service import SettingsService
+        value = SettingsService().get("助手设置", key)
+        return str(value if value is not None else default)
+    except Exception:
+        return default
+
+
+def _ocr_device_summary() -> dict:
+    """当前 / 预测的 OCR 加速设备（**不建引擎、不探测**，避免自检把 DML 设备建起来）。
+
+    `device_id` 是 DXGI 枚举序，默认的 0 在双显卡笔记本上通常是核显——这里把
+    "设置要求什么" 与 "按硬件推断会选什么" 都报出来，前端/反馈里能一眼看出
+    "OCR 是否跑在核显上"。
+
+    Returns:
+        dict: {
+          ``pref``: 设置里的原始选择（auto / cpu / 下标）
+          ``low_memory``: OCR低内存模式是否开启
+          ``recommended`` / ``adapters``: 本机适配器（含种类）
+          ``predicted``: 按设置+硬件推断的选择（未探测）
+          ``engine_loaded`` / ``active``: 引擎已建时的**真实**设备
+          ``suggest_discrete``: 当前会走核显但机器上有独显（前端可提示切换）
+          ``error``: 采集异常（非空表示这部分信息不可用）
+        }
+    """
+    summary = {
+        "pref": None, "low_memory": False, "recommended": None, "adapters": [],
+        "predicted": None, "engine_loaded": False, "active": None,
+        "suggest_discrete": False, "error": "",
+    }
+    try:
+        from backend.runtime import gpu_adapters as gpu
+        pref = gpu.normalize_device_pref(
+            _read_ocr_setting(gpu.KEY_DEVICE, gpu.DEFAULT_DEVICE_PREF))
+        low_memory = gpu.parse_bool(_read_ocr_setting(gpu.KEY_LOW_MEMORY, "False"))
+        adapters = gpu.list_adapters()
+        best = gpu.recommend(adapters)
+        summary.update({
+            "pref": pref,
+            "low_memory": low_memory,
+            "adapters": [a.as_dict() for a in adapters],
+            "recommended": best.as_dict() if best is not None else None,
+        })
+        if low_memory:
+            summary["predicted"] = {"use_gpu": False, "reason": "low_memory"}
+        elif pref == "cpu":
+            summary["predicted"] = {"use_gpu": False, "reason": "user_cpu"}
+        elif pref.isdigit() and any(a.index == int(pref) for a in adapters):
+            picked = next(a for a in adapters if a.index == int(pref))
+            summary["predicted"] = {"use_gpu": True, "index": picked.index,
+                                    "name": picked.name, "kind": picked.kind,
+                                    "reason": "user_pick"}
+        elif best is not None:
+            summary["predicted"] = {"use_gpu": True, "index": best.index,
+                                    "name": best.name, "kind": best.kind,
+                                    "reason": "auto"}
+        else:
+            summary["predicted"] = {"use_gpu": False,
+                                    "reason": "no_usable_adapter"}
+        predicted = summary["predicted"] or {}
+        summary["suggest_discrete"] = bool(
+            predicted.get("use_gpu")
+            and predicted.get("kind") == gpu.KIND_INTEGRATED
+            and any(a.kind == gpu.KIND_DISCRETE for a in adapters))
+    except Exception as e:
+        summary["error"] = f"设备信息采集失败: {type(e).__name__}: {e}"
+
+    # 引擎已加载时报告**真实**设备；未加载时不要 import OnnxOcr（那会拉起 onnxruntime）
+    module = sys.modules.get("backend.core.legacy.OnnxOcr")
+    if module is not None:
+        try:
+            status = module.get_ocr_device_status()
+            summary["engine_loaded"] = bool(status.get("engine_loaded"))
+            summary["active"] = status.get("choice")
+        except Exception as e:
+            summary["error"] = (summary["error"] + "；" if summary["error"] else "") + (
+                f"引擎状态读取失败: {type(e).__name__}: {e}")
+    return summary
+
+
 def _copy_accel_result(result: dict) -> dict:
     """返回探测结果副本（``providers`` 是可变列表，避免调用方修改污染缓存）。"""
     out = dict(result)
     out["providers"] = list(result.get("providers") or [])
+    device = result.get("device")
+    if isinstance(device, dict):
+        out["device"] = dict(device)
+        out["device"]["adapters"] = [dict(a) for a in device.get("adapters") or []]
     return out
 
 
@@ -145,6 +233,9 @@ def check_ocr_accel(refresh: bool = False) -> dict:
             "package": probe["package"],
             "min_release_tag": _OCR_ACCEL_MIN_TAG,
             "message": message,
+            # 设备级信息：包里有 DML ≠ OCR 真的跑在独显上（device_id=0 可能是核显，
+            # 甚至可能是软件适配器而静默回落 CPU）
+            "device": _ocr_device_summary(),
         }
         _OCR_ACCEL_CACHE = result
 
@@ -154,9 +245,18 @@ def check_ocr_accel(refresh: bool = False) -> dict:
                 "推理（CPU 占用升高呈尖峰）。%s",
                 probe["package"] or "未知", probe["providers"], _OCR_ACCEL_HINT)
         elif reason == "ok":
-            logger.info("OCR GPU加速可用：providers=%s package=%s version=%s",
-                        probe["providers"], probe["package"] or "未知",
-                        probe["version"] or "未知")
+            device = result["device"] or {}
+            predicted = device.get("predicted") or {}
+            logger.info(
+                "OCR GPU加速可用：providers=%s package=%s version=%s；设备=%s",
+                probe["providers"], probe["package"] or "未知",
+                probe["version"] or "未知",
+                predicted.get("name") or predicted.get("reason") or "未知")
+            if device.get("suggest_discrete"):
+                logger.warning(
+                    "OCR 当前会走核显（%s），本机存在独显（%s）："
+                    "可在「全局设置 → OCR加速设备」改为自动或指定独显",
+                    predicted.get("name"), device.get("recommended", {}).get("name"))
         else:
             logger.warning("OCR GPU加速检查异常：reason=%s enabled=%s error=%s",
                            reason, enabled, probe["error"] or "-")

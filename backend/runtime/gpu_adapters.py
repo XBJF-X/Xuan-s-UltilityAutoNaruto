@@ -1,0 +1,617 @@
+# -*- coding: utf-8 -*-
+"""OCR 加速设备发现与选择（DirectML / DXGI）。
+
+背景
+----
+`OnnxOcr` 过去固定传 ``gpu_id=0``，而 DirectML 的 ``device_id`` 就是 **DXGI 枚举序**
+（见 onnxruntime 文档 DirectML EP：*"The device ID corresponds to the enumeration order
+of hardware adapters as given by IDXGIFactory::EnumAdapters. A device_id of 0 always
+corresponds to the default adapter, which is typically the primary display GPU ... in
+systems with multiple GPU's, the primary display (GPU 0) is often not the most
+performant one"*）。
+
+也就是说 ``0`` 通常是"接主显示、省电优先"的那块——双显卡笔记本上一般就是 **核显**；
+装了 ToDesk / GameViewer / MuMu 虚拟显示适配器的机器上，下标还可能落到**虚拟适配器**。
+更糟的是把 ``device_id`` 指到软件适配器时，onnxruntime 会**静默回落 CPU**
+（本机实测 ``device_id=4`` → ``get_providers() == ['CPUExecutionProvider']``，
+单次推理 173ms vs 17ms），而旧自检只看"包装里有没有 DmlExecutionProvider"。
+
+本模块负责：
+1. :func:`list_adapters` 用 ctypes 枚举 DXGI 适配器（**与 DirectML 的 device_id 同序**，
+   这是唯一可靠的对齐方式；WMI / Win32_VideoController 的顺序不可靠，
+   而且本机实测名字都可能是错的——DXGI 报 GTX 1050 Ti、nvidia-smi 报 RTX 3080）；
+2. :func:`classify` 按 vendor / flags / 显存分类，**不依赖名字**（名字只作白名单兜底）；
+3. :func:`recommend` 推荐独显 → 核显 → 无；
+4. :func:`probe_dml` 真建一次会话并检查 ``get_providers()``（枚举成功 ≠ DML 能用）；
+5. :func:`resolve_ocr_device` 结合 ``[助手设置]``（OCR加速 / OCR加速设备 /
+   OCR低内存模式）给出最终选择，探测结果按"适配器指纹"缓存到
+   ``log/ocr_devices.json``（带 7 天 TTL），避免每次启动都建会话。
+
+设计约束
+--------
+- 不新增第三方依赖（只用 ctypes 调系统 dxgi.dll）；
+- 任何异常都降级为"按 device_id=0 或 CPU"并 WARNING，绝不阻断 OCR；
+- 只在**第一次真要 OCR 时**调用（`get_shared_onnx_ocr` 内），不阻塞程序启动。
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import logging
+import os
+import time
+import uuid
+from ctypes import POINTER, byref, c_void_p, c_size_t, c_uint, wintypes
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("OCRDevice")
+
+# ===== 设置键（[助手设置]）=====
+SETTING_SECTION = "助手设置"
+KEY_ENABLED = "OCR加速"
+KEY_DEVICE = "OCR加速设备"
+KEY_LOW_MEMORY = "OCR低内存模式"
+DEFAULT_DEVICE_PREF = "auto"
+
+# ===== 适配器种类 =====
+KIND_DISCRETE = "discrete"      # 独立显卡（推荐）
+KIND_INTEGRATED = "integrated"  # 核显
+KIND_VIRTUAL = "virtual"        # 虚拟显示适配器（ToDesk/GameViewer/MuMu…）
+KIND_SOFTWARE = "software"      # 软件光栅化（Microsoft Basic Render Driver）
+KIND_UNKNOWN = "unknown"
+
+# 虚拟显示/远程桌面驱动名（小写子串）。名字不可靠，只作兜底判据。
+_VIRTUAL_NAME_HINTS = (
+    "virtual display", "virtual adapter", "indirect display", "basic render",
+    "todesk", "gameviewer", "mumu", "parsec", "oray", "sunlogin", "向日葵",
+    "virtualbox", "vmware", "hyper-v", "remote display",
+)
+
+# 厂商 ID
+VENDOR_NVIDIA = 0x10DE
+VENDOR_AMD = 0x1002
+VENDOR_AMD_ALT = 0x1022
+VENDOR_INTEL = 0x8086
+VENDOR_MICROSOFT = 0x1414
+
+# 独显判据：显存 >= 512MB（核显的 DedicatedVideoMemory 通常是 0 或 128MB）
+_DISCRETE_MIN_VRAM = 512 * 1024 * 1024
+
+# DXGI_ADAPTER_FLAG_SOFTWARE
+_DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+
+# 探测结果缓存
+_CACHE_TTL_SECONDS = 7 * 24 * 3600
+
+# ---------------- DirectML provider 常量 ----------------
+PROVIDER_DML = "DmlExecutionProvider"
+PROVIDER_CPU = "CPUExecutionProvider"
+
+
+# 适配器种类 → 中文（下拉框/日志共用）
+_KIND_CN = {
+    KIND_DISCRETE: "独显",
+    KIND_INTEGRATED: "核显",
+    KIND_VIRTUAL: "虚拟显示",
+    KIND_SOFTWARE: "软件渲染",
+    KIND_UNKNOWN: "未知",
+}
+
+
+@dataclass(frozen=True)
+class GpuAdapter:
+    """一个 DXGI 适配器（``index`` 即 DirectML 的 ``device_id``）。"""
+
+    index: int
+    name: str
+    vendor_id: int
+    device_id: int
+    dedicated_vram: int
+    shared_system: int
+    flags: int
+    kind: str
+
+    @property
+    def vram_mb(self) -> int:
+        return int(self.dedicated_vram // (1024 * 1024))
+
+    def as_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["vram_mb"] = self.vram_mb
+        return data
+
+    def label(self) -> str:
+        """下拉框/日志里展示的一行文字。"""
+        kind_cn = _KIND_CN.get(self.kind, self.kind)
+        vram = f"{self.vram_mb}MB" if self.dedicated_vram else "共享内存"
+        return f"#{self.index} {self.name}（{kind_cn}，{vram}）"
+
+
+# ======================================================================
+# DXGI 枚举（ctypes）
+# ======================================================================
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _DXGI_ADAPTER_DESC1(ctypes.Structure):
+    _fields_ = [
+        ("Description", ctypes.c_wchar * 128),
+        ("VendorId", c_uint),
+        ("DeviceId", c_uint),
+        ("SubSysId", c_uint),
+        ("Revision", c_uint),
+        ("DedicatedVideoMemory", c_size_t),
+        ("DedicatedSystemMemory", c_size_t),
+        ("SharedSystemMemory", c_size_t),
+        ("AdapterLuid", _LUID),
+        ("Flags", c_uint),
+    ]
+
+
+def _com_method(obj, index: int, restype, *argtypes):
+    """取 COM 对象的第 index 个 vtable 方法并设置原型。"""
+    vtable = ctypes.cast(obj, POINTER(POINTER(c_void_p)))[0]
+    proto = ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)
+    return proto(vtable[index])
+
+
+def _enum_dxgi_adapters() -> List[GpuAdapter]:
+    """枚举 DXGI 适配器（失败抛异常，由 list_adapters 兜底）。"""
+    dxgi = ctypes.WinDLL("dxgi.dll")
+    factory = c_void_p()
+    iid = _GUID()
+    raw = uuid.UUID("770aae78-f26f-4dba-a829-253c83d1b387").bytes_le  # IID_IDXGIFactory1
+    ctypes.memmove(byref(iid), raw, len(raw))
+    hr = dxgi.CreateDXGIFactory1(byref(iid), byref(factory))
+    if hr != 0 or not factory.value:
+        raise OSError(f"CreateDXGIFactory1 失败 hr=0x{hr & 0xFFFFFFFF:08X}")
+
+    adapters: List[GpuAdapter] = []
+    try:
+        # IDXGIFactory1::EnumAdapters1 = vtable[12]
+        enum_adapters1 = _com_method(factory, 12, ctypes.c_long, c_uint,
+                                     POINTER(c_void_p))
+        index = 0
+        while True:
+            adapter = c_void_p()
+            if enum_adapters1(factory, index, byref(adapter)) != 0 or not adapter.value:
+                break
+            desc = _DXGI_ADAPTER_DESC1()
+            try:
+                # IDXGIAdapter1::GetDesc1 = vtable[10]
+                get_desc1 = _com_method(adapter, 10, ctypes.c_long,
+                                        POINTER(_DXGI_ADAPTER_DESC1))
+                if get_desc1(adapter, byref(desc)) == 0:
+                    adapters.append(GpuAdapter(
+                        index=index,
+                        name=str(desc.Description or "").strip() or f"适配器#{index}",
+                        vendor_id=int(desc.VendorId),
+                        device_id=int(desc.DeviceId),
+                        dedicated_vram=int(desc.DedicatedVideoMemory),
+                        shared_system=int(desc.SharedSystemMemory),
+                        flags=int(desc.Flags),
+                        kind=KIND_UNKNOWN,
+                    ))
+            finally:
+                # IDXGIAdapter::Release = vtable[2]
+                _com_method(adapter, 2, ctypes.c_ulong)(adapter)
+            index += 1
+    finally:
+        _com_method(factory, 2, ctypes.c_ulong)(factory)
+    return adapters
+
+
+def classify(adapter: GpuAdapter) -> str:
+    """按 vendor / flags / 显存判断适配器种类（名字只作兜底）。"""
+    name = (adapter.name or "").lower()
+    if adapter.flags & _DXGI_ADAPTER_FLAG_SOFTWARE \
+            or adapter.vendor_id == VENDOR_MICROSOFT:
+        return KIND_SOFTWARE
+    if any(hint in name for hint in _VIRTUAL_NAME_HINTS):
+        return KIND_VIRTUAL
+    if adapter.vendor_id == VENDOR_INTEL:
+        return KIND_INTEGRATED
+    if adapter.vendor_id in (VENDOR_NVIDIA, VENDOR_AMD, VENDOR_AMD_ALT):
+        return KIND_DISCRETE if adapter.dedicated_vram >= _DISCRETE_MIN_VRAM \
+            else KIND_INTEGRATED
+    return KIND_DISCRETE if adapter.dedicated_vram >= _DISCRETE_MIN_VRAM \
+        else KIND_UNKNOWN
+
+
+def list_adapters() -> List[GpuAdapter]:
+    """枚举本机 DXGI 适配器（含种类）；失败返回空列表并 WARNING。"""
+    if os.name != "nt":
+        return []
+    try:
+        raw = _enum_dxgi_adapters()
+    except Exception as e:
+        logger.warning("DXGI 适配器枚举失败（OCR 将按 device_id=0 或 CPU 运行）: %s", e)
+        return []
+    out = []
+    for adapter in raw:
+        kind = classify(adapter)
+        out.append(GpuAdapter(
+            index=adapter.index, name=adapter.name, vendor_id=adapter.vendor_id,
+            device_id=adapter.device_id, dedicated_vram=adapter.dedicated_vram,
+            shared_system=adapter.shared_system, flags=adapter.flags, kind=kind))
+    logger.debug("DXGI 适配器: %s", [a.label() for a in out])
+    return out
+
+
+def recommend(adapters: List[GpuAdapter]) -> Optional[GpuAdapter]:
+    """推荐一块适配器：独显（显存最大）→ 核显（显存最大）→ None。
+
+    虚拟显示 / 软件渲染适配器**永不推荐**（它们要么回落 CPU，要么极慢）。
+    """
+    usable = [a for a in adapters
+              if a.kind not in (KIND_SOFTWARE, KIND_VIRTUAL, KIND_UNKNOWN)]
+    discrete = [a for a in usable if a.kind == KIND_DISCRETE]
+    if discrete:
+        return max(discrete, key=lambda a: (a.dedicated_vram, -a.index))
+    integrated = [a for a in usable if a.kind == KIND_INTEGRATED]
+    if integrated:
+        return max(integrated, key=lambda a: (a.dedicated_vram, a.shared_system, -a.index))
+    return None
+
+
+# ======================================================================
+# DirectML 探测
+# ======================================================================
+
+def _det_model_path() -> Optional[str]:
+    try:
+        from backend.utils import get_real_path
+        path = Path(get_real_path("bin/ppocrv5/det.onnx"))
+        return str(path) if path.is_file() else None
+    except Exception as e:
+        logger.debug("定位 det.onnx 失败: %s", e)
+        return None
+
+
+def probe_dml(index: int, model_path: Optional[str] = None) -> bool:
+    """真建一次 DirectML 会话，确认该 device_id 上的 DML provider **真的生效**。
+
+    为什么必须做：`device_id` 指向软件适配器/不存在的下标时，onnxruntime 只会在
+    stderr 打一句 EP Error 然后**静默回落 CPU**，会话照样建成功、`get_providers()`
+    里却没有 DML——只看"包里有 DmlExecutionProvider"是发现不了的。
+
+    Returns:
+        True=DML 在该适配器上可用；False=不可用（调用方应回落 CPU 或其他适配器）。
+    """
+    model = model_path or _det_model_path()
+    if not model:
+        logger.debug("缺少 det.onnx，跳过 DirectML 探测（按不可用处理）")
+        return False
+    try:
+        import onnxruntime
+    except Exception as e:
+        logger.warning("onnxruntime 不可用，跳过 OCR GPU 探测: %s", e)
+        return False
+    if PROVIDER_DML not in (onnxruntime.get_available_providers() or []):
+        return False
+    try:
+        options = onnxruntime.SessionOptions()
+        options.log_severity_level = 3
+        session = onnxruntime.InferenceSession(
+            model, options,
+            providers=[(PROVIDER_DML, {"device_id": int(index)}), PROVIDER_CPU])
+        providers = list(session.get_providers() or [])
+        del session
+        ok = PROVIDER_DML in providers
+        if not ok:
+            logger.warning(
+                "OCR 加速设备 #%d 上 DirectML 未生效（onnxruntime 静默回落 CPU，"
+                "实际 providers=%s）", index, providers)
+        return ok
+    except Exception as e:
+        logger.warning("OCR 加速设备 #%d 探测失败: %s", int(index), e)
+        return False
+
+
+# ======================================================================
+# 选择结果
+# ======================================================================
+
+@dataclass(frozen=True)
+class OcrDeviceChoice:
+    """OCR 最终使用的推理设备。"""
+
+    use_gpu: bool
+    index: Optional[int]
+    name: str
+    kind: str
+    reason: str
+    detail: str = ""
+
+    def label(self) -> str:
+        if not self.use_gpu:
+            return f"CPU（原因={self.reason}）"
+        kind_cn = _KIND_CN.get(self.kind, self.kind)
+        source_cn = {
+            "auto": "自动",
+            "user_pick": "用户指定",
+            "fallback": "回退",
+        }.get(self.reason, self.reason)
+        return f"#{self.index} {self.name}（{kind_cn}，来源={source_cn}）"
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "use_gpu": self.use_gpu,
+            "index": self.index,
+            "name": self.name,
+            "kind": self.kind,
+            "reason": self.reason,
+            "detail": self.detail,
+            "label": self.label(),
+        }
+
+
+def _cpu_choice(reason: str, detail: str = "") -> OcrDeviceChoice:
+    return OcrDeviceChoice(False, None, "CPU", "cpu", reason, detail)
+
+
+def _gpu_choice(adapter: GpuAdapter, reason: str) -> OcrDeviceChoice:
+    return OcrDeviceChoice(True, adapter.index, adapter.name, adapter.kind, reason)
+
+
+# ---------------- 设置读取 ----------------
+
+def _read_settings() -> Dict[str, str]:
+    """读 [助手设置] 的三个键（读失败按默认值，不抛异常）。"""
+    values = {KEY_ENABLED: "True", KEY_DEVICE: DEFAULT_DEVICE_PREF,
+              KEY_LOW_MEMORY: "False"}
+    try:
+        from backend.services.settings_service import SettingsService
+        service = SettingsService()
+        values[KEY_ENABLED] = str(service.get(SETTING_SECTION, KEY_ENABLED) or "True")
+        values[KEY_DEVICE] = str(service.get(SETTING_SECTION, KEY_DEVICE)
+                               or DEFAULT_DEVICE_PREF)
+        values[KEY_LOW_MEMORY] = str(service.get(SETTING_SECTION, KEY_LOW_MEMORY) or "False")
+    except Exception as e:
+        logger.debug("读取 OCR 设备设置失败，按默认值处理: %s", e)
+    return values
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    text = str(value or "").strip().lower()
+    if text in ("1", "true", "yes", "y", "on", "是", "开"):
+        return True
+    if text in ("0", "false", "no", "n", "off", "否", "关", ""):
+        return default if text == "" else False
+    return default
+
+
+def normalize_device_pref(value: Any) -> str:
+    """把设置值规范成 ``auto`` / ``cpu`` / 十进制下标字符串。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return DEFAULT_DEVICE_PREF
+    if text in ("auto", "自动"):
+        return DEFAULT_DEVICE_PREF
+    if text in ("cpu", "none", "off", "不用gpu", "不用 gpu"):
+        return "cpu"
+    if text.isdigit():
+        return str(int(text))
+    return DEFAULT_DEVICE_PREF
+
+
+# ---------------- 探测结果缓存 ----------------
+
+def _cache_file() -> Optional[Path]:
+    try:
+        from backend.utils import get_real_path
+        return Path(get_real_path("log")) / "ocr_devices.json"
+    except Exception as e:
+        logger.debug("定位缓存文件失败: %s", e)
+        return None
+
+
+def fingerprint(adapters: List[GpuAdapter], pref: str) -> str:
+    """适配器指纹：换卡/换驱动/改设置都会变，从而触发重新探测。"""
+    try:
+        import onnxruntime
+        ort_version = str(getattr(onnxruntime, "__version__", ""))
+    except Exception:
+        ort_version = ""
+    parts = [f"{a.index}|{a.name}|{a.vendor_id}|{a.device_id}|"
+             f"{a.dedicated_vram}|{a.flags}" for a in adapters]
+    payload = "||".join(parts) + f"||pref={pref}||ort={ort_version}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _load_cache(fp: str) -> Optional[Dict[str, Any]]:
+    path = _cache_file()
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("读取 OCR 设备缓存失败（忽略）: %s", e)
+        return None
+    if not isinstance(data, dict) or data.get("fingerprint") != fp:
+        return None
+    saved_at = float(data.get("at") or 0)
+    if time.time() - saved_at > _CACHE_TTL_SECONDS:
+        logger.debug("OCR 设备缓存已过期，重新探测")
+        return None
+    return data
+
+
+def _save_cache(fp: str, choice: OcrDeviceChoice) -> None:
+    path = _cache_file()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"fingerprint": fp, "at": time.time(), "choice": choice.as_dict()}
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e:
+        logger.debug("写入 OCR 设备缓存失败（忽略）: %s", e)
+
+
+def clear_cache() -> None:
+    """删除探测缓存（设置页点"重新探测"时用）。"""
+    path = _cache_file()
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except Exception as e:
+        logger.debug("删除 OCR 设备缓存失败（忽略）: %s", e)
+
+
+# ---------------- 解析 ----------------
+
+def resolve_ocr_device(force_probe: bool = False) -> OcrDeviceChoice:
+    """结合设置与硬件给出最终 OCR 设备选择（带缓存，失败一律回落 CPU）。
+
+    优先级（与 DefaultSetting.ini 的注释一致）：
+    ``OCR低内存模式`` → ``OCR加速=False`` → ``OCR加速设备=cpu`` → 指定下标 →
+    ``auto``（推荐独显 → 核显 → CPU）。
+    """
+    settings = _read_settings()
+    if parse_bool(settings[KEY_LOW_MEMORY]):
+        return _cpu_choice("low_memory", "[助手设置] OCR低内存模式=True")
+    if not parse_bool(settings[KEY_ENABLED], default=True):
+        return _cpu_choice("disabled_by_setting", "[助手设置] OCR加速=False")
+    pref = normalize_device_pref(settings[KEY_DEVICE])
+    if pref == "cpu":
+        return _cpu_choice("user_cpu", "用户在设置里选择用 CPU")
+
+    adapters = list_adapters()
+    if not adapters:
+        # 枚举失败：保持旧行为（device_id=0），至少不比修复前更差
+        return OcrDeviceChoice(True, 0, "默认适配器", KIND_UNKNOWN,
+                               "enumerate_failed", "DXGI 枚举失败，沿用 device_id=0")
+    if pref.isdigit() and int(pref) not in {a.index for a in adapters}:
+        # 指定的下标不存在（换卡/换机器后设置里的旧编号）：按 auto 处理并留痕
+        logger.warning("OCR 加速设备设置 #%s 不存在（本机只有 %s），按 auto 处理",
+                       pref, "、".join(f"#{a.index}" for a in adapters))
+        pref = DEFAULT_DEVICE_PREF
+
+    fp = fingerprint(adapters, pref)
+    if not force_probe:
+        cached = _load_cache(fp)
+        if cached:
+            choice = _choice_from_cache(cached.get("choice") or {})
+            if choice is not None:
+                logger.debug("OCR 加速设备（缓存）: %s", choice.label())
+                return choice
+
+    choice = _pick_and_probe(adapters, pref)
+    _save_cache(fp, choice)
+    return choice
+
+
+def _choice_from_cache(data: Dict[str, Any]) -> Optional[OcrDeviceChoice]:
+    try:
+        use_gpu = bool(data.get("use_gpu"))
+        index = data.get("index")
+        return OcrDeviceChoice(
+            use_gpu=use_gpu,
+            index=int(index) if index is not None else None,
+            name=str(data.get("name") or ""),
+            kind=str(data.get("kind") or KIND_UNKNOWN),
+            reason=str(data.get("reason") or "cache"),
+            detail=str(data.get("detail") or ""),
+        )
+    except Exception as e:
+        logger.debug("OCR 设备缓存内容非法（忽略）: %s", e)
+        return None
+
+
+def _probe_order(adapters: List[GpuAdapter], pref: str) -> List[GpuAdapter]:
+    """候选探测顺序：指定下标优先，其次推荐项，再退到其他可用适配器。"""
+    order: List[GpuAdapter] = []
+    by_index = {a.index: a for a in adapters}
+    if pref.isdigit() and int(pref) in by_index:
+        order.append(by_index[int(pref)])
+    best = recommend(adapters)
+    if best is not None and best not in order:
+        order.append(best)
+    for adapter in adapters:
+        if adapter.kind in (KIND_SOFTWARE, KIND_VIRTUAL, KIND_UNKNOWN):
+            continue
+        if adapter not in order:
+            order.append(adapter)
+    return order
+
+
+def _pick_and_probe(adapters: List[GpuAdapter],
+                    pref: str) -> OcrDeviceChoice:
+    order = _probe_order(adapters, pref)
+    if not order:
+        return _cpu_choice("no_usable_adapter", "没有可用的 GPU 适配器（只有虚拟/软件适配器）")
+    for adapter in order:
+        if probe_dml(adapter.index):
+            reason = "user_pick" if (pref.isdigit() and int(pref) == adapter.index) \
+                else ("auto" if pref == DEFAULT_DEVICE_PREF else "fallback")
+            return _gpu_choice(adapter, reason)
+    kinds = "、".join(f"#{a.index}({a.kind})" for a in order)
+    return _cpu_choice("dml_probe_failed", f"这些适配器上 DirectML 均不可用: {kinds}")
+
+
+def describe(choice: OcrDeviceChoice) -> str:
+    """一行日志文案。"""
+    if choice.use_gpu:
+        return (f"OCR 加速设备: {choice.label()}"
+                + (f"；{choice.detail}" if choice.detail else ""))
+    return f"OCR 走 CPU 推理（{choice.label()}）" + (
+        f"；{choice.detail}" if choice.detail else "")
+
+
+def inspect_adapters(probe: bool = True, pref: Optional[str] = None) -> Dict[str, Any]:
+    """供设置页下拉使用的清单。
+
+    **只探测"可能会被用到"的适配器**（推荐项 + 用户当前指定项）：DirectML 的
+    device 是进程级、建了就不回收，逐块探测会让后端白白多出好几份显存/驱动状态，
+    与"减少内存占用"的目标冲突。其余适配器 ``dml`` 返回 None（未知）。
+    """
+    adapters = list_adapters()
+    best = recommend(adapters)
+    resolved_pref = normalize_device_pref(
+        pref if pref is not None else _read_settings()[KEY_DEVICE])
+    probe_targets = set()
+    if probe:
+        if best is not None:
+            probe_targets.add(best.index)
+        if resolved_pref.isdigit():
+            probe_targets.add(int(resolved_pref))
+    items: List[Dict[str, Any]] = []
+    for adapter in adapters[:8]:
+        item = adapter.as_dict()
+        item["label"] = adapter.label()
+        item["recommended"] = bool(best is not None and adapter.index == best.index)
+        if adapter.index in probe_targets:
+            item["dml"] = probe_dml(adapter.index)
+        else:
+            item["dml"] = None
+        items.append(item)
+    return {
+        "adapters": items,
+        "recommended": best.index if best is not None else None,
+        "pref": resolved_pref,
+        "resolved": resolve_ocr_device().as_dict(),
+    }
+
+
+__all__ = [
+    "DEFAULT_DEVICE_PREF", "GpuAdapter", "KIND_DISCRETE", "KIND_INTEGRATED",
+    "KIND_SOFTWARE", "KIND_UNKNOWN", "KIND_VIRTUAL", "KEY_DEVICE", "KEY_ENABLED",
+    "KEY_LOW_MEMORY", "OcrDeviceChoice", "PROVIDER_CPU", "PROVIDER_DML",
+    "clear_cache", "classify", "describe", "fingerprint", "inspect_adapters",
+    "list_adapters", "normalize_device_pref", "parse_bool", "probe_dml",
+    "recommend", "resolve_ocr_device",
+]
