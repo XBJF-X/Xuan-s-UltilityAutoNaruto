@@ -43,7 +43,7 @@ class ShangChengJiangLi(BaseTask):
                         (137, 224),
                         (137, 733),
                         duration=0.2,
-                        wait_time=0,
+                        wait_time=0.5,
                         times=2
                     )
         if not self.operationer.search_and_click(
