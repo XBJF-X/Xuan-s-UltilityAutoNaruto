@@ -119,8 +119,9 @@ class ResolveBranchTest(unittest.TestCase):
 
 class ShaGateTest(unittest.TestCase):
     def test_cross_line_returns_none_without_request(self):
+        # 当前版本线 0.18：v17 属于上一条线，必须在发请求前拒绝
         with mock.patch.object(us.requests, "get") as get:
-            self.assertIsNone(us.get_latest_sha("v18"))
+            self.assertIsNone(us.get_latest_sha("v17"))
         get.assert_not_called()
 
     def test_invalid_branch_returns_none_without_request(self):
