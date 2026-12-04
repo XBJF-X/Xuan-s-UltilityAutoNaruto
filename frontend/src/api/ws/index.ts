@@ -9,7 +9,7 @@
  * `["log", batch]` 数组帧与顶层字段对象帧，行为不变）。
  */
 
-import { ref } from 'vue'
+import { ref, shallowRef, triggerRef } from 'vue'
 // 注意：显式带 .ts 扩展名——`tsconfig.json` 已开 allowImportingTsExtensions，
 // vite 与 tsc 都能解析；这样 test_scene 下用 `node --experimental-strip-types`
 // 直跑本模块的测试时不会被 Node 的 ESM 解析器拒绝。
@@ -37,8 +37,13 @@ const serverCaps = ref<Record<string, unknown> | null>(null)
 /** 尚未识别的服务端消息类型（每个类型只提示一次，避免刷屏） */
 const _unknownTypes = new Set<string>()
 
-/** 所有日志按 config_id 分组存储，key="" 表示无归属的全局日志 */
-const logMap = ref<Record<string, LogEntry[]>>({})
+/** 所有日志按 config_id 分组存储，key="" 表示无归属的全局日志。
+ *
+ * 用 `shallowRef` 而不是 `ref`：日志条目是"只追加、几乎不修改"的纯数据，深层响应式
+ * 会把每一条都包成 Proxy（多配置 × 3000 条 ≈ 上万个），在 WebView2 里是实打实的内存
+ * 与 GC 压力；改为浅引用后由 `triggerRef(logMap)` 在每批日志落地时统一通知。
+ */
+const logMap = shallowRef<Record<string, LogEntry[]>>({})
 
 /** 单个配置的日志缓存上限，超出丢弃最旧日志，避免长时间运行内存无限增长 */
 const MAX_LOG_PER_CONFIG = 3000
@@ -51,20 +56,6 @@ function appendLog(cid: string, entry: LogEntry) {
   if (arr.length > MAX_LOG_PER_CONFIG) {
     arr.splice(0, arr.length - MAX_LOG_PER_CONFIG)
   }
-}
-
-/** 便捷获取全局日志（兼容旧版调用） */
-const logMessages = ref<LogEntry[]>([])
-
-// 同步 logMessages 到全局日志（默认显示所有日志）
-function syncGlobalLogs() {
-  const all: LogEntry[] = []
-  for (const entries of Object.values(logMap.value)) {
-    all.push(...entries)
-  }
-  // 按时间排序
-  all.sort((a, b) => a.ts - b.ts)
-  logMessages.value = all
 }
 
 let _ws: WebSocket | null = null
@@ -88,7 +79,10 @@ function flushLogs() {
       appendLog(entry.config_id || '', entry)
     }
     _pendingLogs = []
-    syncGlobalLogs()
+    // 浅引用下"就地 push"不会触发依赖：每批落地后统一通知一次。
+    // 旧实现每次都要把所有配置的日志合并、全量排序后赋给一个深层 ref
+    // （6 配置 × 3000 条 = 1.8 万条，每 200ms 一次），纯属浪费。
+    triggerRef(logMap)
   }, 200)
 }
 
@@ -132,10 +126,10 @@ export function getLogsByConfig(configId: string | null): LogEntry[] {
 export function clearLogsByConfig(configId?: string) {
   if (configId) {
     logMap.value[configId] = []
+    triggerRef(logMap)
   } else {
     logMap.value = {}
   }
-  syncGlobalLogs()
 }
 
 /**
@@ -174,7 +168,7 @@ export function mergeHistory(configId: string, entries: LogEntry[]) {
   logMap.value[cid] = merged.length > MAX_LOG_PER_CONFIG
     ? merged.slice(merged.length - MAX_LOG_PER_CONFIG)
     : merged
-  syncGlobalLogs()
+  triggerRef(logMap)
 }
 
 /** 历史/实时日志统一比对键（秒级时间戳，与日志文件时间精度一致） */
@@ -252,7 +246,7 @@ export function useWebSocket() {
           appendLog(entry.config_id || '', entry)
         }
         _pendingLogs = []
-        syncGlobalLogs()
+        triggerRef(logMap)
       }
       _reconnectTimer = setTimeout(connect, 3000)
     }
@@ -269,7 +263,7 @@ export function useWebSocket() {
         appendLog(entry.config_id || '', entry)
       }
       _pendingLogs = []
-      syncGlobalLogs()
+      triggerRef(logMap)
     }
     _ws?.close()
     _ws = null
@@ -291,7 +285,6 @@ export function useWebSocket() {
 
   function clearLogs() {
     logMap.value = {}
-    syncGlobalLogs()
   }
 
   connect()
@@ -300,7 +293,6 @@ export function useWebSocket() {
     connected,
     protocolVersion,
     serverCaps,
-    logMessages,
     logMap,
     connect,
     disconnect,

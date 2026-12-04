@@ -71,7 +71,7 @@ const props = withDefaults(defineProps<{
   configId?: string | null  // 指定显示哪个 config_id 的日志，null/undefined 显示全部
   title?: string
 }>(), {
-  maxLines: 3000,
+  maxLines: 800,
   configId: undefined,
   title: '实时日志',
 })
@@ -187,7 +187,9 @@ const filteredLogs = computed<LogEntry[]>(() => {
   const visible = entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
   // 长时间后台运行会积累大量日志；全量 v-for + deep watch 跳底会把主线程拖垮，
   // 表现为页面一片空白。只渲染尾部 maxLines 条（复制/查看仍以缓存为准）。
-  const limit = props.maxLines > 0 ? props.maxLines : 3000
+  // 上限从 3000 降到 800：3000 行 DOM 在 WebView2 里就是几十 MB 的渲染开销，
+  // 而滚动查看更早的日志其实靠"复制/日志文件"更可靠（缓存仍然是 3000 条）。
+  const limit = props.maxLines > 0 ? props.maxLines : 800
   return visible.length > limit ? visible.slice(visible.length - limit) : visible
 })
 
