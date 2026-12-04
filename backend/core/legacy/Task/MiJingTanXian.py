@@ -109,7 +109,6 @@ class MiJingTanXian(BaseTask):
             if not self.operationer.click_and_wait("饰品翻牌"):
                 self.logger.warning("没有饰品牌可翻，自动停止饰品翻牌...")
                 break
-            self.operationer.click_and_wait("饰品翻牌")
             temp_time = self.config.get_task_exe_prog(self.task_name,
                                                       "饰品已翻牌次数", 0)
             self.config.set_task_exe_prog(self.task_name, "饰品已翻牌次数",
