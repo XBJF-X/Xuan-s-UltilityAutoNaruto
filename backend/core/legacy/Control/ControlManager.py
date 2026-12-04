@@ -114,6 +114,22 @@ class ControlManager:
             control.release()
             self.logger.debug("当前控制实例已释放")
 
+    def reconnect(self) -> bool:
+        """模拟器重启后重建控制实例（v0.18 卡死恢复 L3 使用）。
+
+        顺序固定为"先释放旧实例、再创建新实例"：设备端只有一个 minitouch 进程，
+        先建新会被旧实例的 release 杀掉（见 `switch_control_mode` 的说明）。
+        """
+        self.logger.info("重建控制实例（模拟器重启后重连）")
+        self.release()
+        new_control = self.create_control_instance()
+        with self._control_lock:
+            self.current_control = new_control
+        ready = bool(new_control is not None and getattr(new_control, "ready", False))
+        if not ready:
+            self.logger.error("控制实例重连失败（模拟器可能尚未就绪）")
+        return ready
+
     def get_current_control(self):
         with self._control_lock:
             return self.current_control

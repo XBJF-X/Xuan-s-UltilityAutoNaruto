@@ -336,34 +336,56 @@ class LD(Screen):
 
         return emu_list
 
+    def _ldconsole(self):
+        """定位 ldconsole.exe（未配置/不存在时返回 None）。"""
+        ld_path = self.config.get_config('雷电安装路径', '')
+        if not ld_path:
+            self.logger.warning("未配置 雷电安装路径，无法控制模拟器")
+            return None
+        ldconsole_path = os.path.join(ld_path, "ldconsole.exe")
+        if not os.path.exists(ldconsole_path):
+            self.logger.warning(f"未找到 ldconsole.exe: {ldconsole_path}")
+            return None
+        return ldconsole_path
+
+    def _console_cmd(self, action: str) -> bool:
+        """执行 `ldconsole <action> --index <实例索引>`；失败返回 False。"""
+        ldconsole_path = self._ldconsole()
+        if not ldconsole_path:
+            return False
+        inst_index = self.config.get_config('雷电实例索引', 0)
+        try:
+            self._execute_command(
+                f'"{ldconsole_path}" {action} --index {inst_index}')
+            return True
+        except Exception as e:
+            self.logger.error(f"ldconsole {action} 执行失败: {e}")
+            return False
+
+    def stop_emulator(self) -> bool:
+        """按实例序号关闭雷电模拟器（v0.18 卡死恢复 L3 使用）。"""
+        self.logger.info("通过 ldconsole 关闭模拟器: 实例索引=%s",
+                         self.config.get_config('雷电实例索引', 0))
+        return self._console_cmd("quit")
+
+    def start_emulator(self) -> bool:
+        """按实例序号启动雷电模拟器。"""
+        self.logger.info("通过 ldconsole 启动模拟器: 实例索引=%s",
+                         self.config.get_config('雷电实例索引', 0))
+        return self._console_cmd("launch")
+
     def restart_emulator(self):
         """
         重启雷电模拟器：通过安装目录下的 ldconsole.exe 命令行实现。
         命令格式参考 https://www.ldmnq.com/forum/30.html
         使用实例索引序号（雷电实例索引）定位目标实例。
         """
-        ld_path = self.config.get_config('雷电安装路径', '')
-        inst_index = self.config.get_config('雷电实例索引', 0)
-        if not ld_path:
-            self.logger.warning("未配置 雷电安装路径，无法重启模拟器")
+        import time
+        if not self.stop_emulator():
             return False
-        ldconsole_path = os.path.join(ld_path, "ldconsole.exe")
-        if not os.path.exists(ldconsole_path):
-            self.logger.warning(f"未找到 ldconsole.exe: {ldconsole_path}")
-            return False
-        try:
-            self.logger.info(f"通过 ldconsole 重启模拟器: 实例索引={inst_index}")
-            # 先关闭再启动，实现重启（兼容 ldconsole reboot 命令不可用的情况）
-            self._execute_command(
-                f'"{ldconsole_path}" quit --index {inst_index}')
-            import time
-            time.sleep(3)
-            self._execute_command(
-                f'"{ldconsole_path}" launch --index {inst_index}')
-            return True
-        except Exception as e:
-            self.logger.error(f"ldconsole 重启模拟器失败: {e}")
-            return False
+        # 先关闭再启动，实现重启（兼容 ldconsole reboot 命令不可用的情况）
+        time.sleep(3)
+        return self.start_emulator()
 
     def screencap(self) -> Optional[np.ndarray]:
         """捕获当前模拟器屏幕截图"""

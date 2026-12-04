@@ -81,6 +81,16 @@
                     <n-text style="font-size: 12px">实例索引:</n-text>
                     <n-input-number v-model:value="assistantSettings['实例索引']" :min="0" :max="9" style="width: 100px" />
                   </n-space>
+                  <!-- v0.18：卡死恢复需要知道模拟器类型（关闭/启动实例用） -->
+                  <n-space align="center">
+                    <n-text style="font-size: 12px">模拟器类型:</n-text>
+                    <n-select
+                      v-model:value="assistantSettings['模拟器类型']"
+                      :options="emulatorKindOptions"
+                      style="width: 190px"
+                    />
+                    <n-text depth="3" style="font-size: 12px">自动＝按截图模式推断（MuMu/LD），卡死时据此关闭并重启实例</n-text>
+                  </n-space>
                 </n-space>
               </n-card>
 
@@ -278,6 +288,7 @@ const assistantSettings = reactive<Record<string, any>>({
   '串口': '',
   '控制模式': 0,
   '截图模式': 0,
+  '模拟器类型': 0,
   '模拟器路径': '',
   '实例索引': 0,
   '扫描间隔': 1,
@@ -296,6 +307,14 @@ const screenModeOptions = [
   { label: 'U2 (2)', value: 2 },
   { label: 'MuMu (3)', value: 3 },
   { label: 'LD (4)', value: 4 },
+]
+
+// v0.18：模拟器类型（0=自动，按截图模式推断；卡死恢复 L3 用它选择"关闭/启动实例"的实现）
+const emulatorKindOptions = [
+  { label: '自动（按截图模式）', value: 0 },
+  { label: '雷电模拟器', value: 1 },
+  { label: 'MuMu 模拟器', value: 2 },
+  { label: '其它（仅 adb 重启）', value: 3 },
 ]
 
 const configOptions = computed(() =>

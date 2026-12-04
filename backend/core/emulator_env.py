@@ -210,3 +210,54 @@ def probe_ld_instances(console: str | os.PathLike,
     if not Path(console).exists():
         return {}
     return parse_ld_list2(_run([str(console), "list2"], timeout=timeout))
+
+
+# ===== 模拟器类型（v0.18：卡死恢复按类型选择"关闭/启动实例"的实现） =====
+KIND_MUMU = "mumu"
+KIND_LD = "ld"
+KIND_OTHER = "other"
+
+# 「模拟器类型」配置值 → 类型（0=自动：按截图模式推断）
+_EMULATOR_KIND_BY_VALUE = {
+    1: KIND_LD,
+    2: KIND_MUMU,
+    3: KIND_OTHER,
+}
+# 截图模式 → 类型（3=MuMu，4=雷电；其余都按"其它"处理，只能用 adb 重启）
+_KIND_BY_SCREEN_MODE = {3: KIND_MUMU, 4: KIND_LD}
+
+
+def detect_emulator_kind(config) -> str:
+    """解析当前配置使用的模拟器类型：``mumu`` / ``ld`` / ``other``。
+
+    优先级：显式配置「模拟器类型」（0=自动 / 1=雷电 / 2=MuMu / 3=其他）>
+    按「截图模式」推断（3→MuMu、4→雷电、其余→other）。任何读取/解析异常都按
+    ``other`` 处理（最保守：只尝试 adb 重启，不会误发 MuMu/雷电控制台命令）。
+    """
+    try:
+        raw = config.get_config("模拟器类型", 0)
+    except Exception as e:
+        logger.debug("读取[模拟器类型]失败（按自动处理）: %s", e)
+        raw = 0
+    try:
+        explicit = _EMULATOR_KIND_BY_VALUE.get(int(raw), "")
+    except (TypeError, ValueError):
+        explicit = ""
+    if explicit:
+        return explicit
+    try:
+        mode = int(config.get_config("截图模式", 0))
+    except Exception:
+        mode = 0
+    return _KIND_BY_SCREEN_MODE.get(mode, KIND_OTHER)
+
+
+__all__ = [
+    "MUMU_MANAGER_CANDIDATES", "MUMU_DLL_CANDIDATES", "MUMU_RUNNING_MARKERS",
+    "LD_CONSOLE_NAME", "LD_DLL_NAME", "LD_REQUIRED_FILES",
+    "KIND_MUMU", "KIND_LD", "KIND_OTHER", "detect_emulator_kind",
+    "is_16_9", "find_first", "find_mumu_manager", "find_mumu_dll",
+    "find_ld_console", "missing_files", "check_mumu_files", "check_ld_files",
+    "MumuInstanceInfo", "LdInstanceInfo", "parse_mumu_info", "parse_ld_list2",
+    "probe_mumu_instance", "probe_ld_instances",
+]

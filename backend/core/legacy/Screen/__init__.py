@@ -65,6 +65,18 @@ class Screen(abc.ABC):
             self.logger.error(f"adb 重启模拟器失败: {e}")
             return False
 
+    def stop_emulator(self) -> bool:
+        """关闭模拟器实例（v0.18：仅支持按实例序号控制的模拟器覆写）。
+
+        基类不支持"单独关闭"（adb 只能 reboot），返回 False 让恢复流程升级到
+        "重启模拟器" 或直接通知用户。
+        """
+        return False
+
+    def start_emulator(self) -> bool:
+        """启动模拟器实例（与 `stop_emulator` 成对；基类不支持，返回 False）。"""
+        return False
+
     def __del__(self):
         """通用析构方法：自动释放资源"""
         self.release()

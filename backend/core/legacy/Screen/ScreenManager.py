@@ -83,3 +83,35 @@ class ScreenManager:
         if self.current_screen:
             self.current_screen.release()
             self.current_screen = None
+
+    # ---------------- v0.18：模拟器启停（卡死恢复 L3） ----------------
+
+    def stop_emulator(self) -> bool:
+        """按当前截图实例的实现关闭模拟器实例（不支持返回 False）。"""
+        screen = self.current_screen
+        if screen is None:
+            self.logger.warning("当前没有截图实例，无法关闭模拟器")
+            return False
+        return bool(screen.stop_emulator())
+
+    def start_emulator(self) -> bool:
+        """按当前截图实例的实现启动模拟器实例（不支持返回 False）。"""
+        screen = self.current_screen
+        if screen is None:
+            self.logger.warning("当前没有截图实例，无法启动模拟器")
+            return False
+        return bool(screen.start_emulator())
+
+    def restart_emulator(self) -> bool:
+        screen = self.current_screen
+        if screen is None:
+            self.logger.warning("当前没有截图实例，无法重启模拟器")
+            return False
+        return bool(screen.restart_emulator())
+
+    def recreate(self) -> bool:
+        """释放并重新创建截图实例（模拟器重启后重连）。"""
+        self.logger.info("重建截图实例（模拟器重启后重连）")
+        self.release()
+        self.current_screen = self.create_screen_instance()
+        return bool(self.current_screen and self.current_screen.ready)

@@ -259,39 +259,58 @@ class MuMu(Screen):
             self.disconnect_func(self.mumu_handle)
             self.mumu_handle = 0
 
+    def _manager_path(self):
+        """定位 MuMuManager.exe（候选目录由 core/emulator_env.py 单点提供）。"""
+        mumu_path = self.config.get_config("MuMu安装路径", "")
+        if not mumu_path:
+            self.logger.warning("未配置 MuMu安装路径，无法控制模拟器")
+            return None
+        from backend.core.emulator_env import find_mumu_manager
+        manager = find_mumu_manager(mumu_path)
+        if not manager:
+            self.logger.warning(f"未找到 MuMuManager.exe: {mumu_path}")
+        return manager
+
+    def _manager_cmd(self, action: str, timeout: int = 30) -> bool:
+        """执行 `MuMuManager.exe <action> -v <实例索引>`；失败返回 False。"""
+        import subprocess
+        manager = self._manager_path()
+        if not manager:
+            return False
+        inst_index = self.config.get_config("MuMu实例索引", 0)
+        try:
+            subprocess.run(
+                [str(manager), action, "-v", str(inst_index)],
+                capture_output=True, timeout=timeout)
+            return True
+        except Exception as e:
+            self.logger.error(f"MuMuManager {action} 执行失败: {e}")
+            return False
+
+    def stop_emulator(self) -> bool:
+        """按实例序号关闭 MuMu 模拟器（v0.18 卡死恢复 L3 使用）。"""
+        self.logger.info("通过 MuMuManager 关闭模拟器: 实例索引=%s",
+                         self.config.get_config("MuMu实例索引", 0))
+        return self._manager_cmd("shutdown")
+
+    def start_emulator(self) -> bool:
+        """按实例序号启动 MuMu 模拟器。"""
+        self.logger.info("通过 MuMuManager 启动模拟器: 实例索引=%s",
+                         self.config.get_config("MuMu实例索引", 0))
+        return self._manager_cmd("launch")
+
     def restart_emulator(self):
         """
         重启 MuMu 模拟器：通过安装目录下的 MuMuManager.exe 命令行实现。
         命令格式参考 https://mumu.163.com/help/20240726/35047_1170006.html#a1
         使用实例索引序号（MuMu实例索引）定位目标实例。
         """
-        import subprocess
         import time
-        mumu_path = self.config.get_config("MuMu安装路径", "")
-        inst_index = self.config.get_config("MuMu实例索引", 0)
-        if not mumu_path:
-            self.logger.warning("未配置 MuMu安装路径，无法重启模拟器")
+        stopped = self.stop_emulator()
+        if not stopped:
             return False
-        # MuMuManager.exe 的候选目录由 core/emulator_env.py 单点提供
-        from backend.core.emulator_env import find_mumu_manager
-        manager = find_mumu_manager(mumu_path)
-        if not manager:
-            self.logger.warning(f"未找到 MuMuManager.exe: {mumu_path}")
-            return False
-        try:
-            self.logger.info(f"通过 MuMuManager 重启模拟器: 实例索引={inst_index}")
-            # 先关闭再启动，实现重启
-            subprocess.run(
-                [manager, "shutdown", "-v", str(inst_index)],
-                capture_output=True, timeout=30)
-            time.sleep(3)
-            subprocess.run(
-                [manager, "launch", "-v", str(inst_index)],
-                capture_output=True, timeout=30)
-            return True
-        except Exception as e:
-            self.logger.error(f"MuMuManager 重启模拟器失败: {e}")
-            return False
+        time.sleep(3)
+        return self.start_emulator()
 
     def release(self):
         """释放资源并断开连接"""

@@ -81,6 +81,61 @@ class Device:
         # 启动应用
         self.app_start()
 
+    # ---------------- v0.18：模拟器启停与重连（卡死恢复 L3） ----------------
+
+    def stop_emulator(self) -> bool:
+        """按实例序号关闭模拟器（MuMu/雷电支持；其它类型由基类返回 False）。"""
+        try:
+            return bool(self.screen_manager.stop_emulator())
+        except Exception as e:
+            self.logger.error(f"关闭模拟器失败: {e}")
+            return False
+
+    def start_emulator(self) -> bool:
+        """按实例序号启动模拟器。"""
+        try:
+            return bool(self.screen_manager.start_emulator())
+        except Exception as e:
+            self.logger.error(f"启动模拟器失败: {e}")
+            return False
+
+    def restart_emulator(self) -> bool:
+        """重启模拟器（含"不支持单独关闭"时的 adb reboot 兜底）。"""
+        try:
+            return bool(self.screen_manager.restart_emulator())
+        except Exception as e:
+            self.logger.error(f"重启模拟器失败: {e}")
+            return False
+
+    def reconnect(self) -> bool:
+        """模拟器重启后重建截图/控制连接，并做一次可用性校验。
+
+        Returns:
+            bool: 截图连续成功 3 次且控制实例就绪才算重连成功。
+        """
+        screen_ok = False
+        control_ok = False
+        try:
+            screen_ok = bool(self.screen_manager.recreate())
+        except Exception as e:
+            self.logger.error(f"重建截图实例失败: {e}")
+        try:
+            control_ok = bool(self.control_manager.reconnect())
+        except Exception as e:
+            self.logger.error(f"重建控制实例失败: {e}")
+        if not (screen_ok and control_ok):
+            self.logger.error("模拟器重连失败：截图=%s 控制=%s", screen_ok, control_ok)
+            return False
+        for attempt in range(1, 4):
+            try:
+                if self.screen_cap() is None:
+                    raise RuntimeError("截图为空")
+            except Exception as e:
+                self.logger.warning(f"重连校验第 {attempt}/3 次截图失败: {e}")
+                return False
+        self.logger.info("模拟器重连完成（截图 3 次成功 + 控制实例就绪）")
+        return True
+
     def app_start(self):
         # 启动应用
         self.control_manager.app_start(self.package_name)
