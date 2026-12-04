@@ -31,8 +31,13 @@
         placeholder="选择或输入分支名"
         @update:value="requestBranchChange"
       />
-      <n-tag v-if="branch !== DEFAULT_BRANCH" type="warning" size="small">开发者测试</n-tag>
+      <n-tag v-if="isDevBranch" type="warning" size="small">开发者测试</n-tag>
     </div>
+
+    <!-- 版本线终止提示（如 v0.17 为最后一版）：由后端按 _version.py 下发，静态文案 -->
+    <n-alert v-if="lineEol && lineEolNote" type="warning" :show-icon="true" style="margin-bottom: 12px;">
+      {{ lineEolNote }}
+    </n-alert>
     <template v-if="loading">
       <div class="center-box">
         <n-spin size="large" />
@@ -100,6 +105,17 @@
 
       <!-- 大更新：Release 更新说明 -->
       <template v-if="info.update_type === 'full'">
+        <!-- 跨版本线升级（如 v0.17 → v0.18）：给用户一个"为什么要装新包"的明确交代 -->
+        <div v-if="isLineUpgrade" class="release-section">
+          <div class="section-title">新版本线主要变化</div>
+          <div class="release-body">
+            · 错误分级处置：任务级错误只关闭该任务，框架级错误直接停调度器，均在总览界面挂条幅<br>
+            · 卡死自动恢复：无法识别时逐步脱困，画面无响应会重启游戏 / 模拟器<br>
+            · 新增系统资源日志 System.log（反馈包可勾选包含）<br>
+            · 忍界指引等界面渲染异常时自动重启游戏<br>
+            · v0.17 后续只做问题修复，不再增加新功能
+          </div>
+        </div>
         <div class="release-section">
           <div class="section-title">更新内容（{{ formatDate(info.full.published_at) }}）</div>
           <div class="release-body">{{ info.full.body || '暂无说明' }}</div>
@@ -254,7 +270,7 @@
       </n-alert>
       <n-text depth="3" style="font-size: 12px; line-height: 1.7;">
         即将切换到分支 <b>{{ branchConfirm.target }}</b>。该分支可能包含未经验证的改动，
-        拉取后程序会自动重启；如需回到稳定版，重新选择 {{ DEFAULT_BRANCH }} 再拉取即可。
+        拉取后程序会自动重启；如需回到稳定版，重新选择 {{ lineDefault }} 再拉取即可。
       </n-text>
       <template #footer>
         <n-space justify="end">
@@ -305,17 +321,28 @@ const dialog = useDialog()
 const loading = ref(false)
 const error = ref('')
 const info = ref<any>(null)
-// 更新分支：默认 v17（稳定分支）。dev 等开发者测试分支切换前必须等待 10 秒确认；
-// 后端只接受单段简单分支名（字母/数字/点/下划线/短横线，不含 "/" 与 ".."）。
-const DEFAULT_BRANCH = 'v17'
+// 更新分支：**由后端按客户端版本线下发**（v0.17 线只允许 v17；v0.18 线允许 v18/dev）。
+// 前端不再硬编码，避免 v17 客户端手选到 v18 分支（跨线热更新缺依赖库，必崩）。
+// dev 属开发者测试分支，切换前必须等待 10 秒确认；后端只接受单段简单分支名。
+const FALLBACK_BRANCH = 'v17'
 const BRANCH_CONFIRM_SECONDS = 10
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
-const branch = ref(DEFAULT_BRANCH)
-const branchOptions = [
-  { label: 'v17（稳定分支，推荐）', value: 'v17' },
-  { label: 'dev（开发者测试）', value: 'dev' },
-  { label: 'master（旧版主线）', value: 'master' },
-]
+// 空串 = 未指定：让后端按版本线选默认分支（v17 客户端 → v17，v18 客户端 → v18）
+const branch = ref('')
+const branchOptions = ref<Array<{ label: string; value: string }>>([
+  { label: 'v17（稳定分支）', value: 'v17' },
+])
+const lineDefault = ref(FALLBACK_BRANCH)
+const lineEol = ref(false)
+const lineEolNote = ref('')
+const isDevBranch = computed(
+  () => !!branch.value && branch.value !== lineDefault.value,
+)
+// 跨版本线升级（v0.17 → v0.18）：展示"新版本线主要变化"（deprecated 只是同线缺依赖库，不展示）
+const isLineUpgrade = computed(() => {
+  const data = info.value
+  return !!data && data.update_type === 'full' && !data.full?.deprecated
+})
 // 非稳定分支切换确认框：倒计时结束前「确认切换」按钮禁用
 const branchConfirm = ref({ show: false, target: '', countdown: 0 })
 let branchTimer: ReturnType<typeof setInterval> | null = null
@@ -459,11 +486,13 @@ async function check() {
     const data = res.data
     // check-update 顶层也带 local_version（含失败分支），拿到就同步显示
     if (data?.local_version) localVersion.value = data.local_version
+    // 版本线元信息（分支白名单 / 默认分支 / 最后一版提示）失败分支也会带
+    applyLineMeta(data)
     if (!data?.ok) {
       error.value = data?.message || '检查更新失败'
       return
     }
-    // 后端回显实际使用的分支（未指定时为默认 v17）
+    // 后端回显实际使用的分支（未指定时按版本线给出默认分支）
     if (data?.branch) branch.value = data.branch
     info.value = data
   } catch (e: any) {
@@ -471,6 +500,20 @@ async function check() {
   } finally {
     loading.value = false
   }
+}
+
+/** 应用后端下发的版本线元信息（v0.17 只允许 v17；v0.18 允许 v18/dev） */
+function applyLineMeta(data: any) {
+  if (!data) return
+  const options = Array.isArray(data.branch_options) ? data.branch_options : []
+  if (options.length) {
+    branchOptions.value = options
+      .map((item: any) => ({ label: String(item?.label || ''), value: String(item?.value || '') }))
+      .filter((item: { value: string }) => !!item.value)
+  }
+  if (data.line_default) lineDefault.value = String(data.line_default)
+  lineEol.value = !!data.line_eol
+  lineEolNote.value = String(data.line_eol_note || '')
 }
 
 function stopBranchTimer() {
@@ -483,7 +526,8 @@ function closeBranchConfirm() {
   branchConfirm.value.countdown = 0
 }
 
-// 选择分支：切回稳定分支直接生效；切到其它分支必须先等满 10 秒再确认
+// 选择分支：切回本线默认分支直接生效；切到其它分支必须先等满 10 秒再确认。
+// 先按后端下发的白名单挡一次：v17 客户端输入 v18 会被直接拒绝（后端还会再校验一次）。
 function requestBranchChange(value: unknown) {
   const next = String(value ?? '').trim()
   if (!next || next === branch.value) return
@@ -491,7 +535,12 @@ function requestBranchChange(value: unknown) {
     message.warning('分支名只能包含字母、数字、点、下划线和短横线')
     return
   }
-  if (next === DEFAULT_BRANCH) {
+  const allowed = branchOptions.value.map((item) => item.value)
+  if (allowed.length && !allowed.includes(next)) {
+    message.warning(`当前版本线只允许更新分支：${allowed.join(' / ')}`)
+    return
+  }
+  if (next === lineDefault.value) {
     closeBranchConfirm()
     branch.value = next
     void check()
@@ -638,9 +687,13 @@ async function doRollback(sha: string) {
 
 function reset() {
   stopPolling()
-  // 重新打开时回到默认稳定分支（开发者每次需重新显式选择测试分支）
+  // 重新打开时回到"未指定"：由后端按版本线给出默认分支（开发者需重新显式选择测试分支）
   closeBranchConfirm()
-  branch.value = DEFAULT_BRANCH
+  branch.value = ''
+  branchOptions.value = [{ label: 'v17（稳定分支）', value: 'v17' }]
+  lineDefault.value = FALLBACK_BRANCH
+  lineEol.value = false
+  lineEolNote.value = ''
   loading.value = false
   error.value = ''
   info.value = null

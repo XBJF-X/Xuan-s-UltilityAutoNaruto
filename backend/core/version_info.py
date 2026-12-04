@@ -109,7 +109,64 @@ def is_major_minor_update(remote_version: str, local_version: str) -> bool:
     return (parsed_remote[0], parsed_remote[1]) > (parsed_local[0], parsed_local[1])
 
 
+# --------------------------------------------------------------------------- #
+#                       版本线（v0.17 / v0.18）隔离                              #
+# --------------------------------------------------------------------------- #
+# 背景：v0.18 起双线并行——v17 只做问题修复、v18 继续加功能；两条线都有自己的
+# 稳定分支（v17 / v18）。热更新只替换代码、不安装依赖，跨线热更新会出现
+# 「v17 客户端跑 v18 代码但缺 psutil」这类必崩状态，因此必须硬隔离：
+#   1. 前端只展示本线允许的分支（branch_options）；
+#   2. 后端在 check / apply 两处按本线白名单校验；
+#   3. 万一漏网，根目录 MIN_RELEASE_TAG 的版本硬拦截兜底（scheduler_service）。
+LINE_BRANCHES = {"0.17": "v17", "0.18": "v18"}
+"""版本线（major.minor）→ 默认热更新分支。未知版本线按 v17 兜底（最保守）。"""
+
+LINE_ALLOWED_BRANCHES = {
+    "0.17": ("v17",),
+    "0.18": ("v18", "dev"),
+}
+"""版本线 → 允许拉取的分支白名单。dev 仅对 v18 线开放（开发者测试用）。"""
+
+LINE_EOL_NOTE = {
+    "0.17": "v0.17 为最后一个版本线：后续功能更新只在 v0.18，需要下载新安装包升级。",
+}
+"""已进入维护期的版本线 → 前端「最后一版」提示文案（空表示该线仍在维护）。"""
+
+
+def client_line(version: Optional[str] = None) -> str:
+    """当前客户端的版本线（如 ``"0.17"``）；版本号不可解析时返回空串。"""
+    text = read_client_version() if version is None else version
+    parsed = parse_version(text)
+    return f"{parsed[0]}.{parsed[1]}" if parsed else ""
+
+
+def default_branch_for_line(line: Optional[str] = None) -> str:
+    """版本线对应的默认热更新分支（未知线按 ``v17`` 兜底，与旧行为一致）。"""
+    key = client_line() if line is None else line
+    return LINE_BRANCHES.get(key, "v17")
+
+
+def allowed_branches(line: Optional[str] = None) -> tuple[str, ...]:
+    """版本线允许拉取的分支白名单（未知线按 ``("v17",)`` 兜底）。"""
+    key = client_line() if line is None else line
+    return LINE_ALLOWED_BRANCHES.get(key, ("v17",))
+
+
+def branch_allowed(branch: str, line: Optional[str] = None) -> bool:
+    """指定分支是否属于当前版本线。"""
+    return str(branch or "") in allowed_branches(line)
+
+
+def line_eol_note(line: Optional[str] = None) -> str:
+    """当前版本线的"最后一版"提示文案；仍在维护返回空串。"""
+    key = client_line() if line is None else line
+    return LINE_EOL_NOTE.get(key, "")
+
+
 __all__ = [
     "MIN_RELEASE_TAG_FILE", "read_client_version", "read_min_release_tag",
     "parse_version", "version_gt", "is_major_minor_update",
+    "LINE_BRANCHES", "LINE_ALLOWED_BRANCHES", "LINE_EOL_NOTE",
+    "client_line", "default_branch_for_line", "allowed_branches",
+    "branch_allowed", "line_eol_note",
 ]

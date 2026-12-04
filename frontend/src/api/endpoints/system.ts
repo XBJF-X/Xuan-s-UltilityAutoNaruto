@@ -42,14 +42,15 @@ export const utilsApi = {
     client.get('/utils/open-log-dir', { params: { config_id: configId } }),
   // 本地客户端版本：读取根目录 _version.py（不访问外部更新源）
   localVersion: () => client.get('/utils/version'),
-  // 检查更新：对比本地 version.json 与指定分支（默认 v17 稳定分支），返回提交历史
+  // 检查更新：对比本地 version.json 与指定分支（不传 = 按客户端版本线取默认分支：
+  // v0.17 → v17，v0.18 → v18），返回提交历史与版本线元信息（branch_options / line_eol）
   checkUpdate: (branch?: string) =>
     client.get('/utils/check-update', { params: branch ? { branch } : {} }),
   // 依赖健康检查：版本是否满足 MIN_RELEASE_TAG + 关键模块是否缺失
   checkDependency: () => client.get('/utils/dependency-check'),
   // 应用更新（后台执行，进度通过 updateStatus 轮询）
   // sha 可选：指定后拉取该提交（当前已是最新也允许），不传则更新到分支最新提交
-  // branch 可选：拉取的分支（默认 v17 稳定分支）；dev 等测试分支由更新窗口二次确认
+  // branch 可选：不传 = 按版本线取默认分支；跨线分支由服务端拒绝（v17 客户端不能拉 v18）
   applyUpdate: (sha?: string, branch?: string) => client.post('/utils/apply-update', {
     ...(sha ? { sha } : {}),
     ...(branch ? { branch } : {}),

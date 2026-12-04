@@ -31,7 +31,12 @@ import zipfile
 import requests
 
 from backend.core.version_info import (
+    allowed_branches,
+    branch_allowed,
+    client_line,
+    default_branch_for_line,
     is_major_minor_update,
+    line_eol_note,
     read_client_version,
     read_min_release_tag,
     version_gt,
@@ -49,8 +54,9 @@ logger = logging.getLogger("UpdateService")
 # ===== 仓库与分支 =====
 GITHUB_OWNER = "XBJF-X"
 GITHUB_REPO = "Xuan-s-UltilityAutoNaruto"
-# 默认更新分支（稳定分支）：更新窗口未显式选择时一律拉取该分支。
-# dev 等分支仅供开发者测试（前端切换需 10 秒确认），服务端不假设其存在。
+# 默认更新分支（v0.17 线的稳定分支）。**实际默认值按客户端版本线计算**：
+# v0.17 → v17，v0.18 → v18（见 core/version_info.LINE_BRANCHES）。
+# 该常量保留给「v17 线未知/兜底」与既有调用点、测试断言使用。
 DEFAULT_BRANCH = "v17"
 # 兼容既有再导出（backend/api/utils/common.py → `_BRANCH`）与测试断言的常量名
 BRANCH = DEFAULT_BRANCH
@@ -284,13 +290,15 @@ def check_update(branch: Optional[str] = None) -> dict:
     current_sha = read_local_sha()
     # 本地版本：既用于大更新/依赖库版本判定，也随响应返回供前端展示（各分支都要带上）
     local_version = read_client_version()
+    # 版本线闸门：v0.17 客户端只能拉 v17，v0.18 客户端只能拉 v18/dev
+    line = client_line(local_version)
+    meta = client_update_meta(line)
     raw_branch = str(branch or "").strip()
-    selected_branch = normalize_branch(raw_branch)
-    if selected_branch is None:
+    selected_branch, branch_error = resolve_branch(raw_branch, line)
+    if branch_error:
         return {"ok": False, "local_version": local_version,
                 "branch": raw_branch[:100],
-                "message": f"非法的分支名：{raw_branch[:40]}"}
-    selected_branch = selected_branch or DEFAULT_BRANCH
+                "message": branch_error, **meta}
     try:
         # 按更新源配置依次尝试平台（auto = github 优先、gitee 兜底），分支请求成功即使用该平台
         used_platform = None
@@ -350,7 +358,8 @@ def check_update(branch: Optional[str] = None) -> dict:
             logger.warning("检查更新失败：更新源（GitHub/Gitee）均不可达")
             return {"ok": False, "local_version": local_version,
                     "branch": selected_branch,
-                    "message": "检查更新失败：更新源（GitHub/Gitee）均不可达"}
+                    "message": "检查更新失败：更新源（GitHub/Gitee）均不可达",
+                    **meta}
 
         has_update = current_sha is None or current_sha != latest_sha
 
@@ -414,12 +423,13 @@ def check_update(branch: Optional[str] = None) -> dict:
             "commits": commits,
             "full": full,
             "message": message,
+            **meta,
         }
     except Exception as e:
         logger.error("检查更新出错: %s", e, exc_info=e)
         return {"ok": False, "local_version": local_version,
                 "branch": selected_branch,
-                "message": f"检查更新出错：{e}"}
+                "message": f"检查更新出错：{e}", **meta}
 
 
 def read_local_sha() -> Optional[str]:
@@ -527,6 +537,62 @@ def normalize_branch(value) -> Optional[str]:
     return text
 
 
+# ============================================================
+# 版本线闸门（v0.17 / v0.18 隔离，见 core/version_info 的说明）
+# ============================================================
+
+# 前端下拉展示用的分支标签（顺序即展示顺序）
+_BRANCH_LABELS = {
+    "v17": "v17（稳定分支）",
+    "v18": "v18（稳定分支）",
+    "dev": "dev（开发者测试）",
+}
+
+
+def default_branch(line: Optional[str] = None) -> str:
+    """当前版本线的默认更新分支（未知线回退 ``DEFAULT_BRANCH``）。"""
+    return default_branch_for_line(line)
+
+
+def branch_options(line: Optional[str] = None) -> list[dict]:
+    """当前版本线允许的分支（前端下拉直接消费，不再硬编码）。"""
+    return [{"label": _BRANCH_LABELS.get(b, b), "value": b}
+            for b in allowed_branches(line)]
+
+
+def client_update_meta(line: Optional[str] = None) -> dict:
+    """随 check-update 一起返回的"版本线"元信息（失败分支也要带）。"""
+    key = client_line() if line is None else line
+    note = line_eol_note(key)
+    return {
+        "client_line": key,
+        "line": key,
+        "line_default": default_branch(key),
+        "branch_options": branch_options(key),
+        "line_eol": bool(note),
+        "line_eol_note": note,
+    }
+
+
+def resolve_branch(value, line: Optional[str] = None) -> tuple[str, str]:
+    """把前端传入的分支解析成"本线可用的分支"。
+
+    Returns:
+        ``(branch, error)``：``error`` 非空表示拒绝（跨线/非法），调用方直接返回错误；
+        未指定分支时回退到本线默认分支。
+    """
+    normalized = normalize_branch(value)
+    if normalized is None:
+        return "", f"非法的分支名：{str(value or '')[:40]}"
+    selected = normalized or default_branch(line)
+    if not branch_allowed(selected, line):
+        current = client_line() if line is None else line
+        allowed = " / ".join(allowed_branches(line))
+        return "", (f"当前客户端版本线为 {current or '未知'}，只允许更新分支 {allowed}；"
+                    f"拒绝跨线拉取 {selected}")
+    return selected, ""
+
+
 def _file_sha256(path: Path) -> str:
     """计算文件 sha256（分块读取，避免大文件占用内存）。"""
     h = hashlib.sha256()
@@ -583,7 +649,8 @@ def write_version_json(commit_sha: str, branch: Optional[str] = None) -> None:
     vf = Path(get_real_path("version.json"))
     payload = {
         "commit": {"sha": commit_sha},
-        "branch": branch or DEFAULT_BRANCH,
+        "branch": branch or default_branch(),
+        "line": client_line(),
         "updated_by": "hot-update",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
@@ -607,7 +674,7 @@ def refresh_build_info(commit_sha: str, branch: Optional[str] = None) -> None:
             "# 由 build_release.py 自动生成，请勿手动修改\n"
             f'__build_time__ = "{now}"\n'
             f'__commit__ = "{commit_sha}"\n'
-            f'__branch__ = "{branch or DEFAULT_BRANCH}"\n',
+            f'__branch__ = "{branch or default_branch()}"\n',
             encoding="utf-8",
         )
         logger.info("_build_info.py 已刷新为提交 %s", commit_sha[:7])
@@ -622,10 +689,10 @@ def get_latest_sha(branch: Optional[str] = None) -> Optional[str]:
 
     :param branch: 目标分支；空/None = ``DEFAULT_BRANCH``；非法分支名返回 None。
     """
-    selected = normalize_branch(branch)
-    if selected is None:
+    selected, branch_error = resolve_branch(branch)
+    if branch_error:
+        logger.warning("拒绝非法/跨线分支的 SHA 查询: %s", branch_error)
         return None
-    selected = selected or DEFAULT_BRANCH
     for pf in select_platforms():
         try:
             resp = requests.get(
@@ -692,10 +759,9 @@ def start_apply_update(target_sha: Optional[str] = None,
     if raw and target is None:
         return {"ok": False, "message": f"非法的提交 SHA：{raw[:40]}"}
     raw_branch = str(branch or "").strip()
-    selected_branch = normalize_branch(raw_branch)
-    if selected_branch is None:
-        return {"ok": False, "message": f"非法的分支名：{raw_branch[:40]}"}
-    selected_branch = selected_branch or DEFAULT_BRANCH
+    selected_branch, branch_error = resolve_branch(raw_branch)
+    if branch_error:
+        return {"ok": False, "message": branch_error}
     with STATUS_LOCK:
         if UPDATE_STATUS["running"]:
             logger.info("热更新请求被忽略：更新已在执行中")
@@ -741,13 +807,12 @@ def do_apply_update(target_sha: Optional[str] = None,
                           error="invalid_sha")
         return
     raw_branch = str(branch or "").strip()
-    selected_branch = normalize_branch(raw_branch)
-    if selected_branch is None:
+    selected_branch, branch_error = resolve_branch(raw_branch)
+    if branch_error:
         set_update_status(phase="error", percent=0, running=False,
-                          message=f"更新失败：非法的分支名 {raw_branch[:40]}",
+                          message=f"更新失败：{branch_error}",
                           error="invalid_branch")
         return
-    selected_branch = selected_branch or DEFAULT_BRANCH
     target_label = (f"提交 {target[:7]}" if target
                     else f"分支 {selected_branch} 的最新版本")
     try:
@@ -1011,6 +1076,7 @@ __all__ = [
     "write_restart_request", "backup_for_hot_update",
     "UPDATE_EXCLUDE_DIRS", "UPDATE_EXCLUDE_FILES", "get_latest_sha",
     "normalize_target_sha", "normalize_branch",
+    "default_branch", "branch_options", "client_update_meta", "resolve_branch",
     "verify_replaced_files", "write_version_json",
     "refresh_build_info",
     "verify_update_integrity", "start_apply_update", "start_apply_release_update",
