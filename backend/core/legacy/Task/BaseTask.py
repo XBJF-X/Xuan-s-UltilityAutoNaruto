@@ -782,8 +782,9 @@ class BaseTask(DefaultTransitionHandlers):
     @handle_task_exceptions
     def _execute(self):
         self.operationer.next_scene = self.source_scene
-        # 每次执行重新开始：清空上一轮遗留的「跳转未推进」计数
+        # 每次执行重新开始：清空上一轮遗留的「跳转未推进」计数与渲染重启标记
         self._clear_jump_stall()
+        self.__dict__["_render_restarted"] = False
         # 是否跳过窗口校验、排期规则已由"开始日志"统一输出，循环内不再重复
         while True:
             # 检查停止信号
@@ -801,8 +802,37 @@ class BaseTask(DefaultTransitionHandlers):
 
             # 执行步骤转换：**只有返回 True（或抛 TaskCompleted）才算任务完成**；
             # 处理函数返回场景名字符串 = 声明落点（由 transition() 归一化，见 declare_next_scene）
-            if self.transition() is True:
-                raise TaskCompleted("任务执行完成")
+            try:
+                if self.transition() is True:
+                    raise TaskCompleted("任务执行完成")
+            except SceneUnrenderableError as e:
+                # 忍界指引列表文字未渲染：本次运行第一次 → 重启游戏后继续；
+                # 第二次 → 交给失败分级（任务级关闭 + 总览条幅）
+                if not self._recover_render_anomaly(e):
+                    raise
+
+    def _recover_render_anomaly(self, exc: Exception) -> bool:
+        """渲染异常的重启恢复：每次运行只允许重启游戏一次。
+
+        Returns:
+            True = 已重启并等待画面恢复，调用方继续循环；
+            False = 本次运行已经重启过（或重启失败），应向上抛出、由失败分级关闭任务。
+        """
+        if self.__dict__.get("_render_restarted"):
+            self.logger.error(
+                "✖ 本界面再次渲染异常（本次运行已重启过游戏），不再重试，按任务失败关闭")
+            return False
+        self.__dict__["_render_restarted"] = True
+        self.logger.warning(
+            f"检测到界面渲染异常，重启游戏后继续: {_format_exception(exc)}")
+        try:
+            with self.expect_restart("渲染异常"):
+                self.operationer.app_restart()
+        except Exception as e:
+            self.logger.error(f"渲染异常后重启游戏失败: {_format_exception(e)}")
+            return False
+        self.wait_recognizable(180.0)
+        return True
 
     @handle_transition_exceptions
     def transition(self):

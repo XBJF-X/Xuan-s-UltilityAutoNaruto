@@ -7,6 +7,7 @@ from typing import List, Callable, Dict
 
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Enums import KEY_INDEX
+from backend.core.legacy.Exceptions import SceneUnrenderableError
 from backend.core.legacy.Operationer import Operationer
 
 
@@ -20,7 +21,49 @@ class TransitionManager:
             self.logger = parent_logger.getChild(self.__class__.__name__)
         self.config = config
         self.transition_map: Dict[tuple[str, str], Callable] = {}  # 键: (source_id, target_id)，值: 跳转函数
+        # v0.18：渲染检测一次性告警去重（缺少元素/OCR 异常只提示一次，避免每轮刷屏）
+        self._render_warned: set[str] = set()
         self._register_transitions()
+
+    def _verify_render_anomaly(self, operationer: Operationer, scene_name: str) -> None:
+        """忍界指引列表文字渲染检测（v0.18）。
+
+        在"滑动多次仍找不到目标、准备点 X 退出"的分支调用：正常画面能看到左侧列表文字，
+        若 OCR 不到任何文字，说明列表区没渲染出来（现场故障）→ 抛
+        `SceneUnrenderableError`，由 `BaseTask._execute` 重启游戏一次后继续；
+        第二次再出现则按任务级失败关闭该任务（总览条幅提示）。
+
+        元素缺失（旧资源库）/ OCR 调用异常 → 只告警一次并跳过，避免把识别故障当成渲染异常。
+        """
+        element = operationer.get_element("列表文本", scene_name)
+        if element is None:
+            key = f"missing:{scene_name}"
+            if key not in self._render_warned:
+                self._render_warned.add(key)
+                self.logger.warning(
+                    f"场景[{scene_name}]缺少元素[列表文本]，跳过渲染检测"
+                    f"（请在资源管理器中补该 OCR 区域）")
+            return
+        recognize = getattr(operationer, "ocr_recognize", None)
+        if not callable(recognize):
+            key = f"unsupported:{scene_name}"
+            if key not in self._render_warned:
+                self._render_warned.add(key)
+                self.logger.warning(
+                    f"当前 Operationer 不支持 OCR，跳过场景[{scene_name}]渲染检测")
+            return
+        try:
+            results = recognize(element)
+        except Exception as e:
+            # OCR 本身失败（模型/依赖/截图）不能证明"没渲染"：只跳过本次并留痕
+            self.logger.warning(f"场景[{scene_name}]渲染检测 OCR 失败（跳过本次）: {e}")
+            return
+        texts = [str(getattr(r, "text", "") or "").strip() for r in (results or [])]
+        if any(texts):
+            self.logger.debug(f"场景[{scene_name}]列表文字渲染正常: {texts[:5]}")
+            return
+        raise SceneUnrenderableError(
+            f"[渲染异常]场景[{scene_name}]列表区域未识别到任何文字（画面可能未渲染）")
 
     def register(self, source_id: str, target_id: str):
         """装饰器：注册从source_id到target_id的跳转函数，强制绑定参数避免覆盖"""
@@ -442,6 +485,7 @@ class TransitionManager:
                     wait_time=0.3
                 )
                 # operationer.click_and_wait("空白", wait_time=0.2)
+            self._verify_render_anomaly(operationer, "忍界指引")
             operationer.click_and_wait("X")
 
         # @self.register("重返木叶-忍界指引", "装备")
@@ -508,6 +552,7 @@ class TransitionManager:
                     wait_time=0.2
                 )
                 # operationer.click_and_wait("空白", wait_time=0.1)
+            self._verify_render_anomaly(operationer, "重返木叶-忍界指引")
             operationer.click_and_wait("X")
 
         @self.register("好友排名至X位", "主场景")
