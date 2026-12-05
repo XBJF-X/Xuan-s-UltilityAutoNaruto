@@ -353,8 +353,8 @@ class LoopExecutionLogTest(unittest.TestCase):
         logs = "\n".join(cm.output)
         self.assertEqual(logs.count("跳过窗口校验"), 1,
                          "3 轮循环只应输出一次跳过窗口说明")
-        self.assertEqual(logs.count("识别到场景"), 2,
-                         "INFO 1 条 + 同场景 DEBUG 限流后 1 条（10s 窗口内其余合并）")
+        self.assertEqual(logs.count("识别到场景"), 3,
+                         "每轮 transition 各一条（文件必须完整；面板侧才限流）")
         scene_info = [r for r in cm.records if r.levelno == logging.INFO
                       and "识别到场景" in r.getMessage()]
         self.assertEqual(len(scene_info), 1,

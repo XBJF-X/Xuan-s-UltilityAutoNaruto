@@ -20,10 +20,10 @@ router = APIRouter()
 # 1. 历史日志恢复
 # ============================================================
 @router.get("/log-history")
-def get_log_history(config_id: str = "", limit: int = 500):
+def get_log_history(config_id: str = "", limit: int = 500, level: str = "INFO"):
     """读取历史日志文件供前端刷新/重连后恢复展示
 
     - config_id 为空或 "__global__"：读取 Main.log*，仅返回无归属(config_id=="")的程序日志
     - config_id = Config_N：读取 log/<用户名>/<日期>/Xuan.log*(轮转) + Main.log 中该配置行
     """
-    return read_log_history(config_id, limit)
+    return read_log_history(config_id, limit, level)

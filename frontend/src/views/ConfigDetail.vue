@@ -125,11 +125,23 @@
               <n-card title="调试" size="small">
                 <n-space align="center">
                   <n-text style="font-size: 12px">调试模式:</n-text>
+                  <n-popconfirm
+                    v-if="!assistantSettings['调试模式']"
+                    positive-text="我了解，仍然开启"
+                    negative-text="取消"
+                    @positive-click="assistantSettings['调试模式'] = true"
+                  >
+                    <template #trigger>
+                      <n-switch :value="false" />
+                    </template>
+                    调试模式仅建议开发者使用：开启后调试日志会实时推送到日志面板，<b>可能明显增加内存占用与界面卡顿</b>。日常请保持关闭（调试信息仍写入 Xuan.log）。
+                  </n-popconfirm>
                   <n-switch
+                    v-else
                     :value="assistantSettings['调试模式']"
                     @update:value="(v: boolean) => assistantSettings['调试模式'] = v"
                   />
-                  <n-text depth="3" style="font-size: 12px">0=关闭, 1=开启</n-text>
+                  <n-text depth="3" style="font-size: 12px">0=关闭, 1=开启（存档文件里格式为数字）</n-text>
                 </n-space>
               </n-card>
             </n-space>

@@ -176,7 +176,7 @@ class Config:
             self.logger.error(f"加载默认配置失败: {str(e)}")
             return {
                 "配置文件版本": "V3",
-                "调试模式": 1,
+                "调试模式": 0,
                 "控制模式": 0,
                 "任务": {}
             }

@@ -30,6 +30,8 @@ class ConfigService:
         self._clean_legacy_default_configs()
         self._instances: Dict[str, Config] = {}
         self._default_config_path = Path(get_real_path("src/DefaultConfig.json"))
+        # v18 日志优化：历史配置的「调试模式」一次性关闭（DEBUG 只落文件）
+        self._migrate_debug_default_once()
 
     def _clean_legacy_default_configs(self):
         """清理旧版遗留的默认配置残留文件（default-tasks.json 等），新版不再自动创建。"""
@@ -97,6 +99,53 @@ class ConfigService:
             )
             self._register_system_monitor(self._instances[config_id])
         return self._instances[config_id]
+
+    # v18 日志优化：一次性把历史配置的「调试模式」关掉（DEBUG 只落文件）
+    _DEBUG_OFF_MARKER = ".v18_debug_default_off"
+
+    def _migrate_debug_default_once(self) -> None:
+        """历史配置的 调试模式=1 → 0（**只做一次**，写标记文件）。
+
+        背景：0.18.1 及以前默认 调试模式=1，DEBUG 全量推给面板并在渲染进程累积
+        （实测要塞争夺战 30 分钟产生 2.1 万行日志、renderer 157→450MB）。
+        v18 起默认关闭，DEBUG 只写 Xuan.log；需要看调试输出时可在配置页重新开启
+        （会弹出风险确认）。
+
+        实现：**直接读改 JSON 文件**（此时还没有 Config 实例，避免递归加载），
+        全部配置处理完才写标记，保证"要么全迁、要么下次再来"。
+        """
+        try:
+            from backend.utils import get_real_path
+            marker = Path(get_real_path("log")) / self._DEBUG_OFF_MARKER
+            if marker.exists():
+                return
+            migrated = []
+            for path in sorted(self.config_dir.glob("*.json")):
+                if self._is_legacy_default_name(path.stem):
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except Exception as e:
+                    self.logger.debug("读取配置失败（跳过迁移）%s: %s", path.name, e)
+                    continue
+                try:
+                    enabled = int(data.get("调试模式", 0) or 0)
+                except (TypeError, ValueError):
+                    enabled = 0
+                if not enabled:
+                    continue
+                data["调试模式"] = 0
+                path.write_text(json.dumps(data, ensure_ascii=False, indent=4),
+                                encoding="utf-8")
+                migrated.append(path.stem)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("v18 debug default off\n", encoding="utf-8")
+            if migrated:
+                self.logger.info(
+                    "调试模式已按 v18 新默认关闭（%s）：调试日志只写 Xuan.log；"
+                    "需要时可在配置页重新开启（会提示内存代价）", "、".join(migrated))
+        except Exception as e:
+            self.logger.warning("调试模式默认值迁移失败（不影响运行）: %s", e)
 
     def _register_system_monitor(self, cfg: Config) -> None:
         """把配置注册为 System.log 的写入目标（v0.18）。

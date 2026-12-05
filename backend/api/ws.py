@@ -320,12 +320,37 @@ class WebSocketLogHandler(logging.Handler):
                 self._periodic_flush(), loop
             )
 
+    def _should_mirror(self, record, config_id: str):
+        """这条日志是否要推到面板；返回 (是否推送, 被压掉的重复条数)。
+
+        v18 日志优化：**DEBUG 默认不进面板**（只落文件）——
+        - INFO/WARNING/ERROR 永远推送；
+        - DEBUG 只有该配置开启 [配置] 调试模式 时才推（配置集合 2s 缓存）；
+        - 开启后 DEBUG 仍按 10s 同 key 限流，防止同一条消息刷爆渲染进程。
+        文件 handler 完全不受影响：Xuan.log 始终保留全部 DEBUG（含重复）。
+        """
+        if record.levelno >= logging.INFO:
+            return True, 0
+        from backend.log_setup import debug_config_ids
+        if not config_id or config_id not in debug_config_ids():
+            return False, 0
+        from backend.runtime.log_throttle import DEFAULT_WINDOW, should_emit
+        emit, repeat = should_emit(
+            f"ws:{config_id}:{record.name}:{record.msg}", DEFAULT_WINDOW)
+        return emit, repeat
+
     def emit(self, record):
         if self._loop is None or not self._loop.is_running():
             return
+        config_id = ""
         try:
-            msg = self.format(record)
             config_id = self._extract_config_id(record)
+            mirror, repeat = self._should_mirror(record, config_id)
+            if not mirror:
+                return
+            msg = self.format(record)
+            if repeat:
+                msg = f"{msg}（过去 10s 重复 {repeat} 次，已合并）"
             with self._batch_lock:
                 self._batch.append({
                     "type": "log",

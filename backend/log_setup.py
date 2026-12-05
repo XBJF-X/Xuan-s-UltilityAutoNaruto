@@ -13,6 +13,9 @@
 import logging
 import re
 import threading
+import time
+
+logger = logging.getLogger(__name__)
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -139,6 +142,50 @@ def get_config_file_handler(username: str) -> RotatingFileHandler:
     否则 `..\\..` 之类的名字会把日志写到 log/ 之外。
     """
     return get_config_log_handlers(username)[0]
+
+
+# ===== 「调试模式」配置集合（WS 出口判定用，2s 缓存）=====
+_DEBUG_IDS_TTL_SECONDS = 2.0
+_debug_ids_cache = {"at": 0.0, "ids": frozenset()}
+_debug_ids_lock = threading.Lock()
+
+
+def debug_config_ids() -> frozenset:
+    """当前开启了 [配置] 调试模式 的 config_id 集合（2s 缓存）。
+
+    用于 WS 日志出口：未开调试模式的配置，其 DEBUG **不进面板**（只落文件）。
+    读配置失败时返回空集合（= 全部按"未开调试"处理，面板更干净而不是更吵）。
+    """
+    now = time.monotonic()
+    with _debug_ids_lock:
+        if now - _debug_ids_cache["at"] < _DEBUG_IDS_TTL_SECONDS:
+            return _debug_ids_cache["ids"]
+    ids = set()
+    try:
+        from backend.services.config_service import shared_config_service
+        for item in shared_config_service.list_configs():
+            config_id = str(item.get("id") or "")
+            cfg = shared_config_service.get_config(config_id) if config_id else None
+            if cfg is None:
+                continue
+            try:
+                enabled = int(cfg.get_config("调试模式", 0) or 0)
+            except (TypeError, ValueError):
+                enabled = 0
+            if enabled:
+                ids.add(config_id)
+    except Exception as e:
+        logger.debug("读取调试模式配置集合失败（按全部关闭处理）: %s", e)
+    frozen = frozenset(ids)
+    with _debug_ids_lock:
+        _debug_ids_cache.update({"at": now, "ids": frozen})
+    return frozen
+
+
+def reset_debug_config_cache() -> None:
+    """清空缓存（设置变更后/单测用）。"""
+    with _debug_ids_lock:
+        _debug_ids_cache.update({"at": 0.0, "ids": frozenset()})
 
 
 def get_config_system_handler(username: str) -> RotatingFileHandler:

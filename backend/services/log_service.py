@@ -99,7 +99,19 @@ def parse_log_lines(text: str, default_config_id: str = "") -> list[dict]:
     return entries
 
 
-def read_log_history(config_id: str = "", limit: int = 500) -> dict:
+_LEVEL_ORDER = {"DEBUG": 0, "INFO": 1, "WARNING": 2, "ERROR": 3, "CRITICAL": 4}
+
+
+def _filter_by_level(entries: list, min_level: str) -> list:
+    """按等级过滤历史日志（v18：默认 INFO，DEBUG 只留在文件里）。"""
+    rank = _LEVEL_ORDER.get(str(min_level or "INFO").upper(), 1)
+    if rank <= 0:
+        return entries
+    return [e for e in entries if _LEVEL_ORDER.get(str(e.get("level") or "INFO").upper(), 1) >= rank]
+
+
+def read_log_history(config_id: str = "", limit: int = 500,
+                     level: str = "INFO") -> dict:
     """读取历史日志文件供前端刷新/重连后恢复展示
 
     - config_id 为空或 "__global__"：读取 Main.log*，仅返回无归属(config_id=="")的程序日志
@@ -122,6 +134,7 @@ def read_log_history(config_id: str = "", limit: int = 500) -> dict:
             entries.extend(parse_log_lines(text, default_config_id=""))
         # 只保留无归属（程序本身）的日志
         entries = [e for e in entries if not e["config_id"]]
+        entries = _filter_by_level(entries, level)
         entries.sort(key=lambda e: e["ts"])
         return {"ok": True, "config_id": "__global__", "entries": entries[-limit:]}
 
@@ -151,6 +164,7 @@ def read_log_history(config_id: str = "", limit: int = 500) -> dict:
             text = read_tail(str(fp), limit)
             entries.extend(parse_log_lines(text, default_config_id=config_id))
         entries = [e for e in entries if e["config_id"] == config_id]
+        entries = _filter_by_level(entries, level)
         entries.sort(key=lambda e: e["ts"])
         return {"ok": True, "config_id": config_id, "entries": entries[-limit:]}
 
@@ -171,6 +185,7 @@ def read_log_history(config_id: str = "", limit: int = 500) -> dict:
             if e["config_id"] == config_id and (e["ts"], e["message"]) not in seen:
                 seen.add((e["ts"], e["message"]))
                 entries.append(e)
+    entries = _filter_by_level(entries, level)
     entries.sort(key=lambda e: e["ts"])
     return {"ok": True, "config_id": config_id, "entries": entries[-limit:]}
 

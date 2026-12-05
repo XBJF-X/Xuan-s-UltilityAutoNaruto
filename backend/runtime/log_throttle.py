@@ -37,12 +37,13 @@ def _now() -> float:
     return time.monotonic()
 
 
-def log_throttled(logger: logging.Logger, level: int, key: str,
-                  message: str, window: float = DEFAULT_WINDOW) -> bool:
-    """按 key 限流输出；返回本次是否真的写了日志（便于回归断言）。"""
+def should_emit(key: str, window: float = DEFAULT_WINDOW) -> tuple:
+    """判断这个 key 本次是否应该输出（不写日志，供 WS 出口等调用方自行处理）。
+
+    Returns:
+        (emit, repeat)：emit=True 时输出；repeat>0 表示"上次输出到现在累计被压掉几条"。
+    """
     now = _now()
-    log_it = False
-    repeat = 0
     with _lock:
         entry = _state.get(key)
         if entry is None:
@@ -51,14 +52,20 @@ def log_throttled(logger: logging.Logger, level: int, key: str,
                 for stale in sorted(_state, key=lambda k: _state[k]["at"])[:MAX_KEYS // 2]:
                     _state.pop(stale, None)
             _state[key] = {"at": now, "count": 0}
-            log_it = True
-        elif now - entry["at"] >= max(0.0, float(window)):
+            return True, 0
+        if now - entry["at"] >= max(0.0, float(window)):
             repeat = int(entry["count"])
             entry["at"] = now
             entry["count"] = 0
-            log_it = True
-        else:
-            entry["count"] = int(entry["count"]) + 1
+            return True, repeat
+        entry["count"] = int(entry["count"]) + 1
+        return False, 0
+
+
+def log_throttled(logger: logging.Logger, level: int, key: str,
+                  message: str, window: float = DEFAULT_WINDOW) -> bool:
+    """按 key 限流输出；返回本次是否真的写了日志（便于回归断言）。"""
+    log_it, repeat = should_emit(key, window)
     if not log_it:
         return False
     if repeat > 0:

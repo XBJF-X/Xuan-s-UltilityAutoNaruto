@@ -12,7 +12,6 @@ from typing import Callable, List, Tuple
 from zoneinfo import ZoneInfo
 
 from backend.utils import get_real_path
-from backend.runtime.log_throttle import log_throttled
 from backend.core.legacy.Exceptions import (
     SceneUnrenderableError,
     StepFailedError,
@@ -91,10 +90,9 @@ def handle_transition_exceptions(func):
         self.transition_return = ""
         result = func(self, *args, **kwargs)
         if self.transition_return:
-            # 战斗循环里这条每秒一条（实测 30 分钟 6476 行）→ 限流 10s
-            log_throttled(self.logger, logging.DEBUG,
-                          f"transition:{self.transition_return}",
-                          f"transition 返回位置: {self.transition_return}")
+            # 注意：**不在生成处限流**——文件 handler 必须保留全部 DEBUG（含重复）；
+            # 面板侧的降噪在 WS 出口做（见 backend/api/ws.py::_should_mirror）
+            self.logger.debug(f"transition 返回位置: {self.transition_return}")
         return result
 
     return wrapper
@@ -865,9 +863,8 @@ class BaseTask(DefaultTransitionHandlers):
             self.__dict__["_last_logged_scene"] = scene_name
             self.logger.info(f"识别到场景: {scene_name}")
         else:
-            # 战斗循环里同样每秒一条 → 按场景名限流
-            log_throttled(self.logger, logging.DEBUG, f"scene:{scene_name}",
-                          f"识别到场景: {scene_name}")
+            # 同上：文件全量保留，面板侧由 WS 出口过滤/限流
+            self.logger.debug(f"识别到场景: {scene_name}")
         # 向超时监视器上报当前场景（心跳）：v0.18 只用于"无法识别"计时，
         # 不再有场景停留/等待声明判定；上报失败只留 WARNING，不能影响任务执行。
         if self.watchdog is not None:

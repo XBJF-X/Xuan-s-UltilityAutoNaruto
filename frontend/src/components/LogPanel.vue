@@ -6,8 +6,19 @@
         <n-switch v-model:value="autoScroll" size="small" />
         <n-text depth="3" style="font-size: 12px">自动滚动</n-text>
         <n-text v-if="autoScrollPaused" style="font-size: 12px; color: #f0a020">选中中已暂停</n-text>
+        <n-popconfirm
+          v-if="configId && configId !== '__global__' && !debugModeEnabled"
+          positive-text="我了解，仍然开启"
+          negative-text="取消"
+          @positive-click="toggleDebugMode(true)"
+        >
+          <template #trigger>
+            <n-switch :value="false" size="small" />
+          </template>
+          调试模式仅建议开发者使用：开启后该配置的调试日志会实时推送到本面板，<b>可能明显增加内存占用与界面卡顿</b>。日常请保持关闭（调试信息仍会写入 Xuan.log）。
+        </n-popconfirm>
         <n-switch
-          v-if="configId && configId !== '__global__'"
+          v-else-if="configId && configId !== '__global__'"
           :value="debugModeEnabled"
           size="small"
           @update:value="toggleDebugMode"
@@ -40,13 +51,26 @@
         <n-text depth="3" style="font-size: 12px">更早的 {{ hiddenCount }} 行未展开</n-text>
         <n-button text size="tiny" @click="expandMore">显示更多</n-button>
       </div>
-      <div v-for="(line, i) in renderedLogs" :key="i" class="log-line" :class="'level-' + line.level.toLowerCase()">
-        <span class="log-ts">{{ formatTime(line.ts) }}</span>
-        <span class="log-level">[{{ line.level }}]</span>
-        <span class="log-logger" v-if="line.logger_name">[{{ line.logger_name }}]</span>
-        <span class="log-msg">{{ line.message }}</span>
-      </div>
-      <div v-if="filteredLogs.length === 0" class="log-empty">
+      <template v-for="(line, i) in renderedLogs" :key="i">
+        <div
+          class="log-line"
+          :class="'level-' + line.level.toLowerCase()"
+          @click="toggleFold(i, line)"
+        >
+          <span class="log-ts">{{ formatTime(line.ts) }}</span>
+          <span class="log-level">[{{ line.level }}]</span>
+          <span class="log-logger" v-if="line.logger_name">[{{ line.logger_name }}]</span>
+          <span class="log-msg">{{ line.message }}</span>
+          <span v-if="line.foldCount > 1" class="log-fold">×{{ line.foldCount }}</span>
+        </div>
+        <div v-if="line.foldCount > 1 && expandedFolds.has(i)" class="log-fold-detail">
+          <div v-for="(sub, j) in line.foldItems" :key="j" class="log-line level-debug">
+            <span class="log-ts">{{ formatTime(sub.ts) }}</span>
+            <span class="log-msg">{{ sub.message }}</span>
+          </div>
+        </div>
+      </template>
+      <div v-if="foldedLogs.length === 0" class="log-empty">
         <n-text depth="3">暂无日志，启动调度器后将显示实时日志</n-text>
       </div>
     </div>
@@ -195,24 +219,65 @@ const filteredLogs = computed<LogEntry[]>(() => {
   return entries.filter(e => (logLevelRank[e.level] ?? 1) >= minRank)
 })
 
+// ===== 连续重复行折叠（v18 日志优化）=====
+// 战斗任务会连打同一条消息（后端已把同 key 压成"重复 N 次"，但不同 key 的近似文案仍成片）。
+// 展示层把**连续相同**（级别+logger+去数字噪音的消息）折叠成一行 ×N：
+// - 点该行展开看每一条的时间戳；
+// - 缓存与"复制"仍用原始条目（foldedLogs 不参与复制），回溯能力不丢；
+// - 渲染窗口按"折叠后行数"算，DOM 数量进一步下降。
+interface FoldedLogLine extends LogEntry {
+  foldCount: number
+  foldItems: LogEntry[]
+}
+
+function foldKeyOf(line: LogEntry): string {
+  return (line.level || '') + '|' + (line.logger_name || '') + '|'
+    + String(line.message || '').replace(/\d+/g, '#')
+}
+
+const foldedLogs = computed<FoldedLogLine[]>(() => {
+  const out: FoldedLogLine[] = []
+  let lastKey = ''
+  for (const line of filteredLogs.value) {
+    const key = foldKeyOf(line)
+    if (key === lastKey && out.length > 0) {
+      const last = out[out.length - 1]
+      last.foldCount += 1
+      last.foldItems.push(line)
+      continue
+    }
+    lastKey = key
+    out.push({ ...line, foldCount: 1, foldItems: [line] })
+  }
+  return out
+})
+
+/** 已展开的折叠行（按折叠后下标；切配置/清空时自动失效） */
+const expandedFolds = ref<Set<number>>(new Set())
+function toggleFold(index: number, line: FoldedLogLine) {
+  if (line.foldCount <= 1) return
+  const next = new Set(expandedFolds.value)
+  if (next.has(index)) next.delete(index)
+  else next.add(index)
+  expandedFolds.value = next
+}
+
 // ===== 渲染窗口（内存优化）=====
 // 实测：每 600 个日志行 DOM 约占渲染进程 12MB（docs/webview-memory-plan.md §2）。
-// 过去一次渲染 maxLines(800) 行；现在默认只渲染最近 200 行，需要更早的日志时点
-// "显示更多"逐段展开（上限仍是 maxLines）。缓存（3000 条）不受影响，
-// "复制"复制的也是缓存里的全部条目，所以功能不缩水。
+// 默认只渲染最近 200 行（**折叠后**），更早的点"显示更多"逐段展开。
 const DEFAULT_RENDER_ROWS = 200
 const RENDER_STEP = 200
 const renderLimit = ref(DEFAULT_RENDER_ROWS)
 
 const hardLimit = computed(() => (props.maxLines > 0 ? props.maxLines : 800))
 const displayLimit = computed(() => Math.min(renderLimit.value, hardLimit.value))
-const renderedLogs = computed<LogEntry[]>(() => {
-  const list = filteredLogs.value
+const renderedLogs = computed<FoldedLogLine[]>(() => {
+  const list = foldedLogs.value
   const limit = displayLimit.value
   return list.length > limit ? list.slice(list.length - limit) : list
 })
 const hiddenCount = computed(() =>
-  Math.max(0, filteredLogs.value.length - renderedLogs.value.length))
+  Math.max(0, foldedLogs.value.length - renderedLogs.value.length))
 
 /** 展开更早的日志：保持视口内容不动（把新增高度补进 scrollTop） */
 async function expandMore() {
@@ -615,6 +680,17 @@ onBeforeUnmount(() => {
 }
 .level-error .log-msg { color: #ef9a9a; }
 .level-warning .log-msg { color: #ffe0b2; }
+.log-fold {
+  margin-left: 6px;
+  font-size: 11px;
+  color: #f0a020;
+  opacity: 0.9;
+}
+.log-fold-detail {
+  padding-left: 18px;
+  border-left: 2px solid rgba(240, 160, 32, 0.35);
+  margin-left: 8px;
+}
 .log-empty {
   display: flex;
   justify-content: center;
