@@ -851,6 +851,8 @@ class SchedulerService:
         self.logger.info(f"调度器启动完成，共 {len(self.task_queue.heap)} 个任务")
         # 先把本配置标记为"活跃"：System.log 只写它一份，避免同一行写进 N 个用户目录
         self._mark_active_config()
+        # 登记"本配置在跑"：OCR 资源只有在零活跃调度器时才允许释放（B+F）
+        self._note_ocr_running(True)
         self._system_sample("sched:start")
         self.logger.debug(f"当前执行模式：[{"预设模式" if self.run_once else "持久模式"}]")
         # 临时预设：生成按序待执行任务列表；未勾选任何任务则不启动
@@ -1089,6 +1091,9 @@ class SchedulerService:
         self.operationer = None
         self.device = None
         self.executor.set_watchdog(None)
+        # 交还 OCR 资源占用；30s 宽限内若没有新任务，由 SystemMonitor 的周期采样触发释放
+        self._note_ocr_running(False)
+        self._maybe_release_ocr("sched:stop")
         return True
 
     def get_status(self) -> dict:
@@ -1429,6 +1434,30 @@ class SchedulerService:
         """当前错误条目（供 API 兜底读取；前端以快照为准）。"""
         return self.task_failure_store.snapshot()
 
+
+    def _note_ocr_running(self, running: bool) -> None:
+        """把"本配置是否在跑"登记到 OCR 资源生命周期（用于零活跃判定）。"""
+        try:
+            from backend.runtime import ocr_runtime
+            config_id = self.config.config_path.stem
+            ocr_runtime.note_scheduler(config_id, bool(running))
+            if running:
+                ocr_runtime.acquire(f"sched:{config_id}")
+            else:
+                ocr_runtime.release(f"sched:{config_id}")
+        except Exception as e:
+            self.logger.debug("登记 OCR 资源占用失败（忽略）: %s", e)
+
+    def _maybe_release_ocr(self, reason: str) -> None:
+        """尝试释放 OCR 资源（宽限期内会跳过，由周期采样再次尝试）。"""
+        try:
+            from backend.runtime import ocr_runtime
+            result = ocr_runtime.maybe_release(reason)
+            if not result.get("released"):
+                self.logger.debug("OCR 资源暂不释放（%s，原因=%s）",
+                                  reason, result.get("why", "-"))
+        except Exception as e:
+            self.logger.debug("释放 OCR 资源失败（忽略）: %s", e)
 
     def _mark_active_config(self) -> None:
         """把本配置标记为"活跃配置"（System.log 只写它一份）。

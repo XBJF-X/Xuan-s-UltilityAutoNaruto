@@ -184,6 +184,7 @@ async def lifespan(app: FastAPI):
     # 再释放数据库引擎；否则任务线程会被硬杀在连点批次中途，设备端 evdev MT slot
     # 停在按下态（表现为"之后点一下屏幕就同时触发所有预设坐标"）。
     _shutdown_schedulers()
+    _release_ocr_resources()
     # v0.18：退出前落一条资源快照并停掉监控线程（flush 所有 System.log）
     try:
         _monitor = get_system_monitor()
@@ -200,6 +201,17 @@ async def lifespan(app: FastAPI):
     logging.getLogger("WebSocket").info("应用关闭")
     # 程序退出时清理 adb server（issue #4：避免退出后残留 adb 进程）
     _shutdown_adb_server()
+
+
+def _release_ocr_resources() -> None:
+    """退出前强制释放 OCR 资源（worker 进程 / 进程内引擎），避免"关程序前还挂着 300MB"。"""
+    try:
+        from backend.runtime import ocr_runtime
+        result = ocr_runtime.maybe_release("exit", force=True)
+        if result.get("released"):
+            print(f"OCR 资源已释放：{result}")
+    except Exception as e:
+        print(f"释放 OCR 资源失败（忽略）: {e}")
 
 
 def _shutdown_schedulers():

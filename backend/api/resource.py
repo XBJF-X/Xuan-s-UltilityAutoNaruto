@@ -10,6 +10,7 @@
 - 元素从属于唯一场景（Element.scene_id 外键必填，1:N）
 - SceneEdge 表示场景之间的跳转边（source -> target）
 """
+import functools
 import logging
 import re
 from pathlib import Path
@@ -497,7 +498,33 @@ def _get_recognizer():
     return _recognizer_singleton
 
 
+def _hold_ocr(func):
+    """资源页执行"匹配/OCR"期间持有 OCR 资源，避免被后台释放掉正在用的引擎。
+
+    只是引用计数 +1/-1（异常路径也保证 -1），失败不影响主流程。
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        runtime = None
+        try:
+            from backend.runtime import ocr_runtime
+            ocr_runtime.acquire("resource-page")
+            runtime = ocr_runtime
+        except Exception as e:
+            logger.debug("登记 OCR 占用失败（忽略）: %s", e)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if runtime is not None:
+                try:
+                    runtime.release("resource-page")
+                except Exception as e:
+                    logger.debug("释放 OCR 占用失败（忽略）: %s", e)
+    return wrapper
+
+
 @router.post("/scenes/{scene_id}/match")
+@_hold_ocr
 def match_scene(scene_id: str):
     """场景执行匹配：加载底图并调用 recognizer.scene() 识别当前底图属于哪个场景"""
     scene = _db.get_scene_by_id(scene_id)
@@ -664,6 +691,7 @@ def _unsync_graph_scene(scene_id: str):
 
 
 @router.post("/elements/{element_id}/match")
+@_hold_ocr
 def match_element(element_id: str):
     """元素执行匹配：加载其所属场景底图并对该元素执行 element_match
 
@@ -695,6 +723,7 @@ def match_element(element_id: str):
 
 
 @router.post("/elements/{element_id}/ocr")
+@_hold_ocr
 def ocr_element(element_id: str):
     """元素执行 OCR 识别：加载其所属场景底图，对该 OCR 元素的 ROI 区域执行 area_ocr"""
     element = _db.get_element_by_id(element_id)

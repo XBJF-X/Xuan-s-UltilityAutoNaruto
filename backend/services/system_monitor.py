@@ -207,9 +207,22 @@ class SystemMonitor:
             self.logger.warning("系统资源采样失败（跳过本轮）: %s", e)
             return {}
 
+    def _tick_ocr_resources(self) -> None:
+        """周期采样顺带驱动 OCR 资源的宽限释放（不额外起线程）。
+
+        只有在"零活跃调度器 + 无持有者 + 过宽限期"时才会真的动手，
+        其余情况拿到 {"released": False, "why": "busy|grace"}，开销可忽略。
+        """
+        try:
+            from backend.runtime import ocr_runtime
+            ocr_runtime.maybe_release("periodic")
+        except Exception as e:
+            self.logger.debug("周期释放 OCR 资源失败（忽略）: %s", e)
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             self.sample("periodic")
+            self._tick_ocr_resources()
             deadline = time.monotonic() + self.interval
             while (not self._stop_event.is_set()
                    and time.monotonic() < deadline):

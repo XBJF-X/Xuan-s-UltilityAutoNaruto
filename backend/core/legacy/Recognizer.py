@@ -36,7 +36,7 @@ from backend.utils import setup_logging
 from backend.tools.resource_db import ResourceDBManager
 from backend.tools.resource_model import Element, Scene
 from backend.core.legacy.Enums import ElementType, MatchType
-from backend.core.legacy.OnnxOcr import get_shared_onnx_ocr
+from backend.runtime.ocr_worker_client import get_ocr_client
 from backend.runtime import runtime_stats as _runtime_stats
 from backend.core.legacy.RecognizerDebug import (
     DebugScope,
@@ -455,10 +455,8 @@ class Recognizer:
             self.logger.warning(f"[{ocr_area.name}] 不是 OcrArea 类型，跳过 OCR 识别")
             return []
 
-        # 惰性获取全局共享 OCR 识别器（所有配置复用同一份 ONNX 模型，避免多开内存翻倍）。
-        # 每次都向共享单例取（而不是只取一次并缓存）：设置页切换加速设备/重建引擎后，
-        # 已经创建过的 Recognizer 也能立即用上新引擎；命中已是单例，开销只是一次函数调用。
-        self._onnx_ocr = get_shared_onnx_ocr()
+        # OCR 通道在 _ocr_roi_once 里按每次 ROI 取（F 项：优先常驻子进程 ocr_worker，
+        # 不可用时自动回落进程内引擎）；不要存到 self 上，否则多一个长生命周期引用会拖住释放。
 
         # 第 1 级：原图链路（与历史行为一致：原 ROI + 必要预放大 + 原图识别）
         primary = self._ocr_roi_once(scene_img, ocr_area)
@@ -584,11 +582,15 @@ class Recognizer:
         except Exception as e:
             self.logger.debug(f"[{ocr_area.name}] OCR 计数失败（忽略）: {e}")
 
+        # F 项：优先走常驻子进程（杀进程即可把 OCR 的 300MB 真正还回去），
+        # 子进程不可用时客户端内部自动回落进程内引擎；不要把它存到 self 上。
+        ocr_engine = get_ocr_client()
+
         try:
             # 注意：OnnxOcr.ocr 第二个参数是裁剪框 box，而非阈值。
             # 此处 roi_img 已是裁剪后的区域，传 None 表示无需坐标偏移复原；
             # raw_json=True 获取结构化列表 [{"text", "score", "box"}, ...]。
-            results = self._onnx_ocr.ocr(
+            results = ocr_engine.ocr(
                 roi_img, None, (scene_w, scene_h), raw_json=True) or []
         except Exception as e:
             self.logger.error(f"[{ocr_area.name}] OCR 识别失败：{e}")

@@ -1,25 +1,57 @@
 # -*- coding: utf-8 -*-
-"""OCR 子进程入口（`ocr_worker`）：`--mode=probe`（A3 设备探测）/ `--mode=serve`（F 常驻推理）。
+"""OCR 子进程入口（ocr_worker）：--mode=probe（A3 设备探测）/ --mode=serve（F 常驻推理）。
 
 ## 为什么要有这个文件
-DirectML 的设备/堆是**进程级**的：进程内探测完即使 `del session` 也不归还内存
+DirectML 的设备/堆是**进程级**的：进程内探测完即使 del session 也不归还内存
 （实测 +66~91MB 永久常驻）。放到子进程里做，设备随进程退出由系统回收。
 
 ## 双模式
-- `--mode=probe --index N`：建一次 DML 会话 → stdout 输出一行 JSON → 退出。
-  输出：`{"dml": true|false, "providers": [...], "attempted": true}`
-  不可探测（缺模型/缺 ort）输出 `attempted: false, dml: null`（父进程按"未探测"处理）。
-- `--mode=serve`：常驻 OCR 推理（B+F 项，后续实现；当前先返回显式错误）。
+- --mode=probe --index N：建一次 DML 会话 → stdout 输出一行 JSON → 退出。
+- --mode=serve：常驻 OCR 推理服务。
+  * 监听 127.0.0.1 的临时端口（multiprocessing.connection，带 authkey），把端口写到
+    stdout 第一行，父进程据此连上来；
+  * 请求：("ocr", image, box, image_size, raw_json) / ("shutdown",)
+  * 响应：("ok", result) / ("err", message) / ("log", levelno, msg)（日志回流）
+  * 父进程死亡时自行退出（父进程 PID 看门狗线程），避免孤儿进程。
 
-> 子进程必须**不产生副作用**：不写 System.log、不落缓存、不往 stdout 打印非 JSON 行
-> （日志一律走 stderr）。
+## 测试位
+--engine=fake 用假引擎（返回固定结果），仅用于离线回归 IPC 协议；生产默认 auto。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
 import sys
+import threading
+import time
+from typing import Any, List, Optional
+
+logger = logging.getLogger("ocr_worker")
+
+# 当前连接（用于把日志回流给父进程；None 表示还没连上）
+_conn = None
+_conn_lock = threading.Lock()
+
+
+class _RelayHandler(logging.Handler):
+    """把 worker 的日志通过当前连接回传给父进程（父进程用同名 logger 重放）。"""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        conn = _conn
+        if conn is None:
+            return
+        try:
+            msg = record.getMessage()
+            with _conn_lock:
+                conn.send(("log", record.levelno, msg))
+        except Exception:
+            # 父进程已断开/管道关闭：日志退回 stderr 即可，不影响推理
+            pass
 
 
 def _setup_logging() -> None:
@@ -28,6 +60,38 @@ def _setup_logging() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] ocr_worker: %(message)s",
     )
+    logging.getLogger().addHandler(_RelayHandler())
+
+
+def _build_engine(kind: str):
+    """构建 OCR 引擎：auto=真实 OnnxOcr；fake=测试用假引擎。"""
+    if kind == "fake":
+        return _FakeEngine()
+    from backend.core.legacy.OnnxOcr import get_shared_onnx_ocr
+    return get_shared_onnx_ocr()
+
+
+class _FakeEngine:
+    """测试用假引擎：返回固定结果，形状与 OnnxOcr.ocr 一致。"""
+
+    def ocr(self, image, box=None, image_size=(1600, 900), raw_json=False) -> Any:
+        rows = [{"text": "FAKE", "score": 1.0,
+                 "box": [[0, 0], [10, 0], [10, 10], [0, 10]]}]
+        if raw_json:
+            return rows
+        return "".join(r["text"] for r in rows)
+
+
+def _watch_parent(parent_pid: int, interval: float = 5.0) -> None:
+    """父进程死亡即退出（Windows 上子进程不会自动被回收）。"""
+    def _loop() -> None:
+        while True:
+            time.sleep(interval)
+            if os.getppid() != parent_pid:
+                logging.getLogger("ocr_worker").warning(
+                    "父进程已退出（%s），worker 自行结束", parent_pid)
+                os._exit(0)
+    threading.Thread(target=_loop, name="ocr-worker-parent-watch", daemon=True).start()
 
 
 def _cmd_probe(index: int) -> int:
@@ -41,24 +105,83 @@ def _cmd_probe(index: int) -> int:
             payload["providers"] = list(providers or [])
             payload["dml"] = bool(providers) and ("DmlExecutionProvider" in providers)
     except Exception as e:  # 探测失败也必须有 JSON 输出（父进程据此判断）
-        logging.getLogger("ocr_worker").warning("探测异常: %s", e)
+        logger.warning("探测异常: %s", e)
         payload["error"] = f"{type(e).__name__}: {e}"
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0
 
 
-def _cmd_serve(_args) -> int:
-    logging.getLogger("ocr_worker").error(
-        "--mode=serve 尚未实现（B+F 项）；本进程当前只支持 --mode=probe")
-    return 2
+def _cmd_serve(args) -> int:
+    """常驻推理：监听本地端口 → 收请求 → 回结果（父进程负责起停）。"""
+    global _conn
+    from multiprocessing.connection import Listener
+
+    authkey = (args.authkey or "").encode("utf-8")
+    if not authkey:
+        logger.error("--mode=serve 必须带 --authkey（否则本机任何进程都能连上来）")
+        return 2
+    engine = _build_engine(args.engine)
+    listener = Listener(("127.0.0.1", int(args.port)), authkey=authkey)
+    host, port = listener.address[0], listener.address[1]
+    # 第一行 stdout 必须是握手 JSON（父进程按行读取）
+    sys.stdout.write(json.dumps({"port": int(port), "pid": os.getpid(),
+                                 "engine": args.engine}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    logger.info("ocr_worker 推理服务就绪 %s:%d pid=%d engine=%s",
+                host, port, os.getpid(), args.engine)
+    if args.parent_pid > 0:
+        _watch_parent(int(args.parent_pid))
+
+    while True:
+        try:
+            conn = listener.accept()
+        except OSError as e:  # 监听被关闭（父进程杀进程前先 close 也可能走到这里）
+            logger.warning("accept 失败，退出: %s", e)
+            return 0
+        with _conn_lock:
+            _conn = conn
+        try:
+            while True:
+                try:
+                    msg = conn.recv()
+                except (EOFError, OSError):
+                    break  # 父进程断开：等下一次连接（父进程会重连或杀掉本进程）
+                if not msg:
+                    continue
+                kind = msg[0]
+                if kind == "shutdown":
+                    logger.info("收到 shutdown，worker 退出")
+                    return 0
+                if kind != "ocr":
+                    conn.send(("err", f"未知请求: {kind!r}"))
+                    continue
+                _, image, box, image_size, raw_json = msg
+                try:
+                    result = engine.ocr(image, box, image_size, raw_json=raw_json)
+                except Exception as e:
+                    logger.warning("推理失败: %s", e)
+                    conn.send(("err", f"{type(e).__name__}: {e}"))
+                    continue
+                conn.send(("ok", result))
+        finally:
+            with _conn_lock:
+                _conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
-def main(argv=None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     _setup_logging()
     parser = argparse.ArgumentParser(prog="ocr_worker")
     parser.add_argument("--mode", choices=("probe", "serve"), default="probe")
     parser.add_argument("--index", type=int, default=0)
+    parser.add_argument("--engine", choices=("auto", "fake"), default="auto")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--authkey", default="")
+    parser.add_argument("--parent-pid", type=int, default=0)
     args = parser.parse_args(argv)
     if args.mode == "probe":
         return _cmd_probe(args.index)

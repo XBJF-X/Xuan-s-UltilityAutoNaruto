@@ -1,0 +1,433 @@
+# -*- coding: utf-8 -*-
+"""OCR 子进程客户端（F 项）：把推理搬进 ocr_worker，主进程只留"发图 + 收结果"。
+
+## 为什么
+DML 的 device / D3D12 堆绑在进程上，进程内无论怎么 destroy 都只回 5MB（实测）。
+把推理放进子进程后，**杀掉 worker 就等于把 OCR 的 300MB 全还回去**（CPU/DML 都有效）。
+实测 IPC 开销只有 6~10ms（1600x900 一帧），远小于 OCR 本身的 25~250ms。
+
+## 关键行为
+1. **接口同签名**：ocr(image, box, image_size, raw_json) 与 OnnxOcr.ocr 一致，
+   Recognizer 里只换"取引擎"那一行；
+2. **三级回落**（§3.11）：同目录 python.exe 副本 ocr_worker.exe（任务管理器可辨认）
+   → sys.executable + -m backend.workers.ocr_worker → 进程内 OCR（兜底）；
+3. **S2 熔断**：连续 3 次启动失败即熔断，本进程内不再尝试（重启程序才重试），
+   期间一律走进程内兜底；日志/计数明确标注；
+4. **单次调用超时**（默认 10s，小于 watchdog）→ 杀 worker → 重启 → 重试 1 次；
+5. **日志回流**：worker 的日志随响应回传，用同名 logger 重放（任务日志不缺行）。
+
+## 开关
+[助手设置] OCR子进程 = auto|on|off（默认 auto）：
+- auto：能起就起，失败按 S2 熔断后回落进程内；
+- on：强制子进程（起不来会 ERROR 提示，但仍回落以保证可用）；
+- off：完全禁用子进程（等于旧行为，只保留 B 的 reset 回收）。
+"""
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("ocr_worker_client")
+
+SETTING_SECTION = "助手设置"
+SETTING_KEY = "OCR子进程"
+SWITCH_TTL_SECONDS = 5.0
+START_TIMEOUT = 30.0          # 冷启动含模型加载（实测 0.64s，留足余量）
+CALL_TIMEOUT = 10.0           # 单次推理上限（< watchdog 阈值）
+MAX_START_FAILURES = 3        # S2：连续 3 次启动失败即熔断
+WORKER_STDERR_FILE = "ocr_worker.stderr.log"
+
+_switch_cache: Tuple[float, str] = (0.0, "auto")
+_switch_lock = threading.Lock()
+
+_rename_lock = threading.Lock()
+_rename_state: Dict[str, Optional[str]] = {"value": None, "checked": None}
+
+
+def _read_switch() -> str:
+    """读开关（5s 缓存；读失败按 auto）。"""
+    global _switch_cache
+    now = time.time()
+    with _switch_lock:
+        ts, value = _switch_cache
+        if now - ts < SWITCH_TTL_SECONDS:
+            return value
+    try:
+        from backend.core.settings_store import SettingsService
+        raw = SettingsService().get(SETTING_SECTION, SETTING_KEY) or "auto"
+    except Exception as e:
+        logger.debug("读取 OCR子进程 开关失败（按 auto）: %s", e)
+        raw = "auto"
+    text = str(raw).strip().lower()
+    value = text if text in ("auto", "on", "off") else "auto"
+    with _switch_lock:
+        _switch_cache = (now, value)
+    return value
+
+
+def _reset_switch_cache() -> None:
+    global _switch_cache
+    with _switch_lock:
+        _switch_cache = (0.0, "auto")
+
+
+def _renamed_exe() -> Optional[str]:
+    """复制解释器为 ocr_worker.exe（任务管理器可辨认）；不可用/自检失败时返回 None。
+
+    复制源用 **sys._base_executable**（venv 场景下是真正的解释器，而不是 5MB 启动垫片），
+    目标目录用 **sys.executable 所在目录**（venv 的 Scripts）——
+    这样副本既能找到 pyvenv.cfg（获得 venv 的 site-packages），也只有一个进程；
+    打包环境下两者同目录（_internal/venv），副本与 python3xx.dll 同目录，同样成立。
+    """
+    key = "value"
+    with _rename_lock:
+        if _rename_state.get("checked"):
+            return _rename_state.get(key)
+        _rename_state["checked"] = True
+        if os.environ.get("XUAN_OCR_WORKER_NO_RENAME"):
+            logger.debug("已禁用 worker 改名（测试环境变量）")
+            return None
+        try:
+            src = Path(getattr(sys, "_base_executable", None) or sys.executable)
+            target_dir = Path(sys.executable).parent
+            dst = target_dir / "ocr_worker.exe"
+            if not dst.exists():
+                if not os.access(str(target_dir), os.W_OK):
+                    logger.info("解释器目录不可写，跳过 ocr_worker.exe 复制（回落 sys.executable）")
+                    return None
+                shutil.copy2(str(src), str(dst))
+                logger.info("已创建 worker 可执行副本: %s", dst)
+            probe = subprocess.run([str(dst), "-c", "print('ok')"],
+                                   capture_output=True, timeout=20)
+            if probe.returncode != 0 or b"ok" not in (probe.stdout or b""):
+                logger.warning("ocr_worker.exe 自检失败（code=%s），回落 sys.executable",
+                               probe.returncode)
+                return None
+            _rename_state[key] = str(dst)
+            return str(dst)
+        except Exception as e:
+            logger.warning("创建 ocr_worker.exe 失败（回落 sys.executable）: %s", e)
+            return None
+
+
+class _WorkerDown(RuntimeError):
+    """worker 不可用（崩溃/超时/连接断）：调用方应重启并重试。"""
+
+
+class OcrWorkerClient:
+    """OCR 子进程客户端（进程内单例，线程安全）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._conn = None
+        self._state = "off"
+        self._start_failures = 0
+        self._circuit = False
+        self._last_error = ""
+        self._pid = 0
+        self._stderr_path = ""
+
+    # ---------------- 对外 ----------------
+
+    def ocr(self, image, box=None, image_size=(1600, 900), raw_json: bool = False) -> Any:
+        """与 OnnxOcr.ocr 同签名；worker 不可用时自动回落进程内引擎。"""
+        switch = _read_switch()
+        with self._lock:
+            if switch == "off":
+                return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
+            if self._circuit:
+                return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
+            last_exc: Optional[BaseException] = None
+            for attempt in range(2):        # 首次 + 重启后重试 1 次
+                try:
+                    if not self._ensure_started_locked(switch):
+                        break
+                    result = self._call_locked(image, box, image_size, raw_json)
+                    self._start_failures = 0      # 一次成功即证明 worker 健康
+                    return result
+                except _WorkerDown as e:
+                    last_exc = e
+                    self._last_error = str(e)
+                    logger.warning("OCR 子进程不可用（第 %d 次）: %s", attempt + 1, e)
+                    self._teardown_locked()
+            # 走兜底
+            if switch == "on":
+                logger.error("[助手设置] OCR子进程=on 但 worker 起不来（%s），"
+                             "本次回落到进程内推理", self._last_error or last_exc or "未知原因")
+            return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
+
+    def shutdown(self, wait: float = 3.0) -> bool:
+        """停止 worker（释放常驻内存）。返回是否真的停掉了进程。"""
+        with self._lock:
+            return self._teardown_locked(wait=wait, graceful=True)
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {"state": self._state, "pid": self._pid,
+                    "circuit": self._circuit, "start_failures": self._start_failures,
+                    "last_error": self._last_error}
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    # ---------------- 启动/连接 ----------------
+
+    def _candidate_cmds(self) -> List[List[str]]:
+        cmds: List[List[str]] = []
+        exe = _renamed_exe()
+        if exe:
+            cmds.append([exe, "-m", "backend.workers.ocr_worker"])
+        cmds.append([sys.executable, "-m", "backend.workers.ocr_worker"])
+        return cmds
+
+    def _ensure_started_locked(self, switch: str) -> bool:
+        if self._proc is not None and self._proc.poll() is None and self._conn is not None:
+            return True
+        self._teardown_locked()
+        import secrets
+        authkey = secrets.token_hex(16)
+        root = str(Path(__file__).resolve().parents[2])
+        stderr_target = None
+        try:
+            log_dir = Path(root) / "log"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            self._stderr_path = str(log_dir / WORKER_STDERR_FILE)
+            stderr_target = open(self._stderr_path, "ab")
+        except Exception as e:
+            logger.debug("worker stderr 重定向失败（忽略）: %s", e)
+            self._stderr_path = ""
+
+        env = dict(os.environ)
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        # 测试位：XUAN_OCR_WORKER_ENGINE=fake 让 worker 用假引擎（离线回归 IPC 协议用）
+        engine_flag = str(env.get("XUAN_OCR_WORKER_ENGINE") or "").strip().lower()
+        pythonpath = env.get("PYTHONPATH") or ""
+        if root not in pythonpath.split(os.pathsep):
+            env["PYTHONPATH"] = root + (os.pathsep + pythonpath if pythonpath else "")
+
+        from multiprocessing.connection import Client
+        for cmd in self._candidate_cmds():
+            try:
+                proc = subprocess.Popen(
+                    cmd + ["--mode=serve", "--port", "0", "--authkey", authkey,
+                           "--parent-pid", str(os.getpid())]
+                    + (["--engine", engine_flag] if engine_flag in ("fake", "auto") else []),
+                    cwd=root, env=env,
+                    stdout=subprocess.PIPE, stderr=stderr_target or subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+                handshake = self._read_handshake(proc)
+                conn = Client(("127.0.0.1", int(handshake["port"])), authkey=authkey.encode())
+                self._proc = proc
+                self._conn = conn
+                self._pid = int(handshake.get("pid") or proc.pid)
+                self._state = "alive"
+                self._start_failures = 0
+                from backend.runtime import runtime_stats
+                runtime_stats.note_worker("alive", self._pid)
+                logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s",
+                            self._pid, handshake.get("port"), Path(cmd[0]).name)
+                return True
+            except Exception as e:
+                self._last_error = f"{type(e).__name__}: {e}"
+                logger.warning("启动 OCR 子进程失败（exe=%s）: %s", cmd[0], e)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._state = "off"
+        # 全部候选都失败 → 计数（S2 熔断）
+        self._note_start_failure()
+        if stderr_target is not None:
+            try:
+                stderr_target.close()
+            except Exception:
+                pass
+        return False
+
+    def _note_start_failure(self) -> None:
+        """记一次启动失败；连续 MAX_START_FAILURES 次即熔断（S2：重启程序才重试）。"""
+        self._start_failures += 1
+        if self._start_failures >= MAX_START_FAILURES and not self._circuit:
+            self._circuit = True
+            self._state = "circuit_open"
+            try:
+                from backend.runtime import runtime_stats
+                runtime_stats.note_worker("circuit_open")
+            except Exception as e:
+                logger.debug("记录熔断状态失败（忽略）: %s", e)
+            logger.warning(
+                "OCR 子进程连续 %d 次启动失败，已熔断（本进程内不再尝试，"
+                "一律走进程内推理；重启程序可重试）", self._start_failures)
+        else:
+            self._state = "restarting"
+
+    @staticmethod
+    def _read_handshake(proc: subprocess.Popen) -> Dict[str, Any]:
+        """读 worker 第一行握手 JSON（带超时：子进程卡住不能把主线程拖死）。"""
+        import json
+        box: "queue.Queue[bytes]" = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                box.put(proc.stdout.readline() if proc.stdout else b"")
+            except Exception as e:      # 读取失败：塞空串让主线程走超时分支
+                logger.debug("读取 worker 握手失败: %s", e)
+                box.put(b"")
+
+        threading.Thread(target=_reader, name="ocr-worker-handshake", daemon=True).start()
+        try:
+            line = box.get(timeout=START_TIMEOUT)
+        except queue.Empty as e:
+            raise _WorkerDown(f"握手超时（{START_TIMEOUT:.0f}s）") from e
+        if not line:
+            raise _WorkerDown("worker 未输出握手信息（进程可能已退出）")
+        try:
+            payload = json.loads(line.decode("utf-8", errors="replace").strip())
+        except (TypeError, ValueError) as e:
+            raise _WorkerDown(f"握手输出无法解析: {line[:120]!r}") from e
+        if "port" not in payload:
+            raise _WorkerDown(f"握手缺少 port: {payload!r}")
+        return payload
+
+    # ---------------- 调用 ----------------
+
+    def _call_locked(self, image, box, image_size, raw_json) -> Any:
+        if self._conn is None:
+            raise _WorkerDown("连接未建立")
+        try:
+            self._conn.send(("ocr", image, box, image_size, bool(raw_json)))
+        except Exception as e:
+            raise _WorkerDown(f"发送失败: {e}") from e
+        deadline = time.monotonic() + CALL_TIMEOUT
+        while True:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                raise _WorkerDown(f"推理超时（{CALL_TIMEOUT:.0f}s）")
+            try:
+                if not self._conn.poll(min(remain, 1.0)):
+                    continue
+                msg = self._conn.recv()
+            except (EOFError, OSError) as e:
+                raise _WorkerDown(f"连接断开: {e}") from e
+            except Exception as e:
+                raise _WorkerDown(f"接收失败: {e}") from e
+            kind = msg[0] if msg else ""
+            if kind == "log":
+                self._replay_log(msg[1], msg[2])
+                continue
+            if kind == "ok":
+                return msg[1]
+            if kind == "err":
+                # 推理本身报错（模型/输入问题）：不杀 worker，交给上层处理
+                raise RuntimeError(str(msg[1]))
+            raise _WorkerDown(f"未知响应: {kind!r}")
+
+    @staticmethod
+    def _replay_log(levelno: int, message: str) -> None:
+        try:
+            logging.getLogger("ocr_worker").log(int(levelno), message)
+        except Exception as e:
+            logger.debug("worker 日志重放失败: %s", e)
+
+    def _teardown_locked(self, wait: float = 3.0, graceful: bool = False) -> bool:
+        proc, conn = self._proc, self._conn
+        self._proc, self._conn, self._pid = None, None, 0
+        if proc is None:
+            self._state = "circuit_open" if self._circuit else "off"
+            return False
+        if graceful and conn is not None:
+            try:
+                conn.send(("shutdown",))
+            except Exception as e:
+                logger.debug("发送 shutdown 失败（直接杀）: %s", e)
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception as e:
+            logger.debug("关闭 worker 连接失败: %s", e)
+        killed = False
+        try:
+            proc.wait(timeout=max(0.1, float(wait)))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            killed = True
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.warning("OCR 子进程未在超时内退出（pid=%s）", proc.pid)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        self._state = "circuit_open" if self._circuit else "off"
+        from backend.runtime import runtime_stats
+        runtime_stats.note_worker(self._state)
+        if not killed:
+            logger.info("OCR 子进程已退出（pid=%s）", proc.pid)
+        return True
+
+    def _in_process(self):
+        """兜底：进程内 OCR 引擎（老路径）。"""
+        try:
+            from backend.runtime import runtime_stats
+            runtime_stats.note_worker("fallback_inproc")
+        except Exception as e:
+            logger.debug("记录兜底状态失败（忽略）: %s", e)
+        from backend.core.legacy.OnnxOcr import get_shared_onnx_ocr
+        return get_shared_onnx_ocr()
+
+
+_client: Optional[OcrWorkerClient] = None
+_client_lock = threading.Lock()
+
+
+def get_ocr_client() -> OcrWorkerClient:
+    """取进程内单例客户端。"""
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = OcrWorkerClient()
+        return _client
+
+
+def shutdown_ocr_worker(wait: float = 3.0) -> bool:
+    """停止 OCR 子进程（B+F 的回收动作之一）；未启动时返回 False。"""
+    with _client_lock:
+        client = _client
+    if client is None:
+        return False
+    return client.shutdown(wait=wait)
+
+
+def reset_for_tests() -> None:
+    """清空单例与开关缓存（仅供离线回归）。"""
+    global _client
+    with _client_lock:
+        client, _client = _client, None
+    if client is not None:
+        try:
+            client.shutdown(wait=1.0)
+        except Exception as e:
+            logger.debug("重置客户端时停止 worker 失败（忽略）: %s", e)
+    _reset_switch_cache()
+    with _rename_lock:
+        _rename_state["value"] = None
+        _rename_state["checked"] = None
+
+
+__all__ = [
+    "OcrWorkerClient", "get_ocr_client", "shutdown_ocr_worker", "reset_for_tests",
+    "START_TIMEOUT", "CALL_TIMEOUT", "MAX_START_FAILURES",
+]
