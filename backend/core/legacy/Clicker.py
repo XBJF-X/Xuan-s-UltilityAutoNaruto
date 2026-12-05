@@ -18,6 +18,7 @@ import time
 from typing import List, Optional, Tuple
 
 from backend.core.legacy.Control import resolve_control_mode
+from backend.runtime.log_throttle import log_throttled
 from backend.core.legacy.Control.clicker_engine import (
     ClickerSession,
     get_click_engine,
@@ -76,7 +77,9 @@ class Clicker:
         with self._state_lock:
             existing = self._session
             if existing is not None and existing.running:
-                self.logger.debug("点击线程已启动，忽略重复启动请求")
+                # 任务循环每秒都会调用 start()：限流，避免日志刷屏（实测 3739 行/30min）
+                log_throttled(self.logger, logging.DEBUG, "clicker:already-running",
+                              "点击线程已启动，忽略重复启动请求")
                 return
             try:
                 engine = self._get_engine()
@@ -110,7 +113,9 @@ class Clicker:
             self._stopped_event.set()
         if engine is not None:
             engine.unregister(session)
-        self.logger.debug("连点已停止（引擎线程保留复用）")
+        # 战斗循环里每秒一次 stop：同样限流
+        log_throttled(self.logger, logging.DEBUG, "clicker:stopped",
+                      "连点已停止（引擎线程保留复用）")
 
     def wait_stopped(self, timeout: float = 3.0) -> bool:
         """等待连点真正停下（不再发包）。

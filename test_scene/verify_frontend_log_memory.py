@@ -11,7 +11,7 @@
 1. `logMessages` / `syncGlobalLogs` 必须保持删除（防回退）；
 2. `logMap` 用 `shallowRef`，并在批次落地/清空/历史合并后 `triggerRef(logMap)`
    （浅引用下"就地 push"不会自动通知，漏了 triggerRef 日志面板就不刷新）；
-3. 日志渲染上限 ≤ 1000 行（缓存仍是 3000，复制/查看不受影响）；
+3. 日志渲染上限 ≤ 1000 行（缓存 800，复制/查看不受影响）；
 4. `flushLogs` 不得再"合并所有配置 + 全量排序"（那就是被删掉的死镜像干的事）。
 """
 import re
@@ -88,8 +88,8 @@ class RenderCapTest(unittest.TestCase):
 
     def test_cache_cap_still_allows_copy(self):
         src = _read(WS_INDEX)
-        self.assertIn("MAX_LOG_PER_CONFIG = 3000", src,
-                      "缓存上限保持 3000（复制/查看靠它，不是靠渲染）")
+        self.assertIn("MAX_LOG_PER_CONFIG = 800", src,
+                         "缓存上限为 800（v0.18.2 起：战斗任务 30 分钟 2.1 万行，6 配置 ×3000 会在渲染进程累积）")
 
 
 class RenderWindowTest(unittest.TestCase):

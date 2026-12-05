@@ -46,7 +46,9 @@ const _unknownTypes = new Set<string>()
 const logMap = shallowRef<Record<string, LogEntry[]>>({})
 
 /** 单个配置的日志缓存上限，超出丢弃最旧日志，避免长时间运行内存无限增长 */
-const MAX_LOG_PER_CONFIG = 3000
+// v0.18.2 内存：3000 → 800。实测要塞争夺战 30 分钟 2.1 万行日志，
+// 6 配置 × 3000 条在渲染进程里是实打实的累积（那是 1.7GB 峰值的主要驱动之一）。
+const MAX_LOG_PER_CONFIG = 800
 
 /** 追加日志到指定 config，超过上限时丢弃最旧日志 */
 function appendLog(cid: string, entry: LogEntry) {
