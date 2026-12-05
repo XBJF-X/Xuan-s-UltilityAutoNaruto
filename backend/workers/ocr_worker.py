@@ -30,6 +30,9 @@ from typing import Any, List, Optional
 
 logger = logging.getLogger("ocr_worker")
 
+# 连接断开后多久没有新连接就退出（父进程被硬杀时不会再来连，worker 必须自己走）
+RECONNECT_GRACE_SECONDS = 60.0
+
 # 当前连接（用于把日志回流给父进程；None 表示还没连上）
 _conn = None
 _conn_lock = threading.Lock()
@@ -82,15 +85,51 @@ class _FakeEngine:
         return "".join(r["text"] for r in rows)
 
 
+def _parent_create_time(parent_pid: int) -> float:
+    """父进程的创建时间（用于识别 PID 复用）；拿不到返回 0。"""
+    try:
+        import psutil
+        return float(psutil.Process(parent_pid).create_time())
+    except Exception as e:
+        logger.debug("读取父进程创建时间失败（忽略）: %s", e)
+        return 0.0
+
+
+def _parent_alive(parent_pid: int, expected_create: float) -> bool:
+    """父进程是否还活着。
+
+    为什么要 psutil：Windows 上父进程被硬杀后 os.getppid() 仍返回旧 PID，
+    老实现（比较 getppid）因此永远判定"父进程还在"，worker 会永久驻留
+    —— 2026-12-05 实测泄漏 365MB（孤儿 worker 从 20:50 活到 23:10）。
+    """
+    try:
+        import psutil
+    except Exception:
+        return os.getppid() == parent_pid      # 没 psutil 时退回旧口径（仅兜底）
+    try:
+        proc = psutil.Process(parent_pid)
+        if not proc.is_running():
+            return False
+        if expected_create and abs(proc.create_time() - expected_create) > 1.0:
+            return False                       # PID 被别的进程复用了
+        return True
+    except Exception:
+        return False
+
+
 def _watch_parent(parent_pid: int, interval: float = 5.0) -> None:
     """父进程死亡即退出（Windows 上子进程不会自动被回收）。"""
+    if parent_pid <= 0:
+        return
+    expected = _parent_create_time(parent_pid)
+
     def _loop() -> None:
         while True:
             time.sleep(interval)
-            if os.getppid() != parent_pid:
-                logging.getLogger("ocr_worker").warning(
-                    "父进程已退出（%s），worker 自行结束", parent_pid)
+            if not _parent_alive(parent_pid, expected):
+                logger.warning("父进程已退出（pid=%s），worker 自行结束", parent_pid)
                 os._exit(0)
+
     threading.Thread(target=_loop, name="ocr-worker-parent-watch", daemon=True).start()
 
 
@@ -133,12 +172,25 @@ def _cmd_serve(args) -> int:
     if args.parent_pid > 0:
         _watch_parent(int(args.parent_pid))
 
+    grace = max(0.0, float(getattr(args, "reconnect_grace", RECONNECT_GRACE_SECONDS)))
+    idle_timer = None
+
+    def _exit_if_no_reconnect() -> None:
+        with _conn_lock:
+            connected = _conn is not None
+        if not connected:
+            logger.warning("父进程连接已断开且 %.0fs 内没有重连，worker 退出", grace)
+            os._exit(0)
+
     while True:
         try:
             conn = listener.accept()
         except OSError as e:  # 监听被关闭（父进程杀进程前先 close 也可能走到这里）
             logger.warning("accept 失败，退出: %s", e)
             return 0
+        if idle_timer is not None:
+            idle_timer.cancel()
+            idle_timer = None
         with _conn_lock:
             _conn = conn
         try:
@@ -171,6 +223,10 @@ def _cmd_serve(args) -> int:
                 conn.close()
             except Exception:
                 pass
+            if grace > 0:
+                idle_timer = threading.Timer(grace, _exit_if_no_reconnect)
+                idle_timer.daemon = True
+                idle_timer.start()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -182,6 +238,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--authkey", default="")
     parser.add_argument("--parent-pid", type=int, default=0)
+    parser.add_argument("--reconnect-grace", type=float, default=RECONNECT_GRACE_SECONDS,
+                        help="连接断开后多久没有重连就退出（秒，0=不退出）")
     args = parser.parse_args(argv)
     if args.mode == "probe":
         return _cmd_probe(args.index)

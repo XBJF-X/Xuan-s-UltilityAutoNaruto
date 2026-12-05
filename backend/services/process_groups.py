@@ -197,8 +197,21 @@ def webview_pid_set(
 
 # ---------------------------------------------------------------- 分组
 
-def _empty_group() -> Dict[str, float]:
-    return {"rss": 0, "cpu": 0.0, "count": 0}
+def _empty_group() -> Dict[str, Any]:
+    # pids/roles 只用于 System.log 的"分项内部拆分"（webview 是 browser 还是 renderer 在涨），
+    # 不参与合计（合计只累加 rss/cpu/count）。
+    return {"rss": 0, "cpu": 0.0, "count": 0, "pids": [], "roles": {}}
+
+
+def _webview_role(proc: Any) -> str:
+    """webview 进程角色：browser / renderer / gpu / utility / crashpad / other。"""
+    if is_browser(proc):
+        return "browser"
+    joined = " ".join(_cmdline(proc))
+    for role in ("renderer", "gpu", "utility", "crashpad"):
+        if ("--type=" + role) in joined:
+            return role
+    return "other"
 
 
 def classify(
@@ -279,12 +292,26 @@ def classify(
         else:
             group = GROUP_OTHER
 
+        rss_bytes = _rss(proc)
         bucket = groups.setdefault(group, _empty_group())
-        bucket["rss"] += _rss(proc)
+        bucket["rss"] += rss_bytes
         bucket["cpu"] += _cpu(proc)
         bucket["count"] += 1
+        bucket["pids"].append((pid, rss_bytes))
+        if group == GROUP_WEBVIEW:
+            role = _webview_role(proc)
+            bucket["roles"][role] = bucket["roles"].get(role, 0) + rss_bytes
 
-    return {name: groups[name] for name in GROUP_ORDER if name in groups}
+    result: Dict[str, Dict[str, Any]] = {}
+    for name in GROUP_ORDER:
+        if name not in groups:
+            continue
+        bucket = groups[name]
+        bucket["pids"] = sorted(bucket["pids"], key=lambda item: -item[1])[:6]
+        if not bucket["roles"]:
+            bucket.pop("roles", None)
+        result[name] = bucket
+    return result
 
 
 def total(groups: Dict[str, Dict[str, float]]) -> Dict[str, float]:

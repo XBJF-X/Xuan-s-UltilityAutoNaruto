@@ -199,7 +199,7 @@ class SystemMonitor:
                         return {}
                     self._last_event_at = now
             data = self._collect()
-            breakdown = extra_text if extra_text is not None else self._auto_breakdown()
+            breakdown = extra_text if extra_text is not None else self._auto_breakdown(data)
             self._emit(self._format(data, tag, breakdown))
             return data
         except Exception as e:
@@ -382,8 +382,8 @@ class SystemMonitor:
 
     # ---------------- 输出 ----------------
 
-    def _auto_breakdown(self) -> str:
-        """自动 breakdown：场景图规模 + OCR 计数器（只读内存，成本可忽略）。"""
+    def _auto_breakdown(self, data: dict = None) -> str:
+        """自动 breakdown：场景图规模 + 分项内部拆分 + OCR 计数器（只读内存，成本可忽略）。"""
         try:
             from backend.services.scheduler_service import peek_shared_scene_graph
             graph = peek_shared_scene_graph()
@@ -391,13 +391,39 @@ class SystemMonitor:
                 prefix = "sg=none"
             else:
                 scenes = getattr(graph, "scenes", {}) or {}
-                elements = sum(len(getattr(s, "elements", ()) or ()) for s in scenes.values())
-                prefix = f"sg={len(scenes)}场景/{elements}元素"
+                elements = 0
+                image_bytes = 0
+                for scene in scenes.values():
+                    for element in (getattr(scene, "elements", ()) or ()):
+                        elements += 1
+                        for attr in ("gray", "mask"):
+                            array = getattr(element, attr, None)
+                            if array is not None:
+                                image_bytes += int(getattr(array, "nbytes", 0) or 0)
+                # sg_kb = 元素模板图（gray+mask）常驻字节，用于判断"后端涨是不是场景图"
+                prefix = f"sg={len(scenes)}场景/{elements}元素/{image_bytes // 1024}KB"
         except Exception as e:
             self.logger.debug("读取共享场景图规模失败（breakdown 降级）: %s", e)
             prefix = "sg=?"
+
+        extra = {}
+        groups = ((data or {}).get("xuan") or {}).get("groups") or {}
+        roles = (groups.get("webview") or {}).get("roles") or {}
+        if roles:
+            short = {"browser": "b", "renderer": "r", "gpu": "g",
+                     "utility": "u", "crashpad": "c", "other": "o"}
+            ordered = sorted(roles.items(), key=lambda item: -item[1])
+            extra["wv"] = "/".join(
+                f"{short.get(name, name)}:{_fmt_bytes(value)}" for name, value in ordered)
+        launcher_pids = (groups.get("launcher") or {}).get("pids") or []
+        if launcher_pids:
+            extra["lp"] = "/".join(f"{pid}:{_fmt_bytes(rss)}" for pid, rss in launcher_pids[:3])
         try:
-            return runtime_stats.breakdown(prefix)
+            extra["th"] = threading.active_count()
+        except Exception as e:
+            self.logger.debug("读取线程数失败（忽略）: %s", e)
+        try:
+            return runtime_stats.breakdown(prefix, **extra)
         except Exception as e:
             self.logger.debug("生成 breakdown 失败（忽略）: %s", e)
             return prefix

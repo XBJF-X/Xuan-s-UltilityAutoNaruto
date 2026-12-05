@@ -250,6 +250,46 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(groups["ocr_worker"]["rss"], 376 * MB, "worker 必须单列一组")
 
 
+class WebviewRoleSplitTest(unittest.TestCase):
+    """P1：分项内部拆分——webview 要能看出是 browser 还是 renderer 在涨。"""
+
+    def setUp(self):
+        self.w = _build_world()
+
+    def test_roles_and_pids(self):
+        groups = pg.classify(
+            list(self.w["tree_procs"]) + [self.w["browser"], self.w["renderer"], self.w["gpu"]],
+            self.w["me_pid"], [500, 498, 499, self.w["me_pid"]], {600, 601, 602})
+        roles = groups["webview"]["roles"]
+        self.assertEqual(roles["browser"], 200 * MB)
+        self.assertEqual(roles["renderer"], 180 * MB)
+        self.assertEqual(roles["gpu"], 70 * MB)
+        self.assertEqual(sum(roles.values()), groups["webview"]["rss"],
+                         "角色拆分之和必须等于 webview 分项")
+        pids = [pid for pid, _rss in groups["webview"]["pids"]]
+        self.assertEqual(pids, [600, 601, 602], "pids 按 RSS 降序")
+
+    def test_launcher_pids(self):
+        groups = pg.classify(self.w["tree_procs"], self.w["me_pid"], [500, 498, 499, self.w["me_pid"]])
+        pids = [pid for pid, _rss in groups["launcher"]["pids"]]
+        self.assertIn(500, pids, "launcher 组必须给出 pid 明细")
+
+    def test_breakdown_contains_wv_and_launcher(self):
+        monitor = sm.SystemMonitor(logger=logging.getLogger("verify.wvsplit"))
+        fake = _FakePsutil(self.w["backend"], self.w["tree_procs"] + self.w["candidates"],
+                           self.w["candidates"])
+        with mock.patch.object(sm.psutil, "Process", fake.Process), \
+                mock.patch.object(sm.psutil, "process_iter", fake.process_iter), \
+                mock.patch.object(sm.psutil, "virtual_memory", fake.virtual_memory), \
+                mock.patch.object(sm.psutil, "cpu_percent", fake.cpu_percent):
+            data = monitor._collect()
+        text = monitor._auto_breakdown(data)
+        self.assertIn("wv=b:", text, "breakdown 必须带 webview 角色拆分")
+        self.assertIn("/r:", text)
+        self.assertIn("lp=", text, "breakdown 必须带 launcher 的 pid 明细")
+        self.assertIn("th=", text, "breakdown 必须带线程数")
+
+
 class StatsAndFormatTest(unittest.TestCase):
     def setUp(self):
         self.w = _build_world()

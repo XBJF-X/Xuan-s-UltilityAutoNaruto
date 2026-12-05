@@ -9,6 +9,7 @@
 5. ocr_runtime：引用计数 / 忙碌不释放 / 宽限期不释放 / 到点释放（worker + 引擎）/
    force 忽略忙碌 / 事件与计数落账。
 """
+import json
 import os
 import sys
 import time
@@ -98,6 +99,44 @@ class EventSampleTest(unittest.TestCase):
             client.ocr(img, None, image_size=(40, 20), raw_json=True)
         self.assertIn("ocr:init", events, "worker 就绪应触发 ocr:init 事件")
         client.shutdown()
+
+
+class OrphanGuardTest(unittest.TestCase):
+    """P0：父进程消失后 worker 必须自己退出（不能变成 365MB 的孤儿）。"""
+
+    def _spawn(self, extra_args):
+        import subprocess
+        from backend.runtime.worker_launch import worker_argv
+        args = ["--mode=serve", "--engine=fake", "--port", "0",
+                "--authkey", "verify-orphan"] + extra_args
+        proc = subprocess.Popen(worker_argv(os.environ.get("PYTHON", sys.executable), args),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        line = proc.stdout.readline()
+        return proc, json.loads(line.decode("utf-8", "replace"))
+
+    def test_exits_when_parent_pid_missing(self):
+        # 传一个不存在的父 PID：看门狗应在数秒内让 worker 退出
+        proc, handshake = self._spawn(["--parent-pid", "999999", "--reconnect-grace", "1"])
+        try:
+            proc.wait(timeout=25)
+            self.assertIsNotNone(proc.returncode, "父进程不存在时 worker 必须退出")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    def test_exits_after_reconnect_grace(self):
+        # 父进程（本测试）健在，但连接断开且不重连 → 宽限期到点自己走
+        from multiprocessing.connection import Client
+        proc, handshake = self._spawn(["--parent-pid", str(os.getpid()),
+                                       "--reconnect-grace", "1"])
+        try:
+            conn = Client(("127.0.0.1", int(handshake["port"])), authkey=b"verify-orphan")
+            conn.close()
+            proc.wait(timeout=25)
+            self.assertIsNotNone(proc.returncode, "断连后超过宽限必须退出")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 class SwitchAndFallbackTest(unittest.TestCase):
