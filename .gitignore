@@ -43,6 +43,8 @@ scripts/*
 !scripts/analyze_installer_size.py
 !scripts/ocr_model_bench.py
 !scripts/ocr_task_check.py
+# Qt UI 图标导出器（ui/resources/icons/*.svg 由它生成，换/补图标时复现用，见 ui-qt-full-rewrite-plan.md §10）
+!scripts/extract_ui_icons.py
 docs/scheduler-architecture-review.md
 .cline/
 # Cline 规则（本地开发约束，不共享仓库状态；文件保留在本地工作区）

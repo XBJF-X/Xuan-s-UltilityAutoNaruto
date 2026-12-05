@@ -1,0 +1,285 @@
+# -*- coding: utf-8 -*-
+"""UI 侧唯一的通信出口：HTTP + WebSocket（v1 信封协议）。
+
+分层约束（由 ``test_scene/verify_qt_layering.py`` 守护）：
+
+* ``ui/`` 下任何模块**不得** import ``backend.*``（UI 只能走 HTTP/WS）；
+* **只有本文件**允许出现 ``127.0.0.1`` / ``ws://`` 字面量。
+
+协议事实（与 ``frontend/src/api/ws/protocol.ts`` 对齐，后端零改动）：
+
+* 连上后先发 ``{"type":"subscribe","protocol":1}`` 才切到 v1 信封；
+* 信封：``{v, type, seq, ts, config_id, payload}``；
+* 事件：``hello / log.batch / status / task.state / scheduler.snapshot /
+  screenshot.limit / error``；未知类型**必须忽略**（前向兼容）。
+
+线程模型：HTTP 用 ``QThreadPool``，WS 用 ``QThread`` 内的独立 asyncio 事件循环，
+两者都通过 Qt 信号把结果投递回 UI 线程——**UI 线程里不跑任何 asyncio**。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from typing import Any
+
+from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, Signal
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 4199
+
+#: v1 事件类型 → legacy 类型（Qt 侧统一按 legacy 语义处理，方便与 Vue 版行为对齐）
+V1_TO_LEGACY = {
+    "status": "status",
+    "task.state": "task_state",
+    "scheduler.snapshot": "scheduler_snapshot",
+    "screenshot.limit": "screenshot_limit",
+}
+
+KNOWN_TYPES = {"hello", "log.batch", "error", "log.truncated", *V1_TO_LEGACY}
+
+
+def base_url(port: int = DEFAULT_PORT) -> str:
+    return f"http://{DEFAULT_HOST}:{port}"
+
+
+def ws_url(port: int = DEFAULT_PORT) -> str:
+    return f"ws://{DEFAULT_HOST}:{port}/ws/logs"
+
+
+def subscribe_frame(config_ids: list[str] | None = None) -> str:
+    frame: dict[str, Any] = {"type": "subscribe", "protocol": 1}
+    if config_ids:
+        frame["config_ids"] = list(config_ids)
+    return json.dumps(frame, ensure_ascii=False)
+
+
+def normalize_frame(raw: Any) -> dict[str, Any]:
+    """把三类帧归一：``logs`` / ``message`` / ``unknown``（纯函数，便于离线单测）。"""
+    if isinstance(raw, list):
+        # legacy 数组帧：["log", batch]
+        if len(raw) == 2 and raw[0] == "log":
+            batch = raw[1] if isinstance(raw[1], list) else [raw[1]]
+            return {"kind": "logs", "entries": [_log_entry(x) for x in batch], "dropped": 0}
+        return {"kind": "unknown", "type": str(raw[0]) if raw else ""}
+    if not isinstance(raw, dict):
+        return {"kind": "unknown", "type": ""}
+    if "v" in raw and "type" in raw:
+        ftype = str(raw.get("type") or "")
+        payload = raw.get("payload") or {}
+        if ftype == "log.batch":
+            entries = payload.get("entries") or []
+            return {"kind": "logs", "entries": [_log_entry(x) for x in entries],
+                    "dropped": int(payload.get("dropped") or 0)}
+        if ftype in V1_TO_LEGACY:
+            msg = {"type": V1_TO_LEGACY[ftype], "data": payload,
+                   "config_id": payload.get("config_id") or raw.get("config_id") or ""}
+            return {"kind": "message", "message": msg}
+        if ftype in ("hello", "error", "log.truncated"):
+            msg = dict(payload)
+            msg["type"] = ftype
+            return {"kind": "message", "message": msg}
+        return {"kind": "unknown", "type": ftype}
+    # legacy 单帧
+    mtype = str(raw.get("type") or "")
+    if mtype == "log":
+        return {"kind": "logs", "entries": [_log_entry(raw)], "dropped": 0}
+    return {"kind": "message", "message": raw}
+
+
+def _log_entry(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        return {"level": "INFO", "message": str(item), "config_id": "", "ts": 0}
+    return {
+        "level": str(item.get("level") or "INFO"),
+        "message": str(item.get("message") or ""),
+        "config_id": str(item.get("config_id") or ""),
+        "logger_name": str(item.get("logger_name") or ""),
+        "ts": int(item.get("ts") or 0),
+    }
+
+
+def history_key(entry: dict[str, Any]) -> str:
+    """历史/实时日志去重键（与 Vue 版逐字一致：秒级 ts + 级别 + logger + 内容）。"""
+    ts = int(entry.get("ts") or 0) // 1000
+    return f"{ts}:{entry.get('level', '')}:{entry.get('logger_name', '')}:" \
+           f"{entry.get('message', '')}"
+
+
+# ---------------------------------------------------------------- HTTP
+class _HttpJob(QRunnable):
+    def __init__(self, fn, on_ok, on_err) -> None:
+        super().__init__()
+        self._fn = fn
+        self._on_ok = on_ok
+        self._on_err = on_err
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            self._on_ok(self._fn())
+        except Exception as exc:  # noqa: BLE001 - 网络层任何异常都只上报，不吞
+            self._on_err(exc)
+
+
+class HttpClient(QObject):
+    """轻量 HTTP 客户端：所有请求在线程池里跑，结果用信号回主线程。"""
+
+    json_ready = Signal(str, object)   # path, data
+    failed = Signal(str, str)          # path, message
+
+    def __init__(self, port: int = DEFAULT_PORT, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._port = port
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(4)
+
+    def set_port(self, port: int) -> None:
+        self._port = port
+
+    def get(self, path: str, timeout: float = 5.0) -> None:
+        self._request("GET", path, None, timeout)
+
+    def post(self, path: str, payload: dict | None = None, timeout: float = 15.0) -> None:
+        self._request("POST", path, payload, timeout)
+
+    def _request(self, method: str, path: str, payload: dict | None,
+                 timeout: float) -> None:
+        import requests
+
+        url = base_url(self._port) + path
+
+        def call():
+            resp = requests.request(method, url, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            if not resp.content:
+                return {}
+            return resp.json()
+
+        def ok(data):
+            self.json_ready.emit(path, data)
+
+        def err(exc):
+            self.failed.emit(path, str(exc))
+
+        self._pool.start(_HttpJob(call, ok, err))
+
+
+# ---------------------------------------------------------------- WebSocket
+class _WsWorker(QThread):
+    frame = Signal(dict)
+    state = Signal(bool)
+    notice = Signal(str)
+
+    def __init__(self, url: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._stop = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._ws = None
+
+    def stop(self) -> None:
+        self._stop.set()
+        loop, ws = self._loop, self._ws
+        if loop is not None and ws is not None:
+            try:
+                loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_safe_close(ws)))
+            except RuntimeError:
+                pass  # 事件循环已关闭：worker 自己会退出
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            asyncio.run(self._main())
+        except Exception as exc:  # noqa: BLE001 - 线程顶层兜底，必须留下痕迹
+            self.notice.emit(f"WS 线程异常退出：{exc}")
+
+    async def _main(self) -> None:
+        try:
+            import websockets
+        except ImportError as exc:
+            self.notice.emit(f"缺少 websockets 依赖：{exc}")
+            return
+        self._loop = asyncio.get_running_loop()
+        while not self._stop.is_set():
+            try:
+                async with websockets.connect(
+                    self._url, open_timeout=5, ping_interval=20, ping_timeout=20,
+                    max_queue=64,
+                ) as ws:
+                    self._ws = ws
+                    self.state.emit(True)
+                    await ws.send(subscribe_frame())
+                    async for raw in ws:
+                        if self._stop.is_set():
+                            break
+                        if isinstance(raw, (bytes, bytearray)):
+                            continue
+                        try:
+                            payload = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue  # 服务端可能回文本 pong
+                        if isinstance(payload, dict):
+                            self.frame.emit(payload)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001 - 断线是常态，重连即可
+                self.notice.emit(f"WS 断开：{exc}")
+            finally:
+                self._ws = None
+            self.state.emit(False)
+            for _ in range(30):  # 3s 后重连；分片等待以便及时响应 stop()
+                if self._stop.is_set():
+                    return
+                await asyncio.sleep(0.1)
+
+
+async def _safe_close(ws) -> None:
+    try:
+        await ws.close()
+    except Exception:  # noqa: BLE001 - 关闭失败无需处理，连接已断
+        return
+
+
+class WsClient(QObject):
+    """WS 客户端门面：连接状态 + 归一化后的帧。"""
+
+    frame = Signal(dict)          # 原始帧
+    parsed = Signal(dict)         # normalize_frame 的结果
+    connected = Signal(bool)
+    notice = Signal(str)
+
+    def __init__(self, port: int = DEFAULT_PORT, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._port = port
+        self._worker: _WsWorker | None = None
+        self._connected = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def start(self) -> None:
+        if self._worker is not None:
+            return
+        worker = _WsWorker(ws_url(self._port), self)
+        worker.frame.connect(self.frame)
+        worker.frame.connect(self._on_frame)
+        worker.state.connect(self._on_state)
+        worker.notice.connect(self.notice)
+        worker.start()
+        self._worker = worker
+
+    def _on_state(self, ok: bool) -> None:
+        self._connected = ok
+        self.connected.emit(ok)
+
+    def stop(self) -> None:
+        worker, self._worker = self._worker, None
+        if worker is None:
+            return
+        worker.stop()
+        if not worker.wait(3000):
+            self.notice.emit("WS 线程未在 3s 内退出")
+
+    def _on_frame(self, raw: dict) -> None:
+        self.parsed.emit(normalize_frame(raw))

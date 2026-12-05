@@ -1,0 +1,467 @@
+# XUAN UI 全量 Qt 化方案（v2）：多实例卡片首页 + 资源编辑器 + Todo UI 项
+
+> **状态**：方案（2026-12-06），**未改代码**。取代 `docs/ui-qt-rewrite-plan.md`（v1 混合方案，资源页留 WebView2）。
+> **基线**：`0.18.2` / `dev` ｜ Windows 11 ｜ Python 3.12.6 ｜ PySide6-Essentials 6.12.1（探针实测）
+> **用户三条硬要求**：
+> ① 资源编辑页**也用 PySide6 重写**（不再保留 WebView2）；② 一并做 Todo 里的 `[UI]` 多实例卡片条目；
+> ③ **视觉风格尽量接近现在**（用户接受度）+ **纯 Python 写 UI，不用 Qt Designer、不加载 .ui 文件**。
+
+---
+
+## 0. 结论摘要
+
+### 0.1 范围（三块）
+
+| 块 | 内容 | 来源 |
+|---|---|---|
+| A 全量 Qt | 主壳 + 四页 + 弹窗 + **资源管理/场景图/场景编辑器** | 用户要求 ① |
+| B 多实例卡片首页 | 双模式（账号配置/任务预设）+ 实时画面封面 + 右键菜单 + 详情页 | Todo `[UI]` 条目 |
+| C 配套后端能力 | 缩略图接口、最新帧缓存、模拟器启停 API、一键启动链、（后续）自动关闭、预约启动 | 上述两项的隐性成本 |
+
+### 0.2 关键数字
+
+| 项 | 现在 | 目标 |
+|---|---|---|
+| 常驻内存（日常） | **670MB** | **≤300MB** |
+| 战斗峰值 | **1802MB** | **≤900MB** |
+| 安装包 | 123.1MB | **~143MB**（PySide6 裁剪后 −0，去掉 pywebview/pythonnet/dist −5，净 +20） |
+| 运行时依赖 | WebView2 + .NET CLR + Node/Vite | **只要 Python + Qt** |
+| 构建链 | `vite build` + 提交 `dist`（26 文件） | **无构建步骤**（`ui/*.py` 直接进 zipball 热更新） |
+
+### 0.3 工期（诚实版）
+
+| 阶段 | 内容 | 人日 |
+|---|---|---|
+| **M1** 探针 | 缩略图接口原型、模拟器启停、Qt 内存基线 | 2 |
+| **M2** 基座 | `ui/` 目录、`theme.py`（token→QSS）、`widgets/`、`api/client.py`、FlowLayout | 8 |
+| **M3** 主壳 + 卡片首页 | 双模式、实时封面、角标、右键菜单、详情页跳转 | 12~16 |
+| **M4** 四页 | 日志 / 总览 / 配置详情（参数面板动态渲染）/ 设置 | 15~20 |
+| **M5** 弹窗 | 更新（提交列表/分支/回滚/进度）、启动引导、截图超限、确认框 | 5~6 |
+| **M6** 后端能力 | B1~B4：缩略图+帧缓存、模拟器启停 API、启动火影、一键启动链 | 6~9 |
+| **M7** 资源子系统 | 资源管理器 + 场景编辑器 + **场景图力导向（D1=A）** + 与 Vue 版逐项回归 | 37~55 |
+| **M8** 收尾 | 删 `frontend/`/node/SPA 中间件、launcher 解冻、打包与体积自检 | 8~12 |
+| **M9** Todo 项 | 自动关闭模拟器+程序、预约启动、CPU/内存监控日志（B5~B7） | 8~11 |
+| **合计** | | **101~138 人日**（AI 协作用下日历约 **13~17 周 / 3~4 个月**） |
+
+> **单版本交付（按 D3 的决定）**：不新起 v0.19，全部内容并在 **v0.18 系列的下一个版本**里发，
+> 旧版本已稳定，所以可以等 3~4 个月。代价是**中间没有可发布版本**，因此约定一条铁律：
+> **M1~M9 每个里程碑结束时应用都必须能本地跑起来**（可运行中间态），你随时可以中途试跑、叫停或改方向。
+> 若某天想缩短工期，可削减项见 §9.3。
+
+### 0.4 决策已定（2026-12-06）
+
+| # | 决策 | 你的选择 | 影响 |
+|---|---|---|---|
+| D1 | 场景图 | **完整移植力导向（d3-force → Python）** | +8~12 人日，视觉与现在一致 |
+| D2 | 实时封面 | **按窗口焦点/可见性分级**（细则 §2.3） | 几乎不增加 CPU |
+| D3 | 交付 | **一次性，全部并在 v0.18 里**（不新起 v0.19） | 首个可发布版本约 3~4 个月后，内部按 M1~M9 推进 |
+| D4 | 视觉保真 | **QSS 近似**（token 对齐现有风格） | 无额外人日 |
+
+---
+
+## 1. 三条硬要求的落地方式
+
+### 1.1 全量 Qt：能删掉什么
+
+| 依赖 | 现状 | 全 Qt 后 |
+|---|---|---|
+| WebView2 运行时 | 必需（缺了白屏，已有"依赖检查"提示） | **不再需要**（少一类支持问题） |
+| pywebview + pythonnet + CLR | launcher 宿主 / 子窗口 | **删除**（−116MB 进程，−3~5MB 包体） |
+| Node + Vite + `frontend/` | 构建 + 提交 dist | **删除**（S2 之后） |
+| `WEBVIEW2_MEMORY_ARGS` / `verify_webview_flags.py` | 内存调参 + 回归 | 删除（清理时同步移除） |
+| `backend/main.py` 的 SPA 中间件 + `JsSafeStaticFiles` | 托管前端 | **保留一个版本**（S1 期间资源页还要用），S2 后删 |
+
+### 1.2 Todo `[UI]` 卡片首页：交互规格
+
+状态机（每张卡片）：
+
+```
+未启动 ──启动──> 启动中 ──成功──> 运行中 ──暂停──> 已暂停
+  ▲                                  │                  │
+  └────────── 关闭/异常 ─────────────┴──────────────────┘
+```
+
+- **封面**：16:9（300×169）；未启动 = 生成的默认图（品牌渐变 + 配置名首字 + 类型角标，**QPainter 画，零图片资源**）；
+  运行中 = 模拟器实时缩略图（1 fps，320×180 JPEG，约 20KB/帧）；已暂停 = 最后一帧 + 灰度蒙层。
+- **角标**：左上 状态点（绿=运行中 / 灰=已暂停 / 红=错误，来自 snapshot 的 `alerts` / 蓝=启动中）；
+  右上 `Config_N`；底部一行"任务进度 6/14 · 下次 05:01"。
+- **单击** → 进入详情页；**右键**菜单（账号配置模式）：
+
+| 菜单项 | 后端 |
+|---|---|
+| 打开详情 | — |
+| 启动 / 暂停调度器 | `POST /api/scheduler/start|stop`（已有） |
+| 启动 / 关闭模拟器 | **新增** `POST /api/device/{id}/emulator/start|stop` |
+| 启动火影 | **新增**（`adb shell monkey -p com.tencent.KiHan 1`） |
+| **一键启动**（模拟器→等 adb→开火影→起调度器） | **新增** `POST /api/device/{id}/launch-chain`，WS 回报每步进度 |
+| 复制配置 / 重命名 / 删除 | 已有 config CRUD |
+| 打开日志目录 / 打开配置目录 | `/api/utils/open-log-dir` + 新增配置目录 |
+
+- **任务预设模式**的卡片：封面 = 预设图标 + 任务数；右键 = 打开详情 / 执行一次 / 复制 / 重命名 / 删除 / 调整任务顺序（跳 PresetEditor）。
+- 顶部模式切换沿用现在的 `账号配置 | 任务预设` 两个 tab（`Layout.vue` 的 `.config-type-tabs` 原样搬过来）。
+
+### 1.3 风格保持 + 纯 py（不用 Designer）
+
+**纯 py 的硬约束（写进方案，不再讨论）**：
+
+- ❌ 不用 `.ui` 文件、不用 `pyuic`/`QUiLoader`、不在方案里出现 Qt Designer 工程；
+- ✅ 布局全部代码化：`QVBoxLayout/QHBoxLayout/QGridLayout/QSplitter/QStackedWidget`；
+- ✅ 样式由 `ui/resources/theme.py` 的 Python dict → **f-string 生成 QSS 字符串**（不落地 `.qss` 文件）；
+- ✅ 图标用 **SVG 数据文件**（`ui/resources/icons/*.svg`，从现有 `@vicons/ant` 系列里取同一套线性图标），`QIcon` 加载（依赖 `QtSvg` 插件，已在裁剪白名单里）。
+
+**设计 token（从现有前端源码实测提取，不是凭感觉）**：
+
+| token | 值 | 现有出处 |
+|---|---|---|
+| 主色 | `#1677ff`（出现 11 次） | Naive UI info，选中态/主按钮 |
+| 页面底 | `#fafafa` / `#f7f9fc` | 页面背景 |
+| 卡片底 | `#ffffff`，边框 `#e8e8e8` / `#e0e0e0` | `.custom-card` |
+| 次级底 | `#f0f1f3` / `#f0f2f5` | 侧栏、表头 |
+| 危险 | `#e53935` / `#d03050` / `#ff4d4f` | 删除、错误 |
+| 警告 | `#f0a020` / `#faad14` / `#fa8c16` | 告警条幅 |
+| 成功 | `#52c41a` / `#43a047` | 已连接、任务完成 |
+| 浅蓝 | `#e6f4ff` | 选中行背景 |
+| 圆角 | 4px（按钮/输入）/ 6~8px（卡片） | Naive UI 默认 |
+| 字号 | 基准 **15px**（`App.vue` 的 themeOverrides） | 全局 |
+| 字体 | `Microsoft YaHei UI` + fallback | Windows 中文 |
+
+**已知的差异（要提前接受）**：
+1. QSS **没有 box-shadow** → 卡片用 1px #eee 边框；需要真阴影的少量卡片用 `QGraphicsDropShadowEffect`（多了掉帧，最多 10 个）。
+2. QSS **没有 CSS 变量/嵌套** → 用 Python 生成，等价能力。
+3. 顶部标题是 `n-gradient-text`（蓝色渐变）→ 用 `QPainter` 画 `QLinearGradient` 文字（1 小时）。
+4. 动画：Naive UI 的过渡（弹窗淡入/tab 切换）→ Qt 用 `QPropertyAnimation`，只保留 2~3 处必要的。
+5. **无法 100% 逐像素一致**；D4 若要求高保真则需要自绘控件（+10~15 人日）。
+
+---
+
+## 2. 交互设计
+
+### 2.1 首页：双模式卡片网格
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│ [logo] Xuan-s-UltilityAutoNaruto   ● 已连接   ⟳  📷  📁  ⚙  ↻  GitHub  ?  │
+├────────────────────────────────────────────────────────────────────────────┤
+│  ┌账号配置┐ 任务预设                                    [ + 新建账号配置 ] │
+│                                                                            │
+│  ┌────────────────┐ ┌────────────────┐ ┌────────────────┐                 │
+│  │ ███ 实时画面 ██ │ │  ░░ 默认封面 ░░ │ │ ███ 实时画面 ██ │  ← 16:9 封面     │
+│  │ █  ● 运行中   █ │ │  ░ [ 雷 ] ░░░ │ │ █  ⏸ 已暂停   █ │                 │
+│  ├────────────────┤ ├────────────────┤ ├────────────────┤                 │
+│  │ 玄不救非        │ │ 雷电2号         │ │ 小号A           │                 │
+│  │ Config_1        │ │ Config_2        │ │ Config_3        │                 │
+│  │ 6/14 · 下次05:01│ │ 未启动          │ │ 下次 05:01  ▶   │                 │
+│  └────────────────┘ └────────────────┘ └────────────────┘                 │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+实现：`QScrollArea` + `QGridLayout`（按可用宽度算列数后重排；**不要用 FlowLayout**，原因见 §10 踩坑 1）。
+
+### 2.2 详情页（继承现有三栏，降低学习成本）
+
+```
+┌ ← 返回   玄不救非 · Config_1        ▶ 启动   ⏸ 暂停   📷 截图   ⚙        │
+├──────────┬─────────────────────────────────────────┬────────────────────┤
+│ 任务配置  │ [任务详情] [总览] [日志] [预设]          │ 实时日志            │
+│ ▸每日(12)│                                         │ 20:04:12 INFO ...  │
+│ ▸每周(6)  │        （当前 tab 的内容）              │ 20:04:13 DEBUG ... │
+│ ▸活动(4)  │                                         │ （可折叠为窄条）    │
+└──────────┴─────────────────────────────────────────┴────────────────────┘
+```
+
+- `QSplitter` 三栏（可拖拽、记住宽度）；右栏日志可折叠（对应现在日志面板的展开/收起）。
+- 任务树：`QTreeWidget`（分组 + 启用/禁用 + 右键"立即执行/查看日志"）。
+
+### 2.3 实时封面的技术方案（这是后端最大的新增点）
+
+**问题**：现有 `GET /api/device/{config_id}/screenshot` 返回 **base64 PNG**（1600×900 PNG ≈ 1~3MB），
+一轮 6 张卡就是 10MB+ JSON，且 `_capture_frame` 每次要新建 Device（几百 ms~数秒）——**不能拿来当实时封面**。
+
+**方案（三层）**：
+
+1. **最新帧缓存**（`scheduler_service._last_frame[config_id] = (ts, jpeg_bytes)`）：
+   任务循环本来每帧就会截图做识别，顺手把帧压成 320×180 JPEG（≈20KB）存进缓存，**额外成本 ≈ 0**；
+2. **缩略图接口** `GET /api/device/{config_id}/thumbnail`：
+   缓存新鲜（<3s）直接返回 JPEG；过期才主动截一帧（每配置加锁 + 2s 超时 + 最短 2s 间隔），返回 `image/jpeg`；
+3. **UI 策略（D2：按焦点/可见性分级）**：
+
+   | 窗口状态 | 运行中卡片 | 未启动卡片 | 已暂停卡片 |
+   |---|---|---|---|
+   | 可见 + 有焦点 | **1 fps** | 默认图（不发请求） | 最后一帧 + 灰度蒙层（不刷新） |
+   | 可见 + 无焦点 | **0.5 fps**（2s 一帧，细则待定，见 §9.2） | 默认图 | 最后一帧 |
+   | 最小化 / 隐藏 | **停止**（计时器 `stop()`；恢复可见时立刻补一帧） | — | — |
+
+   并发上限 3（`QThreadPool`）；同一卡片同时只有 1 个请求在飞；单次超时 2s 静默跳过（下一拍再试）。
+
+> 这套设计让"实时画面"在正常使用下**几乎不增加 CPU**（复用识别帧），代价是 20KB/配置的内存。
+
+---
+
+## 3. 后端新增能力（隐性成本都在这）
+
+| # | 能力 | 改动 | 人日 | 风险 |
+|---|---|---|---|---|
+| B1 | 缩略图接口 + 最新帧缓存 | `backend/api/device.py` 新路由；`scheduler_service` 截图路径写缓存；`resources` 出 JPEG | 2~3 | 低（复用现成帧） |
+| B2 | 模拟器启停 API | `Screen/*.py` 的 `start_emulator/stop_emulator` **已存在**（LD/MuMu 各有 console 命令），只缺 API 暴露与"未初始化时的临时实例"路径（照抄 `_capture_frame` 的写法） | 1~2 | 中（需处理"模拟器未安装/未运行/端口占用"） |
+| B3 | 启动火影 | `adb shell monkey -p com.tencent.KiHan 1` + 等待可识别场景（复用 `Recognizer`） | 1 | 低 |
+| B4 | 一键启动链 | 编排 B2+B3+调度器启动，WS 事件推每步进度（`launch.progress`），失败可中断、可重试 | 2~3 | 中（时序/重复启动） |
+| B5 | 运行结束自动关闭模拟器+XUAN | `setting.ini` 两个新键（`任务结束关闭模拟器` / `任务结束退出程序`），调度器收尾钩子；判据复用现有"任务运行结束通知" | 2 | 中（误关风险，需二次确认+仅手动开启） |
+| B6 | 预约启动 | 按配置存"每天 HH:MM 启动三件套"，复用调度器 `TimerThread` 扫描 | 4~5 | 中（与手动启动互斥） |
+| B7 | CPU/内存监控日志（Todo 待测试项） | 复用 `backend/services/system_monitor.py`（已存在），把快照写进日志 | 2~3 | 低 |
+
+> B1~B4 是 S1 必需（卡片右键菜单直接依赖）；B5/B6/B7 归 S3。
+
+---
+
+## 4. 资源编辑器 Qt 化（Tier A/B/C）
+
+### 4.1 子功能与工作量
+
+| 子功能 | Qt 实现 | 人日 |
+|---|---|---|
+| 场景树 + 元素表格 | `QTreeView` + `QTableView` + `QAbstractTableModel`（天然虚拟化） | 4~6 |
+| 底图显示 + 元素染色框 | `QGraphicsView` + `QGraphicsPixmapItem` + 自定义 item | 3~4 |
+| 框选新建元素（拖拽建框/坐标换算/模板裁剪保存） | `QGraphicsScene` 事件 + `QImage.copy` | 4~6 |
+| OCR 区域绘制/编辑 | 复用上一项 | 2~3 |
+| 元素属性面板（动态表单/类型切换/校验） | `QFormLayout` + 复用主壳的表单生成器 | 3~4 |
+| 元素迁移（多选/跨场景拖拽） | `QAbstractItemModel` 拖放 | 3~5 |
+| 边管理（增删/方向/批量） | `QTableView` + 图形交互 | 3~4 |
+| 图片上传/预览/缓存（替代 objectURL） | `QPixmapCache` + `requests` | 2~3 |
+| 回归对照（与 Vue 版逐项） | `pytest-qt` + 手工核对 | 5~8 |
+
+### 4.2 场景图的三种做法（D1）
+
+| 档 | 做法 | 人日 | 代价 |
+|---|---|---|---|
+| **A 完整** | 移植 d3-force（约 200 行 Python，力导向 + 缩放/拖拽 + 双击进入） | +8~12 | 唯一"算法级"移植，回归风险最高 |
+| **B 简化（推荐）** | 先用"左侧场景列表 + 右侧邻接表/矩阵"，把"看图"的需求降级；力导向作为 S2.5 追加 | +0（含在边管理里） | 可视化体验下降，但编辑能力不打折 |
+| C 保留 WebView2 只跑场景图 | 不推荐——为了一个页面保留 516MB 的运行时 | +0 | 违背 ① |
+
+- **Tier A（含完整力导向）**：37~55 人日
+- **Tier B（简化场景图，D1=B）**：**29~43 人日** ← 建议
+- Tier C（只读资源视图）：不推荐（编辑能力丢失）
+
+---
+
+## 5. 内部里程碑（单版本交付，不切发布）
+
+> 按 D3：全部内容并在 v0.18 系列的下一个版本里发。下表只是内部顺序；
+> **铁律：每个里程碑结束时应用都必须能本地跑起来。**
+
+#### M1~M6「全 Qt 主壳 + 卡片首页」（52~66 人日）
+
+| 步骤 | 内容 | 人日 | 验收 |
+|---|---|---|---|
+| S1.1 | P0 探针：缩略图接口原型、模拟器启停、Qt 内存基线 | 2 | 缩略图 ≤30KB/帧、Qt 空载 ≤140MB |
+| S1.2 | 基座：`ui/` 目录、`theme.py`（token→QSS）、`widgets/`、`api/client.py`（HTTP+WS v1）、FlowLayout | 8 | 主题样张过目；WS 日志能落到控制台 |
+| S1.3 | 主壳 + 卡片网格（双模式、封面、角标、右键菜单、详情页跳转） | 12~16 | 6 个配置的卡片正确显示状态；右键菜单全部可用 |
+| S1.4 | 四页：日志面板 / 总览 / 配置详情（含参数面板动态渲染）/ 设置 | 15~20 | 与 Vue 版逐项对照（`docs/ui-parity-checklist.md`） |
+| S1.5 | 弹窗：更新（提交列表/分支/回滚/进度）、启动引导、截图超限、确认框 | 5~6 | 更新全路径回归通过 |
+| S1.6 | 后端 B1~B4 | 6~9 | 一键启动链从"点菜单"到"调度器运行"全通 |
+| S1.7 | 打包过渡 + launcher 改造（不再 import webview，起 Qt 子进程；资源页仍起 WebView2 子进程） | 4~5 | 安装包 ≤150MB；冷启动 ≤5s |
+
+**M6 结束时**：应用已全 Qt（资源页仍走 WebView2 子窗口），可本地试跑并量内存（预期日常 ≤300MB）。
+
+#### M7~M8「资源子系统 + 删掉整套 Web 栈」（45~67 人日）
+
+| 步骤 | 内容 | 人日 |
+|---|---|---|
+| S2.1 | 资源管理器（场景树/元素表/属性面板/图片） | 13~19 |
+| S2.2 | 场景编辑器（底图/染色框/框选/OCR 区域/迁移/边管理） | 15~22 |
+| S2.2b | **场景图力导向**（d3-force 移植 + 缩放/拖拽/双击进入，D1=A） | 8~12 |
+| S2.3 | 删除 `frontend/`、`dist`、node 工具链、SPA 中间件、`verify_webview_flags.py`、CI 前端任务 | 4~6 |
+
+**M8 结束时**：`frontend/`、node、WebView2、pywebview 全部删除，运行时只依赖 Python + Qt。
+
+#### M9「Todo UI 项收尾」（8~11 人日）
+
+B5 自动关闭（2）→ B6 预约启动（4~5）→ B7 监控日志（2~3）。**M9 结束时即可整包发布**（发布方式见 §8 的 `MIN_RELEASE_TAG` 一条）。
+
+---
+
+## 6. 打包与依赖收敛
+
+1. `.venv-build` 安装 `PySide6-Essentials==6.12.1`（`requirements-dev.txt` 固定版本）。
+2. `build/build_release.py` 增 `_prune_pyside6()`（白名单见 v1 方案 §5.1，实测 **62.9MB / deflate 26.4MB**），
+   `_verify_runtime()` 增 `QT_QPA_PLATFORM=offscreen` + `QApplication([])` 自检（删过头构建期就失败）。
+3. 解冻 launcher：去掉 `pywebview/pythonnet/clr_loader`；`webview.create_window/start` → `Popen(venv python -m ui.main --port N)`。
+4. S2 后：删 `frontend/`（git 历史保留）、CI 去掉 node/vite/tsc 步骤、加 PySide6 + Qt smoke test。
+5. `test_scene/verify_installer_size_trim.py` 增 PySide6 预算（≤65MB）与 `resources/icudtl.dat` 存在性断言。
+6. 热更新：`ui/*.py` 与 `ui/resources/*` 全部 git 跟踪 → 与 backend 同一通道；**不需要再提交 dist**。
+
+---
+
+## 7. 回归与测试
+
+| 脚本 | 断言 |
+|---|---|
+| `verify_qt_layering.py` | `ui/` 不 import `backend.*`；`127.0.0.1` 只在 `api/client.py`；`backend/` 不 import `ui.*` |
+| `verify_qt_widgets_smoke.py` | offscreen 构造主窗/四页/三弹窗/卡片网格不抛异常 |
+| `verify_qt_theme_tokens.py` | `theme.py` 的 token 与本文档附录 A 一致（防风格漂移） |
+| `verify_qt_log_model.py` | 日志模型追加/上限/折叠/去重键/`beginInsertRows` 配对 |
+| `verify_qt_card_home.py` | 双模式过滤/角标状态映射/右键菜单项与 API 的对应关系（纯逻辑，不真起窗） |
+| `verify_thumbnail_api.py` | 缓存命中不触发截图 / 过期触发一次 / 并发只截一次 / JS 尺寸与质量 |
+| `verify_launch_chain.py` | 一键启动的步骤顺序、失败中断、重复点击幂等（mock adb/模拟器） |
+| `verify_ui_memory_budget.py` | 空载整树 ≤300MB（防回退） |
+
+---
+
+## 8. 风险与回滚
+
+| 风险 | 概率 | 影响 | 对策 |
+|---|---|---|---|
+| 风格差异引起用户不满 | **高** | 高 | **M2 先出"主题样张"**（同页面 Vue/Qt 截图对比）让你拍板；token 全部集中在 `theme.py`，可随时调 |
+| 一次性发版，3~4 个月没有可发布版本 | 高（已接受） | 中 | 铁律：每个里程碑都能本地跑；M2/M3 最先交付"能跑的壳 + 卡片首页"，便于及早纠偏 |
+| **老用户热更新后白屏** | **高** | **高** | **发布时必须把根目录 `MIN_RELEASE_TAG` 提到新版本号** → `/check-update` 返回 `update_type=full`，强制走整包安装器。否则 0.18.2 的旧 launcher（冻结的 pywebview 包）热更新后没有 `dist` 可加载，直接白窗 |
+| 一键启动/模拟器启停的兼容性（MuMu/LD 版本差异） | 中 | 中 | 复用现有 `_console_cmd/_manager_cmd`（已经在跑）；失败给明确原因，不静默 |
+| 缩略图拖慢识别 | 中 | 中 | 复用识别帧；未运行不截图；1 fps + 单配置锁 |
+| 裁剪 PySide6 过头 | 中 | 高 | 构建期 offscreen 自检（同现有 `_verify_runtime`） |
+| 删 Vue 后老用户热更新白屏 | 中 | 高 | S1 期间保留 SPA 中间件与 dist；S2 用一个版本过渡后再删 |
+| 资源编辑器重写引入识别配置错误 | 中 | 高 | 资源页的所有写操作先做 API 层单测；编辑后与旧库做 diff 比对 |
+
+**回滚**：S1 期间 `setting.ini [助手设置] UI后端 = qt|vue` 可一键切回；S2 之后回滚 = 重装上一版安装包（`update_packages` 已有）。
+
+---
+
+## 9. 决策与剩余细节
+
+### 9.1 已定（见 §0.4）
+
+D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 ｜ D4 QSS 近似。
+
+### 9.2 只剩一个细节要你确认
+
+**窗口可见但失去焦点时**（例如你切到火影窗口看战斗），运行中的卡片：
+
+| 选项 | 行为 | 取舍 |
+|---|---|---|
+| **A（默认）** | 降到 **0.5 fps**（2s 一帧） | 画面仍有更新，截图负载减半 |
+| B | **暂停刷新**（恢复焦点时立刻补一帧） | 最省，但你切回来会看到"冻住"的旧画面 |
+| C | 保持 1 fps | 最简单，但你在玩游戏时它还在每秒截图 |
+
+### 9.3 若想缩短工期，可削减项（按性价比排序）
+
+| 削减 | 省 | 代价 |
+|---|---|---|
+| 场景图力导向改简化视图 | −8~12 人日 | 资源图可视化降级（编辑能力不变） |
+| 预约启动（B6）延后 | −4~5 人日 | Todo 那条推迟 |
+| 边管理降为只读（增删改用 API 脚本） | −3~4 人日 | 资源编辑少一项操作 |
+| 监控日志（B7）延后 | −2~3 人日 | 排查死机少一路数据 |
+
+### 9.4 版本号与发布方式
+
+- 按你的要求不新起 `v0.19`：发布号走 **`0.18.x`**（当前 `0.18.2`，由 `commitizen bump --increment patch` 决定具体号）。
+- **发布动作里必须包含**：把根目录 `MIN_RELEASE_TAG` 改成该版本号，并随 commit 提交（否则老用户会被热更新到"没有 dist 的新版本"→ 白屏）。
+- 用户侧走「大更新」通道：下载 143MB 安装包 → 静默安装 → 自动启动（现有 `apply-release-update` 链路已支持）。
+
+---
+
+## 10. M1 / M2 实施记录（2026-12-06）
+
+### 10.1 交付物
+
+| 文件 | 作用 |
+|---|---|
+| `ui/__init__.py`、`ui/api/__init__.py`、`ui/widgets/__init__.py`、`ui/resources/__init__.py` | 包骨架 + 分层说明 |
+| `ui/resources/theme.py` | 设计 token（实测色值）+ **QSS 字符串生成**（纯 py，无 `.qss`/`.ui`） |
+| `ui/resources/icons.py` | SVG → 按颜色染色 `QIcon`（`SourceIn` 合成，一套图任意色） |
+| `ui/resources/icons/*.svg` | 24 个 Material 图标（从前端现用的 `@vicons/material` 抽出） |
+| `ui/resources/logo.ico` | 程序 logo（从 `frontend/dist/assets/ASDS-*.ico` 复制，避免 M8 删前端后丢图） |
+| `scripts/extract_ui_icons.py` | 图标导出器（可增量补图标） |
+| `ui/api/client.py` | HTTP（`QThreadPool`）+ WS（`QThread` 内 asyncio）+ **v1 信封协议解析** |
+| `ui/widgets/cards.py` | 卡片（16:9 封面 / 状态角标 / 右键菜单 / 默认封面绘制） |
+| `ui/widgets/table.py` | 通用表格模型（`SimpleTableModel` + 日志级别配色） |
+| `ui/widgets/common.py` | QSS 属性刷新、图标按钮 |
+| `ui/app.py` | 主窗：顶栏 + 双模式 tab + 卡片网格 + 控件样张 |
+| `ui/main.py` | 入口：`--port / --demo / --screenshot / --offscreen / --size` |
+| `test_scene/verify_qt_widgets_smoke.py` | **14 项**：token 一致性 / 主窗与双模式 / 卡片角标 / 图标 / 协议解析 / 去重键 |
+| `docs/ui-m2-theme-sample.png` | 主题样张（1300×980） |
+
+> 删除：`ui/widgets/flow_layout.py`（写完即被实测否决，见 10.3）。
+
+### 10.2 实测数字（本机，2026-12-06）
+
+| 项 | 数值 | 说明 |
+|---|---|---|
+| 简化探针（侧栏 + 2 表） | **107.6MB** WS | 首版探针，无卡片/无中文大字 |
+| **真实主窗（卡片页 + 样张）** | **194.5MB WS / 95.2MB Private** | 构造后 72.2 / 37.2 → show 后 194.5 / 95.2 |
+| 纯 `QApplication` | 43MB WS | Qt 地基（相对 Chromium 的 305MB） |
+| 空窗 `show()` | +26.5MB | 与本机 QSS/透明背景无关（4 组对照一致） |
+| 卡片区（6 张卡，修正后） | **+2.0MB** | 修正前是 **+107MB** |
+| 控件样张（2 个表格） | +2.1MB | 表格是虚拟化的 |
+
+**推算日总内存**：Qt UI 195 + backend 122 + other 37 ≈ **354MB WS**（现 670，−47%）；
+若按 private 口径比，Qt 侧只有 95MB，落差更大。
+
+> WS 里约 100MB 是 Qt DLL 的**共享页**（同一份 DLL 在多个 Qt 进程间共享），
+> 与 Chromium 那套一样，任务管理器里看得见但系统只付一次。
+
+### 10.3 踩坑记录（都写进了代码注释，防止回退）
+
+1. **FlowLayout + QScrollArea = +107MB**：`heightForWidth` 与滚动条出现/消失互相触发，
+   布局反复重排。改成「按宽度算列数 + `QGridLayout` 重排 + 列数没变就 return」后回到 +2MB。
+   **不要**因为"优雅"换回 FlowLayout。
+2. **`QScrollArea` 不会自动按 `heightForWidth` 给高度**：第二排卡片会被裁掉。
+   现在由列数决定行列位置，网格自己算尺寸。
+3. **`QLabel.setScaledContents(True)`** 会让 QLabel 每次重绘都重新缩放一次 → 去掉
+   （封面本来就按 label 尺寸精确缩放过）。
+4. **列数计算要预留滚动条宽度（14px）**：否则"内容变高→出滚动条→变窄→列数少→更高"
+   会震荡。
+5. **`GetProcessMemoryInfo` 要用 `wt.HANDLE` 作 restype**：`GetCurrentProcess()` 伪句柄
+   被截断成 32 位会让结果恒为 0（探针第一版就踩了）。
+
+### 10.4 顺带修的依赖问题
+
+`requirements.txt` 里还留着 V1 的 **PySide6 6.9.1 + PySide6_Addons** 三行，而
+`.venv-build` 里**从来没装过 PySide6**（所以安装包一直是 123MB、也确实没带 Qt）。
+若直接 `pip install -r requirements.txt` 会装进 Addons（+150MB，含 QML/WebEngine，用不到）。
+
+已改为：
+
+```
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+```
+
+并清理了 `.venv` 里 6.9.1 与 6.12.1 混装的残留（单版本 6.12.1 验证通过）。
+**M8 还要做**：把这两个包装进 `.venv-build` + `_prune_pyside6()` + `_verify_runtime` 自检。
+
+### 10.5 验证
+
+- `test_scene/verify_qt_widgets_smoke.py`：**14 项 PASS**（CI 未装 PySide6 时整文件 SKIP）
+- `ruff check ui scripts`：绿 ｜ `compileall ui`：绿
+- `python -m ui.main --demo`：窗口正常，`--screenshot` 可复现产出样张
+- 无后端时 `--port 4199`：能正常起窗、显示"未连接"、退出不挂死（WS 重连 3s）
+
+---
+
+## 附录 A：设计 token（实测，来自现有前端源码统计）
+
+```
+主色 #1677ff(11)  页面底 #fafafa(10)  边框 #e8e8e8(10)  浅蓝 #e6f4ff(8)
+危险 #e53935(8)   边框2 #e0e0e0(7)   危险2 #d03050(5)  次级底 #f7f9fc(4)
+警告 #f0a020(4)   错误 #ff4d4f(3)    主色2 #2080f0(3)  成功 #52c41a(3)
+警告2 #faad14(2)  成功2 #43a047(2)   次级底2 #f0f1f3(2)
+字号基准 15px（App.vue themeOverrides：mini 12/tiny 13/small 14/medium 15/large 17/huge 20）
+圆角 4px（按钮/输入）、6~8px（卡片）
+```
+
+## 附录 B：Vue → Qt 控件映射（全量）
+
+| 现有 | Qt |
+|---|---|
+| `.topbar` + tooltip 图标按钮 | `QWidget` + `QHBoxLayout` + `QToolButton`（`QToolTip`） |
+| `.config-type-tabs` | 自绘 `QTabBar`（或两个 `QToolButton` + 选中样式） |
+| 配置卡片（新） | `QFrame` + 封面 `QLabel` + `QMenu`（右键） |
+| 任务树 | `QTreeWidget`（分组/禁用/右键） |
+| `n-data-table` | `QTableView` + `QAbstractTableModel` + `QSortFilterProxyModel` |
+| 日志面板 | `QTableView` + 自定义 `QStyledItemDelegate`（级别染色/折叠） |
+| 表单（设置/参数） | `QFormLayout` + 由 `DefaultConfig.json` schema 生成的控件 |
+| `n-dialog`/`n-message` | 统一 `confirm()/notice()` 封装（`QDialog` 基类） |
+| 更新弹窗 | `QDialog` + `QTableView`（提交列表）+ `QComboBox`（分支）+ 倒计时 |
+| 场景图 | `QGraphicsView`（力导向或简化视图） |
+| 场景编辑器 | `QGraphicsView` + 右侧属性 `QFormLayout` |
+
+## 附录 C：图标清单（复用现有 ant 线性图标）
+
+`Refresh / Camera / FolderOpen / Help / Hub / Settings / SystemUpdate / Play / Pause / Plus / Delete / Copy / Edit / MenuFold` + `GitHub`（SVG）+ 程序 logo（`frontend/dist/assets/ASDS-*.ico` 已在仓库）。

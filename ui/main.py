@@ -1,0 +1,74 @@
+# -*- coding: utf-8 -*-
+"""Qt 前端入口。
+
+用法::
+
+    python -m ui.main --port 4199                    # 连本机后端（launcher 拉起时用这个）
+    python -m ui.main --demo                         # 不连后端，渲染主题样张
+    python -m ui.main --demo --screenshot out.png    # 渲染一张 PNG 后退出（回归/评审用）
+    python -m ui.main --demo --offscreen             # 无显示器环境（CI/单测）
+
+必须从项目根目录运行（``ui`` 是包，``-m`` 需要根目录在 ``sys.path`` 上）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def _parse(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="ui.main", description="Xuan Qt 前端")
+    parser.add_argument("--port", type=int, default=4199, help="后端端口")
+    parser.add_argument("--demo", action="store_true",
+                        help="不连后端，用假数据渲染（主题样张）")
+    parser.add_argument("--screenshot", default="",
+                        help="渲染后保存 PNG 并退出")
+    parser.add_argument("--offscreen", action="store_true",
+                        help="使用 Qt offscreen 平台插件（无窗口）")
+    parser.add_argument("--size", default="1300x860", help="窗口尺寸 宽x高")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse(argv if argv is not None else sys.argv[1:])
+    if args.offscreen:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QGuiApplication
+
+    # 必须在 QApplication 之前设置：per-monitor DPI，缩放 125%/150% 下不糊
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+
+    from ui.app import MainWindow, build_app
+
+    app = build_app([sys.argv[0] if sys.argv else "ui.main"])
+    try:
+        width, height = (int(x) for x in args.size.lower().split("x", 1))
+    except ValueError:
+        width, height = 1300, 860
+
+    window = MainWindow(port=args.port, demo=args.demo)
+    window.resize(width, height)
+    window.show()
+
+    if args.screenshot:
+        out = Path(args.screenshot)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        def _grab() -> None:
+            ok = window.grab().save(str(out))
+            print(f"screenshot={'ok' if ok else 'failed'} {out}")
+            app.quit()
+
+        QTimer.singleShot(600, _grab)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
