@@ -647,6 +647,10 @@ class TransitionManager:
             )
 
         @self.register("福利站-40活跃奖励-抽取中", "福利站-活跃奖励-获得奖励")
+        def _(operationer: Operationer, *args, **kwargs):
+            time.sleep(3)
+
+
         @self.register("决斗场-战斗中", "决斗场-单局结算")
         @self.register("决斗场-单局结算", "决斗场-结算")
         @self.register("大蛇丸试炼-副本内", "更多玩法-结算")
