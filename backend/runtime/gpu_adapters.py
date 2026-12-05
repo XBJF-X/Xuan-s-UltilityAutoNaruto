@@ -45,7 +45,9 @@ import uuid
 from ctypes import POINTER, byref, c_void_p, c_size_t, c_uint, wintypes
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
+
+from backend.runtime.gpu_probe_client import probe_dml_isolated
 
 logger = logging.getLogger("OCRDevice")
 
@@ -278,27 +280,26 @@ def _det_model_path() -> Optional[str]:
         return None
 
 
-def probe_dml(index: int, model_path: Optional[str] = None) -> bool:
-    """真建一次 DirectML 会话，确认该 device_id 上的 DML provider **真的生效**。
+def _probe_dml_session(index: int, model_path: Optional[str] = None):
+    """建一次 DirectML 会话并返回 `(是否真的尝试过, providers)`。
 
-    为什么必须做：`device_id` 指向软件适配器/不存在的下标时，onnxruntime 只会在
-    stderr 打一句 EP Error 然后**静默回落 CPU**，会话照样建成功、`get_providers()`
-    里却没有 DML——只看"包里有 DmlExecutionProvider"是发现不了的。
+    - 缺 det.onnx / 缺 onnxruntime / 包装里没有 DML → `(False, None)`（**未尝试**，不应记成失败）
+    - 建会话抛异常 → `(True, None)`（尝试了但失败）
+    - 成功 → `(True, [providers...])`
 
-    Returns:
-        True=DML 在该适配器上可用；False=不可用（调用方应回落 CPU 或其他适配器）。
+    只做探测本身，不写计数/缓存（worker 子进程里也用这个，避免副作用）。
     """
     model = model_path or _det_model_path()
     if not model:
         logger.debug("缺少 det.onnx，跳过 DirectML 探测（按不可用处理）")
-        return False
+        return False, None
     try:
         import onnxruntime
     except Exception as e:
         logger.warning("onnxruntime 不可用，跳过 OCR GPU 探测: %s", e)
-        return False
+        return False, None
     if PROVIDER_DML not in (onnxruntime.get_available_providers() or []):
-        return False
+        return False, None
     try:
         options = onnxruntime.SessionOptions()
         options.log_severity_level = 3
@@ -307,15 +308,42 @@ def probe_dml(index: int, model_path: Optional[str] = None) -> bool:
             providers=[(PROVIDER_DML, {"device_id": int(index)}), PROVIDER_CPU])
         providers = list(session.get_providers() or [])
         del session
-        ok = PROVIDER_DML in providers
-        if not ok:
-            logger.warning(
-                "OCR 加速设备 #%d 上 DirectML 未生效（onnxruntime 静默回落 CPU，"
-                "实际 providers=%s）", index, providers)
-        return ok
+        return True, providers
     except Exception as e:
         logger.warning("OCR 加速设备 #%d 探测失败: %s", int(index), e)
+        return True, None
+
+
+def probe_dml(index: int, model_path: Optional[str] = None) -> bool:
+    """真建一次 DirectML 会话，确认该 device_id 上的 DML provider **真的生效**。
+
+    为什么必须做：`device_id` 指向软件适配器/不存在的下标时，onnxruntime 只会在
+    stderr 打一句 EP Error 然后**静默回落 CPU**，会话照样建成功、`get_providers()`
+    里却没有 DML——只看"包里有 DmlExecutionProvider"是发现不了的。
+
+    Returns:
+        True=DML 在该适配器上可用；False=不可用（调用方应回落 CPU 或其他适配器）
+    """
+    attempted, providers = _probe_dml_session(index, model_path)
+    if not attempted:
         return False
+    ok = bool(providers) and PROVIDER_DML in providers
+    if not ok:
+        logger.warning(
+            "OCR 加速设备 #%d 上 DirectML 未生效（onnxruntime 静默回落 CPU，实际 providers=%s）",
+            int(index), providers or [])
+    _record_probe(index, ok)
+    return ok
+
+
+def _record_probe(index: int, ok: bool) -> None:
+    """记录一次真实 DirectML 探测（计数 + 事件采样）；失败只留痕，不影响探测结果。"""
+    try:
+        from backend.runtime import runtime_stats
+        runtime_stats.note_probe(index, ok)
+        runtime_stats.emit_event("probe:dml", f"index=#{int(index)} ok={bool(ok)}")
+    except Exception as e:
+        logger.debug("记录 OCR 探测失败（忽略）: %s", e)
 
 
 # ======================================================================
@@ -335,6 +363,8 @@ class OcrDeviceChoice:
 
     def label(self) -> str:
         if not self.use_gpu:
+            if self.reason == "unprobed":
+                return "未探测（首次 OCR 或点『重新探测』时解析）"
             return f"CPU（原因={self.reason}）"
         kind_cn = _KIND_CN.get(self.kind, self.kind)
         source_cn = {
@@ -429,6 +459,107 @@ def fingerprint(adapters: List[GpuAdapter], pref: str) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
+# 探测结果内存缓存：{fingerprint: {"0": {"ok": True, "at": ...}, ...}}
+# 落盘与内存共用同一个 log/ocr_devices.json；**探测结果不过期**（拍板），
+# 只有 fingerprint 变化（适配器集合 / pref / onnxruntime 版本）或用户点「重新探测」才失效。
+_probe_mem: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+
+def _read_cache_json() -> Optional[Dict[str, Any]]:
+    """读缓存文件（不看 TTL，供探测结果复用）。"""
+    path = _cache_file()
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("读取 OCR 设备缓存失败（忽略）: %s", e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_probe_map(fp: str) -> Dict[str, Dict[str, Any]]:
+    """落盘的探测结果（按 fingerprint 校验；**永不过期**）。"""
+    data = _read_cache_json()
+    if not data or data.get("fingerprint") != fp:
+        return {}
+    probes = data.get("dml_probe")
+    if not isinstance(probes, dict):
+        return {}
+    return {str(k): v for k, v in probes.items() if isinstance(v, dict)}
+
+
+def _save_probe_map(fp: str, probes: Dict[str, Dict[str, Any]]) -> None:
+    """把探测结果合并写回缓存文件（保留 choice 字段；原子写）。"""
+    path = _cache_file()
+    if path is None:
+        return
+    try:
+        data = _read_cache_json() or {}
+        if data.get("fingerprint") != fp:
+            data = {"fingerprint": fp, "at": time.time()}
+        data["dml_probe"] = probes
+        data.setdefault("at", time.time())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e:
+        logger.debug("写入 OCR 探测缓存失败（忽略）: %s", e)
+
+
+def _probe_map(fp: str) -> Dict[str, Dict[str, Any]]:
+    """取探测结果：先内存，再落盘（并回填内存）。"""
+    cached = _probe_mem.get(fp)
+    if cached is not None:
+        return dict(cached)
+    probes = _load_probe_map(fp)
+    _probe_mem[fp] = dict(probes)
+    return probes
+
+
+def _remember_probe(fp: str, index: int, ok: bool,
+                    providers: Optional[Sequence[str]] = None) -> None:
+    """记住一次真实探测结论（内存 + 落盘）。"""
+    try:
+        idx = str(int(index))
+    except (TypeError, ValueError):
+        return
+    probes = dict(_probe_map(fp))
+    probes[idx] = {"ok": bool(ok), "at": time.time(),
+                   "providers": list(providers or [])}
+    _probe_mem[fp] = probes
+    _save_probe_map(fp, probes)
+
+
+def _choice_from_probes(adapters: List[GpuAdapter], pref: str,
+                        probes: Dict[str, Dict[str, Any]]) -> Optional[OcrDeviceChoice]:
+    """用"已探测结论"直接给出选择（**不建任何会话**）；无结论返回 None。"""
+    if not probes:
+        return None
+    ok_indexes = set()
+    for key, value in probes.items():
+        if not isinstance(value, dict) or not value.get("ok"):
+            continue
+        try:
+            ok_indexes.add(int(key))
+        except (TypeError, ValueError):
+            continue
+    if not ok_indexes:
+        return _cpu_choice("dml_probe_failed", "已探测的适配器上 DirectML 均不可用（缓存结论）")
+    if pref.isdigit() and int(pref) in ok_indexes:
+        adapter = next((a for a in adapters if a.index == int(pref)), None)
+        if adapter is not None:
+            return _gpu_choice(adapter, "user_pick")
+    best = recommend(adapters)
+    if best is not None and best.index in ok_indexes:
+        return _gpu_choice(best, "auto" if pref == DEFAULT_DEVICE_PREF else "fallback")
+    adapter = next((a for a in adapters if a.index in ok_indexes), None)
+    if adapter is not None:
+        return _gpu_choice(adapter, "fallback")
+    return _cpu_choice("no_usable_adapter", "已探测可用的下标不在当前适配器列表内")
+
+
 def _load_cache(fp: str) -> Optional[Dict[str, Any]]:
     path = _cache_file()
     if path is None or not path.is_file():
@@ -454,6 +585,10 @@ def _save_cache(fp: str, choice: OcrDeviceChoice) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"fingerprint": fp, "at": time.time(), "choice": choice.as_dict()}
+        # 保留已探测结论（永不过期的那部分），避免写 choice 时把它抹掉
+        existing = _read_cache_json() or {}
+        if existing.get("fingerprint") == fp and isinstance(existing.get("dml_probe"), dict):
+            payload["dml_probe"] = existing["dml_probe"]
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
@@ -462,7 +597,8 @@ def _save_cache(fp: str, choice: OcrDeviceChoice) -> None:
 
 
 def clear_cache() -> None:
-    """删除探测缓存（设置页点"重新探测"时用）。"""
+    """删除探测缓存（设置页点"重新探测"时用）：内存 + 落盘一起清。"""
+    _probe_mem.clear()
     path = _cache_file()
     if path is None:
         return
@@ -474,7 +610,8 @@ def clear_cache() -> None:
 
 # ---------------- 解析 ----------------
 
-def resolve_ocr_device(force_probe: bool = False) -> OcrDeviceChoice:
+def resolve_ocr_device(force_probe: bool = False,
+                       allow_probe: bool = True) -> OcrDeviceChoice:
     """结合设置与硬件给出最终 OCR 设备选择（带缓存，失败一律回落 CPU）。
 
     优先级（与 DefaultSetting.ini 的注释一致）：
@@ -509,6 +646,18 @@ def resolve_ocr_device(force_probe: bool = False) -> OcrDeviceChoice:
             if choice is not None:
                 logger.debug("OCR 加速设备（缓存）: %s", choice.label())
                 return choice
+
+    # 复用"已探测结论"：这一步**不建任何会话**（设置页只枚举、或上次已探过）
+    probes = _probe_map(fp)
+    from_probes = _choice_from_probes(adapters, pref, probes)
+    if from_probes is not None and not force_probe:
+        logger.debug("OCR 加速设备（探测缓存）: %s", from_probes.label())
+        _save_cache(fp, from_probes)
+        return from_probes
+    if not allow_probe:
+        return _cpu_choice(
+            "unprobed",
+            "尚未探测（设置页只做枚举；首次 OCR 或点『重新探测』时才真正建会话）")
 
     choice = _pick_and_probe(adapters, pref)
     _save_cache(fp, choice)
@@ -554,8 +703,18 @@ def _pick_and_probe(adapters: List[GpuAdapter],
     order = _probe_order(adapters, pref)
     if not order:
         return _cpu_choice("no_usable_adapter", "没有可用的 GPU 适配器（只有虚拟/软件适配器）")
+    fp = fingerprint(adapters, pref)
     for adapter in order:
-        if probe_dml(adapter.index):
+        # ① 子进程探测（A3）：DML 设备随子进程退出被回收，主进程 0 成本
+        ok = probe_dml_isolated(adapter.index)
+        if ok is None:
+            # ② 兜底：子进程不可用时退回进程内探测（与旧行为一致，代价 +66~91MB）
+            logger.debug("子进程探测不可用，退回进程内探测 #%d", adapter.index)
+            ok = probe_dml(adapter.index)
+        else:
+            _record_probe(adapter.index, ok)
+        _remember_probe(fp, adapter.index, ok)
+        if ok:
             reason = "user_pick" if (pref.isdigit() and int(pref) == adapter.index) \
                 else ("auto" if pref == DEFAULT_DEVICE_PREF else "fallback")
             return _gpu_choice(adapter, reason)
@@ -573,37 +732,64 @@ def describe(choice: OcrDeviceChoice) -> str:
 
 
 def inspect_adapters(probe: bool = True, pref: Optional[str] = None) -> Dict[str, Any]:
-    """供设置页下拉使用的清单。
+    """供设置页下拉使用的清单（**默认不污染主进程**）。
 
-    **只探测"可能会被用到"的适配器**（推荐项 + 用户当前指定项）：DirectML 的
-    device 是进程级、建了就不回收，逐块探测会让后端白白多出好几份显存/驱动状态，
-    与"减少内存占用"的目标冲突。其余适配器 ``dml`` 返回 None（未知）。
+    探测策略（A1 + A2 + A3）：
+    1. **A1**：按设置解析出就是 CPU（低内存模式 / 加速关 / 选 cpu）时，**一律不探测**；
+    2. **A2**：探测结论先查内存缓存、再查 @B@log/ocr_devices.json@B@（按 fingerprint 校验，
+       **永不过期**；只有换卡/换 pref/换 ORT 版本或点「重新探测」才失效）；
+    3. **A3**：确实需要探测时，交给子进程（@B@probe_dml_isolated@B@）——设备随子进程退出回收。
+
+    只为"可能被用到"的适配器探测（推荐项 + 用户指定项）；其余 @B@dml@B@ 返回 None（未知）。
     """
     adapters = list_adapters()
     best = recommend(adapters)
+    settings = _read_settings()
     resolved_pref = normalize_device_pref(
-        pref if pref is not None else _read_settings()[KEY_DEVICE])
-    probe_targets = set()
-    if probe:
+        pref if pref is not None else settings[KEY_DEVICE])
+    cpu_mode = (parse_bool(settings[KEY_LOW_MEMORY])
+                or not parse_bool(settings[KEY_ENABLED], default=True)
+                or resolved_pref == "cpu")
+    fp = fingerprint(adapters, resolved_pref)
+    probes = _probe_map(fp)
+
+    probe_targets: List[int] = []
+    if probe and not cpu_mode:
         if best is not None:
-            probe_targets.add(best.index)
-        if resolved_pref.isdigit():
-            probe_targets.add(int(resolved_pref))
+            probe_targets.append(best.index)
+        if resolved_pref.isdigit() and int(resolved_pref) not in probe_targets:
+            probe_targets.append(int(resolved_pref))
+
+    for index in probe_targets:
+        if str(index) in probes:
+            continue
+        ok = probe_dml_isolated(index)
+        if ok is None:
+            # 兜底：子进程不可用时退回进程内探测（行为与旧版一致，代价是 +66~91MB）
+            logger.debug("子进程探测不可用，退回进程内探测 #%d", index)
+            ok = probe_dml(index)
+        else:
+            _record_probe(index, ok)
+        _remember_probe(fp, index, ok)
+        probes = _probe_map(fp)
+
     items: List[Dict[str, Any]] = []
     for adapter in adapters[:8]:
         item = adapter.as_dict()
         item["label"] = adapter.label()
         item["recommended"] = bool(best is not None and adapter.index == best.index)
-        if adapter.index in probe_targets:
-            item["dml"] = probe_dml(adapter.index)
-        else:
-            item["dml"] = None
+        record = probes.get(str(adapter.index))
+        item["dml"] = bool(record.get("ok")) if isinstance(record, dict) else None
+        item["dml_skipped"] = (
+            "cpu_mode" if (probe and cpu_mode and item["dml"] is None) else None)
         items.append(item)
     return {
         "adapters": items,
         "recommended": best.index if best is not None else None,
         "pref": resolved_pref,
-        "resolved": resolve_ocr_device().as_dict(),
+        "cpu_mode": cpu_mode,
+        "probes": {k: bool((v or {}).get("ok")) for k, v in probes.items()},
+        "resolved": resolve_ocr_device(allow_probe=False).as_dict(),
     }
 
 

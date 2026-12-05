@@ -140,6 +140,9 @@ class _ResolveBase(unittest.TestCase):
         with mock.patch.object(gpu, "_read_settings", lambda: settings), \
                 mock.patch.object(gpu, "list_adapters", lambda: list(adapters)), \
                 mock.patch.object(gpu, "probe_dml", _fake_probe), \
+                mock.patch.object(gpu, "probe_dml_isolated", lambda index, **kw: None), \
+                mock.patch.object(gpu, "_probe_map", lambda fp: {}), \
+                mock.patch.object(gpu, "_remember_probe", lambda *a, **kw: None), \
                 mock.patch.object(gpu, "_load_cache", lambda fp: None), \
                 mock.patch.object(gpu, "_save_cache", lambda fp, ch: None):
             choice = gpu.resolve_ocr_device()
