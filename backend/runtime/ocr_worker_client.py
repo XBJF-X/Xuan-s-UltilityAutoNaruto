@@ -165,20 +165,34 @@ class OcrWorkerClient:
                              "本次回落到进程内推理", self._last_error or last_exc or "未知原因")
             return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
 
-    def ensure_started(self) -> bool:
-        """预热：确保 worker 已启动（失败返回 False，由 S2 计数/熔断处理）。
+    def ensure_started(self, warm_frame: bool = True) -> bool:
+        """预热：确保 worker 已启动，并（可选）跑一帧极小图把首帧成本也吃掉。
 
-        供"启动调度器时后台预热"使用：把 0.6~3.4s 的冷启动藏到第一个任务之前。
+        供"启动调度器时后台预热"使用：CPU 模式冷启动 0.6~3.4s，
+        **DML 模式首帧可达 8~9s**（设备/会话初始化）——都藏到第一个任务之前。
         """
         with self._lock:
             switch = _read_switch()
             if switch == "off" or self._circuit:
                 return False
             try:
-                return bool(self._ensure_started_locked(switch))
+                started = bool(self._ensure_started_locked(switch))
             except Exception as e:      # 预热绝不抛给调用方
                 logger.debug("预热 OCR 子进程失败（忽略）: %s", e)
                 return False
+            if not started or not warm_frame:
+                return started
+            try:
+                import numpy as np
+                dummy = np.zeros((16, 16, 3), dtype=np.uint8)
+                t0 = time.perf_counter()
+                self._call_locked(dummy, None, (16, 16), True)
+                logger.info("OCR 子进程首帧预热完成 %.0fms",
+                            (time.perf_counter() - t0) * 1000)
+            except Exception as e:
+                # 预热帧失败不影响后续真实调用（失败会走重启/熔断逻辑）
+                logger.debug("OCR 子进程首帧预热失败（忽略）: %s", e)
+            return started
 
     def shutdown(self, wait: float = 3.0) -> bool:
         """停止 worker（释放常驻内存）。返回是否真的停掉了进程。"""
@@ -218,7 +232,13 @@ class OcrWorkerClient:
             log_dir = Path(root) / "log"
             log_dir.mkdir(parents=True, exist_ok=True)
             self._stderr_path = str(log_dir / WORKER_STDERR_FILE)
-            stderr_target = open(self._stderr_path, "ab")
+            mode = "ab"
+            try:
+                if Path(self._stderr_path).stat().st_size > 2 * 1024 * 1024:
+                    mode = "wb"      # 超过 2MB 直接重开，避免越滚越大
+            except OSError as e:
+                logger.debug("读取 worker stderr 大小失败（忽略）: %s", e)
+            stderr_target = open(self._stderr_path, mode)
         except Exception as e:
             logger.debug("worker stderr 重定向失败（忽略）: %s", e)
             self._stderr_path = ""

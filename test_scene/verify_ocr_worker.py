@@ -181,6 +181,16 @@ class PrewarmTest(unittest.TestCase):
         self.assertEqual(client.state, "alive")
         client.shutdown()
 
+    def test_ensure_started_warms_first_frame(self):
+        client = owc.OcrWorkerClient()
+        self.assertTrue(client.ensure_started(warm_frame=True))
+        self.assertEqual(client.state, "alive")
+        # 预热帧之后，worker 仍然是同一个进程（没有重启）
+        pid = client.status()["pid"]
+        self.assertTrue(client.ensure_started(warm_frame=False))
+        self.assertEqual(client.status()["pid"], pid)
+        client.shutdown()
+
     def test_ensure_started_respects_switch_off(self):
         client = owc.OcrWorkerClient()
         with mock.patch.object(owc, "_read_switch", return_value="off"):
