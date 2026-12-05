@@ -32,8 +32,11 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _worker_cmd(index: int) -> list:
-    return [sys.executable, "-m", "backend.workers.ocr_worker",
-            "--mode=probe", "--index", str(int(index))]
+    # 用 -c 引导（不用 -m）：安装版解释器是便携式 Python + python312._pth，
+    # 处于隔离模式，cwd/PYTHONPATH 都不进 sys.path，-m 会找不到 backend 包。
+    from backend.runtime.worker_launch import worker_argv
+    return worker_argv(sys.executable,
+                       ["--mode=probe", "--index", str(int(index))])
 
 
 def _worker_env() -> Dict[str, str]:

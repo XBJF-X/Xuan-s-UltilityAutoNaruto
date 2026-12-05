@@ -182,12 +182,13 @@ class OcrWorkerClient:
 
     # ---------------- 启动/连接 ----------------
 
-    def _candidate_cmds(self) -> List[List[str]]:
-        cmds: List[List[str]] = []
+    def _candidate_cmds(self) -> List[str]:
+        """候选解释器（副本 exe 优先）。真正的 argv 由 worker_launch 统一拼装。"""
+        cmds: List[str] = []
         exe = _renamed_exe()
         if exe:
-            cmds.append([exe, "-m", "backend.workers.ocr_worker"])
-        cmds.append([sys.executable, "-m", "backend.workers.ocr_worker"])
+            cmds.append(exe)
+        cmds.append(sys.executable)
         return cmds
 
     def _ensure_started_locked(self, switch: str) -> bool:
@@ -216,12 +217,16 @@ class OcrWorkerClient:
             env["PYTHONPATH"] = root + (os.pathsep + pythonpath if pythonpath else "")
 
         from multiprocessing.connection import Client
-        for cmd in self._candidate_cmds():
+        from backend.runtime.worker_launch import worker_argv
+        for exe in self._candidate_cmds():
+            args = ["--mode=serve", "--port", "0", "--authkey", authkey,
+                    "--parent-pid", str(os.getpid())]
+            if engine_flag in ("fake", "auto"):
+                args += ["--engine", engine_flag]
+            cmd = worker_argv(exe, args, root)
             try:
                 proc = subprocess.Popen(
-                    cmd + ["--mode=serve", "--port", "0", "--authkey", authkey,
-                           "--parent-pid", str(os.getpid())]
-                    + (["--engine", engine_flag] if engine_flag in ("fake", "auto") else []),
+                    cmd,
                     cwd=root, env=env,
                     stdout=subprocess.PIPE, stderr=stderr_target or subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
@@ -236,11 +241,11 @@ class OcrWorkerClient:
                 from backend.runtime import runtime_stats
                 runtime_stats.note_worker("alive", self._pid)
                 logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s",
-                            self._pid, handshake.get("port"), Path(cmd[0]).name)
+                            self._pid, handshake.get("port"), Path(exe).name)
                 return True
             except Exception as e:
                 self._last_error = f"{type(e).__name__}: {e}"
-                logger.warning("启动 OCR 子进程失败（exe=%s）: %s", cmd[0], e)
+                logger.warning("启动 OCR 子进程失败（exe=%s）: %s", exe, e)
                 try:
                     proc.kill()
                 except Exception:
