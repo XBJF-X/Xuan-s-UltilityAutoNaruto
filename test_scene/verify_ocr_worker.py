@@ -79,6 +79,27 @@ class IpcEndToEndTest(unittest.TestCase):
         client.shutdown()
 
 
+class EventSampleTest(unittest.TestCase):
+    """worker 就绪必须落一条 ocr:init（否则子进程化后 System.log 看不到"引擎已加载"）。"""
+
+    def setUp(self):
+        owc.reset_for_tests()
+
+    def tearDown(self):
+        owc.reset_for_tests()
+
+    def test_worker_start_emits_ocr_init(self):
+        events = []
+        import backend.runtime.runtime_stats as stats_mod
+        client = owc.OcrWorkerClient()
+        img = np.zeros((20, 40, 3), dtype=np.uint8)
+        with mock.patch.object(stats_mod, "emit_event",
+                               side_effect=lambda tag, *a, **kw: events.append(tag) or True):
+            client.ocr(img, None, image_size=(40, 20), raw_json=True)
+        self.assertIn("ocr:init", events, "worker 就绪应触发 ocr:init 事件")
+        client.shutdown()
+
+
 class SwitchAndFallbackTest(unittest.TestCase):
     def setUp(self):
         rt.reset_for_tests()
@@ -143,6 +164,34 @@ class SwitchAndFallbackTest(unittest.TestCase):
                 mock.patch.object(client, "_call_locked", return_value="OK"):
             self.assertEqual(client.ocr(np.zeros((10, 10, 3), dtype=np.uint8)), "OK")
         self.assertEqual(client._start_failures, 0, "启动成功后计数必须清零")
+
+
+class PrewarmTest(unittest.TestCase):
+    """启动调度器时后台预热：不阻塞、失败不抛、off 模式不启动。"""
+
+    def setUp(self):
+        owc.reset_for_tests()
+
+    def tearDown(self):
+        owc.reset_for_tests()
+
+    def test_ensure_started_starts_worker(self):
+        client = owc.OcrWorkerClient()
+        self.assertTrue(client.ensure_started(), "预热应能启动 worker")
+        self.assertEqual(client.state, "alive")
+        client.shutdown()
+
+    def test_ensure_started_respects_switch_off(self):
+        client = owc.OcrWorkerClient()
+        with mock.patch.object(owc, "_read_switch", return_value="off"):
+            self.assertFalse(client.ensure_started())
+        self.assertEqual(client.state, "off")
+
+    def test_prewarm_helper_never_raises(self):
+        from backend.services.scheduler_service import SchedulerService
+        fake_self = SimpleNamespace(logger=mock.Mock())
+        with mock.patch.object(owc, "get_ocr_client", side_effect=RuntimeError("boom")):
+            SchedulerService._prewarm_ocr_worker(fake_self)   # 不抛即可
 
 
 class RuntimeReleaseTest(unittest.TestCase):
@@ -225,7 +274,10 @@ class RuntimeReleaseTest(unittest.TestCase):
         with mock.patch.object(rt, "GRACE_SECONDS", 0.0):
             result = self._run(patchers, lambda: rt.maybe_release("periodic"))
         self.assertFalse(result["released"])
+        self.assertEqual(result["why"], "nothing_to_release")
         self.assertEqual(result["freed_mb"], 0.0)
+        self.assertEqual(self.events, [], "没有可释放的东西时不得落 resources:release")
+        self.assertEqual(self.freed, [], "也不得累计释放量")
 
     def test_drop_engine_only_when_loaded(self):
         fake = SimpleNamespace(

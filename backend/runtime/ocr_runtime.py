@@ -161,6 +161,11 @@ def maybe_release(reason: str = "manual", force: bool = False) -> Dict[str, Any]
     except Exception as e:
         logger.warning("停止 OCR 子进程失败（忽略）: %s", e)
     engine_dropped = _drop_in_process_engine()
+    if not worker_stopped and not engine_dropped:
+        # 没有任何可释放的东西：不落事件、不记回收量（否则每 30s 一条噪音）
+        return {"released": False, "why": "nothing_to_release", "worker": False,
+                "engine": False, "freed_mb": 0.0, "reason": reason,
+                "rss_before_mb": _mb(before or 0), "rss_after_mb": _mb(before or 0)}
     freed_mb = 0.0
     after = before
     if worker_stopped or engine_dropped:

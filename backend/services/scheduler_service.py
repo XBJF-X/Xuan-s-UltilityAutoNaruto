@@ -853,6 +853,8 @@ class SchedulerService:
         self._mark_active_config()
         # 登记"本配置在跑"：OCR 资源只有在零活跃调度器时才允许释放（B+F）
         self._note_ocr_running(True)
+        # 后台预热 OCR 子进程：把冷启动（0.6~3.4s）藏到第一个任务开始之前
+        self._prewarm_ocr_worker()
         self._system_sample("sched:start")
         self.logger.debug(f"当前执行模式：[{"预设模式" if self.run_once else "持久模式"}]")
         # 临时预设：生成按序待执行任务列表；未勾选任何任务则不启动
@@ -1447,6 +1449,16 @@ class SchedulerService:
                 ocr_runtime.release(f"sched:{config_id}")
         except Exception as e:
             self.logger.debug("登记 OCR 资源占用失败（忽略）: %s", e)
+
+    def _prewarm_ocr_worker(self) -> None:
+        """后台预热 OCR 子进程（不阻塞启动；失败由客户端 S2 计数处理）。"""
+        try:
+            from backend.runtime import ocr_worker_client as ocr_client
+            client = ocr_client.get_ocr_client()
+            threading.Thread(target=client.ensure_started,
+                             name="ocr-worker-prewarm", daemon=True).start()
+        except Exception as e:
+            self.logger.debug("预热 OCR 子进程失败（忽略）: %s", e)
 
     def _maybe_release_ocr(self, reason: str) -> None:
         """尝试释放 OCR 资源（宽限期内会跳过，由周期采样再次尝试）。"""

@@ -165,6 +165,21 @@ class OcrWorkerClient:
                              "本次回落到进程内推理", self._last_error or last_exc or "未知原因")
             return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
 
+    def ensure_started(self) -> bool:
+        """预热：确保 worker 已启动（失败返回 False，由 S2 计数/熔断处理）。
+
+        供"启动调度器时后台预热"使用：把 0.6~3.4s 的冷启动藏到第一个任务之前。
+        """
+        with self._lock:
+            switch = _read_switch()
+            if switch == "off" or self._circuit:
+                return False
+            try:
+                return bool(self._ensure_started_locked(switch))
+            except Exception as e:      # 预热绝不抛给调用方
+                logger.debug("预热 OCR 子进程失败（忽略）: %s", e)
+                return False
+
     def shutdown(self, wait: float = 3.0) -> bool:
         """停止 worker（释放常驻内存）。返回是否真的停掉了进程。"""
         with self._lock:
@@ -240,6 +255,12 @@ class OcrWorkerClient:
                 self._start_failures = 0
                 from backend.runtime import runtime_stats
                 runtime_stats.note_worker("alive", self._pid)
+                # 事件采样：worker 就绪 = "OCR 引擎已加载（在子进程里）"，
+                # 否则 System.log 里会看不到 ocr:init（引擎构建发生在 worker 内）
+                runtime_stats.emit_event(
+                    "ocr:init",
+                    f"worker=ocr_worker pid={self._pid} exe={Path(exe).name} "
+                    f"engine={handshake.get('engine', 'auto')}")
                 logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s",
                             self._pid, handshake.get("port"), Path(exe).name)
                 return True
