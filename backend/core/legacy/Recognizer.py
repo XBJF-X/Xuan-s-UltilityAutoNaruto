@@ -37,6 +37,7 @@ from backend.tools.resource_db import ResourceDBManager
 from backend.tools.resource_model import Element, Scene
 from backend.core.legacy.Enums import ElementType, MatchType
 from backend.core.legacy.OnnxOcr import get_shared_onnx_ocr
+from backend.runtime import runtime_stats as _runtime_stats
 from backend.core.legacy.RecognizerDebug import (
     DebugScope,
     capture_logs,
@@ -573,6 +574,15 @@ class Recognizer:
             new_w = max(int(round(roi_w * up_scale)), 1)
             new_h = max(int(round(roi_h * up_scale)), 1)
             roi_img = cv2.resize(roi_img, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+
+        # 内存归因（E 项）：记一次 OCR。这里记"实际送检尺寸"（含预放大），
+        # 因为 ORT 的 arena 高水位由它决定；增强级（expand/otsu/clahe）另计。
+        try:
+            _runtime_stats.note_ocr(
+                roi_img.shape[1], roi_img.shape[0],
+                enhance=1 if (preprocess or region is not None) else 0)
+        except Exception as e:
+            self.logger.debug(f"[{ocr_area.name}] OCR 计数失败（忽略）: {e}")
 
         try:
             # 注意：OnnxOcr.ocr 第二个参数是裁剪框 box，而非阈值。

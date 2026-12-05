@@ -199,6 +199,13 @@ def get_shared_onnx_ocr() -> "OnnxOcr":
                 _shared_onnx_ocr = OnnxOcr(
                     use_gpu=choice.use_gpu,
                     gpu_id=choice.index if choice.use_gpu else None)
+                # 内存归因（E 项）：引擎构建是 +76~300MB 级事件，必须留一行可对齐的记录
+                try:
+                    from backend.runtime import runtime_stats as _stats
+                    _stats.note_engine_build()
+                    _stats.emit_event("ocr:init", f"device={choice.label() or 'CPU'}")
+                except Exception as e:
+                    logging.getLogger("OnnxOcr").debug("OCR 事件采样失败（忽略）: %s", e)
     return _shared_onnx_ocr
 
 

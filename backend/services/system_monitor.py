@@ -27,6 +27,8 @@ except ImportError:  # pragma: no cover - 发行包必装（backend/requirements
     psutil = None
 
 from backend.log_setup import get_config_system_handler
+from backend.services import process_groups as proc_groups
+from backend.runtime import runtime_stats
 
 # 采样间隔（用户确认：30s；下限 5s，避免误配置把磁盘写满）
 DEFAULT_INTERVAL_SECONDS = 30.0
@@ -82,6 +84,8 @@ class SystemMonitor:
         self._missing_warned = False
         self._last_event_at = 0.0
         self._warmed = False
+        # 当前活跃配置（有调度器在跑的那个）：System.log 只写这一份，避免同一行写 6 遍
+        self._active_id: Optional[str] = None
 
     # ---------------- 生命周期 ----------------
 
@@ -132,6 +136,7 @@ class SystemMonitor:
         with self._lock:
             writer = self._writers.get(config_id)
             if writer is not None and writer.get("username") == username:
+                self._active_id = self._active_id or config_id
                 return
             logger = logging.getLogger(f"SystemMonitor.{config_id}")
             logger.setLevel(logging.INFO)
@@ -140,6 +145,8 @@ class SystemMonitor:
                 self._writers[config_id] = {"username": username, "logger": logger}
             else:
                 writer["username"] = username
+            # 首个注册的配置作为默认写入目标（有调度器启动时会被 set_active 覆盖）
+            self._active_id = self._active_id or config_id
         self.logger.debug("System.log 写入已注册: config=%s user=%s", config_id, username)
 
     def unregister_writer(self, config_id: str) -> None:
@@ -155,6 +162,9 @@ class SystemMonitor:
             return
         with self._lock:
             writer = self._writers.pop(config_id, None)
+            if self._active_id == config_id:
+                # 活跃配置被删除：回退到任意一个已注册配置（保持"只写一份"）
+                self._active_id = next(iter(self._writers), None)
         if writer is None:
             return
         logger = writer.get("logger")
@@ -171,8 +181,13 @@ class SystemMonitor:
 
     # ---------------- 采样 ----------------
 
-    def sample(self, tag: str = "periodic") -> dict:
-        """采样一次并写入所有已注册配置的 System.log；任何异常都不外抛。"""
+    def sample(self, tag: str = "periodic", extra_text: Optional[str] = None) -> dict:
+        """采样一次并写入 System.log（当前活跃配置）；任何异常都不外抛。
+
+        Args:
+            tag: `periodic` 或事件标签（`sched:start` / `ocr:init` / `probe:dml` / `resources:release`…）
+            extra_text: 自定义 `breakdown=` 文本；留空时用 `runtime_stats` 自动生成（零扫描）
+        """
         if psutil is None:
             self._warn_missing()
             return {}
@@ -184,7 +199,8 @@ class SystemMonitor:
                         return {}
                     self._last_event_at = now
             data = self._collect()
-            self._emit(self._format(data, tag))
+            breakdown = extra_text if extra_text is not None else self._auto_breakdown()
+            self._emit(self._format(data, tag, breakdown))
             return data
         except Exception as e:
             # 监控属于辅助能力：失败只留痕，绝不打断调度/任务（外部依赖不可控的降级）
@@ -231,24 +247,72 @@ class SystemMonitor:
             "mem_percent": float(vm.percent),
             "mem_used": float(vm.used),
             "mem_total": float(vm.total),
-            "xuan": self._proc_stats(self._xuan_processes()),
+            "xuan": self._xuan_stats(),
             "emu": self._emulator_stats(),
             "top": self._top_processes(),
         }
 
-    def _xuan_processes(self) -> list:
-        """XUAN 整棵进程树：向上找到 launcher（只认 xuan/python 进程名），再向下递归。"""
+    def _xuan_chain(self) -> list:
+        """后端自身 + 向上到 launcher 的祖先链（只认 xuan/python 进程名）。"""
         me = psutil.Process(os.getpid())
         chain = [me]
         parent = me.parent()
         while parent is not None and parent.name().lower() in _XUAN_PROCESS_NAMES:
             chain.append(parent)
             parent = parent.parent()
+        return chain
+
+    def _xuan_processes(self) -> list:
+        """XUAN 整棵进程树：向上找到 launcher（只认 xuan/python 进程名），再向下递归。"""
+        chain = self._xuan_chain()
+        if not chain:
+            return []
         top = chain[-1]
         procs = {proc.pid: proc for proc in [top] + top.children(recursive=True)}
         for proc in chain:
             procs[proc.pid] = proc
         return list(procs.values())
+
+    def _attributed_webview(self, ancestor_pids: set) -> list:
+        """归属本程序的 WebView2 进程（browser + 其子进程）；失败返回空表，绝不打断采样。"""
+        try:
+            candidates = []
+            for proc in psutil.process_iter(["pid", "name"]):
+                try:
+                    name = str((proc.info or {}).get("name") or "").lower()
+                except Exception as e:
+                    self.logger.debug("读取进程名失败（跳过）: %s", e)
+                    continue
+                if name == proc_groups.WEBVIEW_NAME:
+                    candidates.append(proc)
+            if not candidates:
+                return []
+            owned = proc_groups.webview_pid_set(candidates, set(ancestor_pids))
+            return [proc for proc in candidates if getattr(proc, "pid", None) in owned]
+        except Exception as e:
+            # 归属属于增强能力：失败只留痕，不影响既有口径（退回"只统计进程树"）
+            self.logger.debug("WebView2 归属失败（按进程树统计）: %s", e)
+            return []
+
+    def _xuan_stats(self) -> dict:
+        """XUAN 真实占用：进程树 ∪ 归属的 WebView2，并按角色分组（划分，各项之和=合计）。"""
+        chain = self._xuan_chain()
+        chain_pids = [getattr(proc, "pid", 0) for proc in chain]
+        entries = list(self._xuan_processes())
+        known = {getattr(proc, "pid", 0) for proc in entries}
+        owned = set()
+        for proc in self._attributed_webview(chain_pids):
+            pid = getattr(proc, "pid", 0)
+            if not pid:
+                continue
+            owned.add(pid)
+            if pid not in known:
+                known.add(pid)
+                entries.append(proc)
+        groups = proc_groups.classify(entries, os.getpid(), chain_pids, owned)
+        stats = proc_groups.total(groups)
+        stats["groups"] = groups
+        return stats
 
     def _proc_stats(self, procs: list) -> dict:
         rss = 0
@@ -305,27 +369,77 @@ class SystemMonitor:
 
     # ---------------- 输出 ----------------
 
-    def _format(self, data: dict, tag: str) -> str:
+    def _auto_breakdown(self) -> str:
+        """自动 breakdown：场景图规模 + OCR 计数器（只读内存，成本可忽略）。"""
+        try:
+            from backend.services.scheduler_service import peek_shared_scene_graph
+            graph = peek_shared_scene_graph()
+            if graph is None:
+                prefix = "sg=none"
+            else:
+                scenes = getattr(graph, "scenes", {}) or {}
+                elements = sum(len(getattr(s, "elements", ()) or ()) for s in scenes.values())
+                prefix = f"sg={len(scenes)}场景/{elements}元素"
+        except Exception as e:
+            self.logger.debug("读取共享场景图规模失败（breakdown 降级）: %s", e)
+            prefix = "sg=?"
+        try:
+            return runtime_stats.breakdown(prefix)
+        except Exception as e:
+            self.logger.debug("生成 breakdown 失败（忽略）: %s", e)
+            return prefix
+
+    def _format(self, data: dict, tag: str, extra_text: Optional[str] = None) -> str:
         xuan = data.get("xuan", {})
         emu = data.get("emu", {})
         top = ", ".join(
             f"{item['name']}({item['pid']}):{_fmt_bytes(item['rss'])}"
             for item in data.get("top", [])
         ) or "无"
+        groups = xuan.get("groups") or {}
+        parts = " ".join(
+            f"{name}={_fmt_bytes(groups.get(name, {}).get('rss', 0))}"
+            for name in proc_groups.GROUP_ORDER
+            if (groups.get(name) or {}).get("count")
+        )
+        parts_suffix = f" ({parts})" if parts else ""
         return (
             f"tag={tag} | CPU={data.get('cpu', 0.0):.1f}% "
             f"MEM={data.get('mem_percent', 0.0):.1f}%"
             f"({_fmt_bytes(data.get('mem_used', 0))}/{_fmt_bytes(data.get('mem_total', 0))})"
             f" | XUAN rss={_fmt_bytes(xuan.get('rss', 0))}"
             f" cpu={xuan.get('cpu', 0.0):.1f}% procs={xuan.get('count', 0)}"
+            f"{parts_suffix}"
+            f"{' | breakdown=' + extra_text if extra_text else ''}"
             f" | EMU({emu.get('kind', 'none')}) rss={_fmt_bytes(emu.get('rss', 0))}"
             f" cpu={emu.get('cpu', 0.0):.1f}% procs={emu.get('count', 0)}"
             f" | TOP{TOP_N}={top}"
         )
 
+    def set_active(self, config_id: str) -> None:
+        """标记"当前活跃配置"（有调度器在跑的那个）；System.log 只写它一份。
+
+        同一行写进 N 个用户目录曾是纯重复写盘（6 配置 = 6 倍）。没有活跃配置时
+        （例如程序刚启动、还没启动过调度器）退回"写全部已注册配置"，保证不丢日志。
+        """
+        config_id = str(config_id or "")
+        if not config_id:
+            return
+        with self._lock:
+            if config_id in self._writers:
+                self._active_id = config_id
+
+    def active_config(self) -> Optional[str]:
+        with self._lock:
+            return self._active_id
+
     def _emit(self, line: str) -> None:
         with self._lock:
-            writers = list(self._writers.values())
+            active = self._active_id
+            if active and active in self._writers:
+                writers = [self._writers[active]]
+            else:
+                writers = list(self._writers.values())
         for writer in writers:
             try:
                 handler = get_config_system_handler(writer["username"])

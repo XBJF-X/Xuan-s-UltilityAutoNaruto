@@ -849,6 +849,8 @@ class SchedulerService:
             self._sync_task_state(task_instance)
 
         self.logger.info(f"调度器启动完成，共 {len(self.task_queue.heap)} 个任务")
+        # 先把本配置标记为"活跃"：System.log 只写它一份，避免同一行写进 N 个用户目录
+        self._mark_active_config()
         self._system_sample("sched:start")
         self.logger.debug(f"当前执行模式：[{"预设模式" if self.run_once else "持久模式"}]")
         # 临时预设：生成按序待执行任务列表；未勾选任何任务则不启动
@@ -1426,6 +1428,19 @@ class SchedulerService:
     def task_failures(self) -> list[dict]:
         """当前错误条目（供 API 兜底读取；前端以快照为准）。"""
         return self.task_failure_store.snapshot()
+
+
+    def _mark_active_config(self) -> None:
+        """把本配置标记为"活跃配置"（System.log 只写它一份）。
+
+        同一行采样写进 N 个用户目录曾是纯重复写盘（6 配置 = 6 倍）；没有活跃配置时
+        SystemMonitor 会退回"写全部已注册配置"，所以这里失败也不影响既有行为。
+        """
+        try:
+            from backend.services.system_monitor import get_system_monitor
+            get_system_monitor().set_active(self.config.config_path.stem)
+        except Exception as e:
+            self.logger.debug("标记活跃配置失败（忽略）: %s", e)
 
     def _system_sample(self, tag: str) -> None:
         """落一条系统资源快照（监控失败绝不影响调度/任务）。"""
