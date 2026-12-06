@@ -310,7 +310,7 @@ class SamplePanel(QFrame):
 # ------------------------------------------------------------------ 主窗口
 class MainWindow(QMainWindow):
     def __init__(self, port: int = DEFAULT_PORT, demo: bool = False,
-                 parent: QWidget | None = None) -> None:
+                 sample: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.demo = demo
         self.setWindowTitle("Xuan 火影忍者日常助手")
@@ -359,7 +359,9 @@ class MainWindow(QMainWindow):
         self.home.grid.card_action.connect(self._on_card_action)
         body_layout.addWidget(self.home, 1)
 
-        if demo:
+        # 首页**只放卡片**（任务队列/日志属于"点击卡片进入的二级页"，见方案 §2.2）。
+        # 控件样张只在 --sample 时挂出来，专门用于评审按钮/表格的观感。
+        if sample:
             self.sample = SamplePanel()
             body_layout.addWidget(self.sample)
         else:

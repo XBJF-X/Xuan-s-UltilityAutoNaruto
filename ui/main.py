@@ -24,6 +24,8 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=4199, help="后端端口")
     parser.add_argument("--demo", action="store_true",
                         help="不连后端，用假数据渲染（主题样张）")
+    parser.add_argument("--sample", action="store_true",
+                        help="额外挂出控件样张（评审按钮/表格观感，日常不用）")
     parser.add_argument("--screenshot", default="",
                         help="渲染后保存 PNG 并退出")
     parser.add_argument("--offscreen", action="store_true",
@@ -52,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         width, height = 1300, 860
 
-    window = MainWindow(port=args.port, demo=args.demo)
+    window = MainWindow(port=args.port, demo=args.demo, sample=args.sample)
     window.resize(width, height)
     window.show()
 
