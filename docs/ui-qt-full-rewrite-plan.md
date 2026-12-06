@@ -742,7 +742,46 @@ Config.load_and_merge_config → logger.debug("成功加载用户配置文件")
 **顺带**：`ui/widgets/switch.py`（`LineSwitch`）是新组件，后续任何"开关"都用它；
 `ui/main.py --dialog config_settings` 可单独出图评审。
 
-### 11.17 尚未做
+### 11.18 五轮反馈：API 契约 bug + 队列/卡片/日志细节（2026-12-06）
+
+**Bug（用户报 422）：改名失败**
+
+```
+PUT /api/configs/Config_3/rename  → 422 Unprocessable Entity
+```
+
+后端签名是 `rename_config(config_id, req: UpdateConfigRequest)`，要 `{key, value}`；
+UI 发的是 `{"username": ...}` → 缺 `key`/`value` 两个必填字段。
+
+顺着这条线**把所有 UI→后端调用都核了一遍**，又发现：
+
+* 「新建账号配置 / 任务配置」按钮**根本没接线**（`clicked.connect` 缺失），点了没反应；
+* 其余调用（duplicate / delete / setting / task param / activation / execute /
+  emulator / launch-chain / log-history / settings）路径与方法都对。
+
+修法：改名改发 `{key:"用户名", value:...}`；新增 `_on_new_config`
+（`POST /api/configs/` + `{username, config_type}`，按当前 tab 决定 持久/临时）。
+
+**新增回归 `test_scene/verify_ui_api_contract.py`（6 项）** —— 这类问题以后不用手查：
+
+1. 用 `ast` 扫 `ui/**.py` 里所有 `self._http.get/post/put/delete(...)` 的路径（支持 f-string），
+   与 `backend.main:app` 的 OpenAPI 逐条比对**路径 + 方法**；
+2. 若调用里给了 dict 字面量 body，检查它覆盖该接口 requestBody 的 **required 字段**
+   （rename 那次就是漏了 `key`/`value`）；
+3. 点名断言：改名必须带 `key`/`value`、新建按钮必须接线且发 `username`/`config_type`、
+   配置设置必须从 `setting_dics` 读字段。
+
+**其它反馈**
+
+| 反馈 | 做法 |
+|---|---|
+| 队列行太宽、状态跑到右边 | 状态 pill 改回**紧跟任务名**（上一轮为了"靠近按钮"右对齐过头了）；队列固定宽度 430→390，窗口最小宽度回到 1380 |
+| 配置设置点开空白 | `GET /configs/{id}` 返回 `{id, username, config_type, setting_dics, tasks}`，字段在 **`setting_dics`** 里；之前读顶层 → 一个字段都没有（只剩设备按钮） |
+| 右键时选中被清空；Ctrl 点击也展开 | 右键现在只移动"当前项"、**不清多选**；展开只在"左键 + 无 Ctrl/Shift + 无拖动"时触发 |
+| 卡片任务数另起一行且加粗 | 移到**名字同行右侧**、正常字重、灰色小字；副行没有内容就不画（不再显示"—"） |
+| 级别 chip 缩成 D/I/W/E | 新增 `variant="chipmini"`（横向 padding **必须为 0**，否则字被 padding 挤没——第一次只改 minimumWidth，结果 4 个 chip 变成空圈）；单字母 + tooltip 全名 |
+
+### 11.19 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

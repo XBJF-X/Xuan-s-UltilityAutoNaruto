@@ -65,7 +65,9 @@ class ThemeTokenTest(unittest.TestCase):
         for token in ("#1677ff", "#fafafa", "#e8e8e8", "Microsoft YaHei UI", scaled_font):
             self.assertIn(token, qss, f"QSS 缺少 token {token}")
         self.assertNotIn("%(", qss, "QSS 里残留未替换的占位符")
-        self.assertNotIn("font-size: 15px", qss, "字号必须已经乘过 SCALE")
+        # 基准 15px（正文）必须已经乘过 SCALE（不能原样出现）
+        self.assertIn(f"font-size: {self.theme.px(15)}px", qss)
+        self.assertIn("QWidget {", qss)
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")

@@ -164,7 +164,7 @@ class DetailPage(QWidget):
         self.task_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.task_list.execute_requested.connect(self._on_execute)
         center_layout.addWidget(self.task_list, 1)
-        center.setFixedWidth(px(430))
+        center.setFixedWidth(px(390))
         splitter.addWidget(center)
 
         # 右：实时日志（标题与过滤项同一行）
@@ -177,7 +177,7 @@ class DetailPage(QWidget):
         right_layout.addWidget(self.logs, 1)
         splitter.addWidget(right)
 
-        splitter.setSizes([px(210), px(430), px(420)])
+        splitter.setSizes([px(210), px(390), px(460)])
         splitter.setStretchFactor(2, 1)
         root.addWidget(splitter, 1)
 

@@ -189,7 +189,25 @@ QPushButton[variant="tab"][active="true"] {
     border-bottom: 2px solid %(primary)s;
 }
 
-/* ===== 过滤 chips（日志级别 / 跟随最新）===== */
+/* ===== 过滤 chips（日志级别 / 自动滚动）===== */
+/* 单字母级别 chip（D/I/W/E）：横向 padding 必须为 0，否则字被挤没 */
+QPushButton[variant="chipmini"] {
+    background: %(card_bg)s;
+    border: 1px solid %(border_strong)s;
+    border-radius: 11px;
+    padding: 2px 0px;
+    min-width: 26px;
+    min-height: 20px;
+    font-size: 12px;
+    color: %(text_secondary)s;
+}
+QPushButton[variant="chipmini"]:hover { border-color: %(primary)s; color: %(primary)s; }
+QPushButton[variant="chipmini"]:checked {
+    background: %(primary_bg)s;
+    border-color: %(primary)s;
+    color: %(primary)s;
+    font-weight: 700;
+}
 QPushButton[variant="chip"] {
     background: %(card_bg)s;
     border: 1px solid %(border_strong)s;

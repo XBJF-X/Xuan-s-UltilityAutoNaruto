@@ -239,6 +239,7 @@ class _LogListView(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(ROW_H)
         self._press_pos = None
+        self._press_mods = Qt.KeyboardModifier.NoModifier
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         bar = self.verticalScrollBar()
@@ -255,15 +256,29 @@ class _LogListView(QListView):
         super().wheelEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            # 右键只把"当前项"移过去，**不清空已有多选**（否则右键菜单前选择就没了）
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid() and not self.selectionModel().isSelected(index):
+                self.setCurrentIndex(index)
+            event.accept()
+            return
         self._press_pos = event.position().toPoint()
+        self._press_mods = event.modifiers()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
-        same = self._press_pos is not None and (pos - self._press_pos).manhattanLength() <= 4
         index = self.indexAt(pos)
         delegate = self.itemDelegate()
-        if (same and index.isValid() and isinstance(delegate, LogDelegate)
+        # 只有"干净的一次左键点击"才展开/收起：
+        # 拖动选择、Ctrl/Shift 多选、右键都不触发展开（用户反馈）
+        clean = (event.button() == Qt.MouseButton.LeftButton
+                 and self._press_pos is not None
+                 and (pos - self._press_pos).manhattanLength() <= 4
+                 and not (self._press_mods & (Qt.KeyboardModifier.ControlModifier
+                                              | Qt.KeyboardModifier.ShiftModifier)))
+        if (clean and index.isValid() and isinstance(delegate, LogDelegate)
                 and index.row() in delegate.elided | delegate.expanded):
             row = index.row()
             if row in delegate.expanded:
@@ -298,9 +313,11 @@ class LogView(QWidget):
             bar.addWidget(self.title_label)
         self._chips: dict[str, QPushButton] = {}
         for level in LEVEL_ORDER:
-            chip = QPushButton(level.capitalize())
+            # 单字母 chip（D/I/W/E），完整级别放 tooltip —— 省宽度，窗口能更窄
+            chip = QPushButton(level[0])
             chip.setCheckable(True)
-            chip.setProperty("variant", "chip")
+            chip.setProperty("variant", "chipmini")
+            chip.setToolTip(level.capitalize())
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.toggled.connect(self._apply_filter)
             bar.addWidget(chip)

@@ -102,7 +102,15 @@ class ConfigSettingsDialog(QDialog):
                  http=None) -> None:
         super().__init__(parent)
         self.config_id = config_id
-        self.data = data or {}
+        raw = data or {}
+        # GET /api/configs/{id} 返回 {id, username, config_type, setting_dics, tasks}：
+        # 真正的配置字段在 setting_dics 里（之前直接读顶层 → 一个字段都没有，整页空白）
+        fields_data = raw.get("setting_dics")
+        if not isinstance(fields_data, dict):
+            fields_data = raw
+        self.data = dict(fields_data)
+        self.data.setdefault("用户名", raw.get("username") or "")
+        self.data.setdefault("配置类型", raw.get("config_type") or "")
         self.setWindowTitle(f"配置设置 · {self.data.get('用户名') or config_id}")
         self.resize(px(660), px(600))
         self._http = http

@@ -318,6 +318,7 @@ class MainWindow(QMainWindow):
         self.new_btn.setIcon(icons.icon("AddOutlined", "#ffffff", 16))
         self.new_btn.setIconSize(QSize(16, 16))
         self.new_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_btn.clicked.connect(self._on_new_config)
         head.addWidget(self.new_btn)
         body_layout.addLayout(head)
 
@@ -849,14 +850,29 @@ class MainWindow(QMainWindow):
         card = next((c for c in self._all_cards if c.id == config_id), None)
         return card.name if card is not None else config_id
 
+    def _on_new_config(self) -> None:
+        """新建账号配置 / 任务预设（按当前 tab 决定 config_type）。"""
+        if self._http is None:
+            self._status("演示模式：不新建配置")
+            return
+        config_type = "持久" if self.tabs.current == "account" else "临时"
+        name, ok = QInputDialog.getText(self, f"新建{config_type}配置", "配置名称（用户名）：")
+        if not (ok and name.strip()):
+            return
+        self._http.post("/api/configs/",
+                        {"username": name.strip(), "config_type": config_type})
+        self._status(f"已提交新建：{name.strip()}（{config_type}）")
+        QTimer.singleShot(800, self._load_configs)
+
     def _rename_config(self, config_id: str) -> None:
         if self._http is None:
             return
         name, ok = QInputDialog.getText(self, "重命名", "新的配置名：",
                                         text=self._card_name(config_id))
         if ok and name.strip():
+            # 接口是 UpdateConfigRequest{key, value}，不是 {username}
             self._http.put(f"/api/configs/{config_id}/rename",
-                           {"username": name.strip()})
+                           {"key": "用户名", "value": name.strip()})
             QTimer.singleShot(600, self._load_configs)
 
     def _delete_config(self, config_id: str) -> None:

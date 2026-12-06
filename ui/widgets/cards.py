@@ -183,7 +183,7 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
     width = rect.width() - PAD * 2
     y = rect.top() + COVER_H + px(10)
 
-    # 第一行：名称 + 状态角标
+    # 第一行：名称 + 任务数（正常字重，紧跟右侧）+ 状态角标
     name_font = QFont(painter.font())
     name_font.setPixelSize(px(15))
     name_font.setBold(True)
@@ -194,11 +194,28 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
     badge_font.setPixelSize(px(12))
     dot = px(6)
     badge_width = QFontMetrics(badge_font).horizontalAdvance(badge_text) + px(16) + dot + px(4)
-    name_rect = QRect(left, y, width - badge_width - px(6), px(20))
+
+    # 任务数（如 32/39）放名字同行右侧，**正常字重、不换行**
+    count_text = data.progress or ""
+    count_font = QFont(painter.font())
+    count_font.setPixelSize(px(13))
+    count_font.setBold(False)
+    count_w = (QFontMetrics(count_font).horizontalAdvance(count_text) + px(10)
+               if count_text else 0)
+
+    name_rect = QRect(left, y, width - badge_width - px(6) - count_w, px(20))
     metrics = QFontMetrics(name_font)
     painter.drawText(name_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      metrics.elidedText(data.name, Qt.TextElideMode.ElideRight,
                                         name_rect.width()))
+
+    if count_text:
+        painter.setFont(count_font)
+        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
+        painter.drawText(QRect(left + width - badge_width - px(6) - count_w, y,
+                               count_w, px(20)),
+                         int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+                         count_text)
 
     fg, bg = _TAG_COLORS.get(badge_tag, _TAG_COLORS["idle"])
     badge_rect = QRect(left + width - int(badge_width), y - 1, int(badge_width), px(20))
@@ -215,22 +232,20 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                      int(Qt.AlignmentFlag.AlignCenter), badge_text)
     y += px(22)
 
-    # 第二行：任务进度 · 下次执行（不再显示 "Config_1 · 账号配置"：
-    # 顶栏已经用 账号配置/任务预设 两个 tab 区分了，卡片里重复）
+    # 第二行：下次执行（任务数已移到名字同行右侧，不再单独占一行）
     info_font = QFont(painter.font())
     info_font.setPixelSize(px(14))
     painter.setFont(info_font)
     painter.setPen(QPen(QColor(COLORS["text_secondary"])))
     parts = []
-    if data.progress:
-        parts.append(f"任务 {data.progress}")
     if data.next_run:
         parts.append(f"下次 {data.next_run}")
     if not parts and data.subtitle:
         parts.append(data.subtitle)
-    painter.drawText(QRect(left, y, width, px(18)),
-                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                     " · ".join(parts) or "—")
+    if parts:
+        painter.drawText(QRect(left, y, width, px(18)),
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         " · ".join(parts))
     painter.restore()
 
 
