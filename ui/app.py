@@ -16,7 +16,7 @@ from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QStackedWidget,
+    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStackedWidget,
     QTableView, QVBoxLayout, QWidget,
 )
 
@@ -29,6 +29,7 @@ from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
+from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.table import SimpleTableModel, level_color
 
 RESOURCES = Path(__file__).resolve().parent / "resources"
@@ -77,11 +78,13 @@ class GradientLabel(QLabel):
 
 
 class TopBar(QFrame):
-    """顶栏：品牌 + 连接状态 + 工具按钮（对齐 Layout.vue 的 .topbar）。"""
+    """顶栏：品牌 + 连接状态 + 工具按钮（对齐 Layout.vue 的 .topbar）。
+
+    **只属于首页**：二级页有自己的头部（返回/配置名/状态/启动暂停/截图/日志/配置设置），
+    否则用户会以为"更新日志"在二级页也能看到（实际归主程序日志）。
+    """
 
     refresh = Signal()
-    screenshot = Signal()
-    feedback = Signal()
     graph = Signal()
     update = Signal()
     settings = Signal()
@@ -89,34 +92,33 @@ class TopBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("TopBar")
-        self.setFixedHeight(px(58))
+        self.setFixedHeight(px(50))
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(px(16), px(8), px(16), px(8))
+        layout.setContentsMargins(px(16), px(6), px(16), px(6))
         layout.setSpacing(10)
 
         logo = QLabel()
-        logo.setFixedSize(px(28), px(28))
+        logo.setFixedSize(px(24), px(24))
         icon_path = RESOURCES / "logo.ico"
         if icon_path.exists():
             pm = QPixmap(str(icon_path))
             if not pm.isNull():
-                logo.setPixmap(pm.scaled(28, 28, Qt.AspectRatioMode.KeepAspectRatio,
+                logo.setPixmap(pm.scaled(px(24), px(24), Qt.AspectRatioMode.KeepAspectRatio,
                                          Qt.TransformationMode.SmoothTransformation))
         layout.addWidget(logo)
 
-        brand = GradientLabel("Xuan-s-UltilityAutoNaruto", px(23))
+        brand = GradientLabel("Xuan-s-UltilityAutoNaruto", px(19))
         brand.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addWidget(brand)
 
         self.conn = QLabel("未连接")
         self.conn.setProperty("tag", "error")
+        self.conn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.conn)
         layout.addStretch(1)
 
         for name, tip, signal in (
             ("RefreshOutlined", "刷新", self.refresh),
-            ("CameraOutlined", "截图", self.screenshot),
-            ("FolderOpenOutlined", "反馈", self.feedback),
             ("HubOutlined", "场景资源", self.graph),
             ("SystemUpdateOutlined", "检查更新", self.update),
             ("SettingsOutlined", "设置", self.settings),
@@ -258,6 +260,7 @@ class MainWindow(QMainWindow):
         self._all_cards = make_demo_cards() if demo else []
         self._detail_cid = ""
         self._config_tasks: dict[str, dict] = {}
+        self._config_detail: dict[str, dict] = {}
         #: 一键启动链的阶段（终态 done/error 时停止轮询，防 409 刷屏）
         self._launch_phase: dict[str, str] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
@@ -281,8 +284,6 @@ class MainWindow(QMainWindow):
         self.topbar.refresh.connect(self._refresh_all)
         self.topbar.settings.connect(self.open_settings)
         self.topbar.update.connect(self._open_update_dialog)
-        self.topbar.screenshot.connect(self._screenshot_current)
-        outer.addWidget(self.topbar)
 
         # 设置页（与首页/详情页同一个 QStackedWidget）
         self.settings_page = SettingsPage()
@@ -292,12 +293,13 @@ class MainWindow(QMainWindow):
 
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
-        self.detail.start_requested.connect(
-            lambda cid: self._status(f"{cid}：启动调度器（M3 接后端）"))
         self.detail.start_requested.connect(self._start_scheduler)
         self.detail.pause_requested.connect(self._stop_scheduler)
         self.detail.screenshot_requested.connect(self._save_screenshot)
-        self.detail.settings_requested.connect(self._open_task_params)
+        # 二级页 ⚙ = 配置设置（串口/密码…）；任务参数改由左侧任务树点击打开
+        self.detail.settings_requested.connect(self._open_config_settings)
+        self.detail.feedback_requested.connect(self._open_log_dir)
+        self.detail.task_config_requested.connect(self._on_task_config_requested)
         self.detail.execute_task.connect(self._on_execute_task)
         self.detail.toggle_task.connect(self._on_toggle_task)
 
@@ -327,9 +329,32 @@ class MainWindow(QMainWindow):
         self.home.setModel(CardModel([], self.home))
         self.home.card_clicked.connect(self._on_card_clicked)
         self.home.card_action.connect(self._on_card_action)
-        body_layout.addWidget(self.home, 1)
 
-        # 首页**只放卡片**（任务队列/日志属于"点击卡片进入的二级页"，见方案 §2.2）。
+        # 主程序日志（页面底部）：与各配置独立的日志分开，配置日志在二级页里看
+        log_panel = QFrame()
+        log_panel.setObjectName("Panel")
+        log_layout = QVBoxLayout(log_panel)
+        log_layout.setContentsMargins(px(10), px(8), px(10), px(10))
+        log_layout.setSpacing(px(6))
+        log_head = QHBoxLayout()
+        log_title = QLabel("主程序日志")
+        log_title.setProperty("role", "section")
+        log_hint = QLabel("与各配置的独立日志分开；配置日志请点卡片进二级页看")
+        log_hint.setProperty("role", "tertiary")
+        log_head.addWidget(log_title)
+        log_head.addWidget(log_hint)
+        log_head.addStretch(1)
+        log_layout.addLayout(log_head)
+        self.main_logs = LogView(max_rows=500)
+        log_layout.addWidget(self.main_logs, 1)
+
+        self.split = QSplitter(Qt.Orientation.Vertical)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self.home)
+        self.split.addWidget(log_panel)
+        self.split.setSizes([px(640), px(190)])
+        body_layout.addWidget(self.split, 1)
+
         # 控件样张只在 --sample 时挂出来，专门用于评审按钮/表格的观感。
         if sample:
             self.sample = SamplePanel()
@@ -337,13 +362,20 @@ class MainWindow(QMainWindow):
         else:
             self.sample = None
 
-        outer.addWidget(body)
+        # 顶栏只属于首页：二级页/设置页有自己的头部（用户反馈：二级页不该再带主功能栏）
+        home_page = QWidget()
+        home_layout = QVBoxLayout(home_page)
+        home_layout.setContentsMargins(0, 0, 0, 0)
+        home_layout.setSpacing(0)
+        home_layout.addWidget(self.topbar)
+        home_layout.addWidget(body, 1)
+
         # 首页 ↔ 二级页 ↔ 设置页（同一个 QStackedWidget，返回按钮都回首页）
         self.stack = QStackedWidget()
-        self.stack.addWidget(body)
+        self.stack.addWidget(home_page)
         self.stack.addWidget(self.detail)
         self.stack.addWidget(self.settings_page)
-        self._home = body
+        self._home = home_page
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
         self._refresh_cards()
@@ -501,10 +533,11 @@ class MainWindow(QMainWindow):
         # 保存后回读一次，确保界面与磁盘一致（也顺带刷新"原值"）
         QTimer.singleShot(700, self._load_settings)
 
-    def _on_log_history(self, data) -> None:
-        """历史日志补齐（``/api/utils/log-history`` 返回 {ok, config_id, entries}）。"""
-        from ui.widgets.log_view import LogRow
+    def _on_log_history(self, data, to_main: bool = False) -> None:
+        """历史日志补齐（``/api/utils/log-history`` 返回 {ok, config_id, entries}）。
 
+        ``to_main=True`` 时补到首页底部的「主程序日志」，否则补到二级页日志。
+        """
         entries = data.get("entries") if isinstance(data, dict) else data
         if not isinstance(entries, list):
             return
@@ -522,7 +555,10 @@ class MainWindow(QMainWindow):
             rows.append(LogRow(str(item.get("level") or "INFO"),
                                str(item.get("message") or ""), ts,
                                str(item.get("config_id") or "")))
-        if self.stack.currentWidget() is self.detail and rows:
+        if to_main:
+            self.main_logs.clear()
+            self.main_logs.append_many(rows)
+        elif self.stack.currentWidget() is self.detail and rows:
             self.detail.load_logs(rows)
         self._status(f"已补 {len(rows)} 条历史日志")
 
@@ -575,6 +611,8 @@ class MainWindow(QMainWindow):
             # 启动引导要看「启动提示」，任务参数面板要看 DefaultConfig 的 schema
             self._http.get("/api/settings/")
             self._http.get("/api/configs/default-tasks")
+            # 主程序日志的历史（config_id 用 __global__）
+            self._http.get("/api/utils/log-history?config_id=__global__&limit=200")
 
     def _on_http_failed(self, path: str, err: str) -> None:
         self._status(f"{path} 失败：{err}")
@@ -592,7 +630,7 @@ class MainWindow(QMainWindow):
                 self._maybe_show_startup_notice(data)
             return
         if path.startswith("/api/utils/log-history"):
-            self._on_log_history(data)
+            self._on_log_history(data, to_main="__global__" in path)
             return
         if path.startswith("/api/utils/open-log-dir"):
             self._status("已打开日志目录")
@@ -676,6 +714,7 @@ class MainWindow(QMainWindow):
         return rows
 
     def _on_config_detail(self, config_id: str, data: dict) -> None:
+        self._config_detail[config_id] = data
         self._config_tasks[config_id] = data.get("tasks") or {}
         snap = self._snapshots.get(config_id) or {}
         card = next((c for c in self._all_cards if c.id == config_id), None)
@@ -725,7 +764,8 @@ class MainWindow(QMainWindow):
             rows.append(TaskRow(
                 name=name,
                 group=str(task.get("group") or "任务"),
-                priority=int(task.get("priority") or 0),
+                priority=int(task.get("base_priority") if task.get("base_priority") is not None
+                             else task.get("priority") or 0),
                 status=status,
                 next_run=self._next_execute([task]) or "—",
                 enabled=enabled,
@@ -865,22 +905,54 @@ class MainWindow(QMainWindow):
 
         UpdateDialog(self._http, parent=self).exec()
 
-    def _open_task_params(self, config_id: str) -> None:
-        """详情页 ⚙：编辑当前选中任务的执行参数（schema 来自 DefaultConfig）。"""
+    def _open_task_params(self, config_id: str, task_name: str = "") -> None:
+        """任务配置：执行参数 + 任务介绍（入口在左侧任务树，点任务即可）。"""
         if self._http is None:
             return
-        task_name = self.detail.current_task_name()
+        task_name = task_name or self.detail.current_task_name() or ""
         if not task_name:
-            self._status("请先在任务队列里选中一个任务，再点 ⚙")
+            self._status("请先在任务树里点一个任务")
             return
-        schema = ((self._task_schema.get("任务") or {}).get(task_name) or {}).get("执行参数") or {}
+        # GET /api/configs/default-tasks 返回的就是 {任务名: 任务字典}（外面没有 "任务" 包一层）
+        schema_map = self._task_schema
+        if isinstance(schema_map.get("任务"), dict):
+            schema_map = schema_map["任务"]
+        task_schema = (schema_map or {}).get(task_name) or {}
+        schema = task_schema.get("执行参数") or {}
+        intro = str(task_schema.get("描述") or "")
         current = ((self._config_tasks.get(config_id) or {}).get(task_name) or {}).get("执行参数") or {}
         from ui.dialogs.task_params import TaskParamsDialog
 
-        dialog = TaskParamsDialog(task_name, schema, current, self)
+        dialog = TaskParamsDialog(task_name, schema, current, self, intro=intro)
         dialog.saved.connect(
             lambda items, cid=config_id, tn=task_name: self._save_task_params(cid, tn, items))
         dialog.exec()
+
+    def _on_task_config_requested(self, task_name: str) -> None:
+        """任务树里点任务 → 打开该任务的配置（介绍 + 执行参数）。"""
+        self._open_task_params(self._detail_cid, task_name)
+
+    def _open_config_settings(self, config_id: str) -> None:
+        """二级页 ⚙：配置级设置（串口/二级密码/分辨率…），不是任务参数。"""
+        if self._http is None:
+            return
+        data = self._config_detail.get(config_id) or {}
+        if not data:
+            self._status("配置还没加载完，稍等一下再点")
+            return
+        from ui.dialogs.config_settings import ConfigSettingsDialog
+
+        dialog = ConfigSettingsDialog(config_id, data, self)
+        dialog.saved.connect(self._save_config_settings)
+        dialog.exec()
+
+    def _save_config_settings(self, config_id: str, items: list) -> None:
+        if self._http is None:
+            return
+        for key, value in items:
+            self._http.put(f"/api/configs/{config_id}/setting", {"key": key, "value": value})
+        self._status(f"{config_id}：已保存 {len(items)} 项配置")
+        QTimer.singleShot(600, lambda: self._http.get(f"/api/configs/{config_id}"))
 
     def _save_task_params(self, config_id: str, task_name: str, items: list) -> None:
         if self._http is None:
@@ -965,7 +1037,10 @@ class MainWindow(QMainWindow):
                 cid = str(entry.get("config_id") or "")
                 level = str(entry.get("level") or "INFO")
                 message = str(entry.get("message") or "")
-                if on_detail and (not cid or cid == self._detail_cid):
+                if not cid:
+                    # 无归属 = 主程序日志（首页底部面板），与配置独立日志分开
+                    self.main_logs.append(level, message)
+                if on_detail and cid and cid == self._detail_cid:
                     self.detail.append_log(level, message)
                 if self.sample is not None:
                     self.sample.log_model.append_row(

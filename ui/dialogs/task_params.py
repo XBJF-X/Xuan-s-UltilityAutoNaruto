@@ -46,7 +46,7 @@ class TaskParamsDialog(QDialog):
     saved = Signal(list)      # [(参数名, 值), ...]
 
     def __init__(self, task_name: str, schema: dict, current: dict,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None, intro: str = "") -> None:
         super().__init__(parent)
         self.setWindowTitle(f"任务参数 · {task_name}")
         self.task_name = task_name
@@ -60,6 +60,11 @@ class TaskParamsDialog(QDialog):
         title = QLabel(task_name)
         title.setProperty("role", "title")
         root.addWidget(title)
+        if intro:
+            intro_label = QLabel(intro)
+            intro_label.setWordWrap(True)
+            intro_label.setProperty("role", "secondary")
+            root.addWidget(intro_label)
 
         # ---- 参数表单（可滚动）----
         scroll = QScrollArea()

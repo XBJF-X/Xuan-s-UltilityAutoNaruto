@@ -293,6 +293,10 @@ class WebSocketLogHandler(logging.Handler):
         self._batch: list[dict] = []
         self._batch_lock = threading.Lock()
         self._flush_task = None
+        #: 重入保护：emit 内部再记日志会重新进入本 handler → 无限递归
+        #: （历史事故：`加载用户配置失败: maximum recursion depth exceeded` 就是这么来的）
+        self._in_emit = False
+        self._emit_errors = 0
 
     @staticmethod
     def _extract_config_id(record_or_name) -> str:
@@ -340,8 +344,12 @@ class WebSocketLogHandler(logging.Handler):
         return emit, repeat
 
     def emit(self, record):
+        if self._in_emit:
+            # 已经在本 handler 的 emit 里：再记日志只会无限递归，直接丢弃
+            return
         if self._loop is None or not self._loop.is_running():
             return
+        self._in_emit = True
         config_id = ""
         try:
             config_id = self._extract_config_id(record)
@@ -365,8 +373,17 @@ class WebSocketLogHandler(logging.Handler):
                     "ts": int(record.created * 1000),
                 })
         except Exception as e:
-            # 不吞异常：日志投递失败必须留痕（旧实现 except: pass 会静默丢日志）
-            logger.debug("WebSocket 日志入队失败: %s", e, exc_info=e)
+            # 不吞异常：日志投递失败必须留痕。**但不能用 logging** —— 本 handler
+            # 挂在同一批 logger 上，再记日志会二次进入 emit 无限递归
+            # （历史事故："加载用户配置失败: maximum recursion depth exceeded"）。
+            # 直接写 stderr：launcher/uvicorn 已把 stderr 落到日志文件，痕迹不丢。
+            self._emit_errors += 1
+            if self._emit_errors <= 5:
+                import sys
+
+                sys.stderr.write(f"[ws-log-handler] 日志入队失败: {e!r}\n")
+        finally:
+            self._in_emit = False
 
     async def _periodic_flush(self):
         """每 30ms 刷新一次日志缓冲队列"""

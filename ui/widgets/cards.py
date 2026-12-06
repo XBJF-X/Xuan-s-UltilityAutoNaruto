@@ -23,10 +23,10 @@ from PySide6.QtGui import (
 
 from ui.resources.theme import COLORS, px
 
-CARD_W = px(300)
-COVER_H = px(169)      # 16:9
-CARD_H = px(246)       # 封面 + 信息区
-PAD = px(12)
+CARD_W = px(240)
+COVER_H = px(135)      # 16:9
+CARD_H = px(212)       # 封面 + 信息区
+PAD = px(10)
 
 #: 卡片状态 → (角标文字, tag 颜色)
 #

@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
-"""任务队列：卡片式行（``QListView`` + 自绘 delegate，零额外内存）。
+"""任务队列：只显示**已启用**任务的状态 + 立即执行 + 下次执行时间。
 
-样式对齐**原 Vue 前端的任务列表**（`frontend/src/views/Dashboard.vue`）：
+职责划分（用户要求，M4.3）：
+* **任务树**（`ui/views/detail.py` 左栏）负责启用/禁用 + 点开任务配置；
+* **任务队列**（本文件）只显示已启用任务的状态与操作，不再切换启用状态。
 
-* 主行是 ``[001] 每日分享``（优先级放方括号里，不再塞副标题）；
-* 副行是 ``下次执行 2026-12-04 13:25:47``（**带日期**）；
-* 状态用**彩色 pill + 整行左侧色条 + 淡背景**区分：
-  执行中=绿 `#52c41a`（行底 `#f6ffee`）、就绪=黄 `#faad14`（`#fffbe6`）、
-  等待=灰 `#bbb`、失败=红、已禁用=浅灰；
-* **没有**悬停浮现的"立即执行"按钮（原前端也是右键菜单），点击行只做选中；
-* 行高/字号/间距全部走 ``theme.px()``，跟全局 1.5× 缩放一起放大。
+行布局：
 
-列表本身由 ``DetailPage`` 限定宽度区间（固定宽度观感，不随窗口拉伸变形）。
+    ┃ [001] 每日分享  执行中              立即执行
+    ┃ 下次执行: 2026-12-06 05:01:00
+
+* 状态 pill **跟主标题同一行、紧跟在任务名后面**，不占右侧独立一列；
+* 右侧只有一个常驻「立即执行」按钮（自绘 + 命中测试，避免一行一个 QWidget）。
+
+颜色与状态语义沿用原前端 `Dashboard.vue`：执行中=绿、就绪=黄、等待=灰、失败=红。
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QListView, QMenu, QStyle, QStyledItemDelegate, QWidget,
 )
@@ -32,12 +34,13 @@ PRIORITY_ROLE = Qt.ItemDataRole.UserRole + 3
 NEXT_ROLE = Qt.ItemDataRole.UserRole + 4
 ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
 
-ROW_H = px(58)
-PILL_W = px(58)
-PILL_H = px(22)
+ROW_H = px(64)
 BAR_W = px(3)
+RUN_W = px(84)
+RUN_H = px(28)
+PILL_H = px(20)
 
-#: 状态 → (pill 文案, pill 底色, 整行底色)
+#: 状态 → (pill 文案, 主色, 整行底色)
 STATUS_STYLE = {
     "running": ("执行中", "#52c41a", "#f6ffee"),
     "ready": ("就绪", "#faad14", "#fffbe6"),
@@ -53,8 +56,13 @@ class TaskRow:
     group: str = "每日"
     priority: int = 0
     status: str = "waiting"      # running / ready / waiting / failed / disabled
-    next_run: str = "—"          # "2026-12-04 13:25:47" 或 "—"
+    next_run: str = "—"          # "2026-12-06 05:01:00" 或 "—"
     enabled: bool = True
+
+
+def run_button_rect(rect: QRect) -> QRect:
+    """「立即执行」按钮的位置（delegate 画它、view 用它命中测试，必须同一套算法）。"""
+    return QRect(rect.right() - RUN_W - px(10), rect.center().y() - RUN_H // 2, RUN_W, RUN_H)
 
 
 class TaskModel(QAbstractListModel):
@@ -96,12 +104,11 @@ class TaskModel(QAbstractListModel):
         return list(self._rows)
 
 
-def _pill_rect(rect: QRect) -> QRect:
-    return QRect(rect.right() - PILL_W - px(14), rect.center().y() - PILL_H // 2,
-                 PILL_W, PILL_H)
-
-
 class TaskDelegate(QStyledItemDelegate):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.hover_run = -1          # 鼠标是否停在"立即执行"上
+
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         return QSize(0, ROW_H)
 
@@ -117,75 +124,86 @@ class TaskDelegate(QStyledItemDelegate):
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-
-        # 行底：状态淡背景 → 悬停灰 → 选中浅蓝（原前端就是状态色打底）
         bg = QColor(COLORS["primary_bg"]) if selected else (
             QColor(COLORS["surface"]) if hovered else QColor(row_bg or COLORS["card_bg"]))
         painter.fillRect(rect, bg)
-
-        # 左侧状态色条
         painter.fillRect(QRect(rect.left(), rect.top(), BAR_W, rect.height()),
                          QColor(pill_color))
 
-        x_text = rect.left() + BAR_W + px(12)
-        right_limit = rect.right() - PILL_W - px(22)
+        button = run_button_rect(rect)
+        right_limit = button.left() - px(8)
 
-        # 主行：[001] 任务名
+        # ---- 主行：[001] 任务名  状态 ----
         title_font = QFont(painter.font())
         title_font.setPixelSize(px(15))
         title_font.setBold(True)
         painter.setFont(title_font)
         priority = int(index.data(PRIORITY_ROLE) or 0)
-        prefix = f"[{priority:03d}] "
-        prefix_width = painter.fontMetrics().horizontalAdvance(prefix)
-        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
+        prefix = f"[{priority}] "   # 基础优先级可能是负数（后端语义：越小越先执行）
+        metrics = painter.fontMetrics()
+        x_text = rect.left() + BAR_W + px(12)
+        prefix_w = metrics.horizontalAdvance(prefix)
         title_rect = QRect(x_text, rect.top() + px(8), right_limit - x_text, px(22))
+        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
         painter.drawText(title_rect,
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          prefix)
 
         name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        # 先量 pill，再用剩余宽度 elide 任务名
+        pill_font = QFont(painter.font())
+        pill_font.setPixelSize(px(12))
+        pill_font.setBold(True)
+        pill_w = max(px(48), QFontMetrics(pill_font).horizontalAdvance(pill_text) + px(16))
+        name_space = max(0, right_limit - x_text - prefix_w - pill_w - px(8))
         painter.setPen(QPen(QColor(COLORS["text"] if enabled else COLORS["text_tertiary"])))
-        name_rect = QRect(x_text + prefix_width, title_rect.top(),
-                          max(0, right_limit - x_text - prefix_width), px(22))
+        painter.setFont(title_font)
+        shown = metrics.elidedText(name, Qt.TextElideMode.ElideRight, name_space)
+        name_rect = QRect(x_text + prefix_w, title_rect.top(), name_space, px(22))
         painter.drawText(name_rect,
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                         painter.fontMetrics().elidedText(
-                             name, Qt.TextElideMode.ElideRight, name_rect.width()))
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), shown)
 
-        # 副行：下次执行（带日期）
+        pill = QRect(name_rect.left() + metrics.horizontalAdvance(shown) + px(8),
+                     title_rect.top() + (px(22) - PILL_H) // 2, pill_w, PILL_H)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(pill_color))
+        painter.drawRoundedRect(pill, PILL_H // 2, PILL_H // 2)
+        painter.setFont(pill_font)
+        painter.setPen(QPen(QColor("#ffffff")))
+        painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), pill_text)
+
+        # ---- 副行：下次执行 ----
         meta_font = QFont(painter.font())
         meta_font.setPixelSize(px(13))
         meta_font.setBold(False)
         painter.setFont(meta_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
         next_run = str(index.data(NEXT_ROLE) or "—")
-        meta = f"下次执行 {next_run}"
-        meta_rect = QRect(x_text, rect.top() + px(32), right_limit - x_text, px(18))
+        meta_rect = QRect(x_text, rect.top() + px(36), right_limit - x_text, px(18))
         painter.drawText(meta_rect,
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          painter.fontMetrics().elidedText(
-                             meta, Qt.TextElideMode.ElideRight, meta_rect.width()))
+                             f"下次执行: {next_run}", Qt.TextElideMode.ElideRight,
+                             meta_rect.width()))
 
-        # 状态 pill（原前端 Tag：实心色 + 白字）
-        pill = _pill_rect(rect)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(pill_color))
-        painter.drawRoundedRect(pill, px(6), px(6))
-        pill_font = QFont(painter.font())
-        pill_font.setPixelSize(px(12))
-        pill_font.setBold(True)
-        painter.setFont(pill_font)
-        painter.setPen(QPen(QColor("#ffffff")))
-        painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), pill_text)
+        # ---- 右侧：立即执行 ----
+        hot = self.hover_run == index.row()
+        painter.setBrush(QColor(COLORS["primary"] if hot else COLORS["card_bg"]))
+        painter.setPen(QPen(QColor(COLORS["primary"]), 1))
+        painter.drawRoundedRect(button, px(6), px(6))
+        btn_font = QFont(painter.font())
+        btn_font.setPixelSize(px(12))
+        btn_font.setBold(True)
+        painter.setFont(btn_font)
+        painter.setPen(QPen(QColor("#ffffff" if hot else COLORS["primary"])))
+        painter.drawText(button, int(Qt.AlignmentFlag.AlignCenter), "立即执行")
         painter.restore()
 
 
 class TaskList(QListView):
-    """任务队列视图：右键菜单（立即执行 / 启用·禁用），不带悬停按钮。"""
+    """任务队列视图：每行右侧常驻「立即执行」，右键菜单保留执行入口。"""
 
     execute_requested = Signal(str)
-    toggle_requested = Signal(str, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -194,28 +212,56 @@ class TaskList(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setFrameShape(QListView.Shape.NoFrame)
-        self.setItemDelegate(TaskDelegate(self))   # 卡片式行的关键
+        self.setItemDelegate(TaskDelegate(self))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
+
+    def _delegate(self) -> TaskDelegate:
+        return self.itemDelegate()
+
+    def _row_name(self, index) -> str:
+        return str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        index = self.indexAt(event.position().toPoint())
+        if index.isValid() and run_button_rect(self.visualRect(index)).contains(
+                event.position().toPoint()):
+            self.execute_requested.emit(self._row_name(index))
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        index = self.indexAt(event.position().toPoint())
+        delegate = self._delegate()
+        hot = -1
+        if index.isValid() and run_button_rect(self.visualRect(index)).contains(
+                event.position().toPoint()):
+            hot = index.row()
+        if hot != delegate.hover_run:
+            delegate.hover_run = hot
+            self.viewport().update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        delegate = self._delegate()
+        if delegate.hover_run != -1:
+            delegate.hover_run = -1
+            self.viewport().update()
+        super().leaveEvent(event)
 
     def _show_menu(self, pos) -> None:
         index = self.indexAt(pos)
         if not index.isValid():
             return
-        name = str(index.data(Qt.ItemDataRole.DisplayRole))
-        enabled = bool(index.data(ENABLED_ROLE))
         menu = QMenu(self)
         act_run = menu.addAction("立即执行")
-        act_toggle = menu.addAction("禁用" if enabled else "启用")
         chosen = menu.exec(self.viewport().mapToGlobal(pos))
         if chosen is act_run:
-            self.execute_requested.emit(name)
-        elif chosen is act_toggle:
-            self.toggle_requested.emit(name, not enabled)
+            self.execute_requested.emit(self._row_name(index))
 
 
 def demo_tasks() -> list[TaskRow]:
-    """M3 前的假数据（真实数据来自 ``scheduler.snapshot``）。"""
+    """演示数据（真实数据来自 ``scheduler.snapshot``）。"""
     return [
         TaskRow("每日分享", "每日", 1, "running", "2026-12-06 05:01:00"),
         TaskRow("金币招财", "每日", 2, "ready", "2026-12-06 05:01:00"),

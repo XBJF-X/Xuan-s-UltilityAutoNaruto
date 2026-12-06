@@ -232,6 +232,17 @@ QCheckBox::indicator { width: 16px; height: 16px; border-radius: 3px; border: 1p
 QCheckBox::indicator:checked { background: %(primary)s; border-color: %(primary)s; }
 
 /* 数字框的上下按钮：不设会挤成一条竖杠（设置页实测） */
+/* 任务树右侧的启用开关（小圆点，别用默认的大方块） */
+QCheckBox[role="switch"] { spacing: 0px; }
+QCheckBox[role="switch"]::indicator {
+    width: 14px; height: 14px; border-radius: 7px;
+    border: 1px solid #d9d9d9; background: #ffffff;
+}
+QCheckBox[role="switch"]::indicator:checked {
+    background: #1677ff; border-color: #1677ff;
+}
+QCheckBox[role="switch"]::indicator:hover { border-color: #1677ff; }
+
 /* 数字框：直接隐藏上下按钮（Naive UI 风格；键盘输入/滚轮仍然可用），
    否则默认样式在 30px 高度里会被挤成一条竖杠（设置页实测）。 */
 QSpinBox, QDoubleSpinBox { padding-right: 8px; }

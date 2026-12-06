@@ -681,7 +681,53 @@ COMBOX 提交下标、空 schema 占位、无后端可用、提交列表渲染�
 截图：`docs/ui-m4-task-params.png`、`docs/ui-m4-update.png`（真机，GitHub 不可达时的真实报错）、
 `docs/ui-m4-startup-notice.png`、`docs/ui-m4-limit-notice.png`。
 
-### 11.13 尚未做
+### 11.14 三轮反馈：修两个真 bug + 界面职责重排（2026-12-06）
+
+**Bug 1（严重）：`加载用户配置失败，将使用默认配置: maximum recursion depth exceeded`**
+
+根因在 **WebSocket 日志 handler 的自我递归**：
+
+```
+Config.load_and_merge_config → logger.debug("成功加载用户配置文件")
+  → WebSocketLogHandler.emit → 抛异常
+    → except 里 logger.debug("WebSocket 日志入队失败")   ← 同一个 handler
+      → 再进 emit → …… 直到 RecursionError
+```
+
+修法（`backend/api/ws.py`）：
+
+* `emit` 加**重入保护** `_in_emit`（emit 内的日志直接丢弃）；
+* except 里**不再用 logging**（会二次进入本 handler），改写 `sys.stderr`
+  （launcher/uvicorn 已把 stderr 落盘，痕迹不丢），且只留前 5 条；
+* 顺带修 `config_model.py`：except 分支原来**只打日志不赋值**（注释写着"将使用默认配置"
+  但没真的回落），现在 `self.setting_dics = copy.deepcopy(default_config)`，并打 traceback。
+
+**Bug 2：任务参数窗口一片空白**
+
+`GET /api/configs/default-tasks` 返回的是 `{任务名: 任务字典}`（**外面没有 "任务" 包一层**），
+而 UI 取的是 `schema["任务"][任务名]` → 永远取空。修法：直接用顶层字典，并保留
+"如果有 `任务` 键就下钻"的兼容分支。
+
+**界面职责重排（用户反馈 4/5/6）**
+
+| 反馈 | 做法 |
+|---|---|
+| 任务树管启用/配置，队列只管状态 | 左栏树：右上「显示禁用」筛选 + 每个任务右侧**启用开关**（小圆点，QSS `[role="switch"]`）+ **点任务名直接打开任务配置**；中栏队列：只列已启用任务 |
+| 队列行：`{优先级}{任务名}{任务状态}` / `下次执行:{日期}` / 右侧只有立即执行 | 状态 pill **紧跟任务名同一行**（不占右侧列）；副行 `下次执行: 2026-12-06 05:01:00`；右侧一个常驻「立即执行」（delegate 自绘 + `run_button_rect()` 命中测试，仍是零 widget/行） |
+| 已连接/状态标志太高 | `setSizePolicy(Fixed, Fixed)`（之前是被布局纵向拉伸），顶栏高度 58→50、品牌字 23→19；tag QSS 也压到 12px/1px 内边距 |
+| 截图/日志反馈依赖配置，应进二级页 | 从顶栏移除，移到二级页功能栏（📷 截图、📁 打开该配置日志目录） |
+| 二级页 ⚙ 应打开"配置设置"而非任务参数 | 新增 `ui/dialogs/config_settings.py`：按 `GET /api/configs/{id}` 的顶层键自动生成表单（布尔/数字/文本），保存走 `PUT /configs/{id}/setting`，只提交改动项 |
+| 二级页不该有主功能栏 | 顶栏只挂在**首页**（`home_page` 里），二级页/设置页各自带头部 |
+| 卡片太大 | `CARD_W 300→240`、`CARD_H 246→212`、`COVER_H 169→135` |
+| 首页要有"主程序日志" | 首页底部 `QSplitter` + `LogView`：WS 里 **config_id 为空**的日志进这里，连上时拉 `/api/utils/log-history?config_id=__global__`；二级页日志只收本配置 |
+
+**顺带**：任务优先级改用快照的 `base_priority`（`priority` 是运行时动态值，可能为负且会变），
+格式从 `[001]` 改成 `[1]`（基础优先级本来就有负数，三位补零会显示成 `[-05]`）。
+
+截图：`docs/ui-m3-home-live.png`（含主程序日志）、`docs/ui-m3-detail-live.png`（树开关 + 行内状态）、
+`docs/ui-m4-task-params.png`（真实 DefaultConfig schema，含任务介绍）。
+
+### 11.15 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

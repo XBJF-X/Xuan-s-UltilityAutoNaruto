@@ -46,16 +46,27 @@ def _demo_dialog(kind: str, window, app):
     if kind == "task_params":
         from ui.dialogs.task_params import TaskParamsDialog
 
-        schema = {
-            "购买体力次数": {"描述": "设为0则不会购买体力", "类型": "INT",
-                             "最小值": 0, "最大值": 100, "当前值": 0},
-            "购买后消耗体力": {"描述": "购买体力完成后自动执行[消耗体力]任务", "类型": "BOOL",
-                               "当前值": True},
-            "每周几": {"描述": "选择每周第几天开始执行", "类型": "COMBOX",
-                       "枚举列表": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
-                       "当前值": 0},
-        }
-        dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window)
+        schema: dict = {}
+        intro = ""
+        try:      # 优先用真实的 DefaultConfig，截图/评审与线上一致
+            import json
+
+            path = Path(__file__).resolve().parent.parent / "src" / "DefaultConfig.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            task = (data.get("任务") or {}).get("购买体力") or {}
+            schema = task.get("执行参数") or {}
+            intro = str(task.get("描述") or "")
+        except Exception as exc:
+            print(f"读取 DefaultConfig 失败，改用内置样张: {exc}")
+        if not schema:
+            schema = {
+                "购买体力次数": {"描述": "设为0则不会购买体力", "类型": "INT",
+                                 "最小值": 0, "最大值": 100, "当前值": 0},
+                "购买后消耗体力": {"描述": "购买体力完成后自动执行[消耗体力]任务", "类型": "BOOL",
+                                   "当前值": True},
+            }
+        dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window,
+                                  intro=intro or "购买体力任务（按次数购买，可设定买完是否立刻消耗）")
     elif kind == "update":
         from ui.dialogs.update import UpdateDialog
 

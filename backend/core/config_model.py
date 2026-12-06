@@ -241,7 +241,12 @@ class Config:
                     self.logger.error("旧版本配置文件已不兼容，请删除旧版本配置文件并创建新配置文件")
                     return
             except Exception as e:
+                import traceback
+
                 self.logger.error(f"加载用户配置失败，将使用默认配置: {str(e)}")
+                self.logger.error(traceback.format_exc())
+                # 真正回落到默认配置（旧实现只打日志不赋值，导致 tasks 为空/配置被清空）
+                self.setting_dics = copy.deepcopy(default_config)
         else:
             self.setting_dics = default_config
 
