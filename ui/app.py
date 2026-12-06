@@ -253,7 +253,7 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.demo = demo
         self.setWindowTitle("Xuan 火影忍者日常助手")
-        self.resize(px(1040), px(640))
+        self.resize(px(1100), px(660))
 
         self._all_cards = make_demo_cards() if demo else []
         self._detail_cid = ""

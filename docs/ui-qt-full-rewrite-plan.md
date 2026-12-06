@@ -635,7 +635,20 @@ fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退�
 > 教训：delegate 里的 `setPixelSize(15)` / `QRect(..., 26)` 这类硬编码是缩放最容易漏的地方，
 > 现在全部改成 `px()`；新增绘制代码也必须走 `px()`。
 
-### 11.9 尚未做（M4.2 / M5 清单）
+### 11.10 二轮反馈：缩放 1.25、设置页下拉、任务树/队列重排、日志滚轮（2026-12-06）
+
+| 反馈 | 做法 |
+|---|---|
+| 缩放改成 1.25 | `theme.SCALE` 默认 1.25（`XUAN_UI_SCALE` 可覆盖）；窗口默认 1380×860 |
+| "全局设置" ≠ "助手设置" | 页标题**跟 section 走**：只有一个 section 时直接用它的名字（`助手设置`），多 section 才叫"全局设置" |
+| 更新源/OCR 设备/子进程要下拉框 | `CHOICES` 里的枚举项改为**不可编辑** `QComboBox`；**QSS 必须自己给箭头**（给 `::drop-down` 设了样式后 Qt 不再画默认箭头），新增 `icons/chevron-down.svg` + `QComboBox::down-arrow { image: url(...) }`（绝对路径，避免受工作目录影响） |
+| 任务树太窄 / 子树缩进太大 | 左栏 170~300px；`setIndentation(px(10))`（默认 20）；`TextElideMode.ElideNone` + 允许横向滚动看全名 |
+| 任务队列应默认展示全部（不按树选择） | 删掉"全部任务"节点；队列默认 = 全部**启用**任务；右上角新增「显示禁用」勾选；点分组才过滤 |
+| 日志滚轮太慢（只能拖滚动块） | 新增 `_LogListView(QListView)` 重写 `wheelEvent`：**3 行/格**直接推进滚动条（触控板用像素增量）；删掉旧的 `view.wheelEvent = ...` 猴补丁 + `QPropertyAnimation` 缓动（那套实测几乎不动） |
+
+顺带：布尔项保存时**保留原有大小写**（`setting.ini` 里既有 `True` 也有 `true`，不做无意义改写）。
+
+### 11.11 尚未做（M4.2 / M5 清单）
 
 - 设置页（M4）、更新弹窗/启动引导/截图超限弹窗（M5）
 - 日志历史补齐（连上后拉 `/api/utils/log-history` 合并去重）

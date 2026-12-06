@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, px
 from ui.widgets.common import text_button
 
 SECTION = "助手设置"
@@ -77,7 +77,11 @@ class _Row:
 
     def value(self) -> str:
         if self.kind == "bool":
-            return "True" if self.widget.isChecked() else "False"
+            on = self.widget.isChecked()
+            # 保留原有大小写风格（setting.ini 里既有 True 也有 true，别无意义地"改文件"）
+            if self.original.strip().islower():
+                return "true" if on else "false"
+            return "True" if on else "False"
         if self.kind == "int":
             return str(self.widget.value())
         if self.kind == "choice":
@@ -100,20 +104,20 @@ class SettingsPage(QWidget):
         self._values: dict[str, dict[str, str]] = {}
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(px(16), px(12), px(16), px(14))
+        root.setSpacing(px(10))
 
         head = QHBoxLayout()
         self.back_btn = QPushButton("  返回")
         self.back_btn.setProperty("variant", "text")
-        self.back_btn.setIcon(icons.icon("ArrowBackOutlined", COLORS["text_secondary"], 16))
+        self.back_btn.setIcon(icons.icon("ArrowBackOutlined", COLORS["text_secondary"], px(16)))
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self.back)
         head.addWidget(self.back_btn)
 
-        title = QLabel("全局设置")
-        title.setProperty("role", "title")
-        head.addWidget(title)
+        self.title = QLabel("设置")
+        self.title.setProperty("role", "title")
+        head.addWidget(self.title)
         self.hint = QLabel("")
         self.hint.setProperty("role", "tertiary")
         head.addWidget(self.hint)
@@ -144,10 +148,12 @@ class SettingsPage(QWidget):
     # ---------------------------------------------------------------- 数据
     def set_values(self, data: dict[str, dict[str, str]]) -> None:
         self._values = data or {}
+        sections = [name for name, items in self._values.items() if items]
+        # 页标题跟 section 走：只有一个 section 时直接用它（别把"全局设置"和"助手设置"混着写）
+        self.title.setText(sections[0] if len(sections) == 1 else "全局设置")
         self._rebuild()
-        section = data.get(SECTION) if isinstance(data, dict) else None
-        count = len(section or {})
-        self.status.setText(f"已载入「{SECTION}」{count} 项设置" if count else "没有可显示的设置")
+        total = sum(len(items) for items in self._values.values())
+        self.status.setText(f"已载入 {total} 项设置" if total else "没有可显示的设置")
 
     def _rebuild(self) -> None:
         while self.container_layout.count():
@@ -162,8 +168,8 @@ class SettingsPage(QWidget):
             panel = QFrame()
             panel.setObjectName("Panel")
             panel_layout = QVBoxLayout(panel)
-            panel_layout.setContentsMargins(14, 12, 14, 14)
-            panel_layout.setSpacing(8)
+            panel_layout.setContentsMargins(px(14), px(12), px(14), px(14))
+            panel_layout.setSpacing(px(8))
 
             section_label = QLabel(section_name)
             section_label.setProperty("role", "section")
@@ -171,8 +177,8 @@ class SettingsPage(QWidget):
 
             form = QFormLayout()
             form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            form.setHorizontalSpacing(12)
-            form.setVerticalSpacing(8)
+            form.setHorizontalSpacing(px(12))
+            form.setVerticalSpacing(px(8))
             for key, value in items.items():
                 widget, kind = self._make_widget(key, value)
                 form.addRow(self._label(key), widget)
@@ -228,7 +234,7 @@ class SettingsPage(QWidget):
         if key in CHOICES or (_is_int(text) and key in ("每日截图上限", "连点间隔")):
             if key in CHOICES:
                 combo = QComboBox()
-                combo.setEditable(True)          # 允许手输，不押注枚举
+                combo.setEditable(False)         # 枚举项用下拉框（用户反馈：不要可填输入框）
                 combo.addItems(CHOICES[key])
                 if text and text not in CHOICES[key]:
                     combo.addItem(text)

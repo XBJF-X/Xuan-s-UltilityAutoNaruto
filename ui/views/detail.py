@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSplitter, QTreeWidget,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSplitter, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -43,6 +43,7 @@ class DetailPage(QWidget):
         super().__init__(parent)
         self.card: CardData | None = None
         self._all_tasks: list[TaskRow] = []
+        self._current_group: str | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 14)
@@ -99,26 +100,30 @@ class DetailPage(QWidget):
         left = QFrame()
         left.setObjectName("Panel")
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(10, 10, 10, 10)
-        left_layout.setSpacing(6)
+        left_layout.setContentsMargins(px(10), px(10), px(10), px(10))
+        left_layout.setSpacing(px(6))
         left_title = QLabel("任务分类")
         left_title.setProperty("role", "section")
         left_layout.addWidget(left_title)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setFrameShape(QFrame.Shape.NoFrame)
+        # 子项缩进调小（默认 20 太吃宽度，任务名容易被截断），并允许横向滚动看全名
+        self.tree.setIndentation(px(10))
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.tree.itemClicked.connect(self._on_tree_click)
         left_layout.addWidget(self.tree, 1)
-        left.setMinimumWidth(px(150))
-        left.setMaximumWidth(px(230))
+        left.setMinimumWidth(px(170))
+        left.setMaximumWidth(px(300))
         splitter.addWidget(left)
 
-        # 中：任务队列
+        # 中：任务队列（默认展示全部启用任务；右上角可勾选"显示禁用"）
         center = QFrame()
         center.setObjectName("Panel")
         center_layout = QVBoxLayout(center)
-        center_layout.setContentsMargins(10, 10, 10, 10)
-        center_layout.setSpacing(6)
+        center_layout.setContentsMargins(px(10), px(10), px(10), px(10))
+        center_layout.setSpacing(px(6))
         center_head = QHBoxLayout()
         center_title = QLabel("任务队列")
         center_title.setProperty("role", "section")
@@ -127,6 +132,10 @@ class DetailPage(QWidget):
         center_head.addWidget(center_title)
         center_head.addWidget(self.task_count)
         center_head.addStretch(1)
+        self.show_disabled = QCheckBox("显示禁用")
+        self.show_disabled.setToolTip("默认只显示启用的任务；勾选后把已禁用的也列出来")
+        self.show_disabled.toggled.connect(self._on_show_disabled)
+        center_head.addWidget(self.show_disabled)
         center_layout.addLayout(center_head)
 
         self.task_model = TaskModel([], self)
@@ -136,8 +145,8 @@ class DetailPage(QWidget):
         self.task_list.toggle_requested.connect(self._on_toggle)
         center_layout.addWidget(self.task_list, 1)
         # 任务队列固定宽度观感（原前端也是固定宽度列表；窗口变宽不会把行拉变形）
-        center.setMinimumWidth(px(360))
-        center.setMaximumWidth(px(540))
+        center.setMinimumWidth(px(380))
+        center.setMaximumWidth(px(560))
         splitter.addWidget(center)
 
         # 右：日志
@@ -195,13 +204,11 @@ class DetailPage(QWidget):
     GROUP_ORDER = ["每日", "每周", "每月", "周期", "活动", "任务"]
 
     def _rebuild_tree(self) -> None:
+        """任务树只放**分组**（不再有"全部任务"节点：队列默认就是全部）。"""
         self.tree.clear()
         groups: dict[str, list[TaskRow]] = {}
         for row in self._all_tasks:
             groups.setdefault(row.group, []).append(row)
-        all_item = QTreeWidgetItem([f"全部任务 ({len(self._all_tasks)})"])
-        all_item.setData(0, Qt.ItemDataRole.UserRole, None)
-        self.tree.addTopLevelItem(all_item)
         ordered = sorted(groups.items(),
                          key=lambda kv: (self.GROUP_ORDER.index(kv[0])
                                          if kv[0] in self.GROUP_ORDER
@@ -215,7 +222,7 @@ class DetailPage(QWidget):
                 item.addChild(child)
             self.tree.addTopLevelItem(item)
             item.setExpanded(True)
-        self.tree.setCurrentItem(all_item)
+        self.tree.clearSelection()
         self.tree.expandAll()
 
     def _on_tree_click(self, item: QTreeWidgetItem, _column: int) -> None:
@@ -228,9 +235,18 @@ class DetailPage(QWidget):
             self.filter_group(str(data))
 
     def filter_group(self, group: str | None) -> None:
-        rows = [r for r in self._all_tasks if group is None or r.group == group]
+        """按分组 + "显示禁用"过滤（默认只显示启用任务）。"""
+        self._current_group = group
+        show_disabled = bool(getattr(self, "show_disabled", None)
+                             and self.show_disabled.isChecked())
+        rows = [r for r in self._all_tasks
+                if (group is None or r.group == group)
+                and (show_disabled or r.enabled)]
         self.task_model.set_rows(rows)
         self.task_count.setText(f"({len(rows)})")
+
+    def _on_show_disabled(self, _checked: bool) -> None:
+        self.filter_group(self._current_group)
 
     def _select_task(self, name: str) -> None:
         for i in range(self.task_model.rowCount()):
@@ -249,17 +265,9 @@ class DetailPage(QWidget):
                 row.enabled = enabled
                 row.status = "waiting" if enabled else "disabled"
                 break
-        self.task_model.set_rows([r for r in self._all_tasks
-                                  if self._group_matches(r)])
+        self.filter_group(self._current_group)
         if self.card is not None:
             self.toggle_task.emit(self.card.id, name, enabled)
-
-    def _group_matches(self, row: TaskRow) -> bool:
-        item = self.tree.currentItem()
-        data = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
-        if item is None or data is None or isinstance(data, tuple):
-            return True
-        return row.group == str(data)
 
 
 # ---------------------------------------------------------------- 演示数据

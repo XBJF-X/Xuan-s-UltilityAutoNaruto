@@ -16,14 +16,18 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 
 from PySide6.QtGui import QFont
 
-#: 全局缩放（字/图标/间距/行高一起放大）。默认 1.5 —— 用户在 1920×1080 上
+#: 图标目录（QSS 里 url() 用绝对路径，避免受工作目录影响）
+ICON_DIR = (Path(__file__).resolve().parent / "icons").as_posix()
+
+#: 全局缩放（字/图标/间距/行高一起放大）。默认 1.25 —— 用户在 1920×1080 上
 #: 觉得原来的 15px 基准偏小。可用环境变量 ``XUAN_UI_SCALE`` 临时改（1.0~2.0）。
 #: 说明：**所有像素尺寸都必须走 ``px()``**，否则缩放不彻底（delegate 里的
 #: 硬编码像素最容易漏）。
-SCALE = float(os.environ.get("XUAN_UI_SCALE") or 1.5)
+SCALE = float(os.environ.get("XUAN_UI_SCALE") or 1.25)
 SCALE = min(2.0, max(1.0, SCALE))
 
 
@@ -212,6 +216,12 @@ QLineEdit:hover, QComboBox:hover { border-color: %(primary_hover)s; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid %(primary)s; }
 QLineEdit::placeholder { color: %(text_tertiary)s; }
 QComboBox::drop-down { border: none; width: 20px; }
+/* 下拉箭头必须自己给图：给 drop-down 设了样式后 Qt 就不再画默认箭头（设置页实测） */
+QComboBox::down-arrow {
+    image: url("%(icon_dir)s/chevron-down.svg");
+    width: 12px;
+    height: 12px;
+}
 QComboBox QAbstractItemView {
     background: %(card_bg)s; border: 1px solid %(border)s;
     selection-background-color: %(primary_bg)s; selection-color: %(text)s;
@@ -309,6 +319,7 @@ def qss() -> str:
     values["font_family"] = FONT_FAMILY
     values["font_medium"] = BASE_FONT_SIZE["medium"]
     values["control_h"] = BASE_CONTROL_HEIGHT
+    values["icon_dir"] = ICON_DIR
     return _scale_px_css(_QSS % values)
 
 

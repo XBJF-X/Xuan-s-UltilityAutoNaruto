@@ -9,8 +9,9 @@
 本实现的成本只跟"模型里的行对象"有关：环形缓冲封顶 800 行，视图只绘制**可视行**，
 delegate 自己画时间戳 / 级别色块 / 消息，所以既有现代观感又不吃内存。
 
-观感要点：无网格线、行高 26、悬停浅底、选中浅蓝、级别圆角色块、时间戳灰、
-消息超长省略（悬停看全文）、顶部过滤 chips + 搜索 + "跟随最新"、平滑滚轮。
+滚轮：子类 ``_LogListView`` 里按"3 行/格"直接推进滚动条。
+（历史 bug：以前用 ``QPropertyAnimation`` + ``view.wheelEvent = ...`` 猴补丁，
+实测滚轮几乎不动、只能拖滚动块。）
 """
 
 from __future__ import annotations
@@ -20,8 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
-    QAbstractListModel, QModelIndex, QPropertyAnimation, QRect, QSize,
-    QSortFilterProxyModel, Qt,
+    QAbstractListModel, QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt,
 )
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -224,6 +224,34 @@ class LogDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _LogListView(QListView):
+    """日志列表：自己处理滚轮（3 行/格，像素级）。
+
+    历史 bug：以前把 ``view.wheelEvent`` 换成自定义方法并用 ``QPropertyAnimation``
+    缓动，实测滚轮几乎不动、只能拖滚动条。现在改成子类重写 + 直接推进滚动条值。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(ROW_H)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        bar = self.verticalScrollBar()
+        angle = event.angleDelta().y()
+        pixel = event.pixelDelta().y()
+        if angle:
+            steps = angle / 120.0          # 一格滚轮 = 120
+            bar.setValue(bar.value() - int(round(steps * ROW_H * 3)))
+            event.accept()
+            return
+        if pixel:
+            bar.setValue(bar.value() - pixel)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 class LogView(QWidget):
     """日志面板 = 过滤条 + 日志流 + 空态。"""
 
@@ -235,11 +263,11 @@ class LogView(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
+        root.setSpacing(px(6))
 
         # ---- 过滤条 ----
         bar = QHBoxLayout()
-        bar.setSpacing(6)
+        bar.setSpacing(px(6))
         self._chips: dict[str, QPushButton] = {}
         for level in LEVEL_ORDER:
             chip = QPushButton(level.capitalize())
@@ -266,7 +294,7 @@ class LogView(QWidget):
         bar.addWidget(self.follow_btn)
 
         self.clear_btn = QPushButton(
-            icons.icon("DeleteOutlined", COLORS["text_secondary"], 14), "")
+            icons.icon("DeleteOutlined", COLORS["text_secondary"], px(14)), "")
         self.clear_btn.setProperty("variant", "text")
         self.clear_btn.setToolTip("清空面板（不影响日志文件）")
         self.clear_btn.setFixedSize(px(26), px(26))
@@ -275,11 +303,10 @@ class LogView(QWidget):
         root.addLayout(bar)
 
         # ---- 列表 / 空态 ----
-        self.view = QListView()
+        self.view = _LogListView()
         self.view.setModel(self.proxy)
         self.view.setItemDelegate(LogDelegate(self.view))
         self.view.setUniformItemSizes(True)   # 行高固定 → 只布局可视区，快
-        self.view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.view.setMouseTracking(True)      # 悬停高亮需要
         self.view.setFrameShape(QListView.Shape.NoFrame)
@@ -299,10 +326,6 @@ class LogView(QWidget):
         holder_layout.addWidget(self.empty)
         root.addWidget(holder, 1)
         self._update_empty()
-
-        # 平滑滚轮（自己实现，避免 QScroller 抢走鼠标手势）
-        self._scroll_anim: QPropertyAnimation | None = None
-        self.view.wheelEvent = self._wheel_event  # type: ignore[method-assign]
 
     # ---- 对外接口 ----
     def append(self, level: str, message: str, ts: float = 0.0,
@@ -347,31 +370,13 @@ class LogView(QWidget):
         if not at_bottom and self.follow_btn.isChecked():
             self.follow_btn.setChecked(False)
 
-    def _wheel_event(self, event) -> None:
-        """平滑滚动：用动画推进滚动条，而不是一次跳 3 行。"""
-        delta = event.angleDelta().y()
-        bar = self.view.verticalScrollBar()
-        if delta == 0:
-            event.ignore()
-            return
-        target = max(bar.minimum(), min(bar.maximum(), bar.value() - delta // 2))
-        if self._scroll_anim is not None:
-            self._scroll_anim.stop()
-        anim = QPropertyAnimation(bar, b"value", self)
-        anim.setDuration(120)
-        anim.setStartValue(bar.value())
-        anim.setEndValue(target)
-        anim.start()
-        self._scroll_anim = anim
-        event.accept()
-
     def _show_menu(self, pos) -> None:
         from PySide6.QtWidgets import QApplication
 
         menu = QMenu(self)
         idx = self.view.indexAt(pos)
         act_copy = menu.addAction(
-            icons.icon("ContentCopyOutlined", COLORS["text_secondary"], 14), "复制本条")
+            icons.icon("ContentCopyOutlined", COLORS["text_secondary"], px(14)), "复制本条")
         act_copy.setEnabled(idx.isValid())
         act_all = menu.addAction("复制全部")
         act_clear = menu.addAction("清空面板")

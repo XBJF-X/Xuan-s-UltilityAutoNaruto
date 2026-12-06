@@ -178,12 +178,24 @@ class DetailPageTest(unittest.TestCase):
             self.assertFalse(page.btn_start.isEnabled(), "运行中不能再点启动")
 
             page.load_tasks(demo_tasks_for("Config_1"))
+            # 默认只显示"启用"的任务（demo 数据里每周胜场是禁用 → 8 条）
+            self.assertEqual(page.task_model.rowCount(), 8)
+            self.assertEqual(page.task_count.text(), "(8)")
+            # 勾选"显示禁用" → 全部 9 条
+            page.show_disabled.setChecked(True)
             self.assertEqual(page.task_model.rowCount(), 9)
-            self.assertEqual(page.task_count.text(), "(9)")
+            page.show_disabled.setChecked(False)
+            # 分组过滤：活动组 3 个且全部启用
             page.filter_group("活动")
             self.assertEqual(page.task_model.rowCount(), 3)
             page.filter_group(None)
-            self.assertEqual(page.task_model.rowCount(), 9)
+            self.assertEqual(page.task_model.rowCount(), 8)
+            # 任务树只放分组（用户要求去掉"全部任务"节点）
+            tops = [page.tree.topLevelItem(i).text(0)
+                    for i in range(page.tree.topLevelItemCount())]
+            self.assertFalse(any("全部任务" in t for t in tops),
+                             f"任务树不该再有「全部任务」节点：{tops}")
+            self.assertEqual(tops[0].split(" ")[0], "每日", "分组顺序应为每日优先")
 
             page.load_logs(demo_logs(26))
             self.assertEqual(page.logs.model.rowCount(), 26)
@@ -393,6 +405,7 @@ class SettingsPageTest(unittest.TestCase):
             "GithubPAT": "abc123",
             "每日截图上限": "100",
             "OCR加速设备": "cpu",
+            "OCR低内存模式": "true",
         }
     }
 
@@ -410,7 +423,8 @@ class SettingsPageTest(unittest.TestCase):
             self.assertEqual(kinds["每日截图上限"], "int")
             self.assertEqual(kinds["OCR加速设备"], "choice")
             self.assertEqual(kinds["GithubPAT"], "text")
-            self.assertEqual(len(page._rows), 7, "每个设置项都要有一行")
+            self.assertEqual(kinds["OCR低内存模式"], "bool")
+            self.assertEqual(len(page._rows), 8, "每个设置项都要有一行")
 
             widgets = {row.key: row.widget for row in page._rows}
             self.assertIsInstance(widgets["自动更新"], QCheckBox)
@@ -460,20 +474,47 @@ class SettingsPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_empty_path_allowed_but_required_field_rejected(self):
+    def test_choice_fields_are_dropdowns(self):
+        """枚举项必须是**下拉框**（用户反馈：不要可填的输入框）。"""
+        from PySide6.QtWidgets import QComboBox
+        from ui.views.settings import CHOICES, SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values(self._SAMPLE)
+            combos = {row.key: row.widget for row in page._rows
+                      if isinstance(row.widget, QComboBox)}
+            self.assertIn("更新源", combos)
+            self.assertIn("OCR加速设备", combos)
+            self.assertNotIn("OCR低内存模式", combos,
+                             "布尔设置应该用复选框，不是下拉框")
+            for key, combo in combos.items():
+                with self.subTest(key=key):
+                    self.assertFalse(combo.isEditable(), f"{key} 不应可手输")
+                    items = [combo.itemText(i) for i in range(combo.count())]
+                    self.assertTrue(items, f"{key} 下拉没有选项")
+                    if key in CHOICES:
+                        for choice in CHOICES[key]:
+                            self.assertIn(choice, items, f"{key} 缺少候选 {choice}")
+            # 当前值不在候选里时也要能显示（不丢用户已有配置）
+            page.set_values({"助手设置": {"更新源": "custom-source"}})
+            combo = next(r.widget for r in page._rows if r.key == "更新源")
+            self.assertEqual(combo.currentText(), "custom-source")
+        finally:
+            page.deleteLater()
+
+    def test_required_text_field_cannot_be_empty(self):
+        from PySide6.QtWidgets import QMessageBox
         from ui.views.settings import SettingsPage
 
         page = SettingsPage()
         captured = []
         page.save_requested.connect(lambda items: captured.append(items))
         try:
-            page.set_values(self._SAMPLE)
-            for row in page._rows:
-                if row.key == "更新源":
-                    row.widget.setCurrentText("")
-            # 非空校验会弹 QMessageBox，用打桩避免阻塞
-            from PySide6.QtWidgets import QMessageBox
-
+            # 构造一个"必填文本项"（路径/Token 之外的非空校验）
+            page.set_values({"助手设置": {"自定义必填": "x"}})
+            row = page._rows[0]
+            row.widget.setText("")
             orig = QMessageBox.warning
             QMessageBox.warning = staticmethod(lambda *a, **k: None)
             try:
@@ -481,6 +522,20 @@ class SettingsPageTest(unittest.TestCase):
             finally:
                 QMessageBox.warning = orig
             self.assertEqual(captured, [], "必填项为空时不能提交")
+        finally:
+            page.deleteLater()
+
+    def test_page_title_follows_section(self):
+        """页标题跟 section 走：只有一个 section 时就用它（不再写死"全局设置"）。"""
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values({"助手设置": {"自动更新": "True"}})
+            self.assertEqual(page.title.text(), "助手设置")
+            page.set_values({"助手设置": {"自动更新": "True"},
+                             "其它设置": {"x": "1"}})
+            self.assertEqual(page.title.text(), "全局设置")
         finally:
             page.deleteLater()
 
