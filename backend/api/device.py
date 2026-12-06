@@ -392,51 +392,30 @@ def get_thumbnail(config_id: str):
                     headers={"Cache-Control": "no-store", "X-Xuan-Thumb": "1"})
 
 
-def _with_device(config_id: str, action):
-    """用「运行中的调度器 device」或临时 Device 执行 action(device)。"""
-    from backend.api.scheduler import _schedulers
-
-    sched = _schedulers.get(config_id)
-    if (sched is not None and getattr(sched, "running", False)
-            and getattr(sched, "device", None) is not None):
-        return action(sched.device)
-
+def _emulator(config_id: str):
+    """取该配置的模拟器控制器（只读安装路径/索引，不构造 Device）。"""
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
+    from backend.services.emulator_control import EmulatorController
 
-    from backend.core.legacy.Device import Device
-
-    device = Device(cfg, logger)
-    try:
-        return action(device)
-    finally:
-        for manager in (getattr(device, "screen_manager", None),
-                        getattr(device, "control_manager", None)):
-            release = getattr(manager, "release", None)
-            if callable(release):
-                try:
-                    release()
-                except Exception as e:   # 释放失败不影响结果，但要留痕
-                    logger.warning("释放临时设备资源失败: %s", e)
+    return EmulatorController.from_config(cfg)
 
 
 @router.post("/{config_id}/emulator/start")
 def start_emulator(config_id: str):
-    ok = bool(_with_device(config_id, lambda d: d.start_emulator()))
+    ok, message = _emulator(config_id).start()
     if not ok:
-        raise HTTPException(status_code=500,
-                            detail="启动模拟器失败（仅 MuMu/雷电支持按实例启停，"
-                                   "或安装路径/实例索引未配置）")
-    return {"ok": True, "action": "emulator.start"}
+        raise HTTPException(status_code=500, detail=f"启动模拟器失败：{message}")
+    return {"ok": True, "action": "emulator.start", "message": message}
 
 
 @router.post("/{config_id}/emulator/stop")
 def stop_emulator(config_id: str):
-    ok = bool(_with_device(config_id, lambda d: d.stop_emulator()))
+    ok, message = _emulator(config_id).stop()
     if not ok:
-        raise HTTPException(status_code=500, detail="关闭模拟器失败（同上）")
-    return {"ok": True, "action": "emulator.stop"}
+        raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
+    return {"ok": True, "action": "emulator.stop", "message": message}
 
 
 def _config_serial(cfg) -> str:
@@ -448,8 +427,11 @@ def _launch_game(cfg) -> tuple[bool, str]:
     from backend.runtime.adb_env import build_adb_command
 
     serial = _config_serial(cfg)
-    cmd = build_adb_command(["shell", "monkey", "-p", "com.tencent.KiHan",
-                             "-c", "android.intent.category.LAUNCHER", "1"])
+    # 注意：build_adb_command 是**变参**（`*args`）。传列表会拼出
+    # `[adb, ["shell", ...]]`，subprocess 直接报
+    # "expected str, bytes or os.PathLike object, not list"（M3 真机踩过）。
+    cmd = build_adb_command("shell", "monkey", "-p", "com.tencent.KiHan",
+                            "-c", "android.intent.category.LAUNCHER", "1")
     if serial and cmd:
         cmd = [cmd[0], "-s", serial, *cmd[1:]]
     try:
@@ -493,38 +475,51 @@ def _launch_snapshot(config_id: str) -> dict:
 
 
 def _run_launch_chain(config_id: str) -> None:
-    """一键启动：模拟器（未连则拉起）→ 等 adb → 启动火影。调度器由前端再调。"""
+    """一键启动：模拟器（未连则拉起）→ 等 adb → 启动火影。调度器由前端再调。
+
+    模拟器启停走 ``EmulatorController``（只发控制台命令，不构造 Device）——
+    早期版本为了发一条 ``ldconsole launch`` 会先构造整个 Device，模拟器没开时
+    卡在那里直到超时（M3 真机验证踩过）。
+    """
     cfg = config_service.get_config(config_id)
     if cfg is None:
         _launch_update(config_id, phase="error", ok=False, message="配置不存在")
         return
-    serial = _config_serial(cfg)
     try:
-        _launch_update(config_id, phase="emulator", ok=None, message="检查模拟器连接…")
-        connected = bool(get_adb_serials())
-        if not connected:
-            _launch_update(config_id, message="正在启动模拟器…")
-            ok = bool(_with_device(config_id, lambda d: d.start_emulator()))
+        from backend.services.emulator_control import EmulatorController
+
+        emulator = EmulatorController.from_config(cfg)
+        serial = _config_serial(cfg)
+
+        _launch_update(config_id, phase="emulator", ok=None,
+                       message=f"检查模拟器连接…（{emulator.describe()}）")
+        if not emulator.is_running():
+            _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
+            ok, message = emulator.start()
             if not ok:
                 _launch_update(config_id, phase="error", ok=False,
-                               message="启动模拟器失败（检查安装路径/实例索引）")
+                               message=f"启动模拟器失败：{message}")
                 return
+        else:
+            _launch_update(config_id, phase="emulator",
+                           message="模拟器已在运行，跳过启动")
 
         _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
         while time.time() < deadline:
-            serials = get_adb_serials()
-            if serial and serial in serials:
-                ready = True
-                break
-            if not serial and serials:
-                ready = True
+            serials = EmulatorController.adb_serials()
+            if serial:
+                ready = serial in serials
+            else:
+                ready = bool(serials)
+            if ready:
                 break
             time.sleep(1.0)
         if not ready:
             _launch_update(config_id, phase="error", ok=False,
-                           message=f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）")
+                           message=f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）："
+                                   f"串口 {serial or '未配置'} 未出现在 adb devices 里")
             return
 
         _launch_update(config_id, phase="game", message="启动火影…")

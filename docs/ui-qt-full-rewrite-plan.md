@@ -549,7 +549,38 @@ fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退�
    调度器由前端在 `phase=done` 时再调 `/api/scheduler/start`——后端保持单一职责，
    也避免 api 层互相调用。
 
-### 11.4 尚未做（M4/M5 清单）
+### 11.4 真机验证暴露的两个 bug（2026-12-06 已修）
+
+真机验证（`POST /api/device/Config_1/game/start` + 一键启动链）暴露两个问题，都不是"设计错"而是实现错：
+
+1. **`启动火影失败: expected str, bytes or os.PathLike object, not list`**
+   根因：`adb_env.build_adb_command(*args)` 是**变参**，而 `_launch_game` 传了一个 list →
+   拼出 `[adb, ["shell", "monkey", ...]]`，`subprocess.run` 直接报这个错。
+   修法：改为 `build_adb_command("shell", "monkey", ...)`，并加回归
+   `LaunchGameArgvTest`（断言 argv 是**扁平字符串列表**、含 `-s <串口>` 与 `monkey`）。
+
+2. **一键启动卡在"正在启动模拟器…"直到超时**
+   根因：旧实现 `_with_device(cid, lambda d: d.start_emulator())` —— 为了发一条
+   `ldconsole launch` 先构造了整个 `Device`（ControlManager 初始化 MiniTouch、
+   ScreenManager 加载 `ldopengl64.dll` / MuMu DLL 并尝试连接）。**模拟器没开时这一步会阻塞很久**。
+   修法（按用户建议）：新增 **`backend/services/emulator_control.py`**
+   （`EmulatorController` 类方法 + `EmulatorTarget` 数据类），只做
+   「读安装路径/实例索引 → 拼命令 → `subprocess.run(timeout=)`」，
+   **完全不碰 Device/DLL**；`/emulator/start|stop` 与一键启动链都改用它。
+   顺带修掉一个我自己标注过的简化：链路的"是否已在运行"改为按**配置里的串口**判断
+   （`is_running()`），不再"有任何 adb 设备就当作已连接"。
+
+**本机实测（探测脚本，不执行启动）**：
+
+| 配置 | 截图模式 | 类型 | 控制器 | start argv |
+|---|---|---|---|---|
+| Config_1/2/3/5/6 | 4（雷电） | ld | ✅ `ldconsole.exe`（D:\...\LDPlayer9） | `launch --index <N>` |
+| Config_4 | 3（MuMu） | mumu | ❌ **MuMu安装路径未配置** | `[]` |
+
+→ 雷电可以一键启动；**MuMu 需要在设置里填「MuMu安装路径」**，否则报
+"未找到模拟器控制台程序（mumu安装路径=未配置）"。
+
+### 11.5 尚未做（M4/M5 清单）
 
 - 设置页（M4）、更新弹窗/启动引导/截图超限弹窗（M5）
 - 日志历史补齐（连上后拉 `/api/utils/log-history` 合并去重）

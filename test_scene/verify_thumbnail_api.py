@@ -128,63 +128,209 @@ class WiringTest(unittest.TestCase):
                       "缩略图必须直接返回 JPEG（不要 base64 PNG）")
 
 
+class EmulatorControllerTest(unittest.TestCase):
+    """模拟器启停封装：只拼命令、不构造 Device（M3 真机卡死的修复）。"""
+
+    def _ld_cfg(self, base: str, index: int = 2, serial: str = "127.0.0.1:5555"):
+        class _Cfg:
+            def get_config(self, key, default=None):
+                table = {"模拟器类型": 1, "雷电安装路径": base,
+                         "雷电实例索引": index, "串口": serial}
+                return table.get(key, default)
+        return _Cfg()
+
+    def test_ld_command_shape(self):
+        import tempfile
+
+        from backend.services.emulator_control import EmulatorController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "ldconsole.exe").write_bytes(b"")
+            ctl = EmulatorController.from_config(self._ld_cfg(tmp))
+            self.assertTrue(ctl.supported)
+            start = ctl.build_command("start")
+            stop = ctl.build_command("stop")
+            self.assertEqual(Path(start[0]).name, "ldconsole.exe")
+            self.assertEqual(start[1:], ["launch", "--index", "2"])
+            self.assertEqual(stop[1:], ["quit", "--index", "2"])
+
+    def test_mumu_command_shape(self):
+        import tempfile
+
+        from backend.services.emulator_control import (
+            EmulatorController, EmulatorTarget,
+        )
+        from backend.core.emulator_env import KIND_MUMU
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "MuMuManager.exe"
+            exe.write_bytes(b"")
+            ctl = EmulatorController(EmulatorTarget(KIND_MUMU, exe, 3, "127.0.0.1:7555", tmp))
+            self.assertTrue(ctl.supported)
+            self.assertEqual(ctl.build_command("start")[1:], ["launch", "-v", "3"])
+            self.assertEqual(ctl.build_command("stop")[1:], ["shutdown", "-v", "3"])
+
+    def test_missing_console_reports_reason(self):
+        import tempfile
+
+        from backend.services.emulator_control import EmulatorController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctl = EmulatorController.from_config(self._ld_cfg(tmp))
+            self.assertFalse(ctl.supported)
+            ok, message = ctl.start()
+            self.assertFalse(ok)
+            self.assertIn("未找到", message)
+            self.assertEqual(ctl.build_command("start"), [])
+
+    def test_unsupported_kind(self):
+        from backend.services.emulator_control import (
+            EmulatorController, EmulatorTarget,
+        )
+
+        ctl = EmulatorController(EmulatorTarget("other", None, 0, "x", ""))
+        ok, message = ctl.stop()
+        self.assertFalse(ok)
+        self.assertIn("MuMu/雷电", message)
+
+    def test_is_running_matches_serial(self):
+        from backend.services.emulator_control import (
+            EmulatorController, EmulatorTarget,
+        )
+
+        ctl = EmulatorController(EmulatorTarget("ld", Path("x"), 0, "127.0.0.1:5555", ""))
+        orig = EmulatorController.adb_serials
+        try:
+            EmulatorController.adb_serials = staticmethod(lambda timeout=8: ["127.0.0.1:5555"])
+            self.assertTrue(ctl.is_running())
+            EmulatorController.adb_serials = staticmethod(lambda timeout=8: ["127.0.0.1:7555"])
+            self.assertFalse(ctl.is_running(), "别的模拟器在跑不算这个实例就绪")
+        finally:
+            EmulatorController.adb_serials = orig
+
+
+class LaunchGameArgvTest(unittest.TestCase):
+    """启动火影的 argv 必须是**扁平字符串列表**。
+
+    回归：`build_adb_command` 是变参（`*args`），早期代码传了一个 list →
+    拼出 `[adb, ["shell", ...]]` → subprocess 报
+    ``expected str, bytes or os.PathLike object, not list``（M3 真机验证第一颗地雷）。
+    """
+
+    def test_argv_is_flat_and_has_serial(self):
+        from backend.api import device as device_api
+
+        captured = {}
+
+        class _Done:
+            returncode = 0
+            stdout = "Events injected: 1"
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return _Done()
+
+        class _Cfg:
+            def get_config(self, key, default=None):
+                return "127.0.0.1:5555" if key == "串口" else default
+
+        orig = device_api.subprocess.run
+        device_api.subprocess.run = _fake_run
+        try:
+            ok, message = device_api._launch_game(_Cfg())
+        finally:
+            device_api.subprocess.run = orig
+        self.assertTrue(ok, message)
+        cmd = captured["cmd"]
+        self.assertIsInstance(cmd, list)
+        for item in cmd:
+            self.assertIsInstance(item, str, f"argv 里混进了非字符串：{item!r}")
+        self.assertIn("-s", cmd)
+        self.assertIn("127.0.0.1:5555", cmd)
+        self.assertIn("monkey", cmd)
+        self.assertIn("com.tencent.KiHan", cmd)
+        self.assertIn("timeout", captured["kwargs"])
+
+    def test_config_serial_normalizes_fullwidth_colon(self):
+        from backend.api import device as device_api
+
+        class _Cfg:
+            def get_config(self, key, default=None):
+                return "127.0.0.1：5555" if key == "串口" else default
+
+        self.assertEqual(device_api._config_serial(_Cfg()), "127.0.0.1:5555")
+
+
 class LaunchChainTest(unittest.TestCase):
     """一键启动链状态机（不真起模拟器，全部打桩）。"""
 
     def setUp(self):
         from backend.api import device as device_api
+        from backend.services.emulator_control import EmulatorController
 
         self.api = device_api
+        self.ctl_cls = EmulatorController
         self.api._LAUNCH_STATE.clear()
-        self._orig = (device_api.get_adb_serials, device_api._with_device,
+        self._orig = (EmulatorController.from_config, EmulatorController.adb_serials,
                       device_api._launch_game, device_api.config_service.get_config)
 
     def tearDown(self):
-        (self.api.get_adb_serials, self.api._with_device,
+        (self.ctl_cls.from_config, self.ctl_cls.adb_serials,
          self.api._launch_game, self.api.config_service.get_config) = self._orig
         self.api._LAUNCH_STATE.clear()
 
-    def _stub(self, serials, emulator_ok=True, game=(True, "ok")):
+    def _stub(self, serials, emulator_ok=True, emulator_err="启动失败",
+              game=(True, "ok"), running_first=False):
+        """打桩：模拟器"启动后 adb 才出现"的真实时序（否则会白等 45s 超时）。"""
+        calls = {"start": 0}
+        state = {"started": False}
+
+        class _FakeCtl:
+            def describe(self):
+                return "ld 实例 0"
+
+            def is_running(self):
+                return running_first or state["started"] or (
+                    "127.0.0.1:5555" in serials)
+
+            def start(self):
+                calls["start"] += 1
+                if emulator_ok:
+                    state["started"] = True
+                return (emulator_ok, "已启动" if emulator_ok else emulator_err)
+
         class _Cfg:
             def get_config(self, key, default=None):
                 return "127.0.0.1:5555" if key == "串口" else default
 
-        self.api.get_adb_serials = lambda: list(serials)
-        self.api._with_device = lambda cid, action: emulator_ok
+        def _serials(timeout=8):
+            if state["started"] or running_first:
+                return ["127.0.0.1:5555"]
+            return list(serials)
+
+        self.ctl_cls.from_config = classmethod(lambda cls, cfg: _FakeCtl())
+        self.ctl_cls.adb_serials = staticmethod(_serials)
         self.api._launch_game = lambda cfg: game
         self.api.config_service.get_config = lambda cid: _Cfg()
+        return calls
 
     def test_happy_path_skips_emulator_when_connected(self):
-        self._stub(["127.0.0.1:5555"])
+        calls = self._stub(["127.0.0.1:5555"])
         self.api._run_launch_chain("Config_1")
         state = self.api._launch_snapshot("Config_1")
         self.assertEqual(state["phase"], "done")
         self.assertTrue(state["ok"])
         self.assertIn("火影", state["message"])
+        self.assertEqual(calls["start"], 0, "已连接时不该再启动模拟器")
 
     def test_starts_emulator_when_disconnected(self):
-        calls = {"emulator": 0}
-
-        class _Cfg:
-            def get_config(self, key, default=None):
-                return "127.0.0.1:5555" if key == "串口" else default
-
-        self.api.get_adb_serials = lambda: ["127.0.0.1:5555"]
-        self.api._launch_game = lambda cfg: (True, "ok")
-        self.api.config_service.get_config = lambda cid: _Cfg()
-
-        def _with_device(cid, action):
-            calls["emulator"] += 1
-            return True
-
-        self.api._with_device = _with_device
-        # 第一次查询"无设备" → 触发启动模拟器；之后的轮询返回有设备
-        seq = iter([[], ["127.0.0.1:5555"]] + [["127.0.0.1:5555"]] * 50)
-        self.api.get_adb_serials = lambda: next(seq, ["127.0.0.1:5555"])
+        calls = self._stub([])
         self.api._run_launch_chain("Config_1")
         state = self.api._launch_snapshot("Config_1")
+        self.assertEqual(calls["start"], 1, "未连接时必须启动一次模拟器")
         self.assertEqual(state["phase"], "done")
-        self.assertEqual(calls["emulator"], 1, "未连接时必须启动一次模拟器")
 
     def test_game_failure_reports_error(self):
         self._stub(["127.0.0.1:5555"], game=(False, "启动火影失败: 包名不存在"))
@@ -195,19 +341,11 @@ class LaunchChainTest(unittest.TestCase):
         self.assertIn("包名不存在", state["message"])
 
     def test_emulator_failure_reports_error(self):
-        self.api.get_adb_serials = lambda: []
-        self.api._with_device = lambda cid, action: False
-        self.api._launch_game = lambda cfg: (True, "ok")
-
-        class _Cfg:
-            def get_config(self, key, default=None):
-                return "127.0.0.1:5555" if key == "串口" else default
-
-        self.api.config_service.get_config = lambda cid: _Cfg()
+        self._stub([], emulator_ok=False, emulator_err="未找到模拟器控制台程序")
         self.api._run_launch_chain("Config_1")
         state = self.api._launch_snapshot("Config_1")
         self.assertEqual(state["phase"], "error")
-        self.assertIn("模拟器", state["message"])
+        self.assertIn("未找到模拟器控制台程序", state["message"])
 
     def test_status_defaults(self):
         state = self.api._launch_snapshot("Config_unknown")
