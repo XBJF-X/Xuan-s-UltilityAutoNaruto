@@ -214,58 +214,5 @@ class DialogsTest(unittest.TestCase):
             dialog.deleteLater()
 
 
-    def test_config_settings_reads_setting_dics(self):
-        """真机事故：GET /configs/{id} 返回 {id, username, setting_dics, tasks}，
-        字段在 setting_dics 里；直接读顶层会得到空表单（只剩设备按钮）。"""
-        from ui.dialogs.config_settings import ConfigSettingsDialog
-
-        payload = {
-            "id": "Config_1",
-            "username": "玄不救非",
-            "config_type": "持久",
-            "tasks": {},
-            "setting_dics": {
-                "用户名": "玄不救非",
-                "串口": "emulator-5560",
-                "截图模式": 4,
-                "控制模式": 0,
-                "雷电实例索引": 3,
-                "扫描间隔": 1000,
-                "二级密码": "111111",
-                "调试模式": 0,
-                "保存截图": 0,
-                "键位": [[1, 2], [3, 4]],
-            },
-        }
-        dialog = ConfigSettingsDialog("Config_1", payload, None, http=None)
-        try:
-            keys = [f.key for f in dialog._fields]
-            for expected in ("串口", "截图模式", "雷电实例索引", "二级密码", "键位"):
-                self.assertIn(expected, keys, f"配置设置缺少字段 {expected}")
-            self.assertGreaterEqual(len(keys), 9)
-            self.assertEqual(dialog.changes(), [], "刚打开时不该有改动")
-        finally:
-            dialog.deleteLater()
-
-    def test_config_settings_validation(self):
-        from ui.dialogs.config_settings import ConfigSettingsDialog
-
-        payload = {"username": "u", "setting_dics": {"串口": "emulator-5560",
-                                                     "二级密码": ""}}
-        dialog = ConfigSettingsDialog("Config_1", payload, None, http=None)
-        try:
-            for field in dialog._fields:
-                if field.key == "串口":
-                    field.widget.setText("192.168.1.2:16384")     # 合法
-            self.assertTrue(dialog._validate(
-                next(f for f in dialog._fields if f.key == "串口"), "emulator-5560") == "")
-            self.assertIn("串口格式", dialog._validate(
-                next(f for f in dialog._fields if f.key == "串口"), "emulator-abc"))
-            self.assertIn("六位", dialog._validate(
-                next(f for f in dialog._fields if f.key == "二级密码"), "123"))
-        finally:
-            dialog.deleteLater()
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -31,13 +31,13 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--offscreen", action="store_true",
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1380x860", help="窗口尺寸 宽x高")
-    parser.add_argument("--page", default="home", choices=("home", "detail", "settings"),
+    parser.add_argument("--page", default="home",
+                        choices=("home", "detail", "settings", "config"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
     parser.add_argument("--dialog", default="",
-                        choices=("", "task_params", "config_settings", "update",
-                                 "startup", "limit"),
+                        choices=("", "task_params", "update", "startup", "limit"),
                         help="启动后弹出一个对话框并截图（评审用；不需要真实数据时配 --demo）")
     return parser.parse_args(argv)
 
@@ -68,20 +68,6 @@ def _demo_dialog(kind: str, window, app):
             }
         dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window,
                                   intro=intro or "购买体力任务（按次数购买，可设定买完是否立刻消耗）")
-    elif kind == "config_settings":
-        import json as _json
-
-        from ui.dialogs.config_settings import ConfigSettingsDialog
-
-        try:
-            cfg_path = Path(__file__).resolve().parent.parent / "config" / "Config_1.json"
-            data = _json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(f"读取配置失败，用最小样张: {exc}")
-            data = {"用户名": "示例", "串口": "emulator-5560", "截图模式": 4,
-                    "雷电实例索引": 3, "扫描间隔": 1000, "二级密码": "111111",
-                    "调试模式": 0, "保存截图": 0, "错误自动截图": True}
-        dialog = ConfigSettingsDialog("Config_1", data, window, http=window.http)
     elif kind == "update":
         from ui.dialogs.update import UpdateDialog
 
@@ -127,6 +113,13 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(delay, window.open_detail_demo)
     elif args.page == "settings":
         QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
+    elif args.page == "config":
+        # 进二级页后再点 ⚙（评审配置设置页叠加效果）
+        def _open_config() -> None:
+            window.open_detail_demo()
+            QTimer.singleShot(1200, lambda: window._open_config_page(window._detail_cid))
+
+        QTimer.singleShot(0 if args.demo else 2600, _open_config)
     window.show()
 
     if args.screenshot:

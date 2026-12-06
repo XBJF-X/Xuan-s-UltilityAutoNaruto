@@ -36,9 +36,9 @@ CONFIG_ROLE = Qt.ItemDataRole.UserRole + 4
 
 ROW_H = px(26)
 EXPAND_H = px(26 * 3)          # 展开后最多 3 行
-CHIP_W = px(62)                # 够放 WARNING
+CHIP_W = px(20)                # 单字母圆形徽标（D/I/W/E），把宽度让给正文
 CHIP_H = px(18)
-TIME_W = px(58)
+TIME_W = px(54)
 
 LEVEL_STYLE = {
     "DEBUG": (COLORS["text_tertiary"], COLORS["surface_alt"]),
@@ -191,28 +191,28 @@ class LogDelegate(QStyledItemDelegate):
         time_font.setPixelSize(px(11))
         painter.setFont(time_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        time_rect = QRect(rect.left() + px(8), rect.top(), TIME_W, ROW_H)
+        time_rect = QRect(rect.left() + px(6), rect.top(), TIME_W, ROW_H)
         painter.drawText(time_rect, int(Qt.AlignmentFlag.AlignVCenter), time_text)
 
         fg, bg = LEVEL_STYLE.get(level, LEVEL_STYLE["INFO"])
-        chip = QRect(time_rect.right() + px(4), line_center - CHIP_H // 2, CHIP_W, CHIP_H)
+        chip = QRect(time_rect.right() + px(2), line_center - CHIP_H // 2, CHIP_W, CHIP_H)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(bg))
+        painter.setBrush(QColor(fg))       # 实心圆 + 白字：宽度最小、区分度最高
         painter.drawRoundedRect(chip, CHIP_H / 2, CHIP_H / 2)
         level_font = QFont(option.font)
         level_font.setPixelSize(px(10))
         level_font.setBold(True)
         painter.setFont(level_font)
-        painter.setPen(QPen(QColor(fg)))
-        painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), level)
+        painter.setPen(QPen(QColor("#ffffff")))
+        painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), level[0])
 
         msg_font = QFont(option.font)
         msg_font.setPixelSize(px(13))
         painter.setFont(msg_font)
         color = COLORS["danger"] if level == "ERROR" else COLORS["text"]
         painter.setPen(QPen(QColor(color)))
-        msg_left = chip.right() + px(8)
-        width = max(0, rect.right() - msg_left - px(10))
+        msg_left = chip.right() + px(4)
+        width = max(0, rect.right() - msg_left - px(8))
 
         if expanded:
             body = QRect(msg_left, rect.top() + px(3), width, rect.height() - px(6))
@@ -339,6 +339,13 @@ class LogView(QWidget):
         self.follow_btn.toggled.connect(self._on_follow_toggled)
         bar.addWidget(self.follow_btn)
 
+        # 可选的额外开关槽（二级页在这里放「调试模式 / 保存截图」）
+        self._extra_box = QWidget()
+        self._extra_layout = QHBoxLayout(self._extra_box)
+        self._extra_layout.setContentsMargins(0, 0, 0, 0)
+        self._extra_layout.setSpacing(px(6))
+        bar.addWidget(self._extra_box)
+
         # 正方形 + 图标居中（QSS 里去掉 padding，否则图标会偏）
         self.clear_btn = QPushButton()
         self.clear_btn.setProperty("variant", "square")
@@ -376,6 +383,19 @@ class LogView(QWidget):
         self._update_empty()
 
     # ---- 对外接口 ----
+    def set_extra_widgets(self, items: list) -> None:
+        """在「自动滚动」右侧插入额外控件：``[(文案, widget), ...]``。
+
+        **只在构造后调用一次**（重复调用会把已有控件 reparent，导致它们变成独立窗口）。
+        """
+        if self._extra_layout.count():
+            return
+        for label, widget in items:
+            text = QLabel(label)
+            text.setProperty("role", "tertiary")
+            self._extra_layout.addWidget(text)
+            self._extra_layout.addWidget(widget)
+
     def append(self, level: str, message: str, ts: float = 0.0,
                config_id: str = "") -> None:
         self.model.append(LogRow(level, message, ts, config_id))

@@ -210,6 +210,56 @@ class DetailPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_tree_root_click_only_toggles_expand(self):
+        """点根节点只展开/收起，**不再筛选任务队列**（用户反馈的预期外行为）。"""
+        from PySide6.QtWidgets import QAbstractItemView
+
+        from ui.views.detail import DetailPage, demo_tasks_for
+        from ui.widgets.cards import CardData
+
+        page = DetailPage()
+        try:
+            page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
+            page.load_tasks(demo_tasks_for("Config_1"))
+            before = page.task_model.rowCount()
+            self.assertGreater(before, 0)
+            group_item = page.tree.topLevelItem(0)
+            self.assertTrue(group_item.isExpanded())
+            page._on_tree_click(group_item, 0)
+            self.assertEqual(page.task_model.rowCount(), before,
+                             "点根节点不该把队列筛成某个分组")
+            self.assertFalse(group_item.isExpanded(), "根节点点击应该切换展开状态")
+            # 树不允许选中 → 没有那条灰色选中背景
+            self.assertEqual(page.tree.selectionMode(),
+                             QAbstractItemView.SelectionMode.NoSelection)
+
+            # 点子节点 → 打开任务配置
+            emitted = []
+            page.task_config_requested.connect(emitted.append)
+            child = group_item.child(0)
+            page._on_tree_click(child, 0)
+            self.assertEqual(emitted, [child.text(0)])
+        finally:
+            page.deleteLater()
+
+    def test_detail_config_page_overlay(self):
+        """⚙ 打开的配置页叠加在"队列+日志"区域上，返回后回到工作区。"""
+        from ui.views.detail import DetailPage
+        from ui.widgets.cards import CardData
+
+        page = DetailPage()
+        try:
+            page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
+            payload = {"username": "玄不救非", "config_type": "持久",
+                       "setting_dics": {"串口": "emulator-5560", "截图模式": 4,
+                                        "雷电实例索引": 3, "扫描间隔": 1000}}
+            page.show_config_page(payload, None)
+            self.assertIsNot(page.right_stack.currentWidget(), page.right_stack.widget(0))
+            page.show_work_page()
+            self.assertIs(page.right_stack.currentWidget(), page.right_stack.widget(0))
+        finally:
+            page.deleteLater()
+
     def test_log_ring_buffer_and_filter(self):
         from ui.widgets.log_view import LogView
         view = LogView(max_rows=10)

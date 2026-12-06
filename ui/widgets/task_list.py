@@ -36,9 +36,10 @@ ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
 
 ROW_H = px(64)
 BAR_W = px(3)
-RUN_W = px(84)
+RUN_W = px(76)
 RUN_H = px(28)
 PILL_H = px(20)
+BUTTON_GAP = px(16)          # 状态 pill 与「立即执行」之间留一个字
 
 #: 状态 → (pill 文案, 主色, 整行底色)
 STATUS_STYLE = {
@@ -50,6 +51,48 @@ STATUS_STYLE = {
 }
 
 
+def pill_color_for(status: str, enabled: bool) -> tuple[str, str, str]:
+    """取 (文案, 主色, 行底色)；禁用的任务一律按已禁用渲染。"""
+    key = status if enabled else "disabled"
+    return STATUS_STYLE.get(key, STATUS_STYLE["waiting"])
+
+
+def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool,
+               title_font: QFont, pill_font: QFont) -> dict:
+    """计算一行的排版（delegate 画、view 命中测试都必须用这一份）。
+
+    布局：``[优先级] 任务名……  [状态] 一个字 [立即执行]``
+    —— 状态紧跟名字，按钮紧跟状态（用户反馈：别把按钮甩到最右边）。
+    """
+    pill_text, _color, _bg = pill_color_for(status, enabled)
+    title_metrics = QFontMetrics(title_font)
+    prefix = f"[{priority}] "
+    prefix_w = title_metrics.horizontalAdvance(prefix)
+    pill_w = max(px(48), QFontMetrics(pill_font).horizontalAdvance(pill_text) + px(16))
+
+    x_text = rect.left() + BAR_W + px(12)
+    # 名字用剩余宽度 elide：保证 pill / 按钮位置稳定且贴在一起
+    room = rect.width() - (x_text - rect.left()) - prefix_w - pill_w - BUTTON_GAP - RUN_W - px(10)
+    name_space = max(px(24), room)
+    shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, name_space)
+    y_title = rect.top() + px(8)
+
+    prefix_rect = QRect(x_text, y_title, prefix_w, px(22))
+    name_rect = QRect(x_text + prefix_w, y_title, name_space, px(22))
+    pill_rect = QRect(name_rect.right() + px(8), y_title + (px(22) - PILL_H) // 2,
+                     pill_w, PILL_H)
+    button = QRect(pill_rect.right() + BUTTON_GAP, rect.center().y() - RUN_H // 2,
+                   RUN_W, RUN_H)
+    return {
+        "prefix": prefix, "prefix_rect": prefix_rect,
+        "name_rect": name_rect, "shown": shown,
+        "pill_rect": pill_rect, "pill_text": pill_text,
+        "button_rect": button,
+        "meta_rect": QRect(x_text, rect.top() + px(36), name_space + prefix_w + pill_w,
+                           px(18)),
+    }
+
+
 @dataclass
 class TaskRow:
     name: str
@@ -58,11 +101,6 @@ class TaskRow:
     status: str = "waiting"      # running / ready / waiting / failed / disabled
     next_run: str = "—"          # "2026-12-06 05:01:00" 或 "—"
     enabled: bool = True
-
-
-def run_button_rect(rect: QRect) -> QRect:
-    """「立即执行」按钮的位置（delegate 画它、view 用它命中测试，必须同一套算法）。"""
-    return QRect(rect.right() - RUN_W - px(10), rect.center().y() - RUN_H // 2, RUN_W, RUN_H)
 
 
 class TaskModel(QAbstractListModel):
@@ -118,9 +156,7 @@ class TaskDelegate(QStyledItemDelegate):
         rect = option.rect
         enabled = bool(index.data(ENABLED_ROLE))
         status = str(index.data(STATUS_ROLE) or "waiting")
-        if not enabled:
-            status = "disabled"
-        pill_text, pill_color, row_bg = STATUS_STYLE.get(status, STATUS_STYLE["waiting"])
+        _pill_text, pill_color, row_bg = pill_color_for(status, enabled)
 
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
@@ -130,70 +166,56 @@ class TaskDelegate(QStyledItemDelegate):
         painter.fillRect(QRect(rect.left(), rect.top(), BAR_W, rect.height()),
                          QColor(pill_color))
 
-        button = run_button_rect(rect)
-        # 状态 pill 紧跟在任务名后面（左对齐），右侧留给「立即执行」
-        right_limit = button.left() - px(6)
-
-        # ---- 主行：[001] 任务名  状态 ----
-        title_font = QFont(painter.font())
+        # ---- 排版（与命中测试共用 layout_row）----
+        title_font = QFont(option.font)
         title_font.setPixelSize(px(15))
         title_font.setBold(True)
-        painter.setFont(title_font)
-        priority = int(index.data(PRIORITY_ROLE) or 0)
-        prefix = f"[{priority}] "   # 基础优先级可能是负数（后端语义：越小越先执行）
-        metrics = painter.fontMetrics()
-        x_text = rect.left() + BAR_W + px(12)
-        prefix_w = metrics.horizontalAdvance(prefix)
-        title_rect = QRect(x_text, rect.top() + px(8), right_limit - x_text, px(22))
-        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        painter.drawText(title_rect,
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                         prefix)
-
-        name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        # 先量 pill，再用剩余宽度 elide 任务名
-        pill_font = QFont(painter.font())
+        pill_font = QFont(option.font)
         pill_font.setPixelSize(px(12))
         pill_font.setBold(True)
-        pill_w = max(px(48), QFontMetrics(pill_font).horizontalAdvance(pill_text) + px(16))
-        name_space = max(0, right_limit - x_text - prefix_w - pill_w - px(8))
-        painter.setPen(QPen(QColor(COLORS["text"] if enabled else COLORS["text_tertiary"])))
-        painter.setFont(title_font)
-        shown = metrics.elidedText(name, Qt.TextElideMode.ElideRight, name_space)
-        name_rect = QRect(x_text + prefix_w, title_rect.top(), name_space, px(22))
-        painter.drawText(name_rect,
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), shown)
+        name = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        geometry = layout_row(rect, name, int(index.data(PRIORITY_ROLE) or 0),
+                              status, enabled, title_font, pill_font)
 
-        # 状态 pill 紧跟在任务名后面（用户反馈：状态要和任务名挨着）
-        pill = QRect(name_rect.left() + metrics.horizontalAdvance(shown) + px(8),
-                     title_rect.top() + (px(22) - PILL_H) // 2, pill_w, PILL_H)
+        # ---- 主行：[优先级] 任务名  状态 ----
+        painter.setFont(title_font)
+        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
+        painter.drawText(geometry["prefix_rect"],
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         geometry["prefix"])
+        painter.setPen(QPen(QColor(COLORS["text"] if enabled else COLORS["text_tertiary"])))
+        painter.drawText(geometry["name_rect"],
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         geometry["shown"])
+
+        pill = geometry["pill_rect"]
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(pill_color))
         painter.drawRoundedRect(pill, PILL_H // 2, PILL_H // 2)
         painter.setFont(pill_font)
         painter.setPen(QPen(QColor("#ffffff")))
-        painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), pill_text)
+        painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), geometry["pill_text"])
 
         # ---- 副行：下次执行 ----
-        meta_font = QFont(painter.font())
+        meta_font = QFont(option.font)
         meta_font.setPixelSize(px(13))
-        meta_font.setBold(False)
         painter.setFont(meta_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
         next_run = str(index.data(NEXT_ROLE) or "—")
-        meta_rect = QRect(x_text, rect.top() + px(36), right_limit - x_text, px(18))
+        meta_rect = geometry["meta_rect"]
         painter.drawText(meta_rect,
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          painter.fontMetrics().elidedText(
                              f"下次执行: {next_run}", Qt.TextElideMode.ElideRight,
                              meta_rect.width()))
 
-        # ---- 右侧：立即执行 ----
+        # ---- 右侧：立即执行（紧跟状态）----
+        button = geometry["button_rect"]
         hot = self.hover_run == index.row()
         painter.setBrush(QColor(COLORS["primary"] if hot else COLORS["card_bg"]))
         painter.setPen(QPen(QColor(COLORS["primary"]), 1))
         painter.drawRoundedRect(button, px(6), px(6))
-        btn_font = QFont(painter.font())
+        btn_font = QFont(option.font)
         btn_font.setPixelSize(px(12))
         btn_font.setBold(True)
         painter.setFont(btn_font)
@@ -224,10 +246,26 @@ class TaskList(QListView):
     def _row_name(self, index) -> str:
         return str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
+    def _geometry(self, index):
+        """用与 delegate 完全相同的字体/算法算这一行的排版（命中测试必须一致）。"""
+        title_font = QFont(self.font())
+        title_font.setPixelSize(px(15))
+        title_font.setBold(True)
+        pill_font = QFont(self.font())
+        pill_font.setPixelSize(px(12))
+        pill_font.setBold(True)
+        return layout_row(
+            self.visualRect(index), self._row_name(index),
+            int(index.data(PRIORITY_ROLE) or 0),
+            str(index.data(STATUS_ROLE) or "waiting"),
+            bool(index.data(ENABLED_ROLE)), title_font, pill_font)
+
+    def _in_run_button(self, index, pos) -> bool:
+        return self._geometry(index)["button_rect"].contains(pos)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         index = self.indexAt(event.position().toPoint())
-        if index.isValid() and run_button_rect(self.visualRect(index)).contains(
-                event.position().toPoint()):
+        if index.isValid() and self._in_run_button(index, event.position().toPoint()):
             self.execute_requested.emit(self._row_name(index))
             return
         super().mousePressEvent(event)
@@ -236,8 +274,7 @@ class TaskList(QListView):
         index = self.indexAt(event.position().toPoint())
         delegate = self._delegate()
         hot = -1
-        if index.isValid() and run_button_rect(self.visualRect(index)).contains(
-                event.position().toPoint()):
+        if index.isValid() and self._in_run_button(index, event.position().toPoint()):
             hot = index.row()
         if hot != delegate.hover_run:
             delegate.hover_run = hot

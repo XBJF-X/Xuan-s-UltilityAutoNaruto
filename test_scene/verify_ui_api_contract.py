@@ -172,9 +172,9 @@ class UiApiContractTest(unittest.TestCase):
         self.assertTrue({"username", "config_type"} <= keys,
                         f"新建配置要发 username/config_type，实际 {sorted(keys)}")
 
-    def test_config_settings_reads_setting_dics(self):
-        """配置设置必须从 setting_dics 取字段（否则整页空白）。"""
-        source = (_PROJECT_ROOT / "ui" / "dialogs" / "config_settings.py").read_text(encoding="utf-8")
+    def test_config_page_reads_setting_dics(self):
+        """配置设置页必须从 setting_dics 取字段（GET /configs/{id} 的顶层只有 id/username/...）。"""
+        source = (_PROJECT_ROOT / "ui" / "views" / "config_page.py").read_text(encoding="utf-8")
         self.assertIn('raw.get("setting_dics")', source)
 
 

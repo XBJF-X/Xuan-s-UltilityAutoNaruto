@@ -1,0 +1,363 @@
+# -*- coding: utf-8 -*-
+"""配置设置页（二级页 ⚙）：**手写分区**，叠加在"任务队列 + 实时日志"区域上。
+
+为什么不用"批量解析配置字段"的通用表单（上一版的 `ConfigSettingsDialog`）：
+配置里的字段语义各不相同——有联动（实例索引跟着截图模式）、有校验（串口/二级密码）、
+有专用编辑器（键位要截图 + 拖拽）、还有一批不该出现在界面上的内部字段
+（用户名/配置文件版本/配置类型）。批量解析只能把它们全 dump 出来，既不灵活也不好用。
+
+布局（左侧任务树保持可见，和旧版体验一致）：
+
+    ┌ 连接 ────────────────────────────┐
+    │ 串口        [ emulator-5560 ▾ ] [串口列表] │
+    │ 控制模式    MiniTouch（只读）        │
+    ├ 截图 ────────────────────────────┤
+    │ 截图模式    [ LD ▾ ]                │
+    │ 雷电实例索引 [ 3 ]  ← 仅 LD 时显示    │
+    │ MuMu实例索引 [ 1 ]  ← 仅 MuMu 时显示  │
+    ├ 运行 / 账号 / 键位 / 诊断 ──────────┤
+    └──────────────────────────────────┘
+"""
+
+from __future__ import annotations
+
+import re
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
+    QSpinBox, QVBoxLayout, QWidget,
+)
+
+from ui.resources.theme import px
+from ui.widgets.common import text_button
+
+SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
+SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
+MODE_MUMU, MODE_LD = 3, 4
+
+
+def _panel(title: str) -> tuple[QFrame, QFormLayout]:
+    panel = QFrame()
+    panel.setObjectName("Panel")
+    layout = QVBoxLayout(panel)
+    layout.setContentsMargins(px(14), px(10), px(14), px(12))
+    layout.setSpacing(px(6))
+    head = QLabel(title)
+    head.setProperty("role", "panel_title")
+    layout.addWidget(head)
+    form = QFormLayout()
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    form.setHorizontalSpacing(px(12))
+    form.setVerticalSpacing(px(8))
+    layout.addLayout(form)
+    return panel, form
+
+
+class ConfigSettingsPage(QWidget):
+    """手写配置页：只放"用户真的会改"的字段。"""
+
+    back = Signal()
+    saved = Signal(str)              # config_id
+
+    def __init__(self, config_id: str, data: dict, http=None,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.config_id = config_id
+        self._http = http
+        raw = data or {}
+        fields = raw.get("setting_dics") if isinstance(raw.get("setting_dics"), dict) else raw
+        self.fields = dict(fields or {})
+        self.username = str(raw.get("username") or self.fields.get("用户名") or config_id)
+        self._serials: list[str] = []
+        self._original = dict(self.fields)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(px(8))
+
+        # ---- 头部 ----
+        head = QHBoxLayout()
+        head.setSpacing(px(8))
+        self.back_btn = text_button("返回任务队列", "ArrowBackBold")
+        self.back_btn.clicked.connect(self.back)
+        head.addWidget(self.back_btn)
+        title = QLabel(f"{self.username} · 配置设置")
+        title.setProperty("role", "title")
+        head.addWidget(title)
+        head.addStretch(1)
+        self.reload_btn = text_button("重新载入")
+        self.reload_btn.clicked.connect(self._on_reload)
+        head.addWidget(self.reload_btn)
+        self.save_btn = text_button("保存", "CheckCircleOutlined", "primary")
+        self.save_btn.clicked.connect(self._on_save)
+        head.addWidget(self.save_btn)
+        root.addLayout(head)
+
+        # ---- 滚动区：各分区 ----
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        holder = QWidget()
+        holder_layout = QVBoxLayout(holder)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setSpacing(px(10))
+
+        holder_layout.addWidget(self._build_connection())
+        holder_layout.addWidget(self._build_screenshot())
+        holder_layout.addWidget(self._build_runtime())
+        holder_layout.addWidget(self._build_account())
+        holder_layout.addWidget(self._build_keymap())
+        holder_layout.addWidget(self._build_diagnostics())
+        holder_layout.addStretch(1)
+        scroll.setWidget(holder)
+        root.addWidget(scroll, 1)
+
+        self.hint = QLabel("")
+        self.hint.setProperty("role", "tertiary")
+        self.hint.setWordWrap(True)
+        root.addWidget(self.hint)
+
+        self._apply_mode_visibility()
+        if self._http is not None:
+            self._http.json_ready.connect(self._on_json)
+
+    # ---------------------------------------------------------------- 分区
+    def _build_connection(self) -> QFrame:
+        panel, form = _panel("连接")
+        self.serial = QComboBox()
+        self.serial.setEditable(False)
+        current = str(self.fields.get("串口") or "")
+        self._fill_serials([current] if current else [])
+        serial_row = QWidget()
+        serial_layout = QHBoxLayout(serial_row)
+        serial_layout.setContentsMargins(0, 0, 0, 0)
+        serial_layout.setSpacing(px(6))
+        serial_layout.addWidget(self.serial, 1)
+        pick = text_button("串口列表")
+        pick.clicked.connect(self._open_serial_list)
+        serial_layout.addWidget(pick)
+        form.addRow(QLabel("串口"), serial_row)
+
+        control = QLabel("MiniTouch（唯一可用）")
+        form.addRow(QLabel("控制模式"), control)
+
+        self.serial_hint = QLabel("点「串口列表」可以查看当前 adb 设备，并重启 ADB")
+        self.serial_hint.setProperty("role", "tertiary")
+        form.addRow(QLabel(""), self.serial_hint)
+        return panel
+
+    def _build_screenshot(self) -> QFrame:
+        panel, form = _panel("截图")
+        self.screen_mode = QComboBox()
+        self.screen_mode.setEditable(False)
+        for label, value in SCREEN_MODES:
+            self.screen_mode.addItem(label, value)
+        index = self.screen_mode.findData(int(self.fields.get("截图模式") or 0))
+        if index >= 0:
+            self.screen_mode.setCurrentIndex(index)
+        self.screen_mode.currentIndexChanged.connect(self._apply_mode_visibility)
+        form.addRow(QLabel("截图模式"), self.screen_mode)
+
+        self.ld_index = self._int_spin(self.fields.get("雷电实例索引"), 0, 99)
+        self.ld_row_label = QLabel("雷电实例索引")
+        form.addRow(self.ld_row_label, self.ld_index)
+
+        self.mumu_index = self._int_spin(self.fields.get("MuMu实例索引"), 0, 99)
+        self.mumu_row_label = QLabel("MuMu 实例索引")
+        form.addRow(self.mumu_row_label, self.mumu_index)
+
+        self.mode_hint = QLabel("")
+        self.mode_hint.setProperty("role", "tertiary")
+        form.addRow(QLabel(""), self.mode_hint)
+        return panel
+
+    def _build_runtime(self) -> QFrame:
+        panel, form = _panel("运行")
+        self.scan_interval = self._int_spin(self.fields.get("扫描间隔"), 100, 10000)
+        form.addRow(QLabel("扫描间隔(ms)"), self.scan_interval)
+        return panel
+
+    def _build_account(self) -> QFrame:
+        panel, form = _panel("账号")
+        self.password = QLineEdit(str(self.fields.get("二级密码") or ""))
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText("六位数字，留空表示没有")
+        form.addRow(QLabel("二级密码"), self.password)
+        return panel
+
+    def _build_keymap(self) -> QFrame:
+        panel, form = _panel("键位")
+        keymap = self.fields.get("键位")
+        count = len(keymap) if isinstance(keymap, list) else 0
+        self.keymap_label = QLabel(f"已保存 {count} 个键位")
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(px(6))
+        row_layout.addWidget(self.keymap_label, 1)
+        self.keymap_btn = text_button("打开键位配置")
+        self.keymap_btn.clicked.connect(self._open_keymap)
+        row_layout.addWidget(self.keymap_btn)
+        form.addRow(QLabel("键位"), row)
+        hint = QLabel("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）")
+        hint.setProperty("role", "tertiary")
+        hint.setWordWrap(True)
+        form.addRow(QLabel(""), hint)
+        return panel
+
+    def _build_diagnostics(self) -> QFrame:
+        panel, form = _panel("诊断")
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(px(6))
+        self.clean_btn = text_button("清理残留触点")
+        self.clean_btn.clicked.connect(self._clean_contacts)
+        row_layout.addWidget(self.clean_btn)
+        row_layout.addStretch(1)
+        form.addRow(QLabel("触摸"), row)
+        hint = QLabel("连点过程中设备端进程被杀会导致触点一直按着，用这个清一下")
+        hint.setProperty("role", "tertiary")
+        hint.setWordWrap(True)
+        form.addRow(QLabel(""), hint)
+        return panel
+
+    @staticmethod
+    def _int_spin(value, low: int, high: int) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(low, high)
+        try:
+            spin.setValue(int(value))
+        except (TypeError, ValueError):
+            spin.setValue(low)
+        return spin
+
+    # ---------------------------------------------------------------- 联动
+    def _apply_mode_visibility(self, *_args) -> None:
+        mode = int(self.screen_mode.currentData() or 0)
+        show_ld = mode == MODE_LD
+        show_mumu = mode == MODE_MUMU
+        self.ld_row_label.setVisible(show_ld)
+        self.ld_index.setVisible(show_ld)
+        self.mumu_row_label.setVisible(show_mumu)
+        self.mumu_index.setVisible(show_mumu)
+        if show_ld:
+            self.mode_hint.setText("当前使用 LD 截图：请确认雷电实例索引与多开器一致")
+        elif show_mumu:
+            self.mode_hint.setText("当前使用 MuMu 截图：请确认 MuMu 实例索引与多开器一致")
+        else:
+            self.mode_hint.setText("该截图模式不需要实例索引")
+
+    # ---------------------------------------------------------------- 动作
+    def _fill_serials(self, serials: list[str]) -> None:
+        self._serials = [str(x) for x in serials if str(x)]
+        current = self.serial.currentText() if self.serial.count() else ""
+        self.serial.clear()
+        for serial in self._serials:
+            self.serial.addItem(serial)
+        if current and current in self._serials:
+            self.serial.setCurrentText(current)
+        elif self._serials:
+            self.serial.setCurrentIndex(0)
+        elif current:
+            self.serial.addItem(current)      # 保留旧值，别让用户以为被清空了
+
+    def _open_serial_list(self) -> None:
+        if self._http is None:
+            self.hint.setText("未连接后端，无法获取串口列表")
+            return
+        from ui.dialogs.serial_list import SerialListDialog
+
+        dialog = SerialListDialog(self.config_id, self._serials, self._http,
+                                  self.serial.currentText(), self)
+        if dialog.exec() == dialog.DialogCode.Accepted:
+            chosen = dialog.selected()
+            if chosen:
+                if self.serial.findText(chosen) < 0:
+                    self.serial.addItem(chosen)
+                self.serial.setCurrentText(chosen)
+                self.hint.setText(f"已选择串口 {chosen}，记得点保存")
+
+    def _open_keymap(self) -> None:
+        if self._http is None:
+            self.hint.setText("未连接后端，无法打开键位配置")
+            return
+        from ui.dialogs.keymap import KeymapDialog
+
+        dialog = KeymapDialog(self.config_id, self.fields.get("键位") or [], self._http, self)
+        dialog.show()
+        dialog.start()
+
+    def _clean_contacts(self) -> None:
+        if self._http is None:
+            return
+        self.hint.setText("正在清理残留触点…")
+        self._http.post(f"/api/device/{self.config_id}/clean-stale-contacts", timeout=60.0)
+
+    def _on_reload(self) -> None:
+        if self._http is None:
+            return
+        self.hint.setText("正在重新载入配置…")
+        self._http.get(f"/api/configs/{self.config_id}")
+
+    def _on_json(self, path: str, data) -> None:
+        route = path.split("?")[0]
+        if route.endswith("/clean-stale-contacts"):
+            had = bool((data or {}).get("had_stale"))
+            self.hint.setText("已清理残留触点" if had else "未检测到残留触点，已清理一次")
+        elif route.endswith("/serial-list"):
+            serials = [str(x) for x in (data or {}).get("serials") or []]
+            self._fill_serials(serials)
+            self.hint.setText(f"发现 {len(serials)} 个串口")
+
+    def _on_save(self) -> None:
+        if self._http is None:
+            return
+        changes = self.changes()
+        if not changes:
+            self.hint.setText("没有改动")
+            return
+        problem = self.validate(changes)
+        if problem:
+            self.hint.setText(problem)
+            return
+        for key, value in changes:
+            self._http.put(f"/api/configs/{self.config_id}/setting",
+                           {"key": key, "value": value})
+            self.fields[key] = value
+            self._original[key] = value
+        self.hint.setText(f"已保存 {len(changes)} 项")
+        self.saved.emit(self.config_id)
+
+    # ---------------------------------------------------------------- 校验
+    def changes(self) -> list:
+        out = []
+        mode = int(self.screen_mode.currentData() or 0)
+        if mode != int(self._original.get("截图模式") or 0):
+            out.append(("截图模式", mode))
+        if mode == MODE_LD and self.ld_index.value() != int(self._original.get("雷电实例索引") or 0):
+            out.append(("雷电实例索引", self.ld_index.value()))
+        if mode == MODE_MUMU and self.mumu_index.value() != int(
+                self._original.get("MuMu实例索引") or 0):
+            out.append(("MuMu实例索引", self.mumu_index.value()))
+        if self.serial.currentText() and self.serial.currentText() != str(
+                self._original.get("串口") or ""):
+            out.append(("串口", self.serial.currentText()))
+        if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
+            out.append(("扫描间隔", self.scan_interval.value()))
+        if self.password.text().strip() != str(self._original.get("二级密码") or ""):
+            out.append(("二级密码", self.password.text().strip()))
+        return out
+
+    @staticmethod
+    def validate(changes: list) -> str:
+        for key, value in changes:
+            if key == "串口" and not SERIAL_RE.match(str(value)):
+                return "串口格式不正确：应为 emulator-5560 或 127.0.0.1:16384"
+            if key == "二级密码" and value and len(str(value)) != 6:
+                return "二级密码必须是六位数字（留空表示没有）"
+        return ""
+
+
+__all__ = ["ConfigSettingsPage", "SCREEN_MODES", "SERIAL_RE", "MODE_LD", "MODE_MUMU"]

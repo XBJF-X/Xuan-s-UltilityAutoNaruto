@@ -297,7 +297,9 @@ class MainWindow(QMainWindow):
         self.detail.pause_requested.connect(self._stop_scheduler)
         self.detail.screenshot_requested.connect(self._save_screenshot)
         # 二级页 ⚙ = 配置设置（串口/密码…）；任务参数改由左侧任务树点击打开
-        self.detail.settings_requested.connect(self._open_config_settings)
+        self.detail.config_requested.connect(self._open_config_page)
+        self.detail.field_changed.connect(self._on_detail_field_changed)
+        self.detail.config_changed.connect(self._on_config_changed)
         self.detail.feedback_requested.connect(self._open_log_dir)
         self.detail.task_config_requested.connect(self._on_task_config_requested)
         self.detail.execute_task.connect(self._on_execute_task)
@@ -466,6 +468,7 @@ class MainWindow(QMainWindow):
             return
         self._detail_cid = card_id
         self.detail.set_card(data)
+        self.detail.show_work_page()      # 进卡片时总是先看任务队列（别停在配置页）
         if self.demo:
             self.detail.load_tasks(demo_tasks_for(card_id))
             self.detail.load_logs(demo_logs())
@@ -710,6 +713,15 @@ class MainWindow(QMainWindow):
         self._config_tasks[config_id] = data.get("tasks") or {}
         snap = self._snapshots.get(config_id) or {}
         card = next((c for c in self._all_cards if c.id == config_id), None)
+        if self._detail_cid == config_id:
+            # 日志面板右上角的「调试模式 / 保存截图」开关跟着配置走
+            fields = data.get("setting_dics") or {}
+
+            def _on(key: str) -> bool:
+                value = fields.get(key)
+                return str(value).strip().lower() in ("1", "true")
+
+            self.detail.set_toggles(_on("调试模式"), _on("保存截图"))
         if not snap.get("tasks"):
             rows = self._tasks_from_config(data)
             if self._detail_cid == config_id:
@@ -939,27 +951,33 @@ class MainWindow(QMainWindow):
         """任务树里点任务 → 打开该任务的配置（介绍 + 执行参数）。"""
         self._open_task_params(self._detail_cid, task_name)
 
-    def _open_config_settings(self, config_id: str) -> None:
-        """二级页 ⚙：配置级设置（串口/二级密码/分辨率…），不是任务参数。"""
+    def _open_config_page(self, config_id: str) -> None:
+        """二级页 ⚙：把配置设置页叠加到"队列+日志"区域上（左侧任务树保持可见）。"""
         if self._http is None:
             return
         data = self._config_detail.get(config_id) or {}
         if not data:
             self._status("配置还没加载完，稍等一下再点")
             return
-        from ui.dialogs.config_settings import ConfigSettingsDialog
+        self.detail.show_config_page(data, self._http)
 
-        dialog = ConfigSettingsDialog(config_id, data, self, http=self._http)
-        dialog.saved.connect(self._save_config_settings)
-        dialog.exec()
+    def _on_detail_field_changed(self, key: str) -> None:
+        """日志面板上的开关（调试模式 / 保存截图）——切换即写盘。"""
+        if self._http is None or not self._detail_cid:
+            return
+        pending = self.detail.pending_field()
+        if not pending or pending[0] != key:
+            return
+        self._http.put(f"/api/configs/{self._detail_cid}/setting",
+                       {"key": key, "value": pending[1]})
+        self._status(f"{self._detail_cid}：{key} 已{'开启' if pending[1] else '关闭'}")
 
-    def _save_config_settings(self, config_id: str, items: list) -> None:
+    def _on_config_changed(self, config_id: str) -> None:
+        """配置页保存成功 → 回读配置，让任务树/卡片同步。"""
         if self._http is None:
             return
-        for key, value in items:
-            self._http.put(f"/api/configs/{config_id}/setting", {"key": key, "value": value})
-        self._status(f"{config_id}：已保存 {len(items)} 项配置")
-        QTimer.singleShot(600, lambda: self._http.get(f"/api/configs/{config_id}"))
+        self._http.get(f"/api/configs/{config_id}")
+        self._status(f"{config_id}：配置已更新")
 
     def _save_task_params(self, config_id: str, task_name: str, items: list) -> None:
         if self._http is None:
