@@ -67,7 +67,7 @@ class DetailPage(QWidget):
         self.subtitle.setProperty("role", "tertiary")
         head.addWidget(self.subtitle)
 
-        self.status = QLabel("○ 未启动")
+        self.status = QLabel("未启动")
         self.status.setProperty("tag", "idle")
         head.addWidget(self.status)
         head.addStretch(1)

@@ -221,6 +221,13 @@ QHeaderView::section {
 QHeaderView::section:first { border-top-left-radius: 4px; }
 QTableCornerButton::section { background: %(surface)s; border: none; }
 
+/* ===== 卡片墙（QListView IconMode，卡片由 delegate 绘制）===== */
+QListView#CardWall {
+    background: transparent;
+    border: none;
+}
+QListView#CardWall::item { background: transparent; }
+
 /* ===== 滚动条（Naive 风格细条）===== */
 QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: #d9d9d9; border-radius: 5px; min-height: 30px; }

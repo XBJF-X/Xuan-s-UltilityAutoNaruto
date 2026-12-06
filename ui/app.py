@@ -15,7 +15,7 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableView,
     QVBoxLayout, QWidget,
 )
@@ -24,7 +24,8 @@ from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
 from ui.resources import icons
 from ui.resources.theme import COLORS, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
-from ui.widgets.cards import CardData, ConfigCard, make_demo_cards
+from ui.widgets.card_view import CardModel, CardView
+from ui.widgets.cards import make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.table import SimpleTableModel, level_color
 
@@ -90,7 +91,7 @@ class TopBar(QFrame):
         brand.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addWidget(brand)
 
-        self.conn = QLabel("● 未连接")
+        self.conn = QLabel("未连接")
         self.conn.setProperty("tag", "error")
         layout.addWidget(self.conn)
         layout.addStretch(1)
@@ -111,7 +112,7 @@ class TopBar(QFrame):
         layout.addWidget(help_btn)
 
     def set_connected(self, ok: bool) -> None:
-        self.conn.setText("● 已连接" if ok else "● 未连接")
+        self.conn.setText("已连接" if ok else "未连接")
         set_prop(self.conn, "tag", "success" if ok else "error")
 
 
@@ -150,90 +151,18 @@ class ModeTabs(QWidget):
 
 
 class CardGrid(QWidget):
-    """卡片网格：按窗口宽度算列数，用 QGridLayout 重排（卡片宽度固定 300）。
+    """（已废弃）M2 的 QWidget 卡片网格 → 已由 ``ui.widgets.card_view.CardView`` 取代。
 
-    ⚠️ 实测记录（M2）：这里最初用的是 Qt 官方 ``FlowLayout`` + ``QScrollArea``，
-    结果**整颗窗口多出 +107MB RSS**（6 张卡本身只有 0.6MB）——FlowLayout 的
-    ``heightForWidth`` 与滚动条的出现/消失互相触发，形成布局反馈环，每次都重新分配
-    后备缓冲。改为「算列数 + QGridLayout 重排（列数不变就直接返回）」后回到基线。
-    不要为了"看起来更优雅"换回 FlowLayout。
+    保留这段说明是因为实测结论很重要（docs/ui-qt-full-rewrite-plan.md §10.7）：
+    * FlowLayout + QScrollArea 因 heightForWidth 与滚动条互相触发 → +107MB；
+    * 改成 QGridLayout 后仍有 +100MB（≥2 行时触发），且与 QSS 无关；
+    * 最终改为 ``QListView`` IconMode + 自绘 delegate：74MB / 私有 36MB，且不随配置数增长。
+    **不要**回退到"一行一个 QWidget"的卡片。
     """
-
-    CARD_W = 300
-    SPACING = 14
-
-    card_clicked = Signal(str)
-    card_action = Signal(str, str)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._grid = QGridLayout(self)
-        self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setSpacing(self.SPACING)
-        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self._cards: dict[str, ConfigCard] = {}
-        self._cols = 0
-
-    def set_cards(self, cards: list[CardData]) -> None:
-        for card in self._cards.values():
-            self._grid.removeWidget(card)
-            card.setParent(None)
-            card.deleteLater()
-        self._cards.clear()
-        self._cols = 0
-        for data in cards:
-            card = ConfigCard(data, self)
-            card.clicked.connect(self.card_clicked)
-            card.action.connect(self.card_action)
-            self._cards[data.id] = card
-        self._relayout()
-
-    def update_card(self, data: CardData) -> None:
-        card = self._cards.get(data.id)
-        if card is not None:
-            card.apply(data)
-
-    def _columns(self) -> int:
-        """按可用宽度算列数。
-
-        预留 14px 给竖向滚动条：否则"内容变高 → 出现滚动条 → 宽度变小 → 列数变少
-        → 更高 → 滚动条持续存在…"会来回震荡（M2 实测：震荡期间整窗多出 ~100MB）。
-        预留后列数不再受滚动条出现与否影响，位置稳定。
-        """
-        usable = max(1, (self.width() or self.CARD_W) - 14)
-        return max(1, (usable + self.SPACING) // (self.CARD_W + self.SPACING))
-
-    def _relayout(self) -> None:
-        cols = self._columns()
-        if cols == self._cols:
-            return  # 列数没变就不动布局（防反馈环，见类注释）
-        self._cols = cols
-        for col in range(self._grid.columnCount()):
-            self._grid.setColumnStretch(col, 0)
-        for row in range(self._grid.rowCount()):
-            self._grid.setRowStretch(row, 0)
-        for index, card in enumerate(self._cards.values()):
-            self._grid.addWidget(card, index // cols, index % cols)
-        rows = (len(self._cards) + cols - 1) // cols if self._cards else 0
-        self._grid.setColumnStretch(cols, 1)   # 右侧留白列，避免卡片被拉伸开
-        if rows:
-            self._grid.setRowStretch(rows, 1)  # 底部留白行
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._relayout()
 
 
 class HomePage(QScrollArea):
-    """首页：可滚动的卡片区。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.grid = CardGrid()
-        self.setWidget(self.grid)
+    """（已废弃）见 ``CardGrid`` 说明；首页现在直接是 ``CardView``。"""
 
 
 class SamplePanel(QFrame):
@@ -371,9 +300,10 @@ class MainWindow(QMainWindow):
         self.status.setProperty("role", "tertiary")
         body_layout.addWidget(self.status)
 
-        self.home = HomePage()
-        self.home.grid.card_clicked.connect(self._on_card_clicked)
-        self.home.grid.card_action.connect(self._on_card_action)
+        self.home = CardView()
+        self.home.setModel(CardModel([], self.home))
+        self.home.card_clicked.connect(self._on_card_clicked)
+        self.home.card_action.connect(self._on_card_action)
         body_layout.addWidget(self.home, 1)
 
         # 首页**只放卡片**（任务队列/日志属于"点击卡片进入的二级页"，见方案 §2.2）。
@@ -409,7 +339,7 @@ class MainWindow(QMainWindow):
         kind = self.tabs.current
         cards = [c for c in self._all_cards if c.kind == "account"] \
             if kind == "account" else [c for c in self._all_cards if c.kind == "preset"]
-        self.home.grid.set_cards(cards)
+        self.home.set_cards(cards)
         self.new_btn.setText("新建账号配置" if kind == "account" else "新建任务预设")
         if self.demo:
             counts = {k: sum(1 for c in self._all_cards if c.kind == k)

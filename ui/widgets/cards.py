@@ -1,39 +1,55 @@
 # -*- coding: utf-8 -*-
-"""首页卡片（多实例总览）：封面 + 名称 + 状态 + 进度，右键菜单。
+"""卡片数据与绘制（首页多实例卡片墙）。
 
-对应 Todo 的 ``[UI]`` 条目：未启动显示默认封面、运行中显示模拟器实时画面、
-右键可控制模拟器/实例、复制/重命名/删除，单击进入详情页。
-本模块只管**展示与交互**，不直接发请求（由 ``ui/app.py`` 接到 api 客户端）。
+**为什么是"画出来的卡片"而不是"一行一个 QWidget"**：实测（docs/ui-qt-full-rewrite-plan.md §10.7）
+6 张 QWidget 卡片在窗口显示时会多占 ~100MB 工作集，而同样的视觉用
+``QListView`` + delegate 绘制只要 74MB / 私有 36MB（−115MB），并且**配置数量再多也不涨**
+（视图只画可视的那几个）。
+
+所以本模块只做两件事：
+* ``CardData``：一张卡片要显示的纯数据（状态 / 进度 / 下次执行 / 封面 pixmap）；
+* ``draw_card()``：把一张卡片画到任意 QPainter 上（delegate 与截图工具共用同一段代码）。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPixmap,
-)
-from PySide6.QtWidgets import (
-    QFrame, QLabel, QMenu, QSizePolicy, QVBoxLayout, QHBoxLayout, QWidget,
+    QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath,
+    QPen, QPixmap,
 )
 
-from ui.resources import icons
 from ui.resources.theme import COLORS
 
 CARD_W = 300
-CARD_COVER_H = 169  # 16:9
+COVER_H = 169          # 16:9
+CARD_H = 246           # 封面 + 信息区
+PAD = 12
 
-#: 卡片状态 → 角标文字与 tag 颜色
+#: 卡片状态 → (角标文字, tag 颜色)
+#
+# ⚠️ **不要**在角标文字里放 ● ○ ◐ ⏸ 这类符号：Microsoft YaHei UI 没有这些字形，
+# Qt 会触发字体回退，实测一次就多占 ~100MB 工作集（docs/ui-qt-full-rewrite-plan.md §10.8）。
+# 状态圆点由 draw_card 用 QPainter 画，不需要字形。
 STATE_BADGE = {
-    "running": ("● 运行中", "success"),
-    "starting": ("◐ 启动中", "info"),
-    "paused": ("⏸ 已暂停", "warning"),
-    "error": ("● 错误", "error"),
-    "idle": ("○ 未启动", "idle"),
+    "running": ("运行中", "success"),
+    "starting": ("启动中", "info"),
+    "paused": ("已暂停", "warning"),
+    "error": ("错误", "error"),
+    "idle": ("未启动", "idle"),
 }
 
-#: 右键菜单项（账号配置模式）
+_TAG_COLORS = {
+    "success": (COLORS["success"], COLORS["success_bg"]),
+    "info": (COLORS["primary"], COLORS["primary_bg"]),
+    "warning": (COLORS["warning"], COLORS["warning_bg"]),
+    "error": (COLORS["danger"], COLORS["danger_bg"]),
+    "idle": (COLORS["text_tertiary"], COLORS["surface_alt"]),
+}
+
+#: 右键菜单（账号配置模式）
 ACCOUNT_ACTIONS = [
     ("detail", "打开详情", "OpenInNewOutlined"),
     (None, None, None),
@@ -51,7 +67,7 @@ ACCOUNT_ACTIONS = [
     ("open_log", "打开日志目录", "FolderOpenOutlined"),
 ]
 
-#: 右键菜单项（任务预设模式）
+#: 右键菜单（任务预设模式）
 PRESET_ACTIONS = [
     ("detail", "打开详情", "OpenInNewOutlined"),
     ("run_once", "执行一次", "PlayArrowOutlined"),
@@ -64,20 +80,21 @@ PRESET_ACTIONS = [
 
 @dataclass
 class CardData:
-    """一张卡片要显示的数据（由 snapshot / 配置列表填充）。"""
+    """一张卡片要显示的数据（由配置列表 + scheduler.snapshot 填充）。"""
 
     id: str
     name: str
     kind: str = "account"           # account | preset
-    state: str = "idle"             # idle | running | paused | error | starting
+    state: str = "idle"             # idle | starting | running | paused | error
     progress: str = ""              # "6/14"
     next_run: str = ""              # "05:01"
-    cover: QPixmap | None = None    # 实时画面；None 时画默认封面
+    cover: QPixmap | None = None    # 实时缩略图；None 时画默认封面
+    subtitle: str = ""              # 额外一行（如"12 个任务"）
     tags: list[str] = field(default_factory=list)
 
 
 def _cover_path(rect: QRectF, radius: float = 8.0) -> QPainterPath:
-    """封面路径：**只圆上两角**（卡片顶边），下沿与信息区平接。"""
+    """封面路径：只圆上两角（卡片顶边），下沿与信息区平接。"""
     w, h = rect.width(), rect.height()
     r = min(radius, w / 2, h / 2)
     path = QPainterPath()
@@ -91,201 +108,152 @@ def _cover_path(rect: QRectF, radius: float = 8.0) -> QPainterPath:
     return path
 
 
-def default_cover(size: QSize, state: str, name: str) -> QPixmap:
-    """画默认封面（不依赖任何图片资源）：品牌渐变 + 首字 + 状态文案。"""
-    pm = QPixmap(size)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    rect = QRectF(0, 0, size.width(), size.height())
-    path = _cover_path(rect)
+def _default_cover_gradient(rect: QRectF, state: str) -> tuple[QLinearGradient, QColor, str]:
     grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if state in ("running", "starting"):
         grad.setColorAt(0.0, QColor(COLORS["primary"]))
         grad.setColorAt(1.0, QColor(COLORS["primary_active"]))
-        fg, hint = QColor("#ffffff"), "模拟器实时画面"
-    elif state == "paused":
+        return grad, QColor("#ffffff"), "模拟器实时画面"
+    if state == "paused":
         grad.setColorAt(0.0, QColor("#bfbfbf"))
         grad.setColorAt(1.0, QColor("#8c8c8c"))
-        fg, hint = QColor("#ffffff"), "已暂停"
-    elif state == "error":
+        return grad, QColor("#ffffff"), "已暂停"
+    if state == "error":
         grad.setColorAt(0.0, QColor(COLORS["danger"]))
         grad.setColorAt(1.0, QColor("#b71c1c"))
-        fg, hint = QColor("#ffffff"), "运行出错"
-    else:
-        grad.setColorAt(0.0, QColor("#f0f1f3"))
-        grad.setColorAt(1.0, QColor(COLORS["primary_bg"]))
-        fg, hint = QColor(COLORS["text_tertiary"]), "未启动"
+        return grad, QColor("#ffffff"), "运行出错"
+    grad.setColorAt(0.0, QColor("#f0f1f3"))
+    grad.setColorAt(1.0, QColor(COLORS["primary_bg"]))
+    return grad, QColor(COLORS["text_tertiary"]), "未启动"
+
+
+def draw_cover(painter: QPainter, rect: QRect, data: CardData) -> None:
+    """画封面区：有实时缩略图就用它，否则画默认渐变封面。"""
+    cover_rect = QRectF(rect)
+    path = _cover_path(cover_rect)
+    painter.save()
     painter.setClipPath(path)
-    painter.fillPath(path, QBrush(grad))
-
-    # 首字大字（未启动时更突出）
-    if state == "idle":
-        font = QFont()
-        font.setPixelSize(52)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(fg)
-        painter.drawText(rect.adjusted(0, -18, 0, -18), Qt.AlignmentFlag.AlignCenter,
-                         (name or "?")[:1])
-    # 状态提示
-    hint_font = QFont()
-    hint_font.setPixelSize(13)
-    painter.setFont(hint_font)
-    painter.setPen(fg)
-    painter.drawText(rect.adjusted(0, 0, 0, -10),
-                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, hint)
-    painter.end()
-    return pm
-
-
-class ConfigCard(QFrame):
-    """单个配置/预设卡片。"""
-
-    clicked = Signal(str)                # config_id
-    action = Signal(str, str)            # config_id, action_key
-
-    def __init__(self, data: CardData, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.data = data
-        self.setObjectName("Card")
-        self.setFixedWidth(CARD_W)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_menu)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-
-        self.cover = QLabel()
-        self.cover.setObjectName("CardCover")
-        self.cover.setFixedSize(CARD_W - 2, CARD_COVER_H)
-        # 不打开 setScaledContents：封面已经按 label 尺寸精确缩放过了。
-        # 打开它会让 QLabel **每次重绘都重新缩放一次**，在卡片网格/滚动区域里
-        # 反复重绘时是实打实的 CPU 与临时像素缓冲开销（M2 实测）。
-        root.addWidget(self.cover)
-
-        info = QWidget()
-        info_layout = QVBoxLayout(info)
-        info_layout.setContentsMargins(12, 10, 12, 12)
-        info_layout.setSpacing(6)
-
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        self.name_label = QLabel()
-        self.name_label.setObjectName("CardName")
-        self.badge = QLabel()
-        top.addWidget(self.name_label, 1)
-        top.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignRight)
-        info_layout.addLayout(top)
-
-        self.meta_label = QLabel()
-        self.meta_label.setProperty("role", "tertiary")
-        info_layout.addWidget(self.meta_label)
-
-        self.progress_label = QLabel()
-        self.progress_label.setProperty("role", "secondary")
-        info_layout.addWidget(self.progress_label)
-
-        root.addWidget(info)
-        self.apply(data)
-
-    # ---- 数据 ----
-    def apply(self, data: CardData) -> None:
-        self.data = data
-        self.name_label.setText(data.name)
-        badge_text, badge_tag = STATE_BADGE.get(data.state, STATE_BADGE["idle"])
-        self.badge.setText(badge_text)
-        self._set_prop(self.badge, "tag", badge_tag)
-        self.meta_label.setText(f"{data.id} · {'任务预设' if data.kind == 'preset' else '账号配置'}")
-        parts = []
-        if data.progress:
-            parts.append(f"任务 {data.progress}")
-        if data.next_run:
-            parts.append(f"下次 {data.next_run}")
-        self.progress_label.setText(" · ".join(parts) or "—")
-        self.set_cover(data.cover)
-
-    def set_cover(self, pixmap: QPixmap | None) -> None:
-        size = QSize(CARD_W - 2, CARD_COVER_H)
-        if pixmap is None or pixmap.isNull():
-            pixmap = default_cover(size, self.data.state, self.data.name)
-        else:
-            pixmap = pixmap.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+    if data.cover is not None and not data.cover.isNull():
+        scaled = data.cover.scaled(rect.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                                    Qt.TransformationMode.SmoothTransformation)
-            # 暂停/错误时叠一层灰度提示（实时画面本身可能还在推）
-            if self.data.state in ("paused", "error"):
-                pixmap = _tint(pixmap, self.data.state)
-            pixmap = _round_top(pixmap)
-        self.cover.setPixmap(pixmap)
-
-    def set_selected(self, selected: bool) -> None:
-        self._set_prop(self, "selected", "true" if selected else "false")
-
-    # ---- 交互 ----
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.data.id)
-        super().mouseReleaseEvent(event)
-
-    def _show_menu(self, pos) -> None:
-        menu = QMenu(self)
-        items = PRESET_ACTIONS if self.data.kind == "preset" else ACCOUNT_ACTIONS
-        for key, text, icon_name in items:
-            if key is None:
-                menu.addSeparator()
-                continue
-            act = menu.addAction(icons.icon(icon_name or "", COLORS["text_secondary"], 16), text)
-            act.triggered.connect(lambda _=False, k=key: self.action.emit(self.data.id, k))
-        menu.exec(self.mapToGlobal(pos))
-
-    @staticmethod
-    def _set_prop(widget: QWidget, name: str, value: str) -> None:
-        widget.setProperty(name, value)
-        style = widget.style()
-        style.unpolish(widget)
-        style.polish(widget)
-        widget.update()
+        painter.drawPixmap(rect.topLeft(), scaled)
+        if data.state in ("paused", "error"):
+            painter.fillRect(rect, QColor(0, 0, 0, 110) if data.state == "paused"
+                             else QColor(229, 57, 53, 90))
+    else:
+        grad, fg, hint = _default_cover_gradient(cover_rect, data.state)
+        painter.fillPath(path, QBrush(grad))
+        if data.state == "idle":
+            big = QFont(painter.font())
+            big.setPixelSize(52)
+            big.setBold(True)
+            painter.setFont(big)
+            painter.setPen(QPen(fg))
+            painter.drawText(QRectF(cover_rect).adjusted(0, -18, 0, -24),
+                             int(Qt.AlignmentFlag.AlignCenter), (data.name or "?")[:1])
+        small = QFont(painter.font())
+        small.setPixelSize(13)
+        painter.setFont(small)
+        painter.setPen(QPen(fg))
+        painter.drawText(QRectF(cover_rect).adjusted(0, 0, 0, -12),
+                         int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom),
+                         hint)
+    painter.restore()
 
 
-def _round_top(pixmap: QPixmap) -> QPixmap:
-    """把真实截图裁成"上两角圆角"（与默认封面视觉一致）。"""
-    pm = QPixmap(pixmap.size())
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
+def draw_card(painter: QPainter, rect: QRect, data: CardData,
+              hovered: bool = False, selected: bool = False) -> None:
+    """把整张卡片画到 ``rect``（尺寸应等于 ``CARD_W × CARD_H``）。"""
+    painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setClipPath(_cover_path(QRectF(0, 0, pm.width(), pm.height())))
-    painter.drawPixmap(0, 0, pixmap)
-    painter.end()
-    return pm
+
+    # 卡片底 + 边框（悬停/选中时主色描边）
+    body = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
+    painter.setPen(QPen(QColor(COLORS["primary"] if (hovered or selected)
+                               else COLORS["border"]), 2 if selected else 1))
+    painter.setBrush(QColor(COLORS["card_bg"]))
+    painter.drawRoundedRect(body, 8, 8)
+
+    # 封面
+    draw_cover(painter, QRect(rect.left() + 1, rect.top() + 1,
+                              rect.width() - 2, COVER_H), data)
+
+    left = rect.left() + PAD
+    width = rect.width() - PAD * 2
+    y = rect.top() + COVER_H + 10
+
+    # 第一行：名称 + 状态角标
+    name_font = QFont(painter.font())
+    name_font.setPixelSize(15)
+    name_font.setBold(True)
+    painter.setFont(name_font)
+    painter.setPen(QPen(QColor(COLORS["text"])))
+    badge_text, badge_tag = STATE_BADGE.get(data.state, STATE_BADGE["idle"])
+    badge_font = QFont(painter.font())
+    badge_font.setPixelSize(12)
+    dot = 6
+    badge_width = QFontMetrics(badge_font).horizontalAdvance(badge_text) + 16 + dot + 4
+    name_rect = QRect(left, y, width - badge_width - 6, 20)
+    metrics = QFontMetrics(name_font)
+    painter.drawText(name_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                     metrics.elidedText(data.name, Qt.TextElideMode.ElideRight,
+                                        name_rect.width()))
+
+    fg, bg = _TAG_COLORS.get(badge_tag, _TAG_COLORS["idle"])
+    badge_rect = QRect(left + width - int(badge_width), y - 1, int(badge_width), 20)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(bg))
+    painter.drawRoundedRect(badge_rect, 10, 10)
+    # 状态圆点（画出来的，不用字形——见 STATE_BADGE 上的说明）
+    painter.setBrush(QColor(fg))
+    painter.drawEllipse(QRectF(badge_rect.left() + 8, badge_rect.center().y() - dot / 2,
+                              dot, dot))
+    painter.setFont(badge_font)
+    painter.setPen(QPen(QColor(fg)))
+    painter.drawText(badge_rect.adjusted(dot + 4, 0, 0, 0),
+                     int(Qt.AlignmentFlag.AlignCenter), badge_text)
+    y += 22
+
+    # 第二行：Config_1 · 账号配置
+    meta_font = QFont(painter.font())
+    meta_font.setPixelSize(13)
+    painter.setFont(meta_font)
+    painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
+    meta = f"{data.id} · {'任务预设' if data.kind == 'preset' else '账号配置'}"
+    painter.drawText(QRect(left, y, width, 18),
+                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), meta)
+    y += 20
+
+    # 第三行：任务进度 · 下次执行
+    info_font = QFont(painter.font())
+    info_font.setPixelSize(14)
+    painter.setFont(info_font)
+    painter.setPen(QPen(QColor(COLORS["text_secondary"])))
+    parts = []
+    if data.progress:
+        parts.append(f"任务 {data.progress}")
+    if data.next_run:
+        parts.append(f"下次 {data.next_run}")
+    if not parts and data.subtitle:
+        parts.append(data.subtitle)
+    painter.drawText(QRect(left, y, width, 18),
+                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                     " · ".join(parts) or "—")
+    painter.restore()
 
 
-def _tint(pixmap: QPixmap, state: str) -> QPixmap:
-    """给已暂停/出错的实时画面叠一层灰/红蒙层。"""
-    pm = QPixmap(pixmap.size())
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.drawPixmap(0, 0, pixmap)
-    color = QColor(0, 0, 0, 110) if state == "paused" else QColor(229, 57, 53, 90)
-    painter.fillRect(pm.rect(), color)
-    painter.end()
-    return pm
+def card_center() -> QPointF:
+    return QPointF(CARD_W / 2, COVER_H / 2)
 
 
 def make_demo_cards() -> list[CardData]:
-    """M2 主题样张用的假数据（真实数据在 M3 接 snapshot）。"""
+    """主题样张 / 离线演示用的假数据。"""
     return [
         CardData("Config_1", "玄不救非", "account", "running", "6/14", "05:01"),
         CardData("Config_2", "雷电2号", "account", "idle", "", ""),
         CardData("Config_3", "小号A", "account", "paused", "3/14", "05:01"),
         CardData("Config_4", "小号B", "account", "error", "", ""),
         CardData("Config_5", "MuMu主号", "account", "starting", "0/14", ""),
-        CardData("Preset_1", "每日一条龙", "preset", "idle", "12 个任务", ""),
+        CardData("Preset_1", "每日一条龙", "preset", "idle", "", "",
+                 subtitle="12 个任务"),
     ]
-
-
-def cover_placeholder(color: str = COLORS["primary"]) -> QPointF:
-    """占位：给调用方一个"封面中心点"，实时画面缩放时用得上。"""
-    return QPointF(CARD_W / 2, CARD_COVER_H / 2)

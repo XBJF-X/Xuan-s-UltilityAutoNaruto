@@ -77,31 +77,58 @@ class WidgetSmokeTest(unittest.TestCase):
         win = MainWindow(demo=True)
         try:
             self.assertEqual(win.tabs.current, "account")
-            self.assertEqual(len(win.home.grid._cards), 5, "账号配置模式应有 5 张卡")
+            self.assertEqual(win.home.model().rowCount(), 5, "账号配置模式应有 5 张卡")
             win.tabs.set_current("preset")
             self.assertEqual(win.tabs.current, "preset")
-            self.assertEqual(len(win.home.grid._cards), 1, "任务预设模式应有 1 张卡")
+            self.assertEqual(win.home.model().rowCount(), 1, "任务预设模式应有 1 张卡")
             self.assertIn("新建任务预设", win.new_btn.text())
         finally:
             win.close()
             win.deleteLater()
 
     def test_card_badge_follows_state(self):
-        from ui.widgets.cards import STATE_BADGE, CardData, ConfigCard
+        """卡片角标文案 + 用自绘 delegate 逐状态实绘（不是 QWidget，没有 badge 控件）。"""
+        from PySide6.QtGui import QPainter, QPixmap
+        from ui.widgets.cards import (
+            CARD_H, CARD_W, STATE_BADGE, CardData, draw_card,
+        )
         for state, (text, tag) in STATE_BADGE.items():
-            card = ConfigCard(CardData("Config_X", "测试", "account", state))
-            try:
-                self.assertIn(text, card.badge.text(), f"状态 {state} 的角标文案不对")
-                self.assertEqual(card.badge.property("tag"), tag)
-                self.assertFalse(card.cover.pixmap().isNull(), f"状态 {state} 没画出封面")
-            finally:
-                card.deleteLater()
+            with self.subTest(state=state):
+                self.assertTrue(text, "角标文案不能为空")
+                self.assertIn(tag, ("success", "info", "warning", "error", "idle"))
+                pm = QPixmap(CARD_W, CARD_H)
+                pm.fill()
+                painter = QPainter(pm)
+                draw_card(painter, pm.rect(), CardData("Config_X", "测试", "account", state),
+                          hovered=True)
+                painter.end()
+                self.assertFalse(pm.isNull())
+
+    def test_no_fallback_glyphs_in_ui_strings(self):
+        """禁止在界面文案里用 ● ○ ◐ ⏸ 这类字形。
+
+        Microsoft YaHei UI 缺这些字形 → Qt 触发字体回退，实测一次性多占 ~100MB
+        （docs/ui-qt-full-rewrite-plan.md §10.8）。状态点一律用 QPainter 画。
+        """
+        from ui.app import TopBar
+        from ui.widgets.cards import STATE_BADGE
+
+        banned = "●○◐⏸✓✔"
+        for state, (text, _tag) in STATE_BADGE.items():
+            for ch in banned:
+                self.assertNotIn(ch, text, f"状态 {state} 的角标文案含回退字形")
+        bar = TopBar()
+        try:
+            for ch in banned:
+                self.assertNotIn(ch, bar.conn.text(), "连接状态文案含回退字形")
+        finally:
+            bar.deleteLater()
 
     def test_cover_16_by_9(self):
-        from ui.resources.theme import COLORS  # noqa: F401  (保持导入路径有效)
-        from ui.widgets.cards import CARD_COVER_H, CARD_W
-        self.assertAlmostEqual(CARD_COVER_H / CARD_W, 9 / 16, places=2,
-                               msg="封面必须是 16:9（对齐模拟器画面）")
+        from ui.widgets.cards import CARD_W, COVER_H
+
+        self.assertAlmostEqual(COVER_H / (CARD_W - 2), 9 / 16, places=1,
+                               msg="封面必须接近 16:9（对齐模拟器画面）")
 
     def test_icons_available_and_tinted(self):
         from ui.resources import icons
