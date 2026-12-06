@@ -16,13 +16,14 @@ from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QTableView, QVBoxLayout,
-    QWidget,
+    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableView,
+    QVBoxLayout, QWidget,
 )
 
 from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
 from ui.resources import icons
 from ui.resources.theme import COLORS, qss
+from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
 from ui.widgets.cards import CardData, ConfigCard, make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.table import SimpleTableModel, level_color
@@ -332,6 +333,22 @@ class MainWindow(QMainWindow):
         self.topbar.update.connect(lambda: self._status("更新弹窗（M5）"))
         outer.addWidget(self.topbar)
 
+        self.detail = DetailPage()
+        self.detail.back.connect(self._back_to_home)
+        self.detail.start_requested.connect(
+            lambda cid: self._status(f"{cid}：启动调度器（M3 接后端）"))
+        self.detail.pause_requested.connect(
+            lambda cid: self._status(f"{cid}：暂停调度器（M3 接后端）"))
+        self.detail.screenshot_requested.connect(
+            lambda cid: self._status(f"{cid}：截图（M3 接后端）"))
+        self.detail.settings_requested.connect(
+            lambda cid: self._status(f"{cid}：配置参数（M4）"))
+        self.detail.execute_task.connect(
+            lambda cid, name: self._status(f"{cid}：立即执行 {name}（M3 接后端）"))
+        self.detail.toggle_task.connect(
+            lambda cid, name, on: self._status(
+                f"{cid}：{'启用' if on else '禁用'} {name}（M3 接后端）"))
+
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(16, 12, 16, 14)
@@ -368,6 +385,12 @@ class MainWindow(QMainWindow):
             self.sample = None
 
         outer.addWidget(body)
+        # 首页 ↔ 二级页（点卡片进入；返回按钮回首页）
+        self.stack = QStackedWidget()
+        self.stack.addWidget(body)
+        self.stack.addWidget(self.detail)
+        self._home = body
+        outer.addWidget(self.stack)
         self.setCentralWidget(root)
         self._refresh_cards()
 
@@ -398,10 +421,33 @@ class MainWindow(QMainWindow):
         self._refresh_cards()
 
     def _on_card_clicked(self, card_id: str) -> None:
-        self._status(f"打开详情：{card_id}（M3 接详情页）")
+        self.open_detail(card_id)
 
     def _on_card_action(self, card_id: str, action: str) -> None:
+        if action == "detail":
+            self.open_detail(card_id)
+            return
         self._status(f"{card_id} → {action}（M3 接后端 API）")
+
+    def open_detail(self, card_id: str) -> None:
+        """进入二级页；演示模式下顺带灌假任务与假日志。"""
+        data = next((c for c in self._all_cards if c.id == card_id), None)
+        if data is None:
+            return
+        self.detail.set_card(data)
+        if self.demo:
+            self.detail.load_tasks(demo_tasks_for(card_id))
+            self.detail.load_logs(demo_logs())
+        self.stack.setCurrentWidget(self.detail)
+
+    def open_detail_demo(self, index: int = 0) -> None:
+        """给 ``--page detail`` 用：直接打开第 N 张卡片的详情（只用于截图/评审）。"""
+        kinds = [c for c in self._all_cards if c.kind == "account"]
+        if 0 <= index < len(kinds):
+            self.open_detail(kinds[index].id)
+
+    def _back_to_home(self) -> None:
+        self.stack.setCurrentWidget(self._home)
 
     # ---- 通信 ----
     def _on_parsed(self, frame: dict) -> None:

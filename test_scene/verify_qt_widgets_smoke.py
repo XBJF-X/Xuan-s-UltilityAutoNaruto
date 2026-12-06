@@ -126,6 +126,87 @@ class WidgetSmokeTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class DetailPageTest(unittest.TestCase):
+    """二级页：卡片进入、任务队列、日志流（现代 delegate 版）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_detail_loads_card_and_tasks(self):
+        from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
+        from ui.widgets.cards import CardData
+        page = DetailPage()
+        try:
+            page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
+            self.assertIn("玄不救非", page.title.text())
+            self.assertIn("运行中", page.status.text())
+            self.assertTrue(page.btn_pause.isEnabled(), "运行中应可暂停")
+            self.assertFalse(page.btn_start.isEnabled(), "运行中不能再点启动")
+
+            page.load_tasks(demo_tasks_for("Config_1"))
+            self.assertEqual(page.task_model.rowCount(), 9)
+            self.assertEqual(page.task_count.text(), "(9)")
+            page.filter_group("活动")
+            self.assertEqual(page.task_model.rowCount(), 3)
+            page.filter_group(None)
+            self.assertEqual(page.task_model.rowCount(), 9)
+
+            page.load_logs(demo_logs(26))
+            self.assertEqual(page.logs.model.rowCount(), 26)
+            self.assertTrue(page.logs.view.isVisibleTo(page))
+        finally:
+            page.deleteLater()
+
+    def test_log_ring_buffer_and_filter(self):
+        from ui.widgets.log_view import LogView
+        view = LogView(max_rows=10)
+        try:
+            for i in range(30):
+                view.append("INFO" if i % 2 else "ERROR", f"line {i}")
+            self.assertEqual(view.model.rowCount(), 10, "环形缓冲应封顶到 10 条")
+            self.assertEqual(view.proxy.rowCount(), 10)
+            view._chips["ERROR"].setChecked(True)
+            self.assertTrue(0 < view.proxy.rowCount() < 10, "级别过滤后应变少")
+            view.search.setText("line 2")
+            for row in range(view.proxy.rowCount()):
+                msg = view.proxy.data(view.proxy.index(row, 0), 0x0103)
+                self.assertIn("line 2", str(msg))
+        finally:
+            view.deleteLater()
+
+    def test_delegate_paints_without_error(self):
+        """把 delegate 画到一张 pixmap 上——覆盖 paint 分支，防止回归。"""
+        from PySide6.QtGui import QPixmap
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        from ui.widgets.cards import CardData
+        from ui.widgets.task_list import TaskDelegate, TaskModel, demo_tasks
+        from ui.widgets.log_view import LogDelegate, LogModel, LogRow
+
+        for model, delegate in ((LogModel(10), LogDelegate()),
+                                (TaskModel(demo_tasks()), TaskDelegate())):
+            try:
+                if isinstance(model, LogModel):
+                    model.append(LogRow("ERROR", "任务失败: 忍界指引"))
+                idx = model.index(0, 0)
+                option = QStyleOptionViewItem()
+                option.rect = option.rect.adjusted(0, 0, 300, 56)
+                pm = QPixmap(320, 60)
+                pm.fill()
+                from PySide6.QtGui import QPainter
+
+                painter = QPainter(pm)
+                delegate.paint(painter, option, idx)
+                painter.end()
+                self.assertFalse(pm.isNull())
+            finally:
+                model.deleteLater()
+                delegate.deleteLater()
+        CardData("x", "y")  # 保持导入路径有效（防误删）
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
 class ProtocolParseTest(unittest.TestCase):
     """WS 帧归一（与 frontend/src/api/ws/protocol.ts 同语义）。"""
 
@@ -183,7 +264,7 @@ class ProtocolParseTest(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
-    for case in (ThemeTokenTest, WidgetSmokeTest, ProtocolParseTest):
+    for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

@@ -31,6 +31,8 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--offscreen", action="store_true",
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1300x860", help="窗口尺寸 宽x高")
+    parser.add_argument("--page", default="home", choices=("home", "detail"),
+                        help="启动后直接打开的页面（截图/评审用）")
     return parser.parse_args(argv)
 
 
@@ -56,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow(port=args.port, demo=args.demo, sample=args.sample)
     window.resize(width, height)
+    if args.page == "detail":
+        window.open_detail_demo()
     window.show()
 
     if args.screenshot:

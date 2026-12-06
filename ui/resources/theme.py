@@ -141,6 +141,9 @@ QPushButton[variant="primary"] {
 }
 QPushButton[variant="primary"]:hover { background: %(primary_hover)s; border-color: %(primary_hover)s; color: #ffffff; }
 QPushButton[variant="primary"]:pressed { background: %(primary_active)s; border-color: %(primary_active)s; }
+QPushButton[variant="primary"]:disabled {
+    background: %(border_strong)s; border-color: %(border_strong)s; color: #ffffff;
+}
 QPushButton[variant="danger"] { color: %(danger)s; border-color: %(border_strong)s; }
 QPushButton[variant="danger"]:hover { color: #ffffff; background: %(danger)s; border-color: %(danger)s; }
 QPushButton[variant="text"] { border: none; background: transparent; padding: 4px 6px; }
@@ -153,6 +156,24 @@ QPushButton[variant="tab"]:hover { color: %(primary)s; }
 QPushButton[variant="tab"][active="true"] {
     color: %(primary)s; font-weight: 600;
     border-bottom: 2px solid %(primary)s;
+}
+
+/* ===== 过滤 chips（日志级别 / 跟随最新）===== */
+QPushButton[variant="chip"] {
+    background: %(card_bg)s;
+    border: 1px solid %(border_strong)s;
+    border-radius: 12px;
+    padding: 2px 12px;
+    min-height: 22px;
+    font-size: 13px;
+    color: %(text_secondary)s;
+}
+QPushButton[variant="chip"]:hover { border-color: %(primary)s; color: %(primary)s; }
+QPushButton[variant="chip"]:checked {
+    background: %(primary_bg)s;
+    border-color: %(primary)s;
+    color: %(primary)s;
+    font-weight: 600;
 }
 
 /* ===== 输入类 ===== */
