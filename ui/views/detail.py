@@ -248,6 +248,13 @@ class DetailPage(QWidget):
     def _on_show_disabled(self, _checked: bool) -> None:
         self.filter_group(self._current_group)
 
+    def current_task_name(self) -> str | None:
+        """当前选中的任务名（参数面板用）。"""
+        index = self.task_list.currentIndex()
+        if not index.isValid() or not 0 <= index.row() < self.task_model.rowCount():
+            return None
+        return self.task_model.row_at(index.row()).name
+
     def _select_task(self, name: str) -> None:
         for i in range(self.task_model.rowCount()):
             if self.task_model.row_at(i).name == name:

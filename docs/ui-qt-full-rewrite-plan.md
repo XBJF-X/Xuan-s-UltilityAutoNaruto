@@ -648,12 +648,46 @@ fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退�
 
 顺带：布尔项保存时**保留原有大小写**（`setting.ini` 里既有 `True` 也有 `true`，不做无意义改写）。
 
-### 11.11 尚未做（M4.2 / M5 清单）
+### 11.12 A+B：参数面板 + 四个弹窗（2026-12-06）
 
-- 设置页（M4）、更新弹窗/启动引导/截图超限弹窗（M5）
-- 日志历史补齐（连上后拉 `/api/utils/log-history` 合并去重）
-- 卡片右键「打开日志目录」（需要按 username 定位目录）
+**A. 任务参数面板（详情页 ⚙）** — `ui/dialogs/task_params.py`
+
+* schema 来自 `GET /api/configs/default-tasks` → `任务.<名>.执行参数`，
+  支持三类控件：`INT`→数字框（`最小值/最大值`）、`BOOL`→复选框、`COMBOX`→下拉
+  （**`当前值` 是枚举下标**，所以提交的是 index 不是文本）；
+* 当前值来自 `GET /api/configs/{id}` → `tasks.<名>.执行参数`，缺省回落 schema 默认值；
+* 每个参数下面直接显示 `描述`（原前端也这么放，比 tooltip 好读）；
+* **只提交改动项** → `PUT /api/configs/{id}/task/{名}/param/{参数}`，保存后回读配置；
+* 没选中任务时点 ⚙ → 状态栏提示"请先在任务队列里选中一个任务"。
+
+**B. 三个弹窗**
+
+| 弹窗 | 文件 | 要点 |
+|---|---|---|
+| 更新 | `ui/dialogs/update.py` | 分支**按版本线推导**（`0.18.x → v18`，后端只放行同线 + dev，默认给 v17 必然被拒）；提交列表用 `SimpleTableModel`；热更新 `apply-update`、大更新 `update_type=full` 时**换按钮**为"下载并安装（大更新）"（热更新做不到）；进度 800ms 轮询 `update-status`；回滚走 `update-packages` + `rollback` |
+| 启动引导 | `ui/dialogs/startup_notice.py` | `启动提示=True` 时弹一次；**15 秒倒计时**内按钮禁用、Esc 无效；勾「不再提示」写回 `启动提示=False`；Vue 版的"跳转反馈界面"改成「打开日志目录」（反馈弹窗还没迁移） |
+| 截图超限 | `ui/dialogs/limit_notice.py` | WS `screenshot_limit` 事件驱动；**只能手动关闭**（无关闭叉、Esc 无效）；每配置每次运行只弹一次、多条排队（"另有 N 条待查看"）；一键关闭 = `PUT /api/configs/{id}/setting {key:"保存截图", value:0}` |
+
+**顺手修的两处**
+
+* `MainWindow.http` 属性：让 `--dialog` 样张脚本能复用真实 HTTP 客户端
+  （之前硬编码 `None`，实机截图里一直显示"未连接后端"）；
+* 更新弹窗 `http=None`（演示/截图）时不再连信号，也不会派发请求。
+
+**新增回归**：`test_scene/verify_qt_dialogs.py` **11 项**（schema→控件映射、只提交改动、
+COMBOX 提交下标、空 schema 占位、无后端可用、提交列表渲染、大更新换按钮、进度条、
+截图超限幂等、启动引导倒计时、分支跟随版本线）。
+
+截图：`docs/ui-m4-task-params.png`、`docs/ui-m4-update.png`（真机，GitHub 不可达时的真实报错）、
+`docs/ui-m4-startup-notice.png`、`docs/ui-m4-limit-notice.png`。
+
+### 11.13 尚未做
+
+- **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
+- 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）
 - 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）
+- 打包收尾（M8）：`.venv-build` 装 PySide6、裁剪、launcher 自检、删 `frontend/`
+- Todo 里 B5~B7：自动关闭模拟器+程序、预约启动、CPU/内存监控日志
 
 ## 附录 A：设计 token（实测，来自现有前端源码统计）
 

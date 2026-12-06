@@ -35,7 +35,42 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
+    parser.add_argument("--dialog", default="",
+                        choices=("", "task_params", "update", "startup", "limit"),
+                        help="启动后弹出一个对话框并截图（评审用；不需要真实数据时配 --demo）")
     return parser.parse_args(argv)
+
+
+def _demo_dialog(kind: str, window, app):
+    """给截图/评审用的对话框样张（不依赖后端）。"""
+    if kind == "task_params":
+        from ui.dialogs.task_params import TaskParamsDialog
+
+        schema = {
+            "购买体力次数": {"描述": "设为0则不会购买体力", "类型": "INT",
+                             "最小值": 0, "最大值": 100, "当前值": 0},
+            "购买后消耗体力": {"描述": "购买体力完成后自动执行[消耗体力]任务", "类型": "BOOL",
+                               "当前值": True},
+            "每周几": {"描述": "选择每周第几天开始执行", "类型": "COMBOX",
+                       "枚举列表": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
+                       "当前值": 0},
+        }
+        dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window)
+    elif kind == "update":
+        from ui.dialogs.update import UpdateDialog
+
+        dialog = UpdateDialog(window.http, "v0.18.0", window)   # 演示模式 window.http 为 None
+    elif kind == "startup":
+        from ui.dialogs.startup_notice import StartupNoticeDialog
+
+        dialog = StartupNoticeDialog(window)
+    else:
+        from ui.dialogs.limit_notice import ScreenshotLimitDialog
+
+        dialog = ScreenshotLimitDialog(
+            {"config_id": "Config_1", "run_count": 120, "limit": 100, "today_count": 120},
+            "玄不救非", 2, window)
+    return dialog
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -71,9 +106,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.screenshot:
         out = Path(args.screenshot)
         out.parent.mkdir(parents=True, exist_ok=True)
+        target = window
+
+        if args.dialog:
+            try:
+                dialog = _demo_dialog(args.dialog, window, app)
+            except Exception as exc:      # 对话框样张失败不该让整条命令挂掉
+                print(f"dialog={args.dialog} failed: {exc}")
+                dialog = None
+            if dialog is not None:
+                dialog.show()
+                target = dialog
 
         def _grab() -> None:
-            ok = window.grab().save(str(out))
+            ok = target.grab().save(str(out))
             print(f"screenshot={'ok' if ok else 'failed'} {out}")
             app.quit()
 

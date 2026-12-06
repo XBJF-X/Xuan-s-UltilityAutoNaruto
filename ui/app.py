@@ -260,6 +260,13 @@ class MainWindow(QMainWindow):
         self._config_tasks: dict[str, dict] = {}
         #: 一键启动链的阶段（终态 done/error 时停止轮询，防 409 刷屏）
         self._launch_phase: dict[str, str] = {}
+        #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
+        self._task_schema: dict = {}
+        self._startup_shown = False
+        #: 截图超限提醒队列（事件型，一次一条地弹）
+        self._limit_queue: list = []
+        self._limit_shown: set[str] = set()
+        self._limit_dialog = None
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
         self._thumbs: ThumbnailPoller | None = None
@@ -273,7 +280,7 @@ class MainWindow(QMainWindow):
         self.topbar = TopBar()
         self.topbar.refresh.connect(self._refresh_all)
         self.topbar.settings.connect(self.open_settings)
-        self.topbar.update.connect(lambda: self._status("更新弹窗：M5（未接）"))
+        self.topbar.update.connect(self._open_update_dialog)
         self.topbar.screenshot.connect(self._screenshot_current)
         outer.addWidget(self.topbar)
 
@@ -290,8 +297,7 @@ class MainWindow(QMainWindow):
         self.detail.start_requested.connect(self._start_scheduler)
         self.detail.pause_requested.connect(self._stop_scheduler)
         self.detail.screenshot_requested.connect(self._save_screenshot)
-        self.detail.settings_requested.connect(
-            lambda cid: self._status(f"{cid}：配置参数（M4.2 未接）"))
+        self.detail.settings_requested.connect(self._open_task_params)
         self.detail.execute_task.connect(self._on_execute_task)
         self.detail.toggle_task.connect(self._on_toggle_task)
 
@@ -460,6 +466,11 @@ class MainWindow(QMainWindow):
         if 0 <= index < len(kinds):
             self.open_detail(kinds[index].id)
 
+    @property
+    def http(self) -> HttpClient | None:
+        """给启动期脚本（截图/弹窗样张）用：拿窗口自己的 HTTP 客户端。"""
+        return self._http
+
     def _back_to_home(self) -> None:
         self._detail_cid = ""
         self.stack.setCurrentWidget(self._home)
@@ -561,15 +572,24 @@ class MainWindow(QMainWindow):
         self.detail.set_connection(ok)
         if ok:
             self._load_configs()
+            # 启动引导要看「启动提示」，任务参数面板要看 DefaultConfig 的 schema
+            self._http.get("/api/settings/")
+            self._http.get("/api/configs/default-tasks")
 
     def _on_http_failed(self, path: str, err: str) -> None:
         self._status(f"{path} 失败：{err}")
 
     def _on_json(self, path: str, data) -> None:
+        if path.startswith("/api/configs/default-tasks"):
+            # 必须放在 /api/configs/ 分支之前（它是 dict，且不是某个配置的详情）
+            if isinstance(data, dict):
+                self._task_schema = data
+            return
         if path.startswith("/api/settings/"):
             if isinstance(data, dict) and data and all(isinstance(v, dict)
                                                        for v in data.values()):
                 self.settings_page.set_values(data)
+                self._maybe_show_startup_notice(data)
             return
         if path.startswith("/api/utils/log-history"):
             self._on_log_history(data)
@@ -835,6 +855,106 @@ class MainWindow(QMainWindow):
         self._http.put(
             f"/api/scheduler/tasks/{config_id}/{task_name}/activation?state={flag}")
         self._status(f"{config_id}：{'启用' if enabled else '禁用'} {task_name}")
+
+    # ---- 弹窗：更新 / 任务参数 / 启动引导 / 截图超限 ----
+    def _open_update_dialog(self) -> None:
+        if self._http is None:
+            self._status("演示模式：不连后端")
+            return
+        from ui.dialogs.update import UpdateDialog
+
+        UpdateDialog(self._http, parent=self).exec()
+
+    def _open_task_params(self, config_id: str) -> None:
+        """详情页 ⚙：编辑当前选中任务的执行参数（schema 来自 DefaultConfig）。"""
+        if self._http is None:
+            return
+        task_name = self.detail.current_task_name()
+        if not task_name:
+            self._status("请先在任务队列里选中一个任务，再点 ⚙")
+            return
+        schema = ((self._task_schema.get("任务") or {}).get(task_name) or {}).get("执行参数") or {}
+        current = ((self._config_tasks.get(config_id) or {}).get(task_name) or {}).get("执行参数") or {}
+        from ui.dialogs.task_params import TaskParamsDialog
+
+        dialog = TaskParamsDialog(task_name, schema, current, self)
+        dialog.saved.connect(
+            lambda items, cid=config_id, tn=task_name: self._save_task_params(cid, tn, items))
+        dialog.exec()
+
+    def _save_task_params(self, config_id: str, task_name: str, items: list) -> None:
+        if self._http is None:
+            return
+        for param, value in items:
+            self._http.put(f"/api/configs/{config_id}/task/{task_name}/param/{param}",
+                           {"key": param, "value": value})
+        self._status(f"{config_id}：已保存 {task_name} 的 {len(items)} 项参数")
+        # 回读配置，让详情页/卡片上的参数与新值一致
+        QTimer.singleShot(600, lambda: self._http.get(f"/api/configs/{config_id}"))
+
+    def _maybe_show_startup_notice(self, settings: dict) -> None:
+        """启动引导：只在 `启动提示 = True` 时弹一次。"""
+        if self._startup_shown:
+            return
+        value = str((settings.get("助手设置") or {}).get("启动提示") or "").strip().lower()
+        if value not in ("true", "1", "yes", "on"):
+            return
+        self._startup_shown = True
+        from ui.dialogs.startup_notice import StartupNoticeDialog
+
+        dialog = StartupNoticeDialog(self)
+        dialog.dont_remind_changed.connect(self._on_startup_dont_remind)
+        dialog.open_log_requested.connect(self._open_log_dir)
+        dialog.exec()
+
+    def _on_startup_dont_remind(self, checked: bool) -> None:
+        if not checked or self._http is None:
+            return
+        self._http.put("/api/settings/",
+                       {"section": "助手设置", "key": "启动提示", "value": "False"})
+        self._status("已关闭启动提示（设置 → 启动提示）")
+
+    def _open_log_dir(self, config_id: str = "") -> None:
+        if self._http is None:
+            return
+        suffix = f"?config_id={config_id}" if config_id else ""
+        self._http.get(f"/api/utils/open-log-dir{suffix}")
+        self._status("正在打开日志目录…")
+
+    def _on_screenshot_limit(self, payload: dict) -> None:
+        """WS ``screenshot_limit``：每个配置每次运行只弹一次，多余的排队。"""
+        config_id = str(payload.get("config_id") or "")
+        if config_id and config_id in self._limit_shown:
+            return
+        if config_id:
+            self._limit_shown.add(config_id)
+        self._limit_queue.append(payload)
+        self._show_next_limit()
+
+    def _show_next_limit(self) -> None:
+        if self._limit_dialog is not None or not self._limit_queue:
+            return
+        from ui.dialogs.limit_notice import ScreenshotLimitDialog
+
+        payload = self._limit_queue.pop(0)
+        config_id = str(payload.get("config_id") or "")
+        label = self._card_name(config_id) if config_id else ""
+        dialog = ScreenshotLimitDialog(payload, label, len(self._limit_queue), self)
+        dialog.disable_requested.connect(self._disable_screenshot_switch)
+        dialog.finished.connect(self._on_limit_closed)
+        self._limit_dialog = dialog
+        dialog.exec()
+
+    def _on_limit_closed(self, _code: int = 0) -> None:
+        self._limit_dialog = None
+        QTimer.singleShot(0, self._show_next_limit)
+
+    def _disable_screenshot_switch(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        self._http.put(f"/api/configs/{config_id}/setting",
+                       {"key": "保存截图", "value": 0})
+        self._status(f"{config_id}：已关闭「保存截图」，后续不再自动截图")
 
     # ---- 通信 ----
     def _on_parsed(self, frame: dict) -> None:
