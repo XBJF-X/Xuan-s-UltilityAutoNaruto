@@ -727,7 +727,22 @@ Config.load_and_merge_config → logger.debug("成功加载用户配置文件")
 截图：`docs/ui-m3-home-live.png`（含主程序日志）、`docs/ui-m3-detail-live.png`（树开关 + 行内状态）、
 `docs/ui-m4-task-params.png`（真实 DefaultConfig schema，含任务介绍）。
 
-### 11.15 尚未做
+### 11.16 四轮反馈：二级页头部/任务树/队列/日志面板细节（2026-12-06）
+
+| 反馈 | 做法 |
+|---|---|
+| 二级页"未启动"标签把头部撑满；返回文字多余 | `setSizePolicy(Fixed, Fixed)`（同顶栏那次的根因：QLabel 被布局纵向拉伸）；返回只留图标，新增更粗的 `ArrowBackBold.svg` |
+| 任务树标题太小 / 开关不直观 / 节点字小 / 子项太挤 / 宽度浮动 / 有滚动条 | 新增 QSS role `panel_title`（16px 粗体）；开关换成自绘 `LineSwitch`（绿色拨杆，`ui/widgets/switch.py`）；分组字 15px 粗、子项 14px、行高 34px；`setFixedWidth(px(210))`；横竖滚动条都关掉 |
+| 队列标题小 / 宽度浮动 / pill 离按钮远 / 有滚动条 | 同样用 `panel_title`；`setFixedWidth(px(430))`；状态 pill **右对齐、距按钮 6px**；关掉竖滚动条 |
+| 启动/暂停应合并成一个按钮 | `btn_toggle`：未启动=绿色 `PlayArrowOutlined`，运行中=红色 `PauseOutlined`，放在状态标签右侧 |
+| 配置设置被解析成 JSON | 重写 `ui/dialogs/config_settings.py`，**逐字段**照 `AssistantSettingsPanel.vue`：调试模式(拨杆)/控制模式(下拉)/串口(文本+校验+获取设备列表)/截图模式(下拉 LD·MuMu…)/实例索引(数字)/扫描间隔(数字)/二级密码(六位校验)/保存截图·错误自动截图·自动更新(拨杆)/键位(只读数量)，另加「重启 ADB」「清理残留触点」 |
+| 日志面板一堆细节 | 「跟随最新」→**自动滚动**；清空按钮 `variant="square"`（padding 0 → 图标居中）；日志字号 14→13、行高 26；级别色块加宽到 62px（容下 WARNING）、字 10px；**点被省略的行就地展开 3 行**（`LogDelegate.expanded` + `_LogListView.mouseReleaseEvent`）；右键新增**复制选中（多选）**；标题移到过滤项同一行（`LogView(title=...)`），删掉"与各配置的独立日志分开…"与"实时/最多保留800条" |
+| 卡片重复显示 `Config_1 · 账号配置` | 删掉该行（顶栏 tab 已经区分），`CARD_H 212→186` |
+
+**顺带**：`ui/widgets/switch.py`（`LineSwitch`）是新组件，后续任何"开关"都用它；
+`ui/main.py --dialog config_settings` 可单独出图评审。
+
+### 11.17 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

@@ -131,7 +131,8 @@ class TaskDelegate(QStyledItemDelegate):
                          QColor(pill_color))
 
         button = run_button_rect(rect)
-        right_limit = button.left() - px(8)
+        # 状态 pill 右对齐、紧贴「立即执行」（间距只留 6px）
+        right_limit = button.left() - px(6)
 
         # ---- 主行：[001] 任务名  状态 ----
         title_font = QFont(painter.font())
@@ -163,7 +164,7 @@ class TaskDelegate(QStyledItemDelegate):
         painter.drawText(name_rect,
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), shown)
 
-        pill = QRect(name_rect.left() + metrics.horizontalAdvance(shown) + px(8),
+        pill = QRect(right_limit - pill_w,
                      title_rect.top() + (px(22) - PILL_H) // 2, pill_w, PILL_H)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(pill_color))

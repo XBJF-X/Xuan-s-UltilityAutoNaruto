@@ -110,6 +110,8 @@ QLabel[role="title"] { font-size: 17px; font-weight: 600; }
 QLabel[role="secondary"] { color: %(text_secondary)s; }
 QLabel[role="tertiary"] { color: %(text_tertiary)s; font-size: 13px; }
 QLabel[role="section"] { color: %(text_secondary)s; font-weight: 600; font-size: 14px; }
+/* 面板标题（任务分类 / 任务队列 / 日志标题）：比正文大一号、加粗 */
+QLabel[role="panel_title"] { color: %(text)s; font-weight: 700; font-size: 16px; }
 
 /* ===== 状态标签（已连接 / 未连接 / 运行中 / 已暂停 / 错误）===== */
 QLabel[tag="success"] {
@@ -174,6 +176,9 @@ QPushButton[variant="danger"] { color: %(danger)s; border-color: %(border_strong
 QPushButton[variant="danger"]:hover { color: #ffffff; background: %(danger)s; border-color: %(danger)s; }
 QPushButton[variant="text"] { border: none; background: transparent; padding: 4px 6px; }
 QPushButton[variant="text"]:hover { background: %(surface)s; color: %(primary)s; }
+/* 正方形图标按钮：padding 必须为 0，否则图标偏心（日志清空按钮实测） */
+QPushButton[variant="square"] { border: none; background: transparent; padding: 0px; }
+QPushButton[variant="square"]:hover { background: %(surface)s; border-radius: 4px; }
 QPushButton[variant="tab"] {
     border: none; border-radius: 0; background: transparent;
     padding: 6px 14px; color: %(text_secondary)s;

@@ -174,8 +174,13 @@ class DetailPageTest(unittest.TestCase):
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
             self.assertIn("玄不救非", page.title.text())
             self.assertIn("运行中", page.status.text())
-            self.assertTrue(page.btn_pause.isEnabled(), "运行中应可暂停")
-            self.assertFalse(page.btn_start.isEnabled(), "运行中不能再点启动")
+            # 启动/暂停已合并成一个按钮：运行中显示"暂停"
+            self.assertTrue(page.is_running())
+            self.assertIn("暂停", page.btn_toggle.toolTip())
+            page.set_card(CardData("Config_1", "玄不救非", "account", "idle"))
+            self.assertFalse(page.is_running())
+            self.assertIn("启动", page.btn_toggle.toolTip())
+            page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
 
             page.load_tasks(demo_tasks_for("Config_1"))
             # 默认只显示"启用"的任务（demo 数据里每周胜场是禁用 → 8 条）

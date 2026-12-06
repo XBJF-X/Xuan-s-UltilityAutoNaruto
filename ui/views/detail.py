@@ -1,21 +1,17 @@
 # -*- coding: utf-8 -*-
 """二级页：配置详情（点卡片进入）。
 
-职责划分（M4.3 用户反馈后）：
+职责划分（M4.4 用户反馈后）：
 
-* **左栏「任务分类」= 任务的管理面**：右上角可切换"显示禁用"，每个任务右侧有
-  启用/禁用快捷开关，**点任务名直接打开该任务的配置**（介绍 + 执行参数）；
-* **中栏「任务队列」= 运行态视图**：只显示已启用任务的状态、下次执行时间，
-  每行右侧一个常驻「立即执行」；
+* **左栏「任务分类」= 管理面**：右上「显示禁用」筛选、每个任务右侧绿色拨杆开关、
+  **点任务名直接打开该任务配置**（介绍 + 执行参数）；固定宽度、无滚动条（滚轮可用）；
+* **中栏「任务队列」= 运行态**：只显示已启用任务；行内 `[优先级] 名字 + 状态`、
+  副行 `下次执行: 日期`、右侧常驻「立即执行」；固定宽度、无滚动条；
 * **右栏「实时日志」**= 该配置独立的日志（主程序日志在首页底部）。
 
-布局（三栏可拖拽）：
+头部（本页自己的功能栏，不再复用首页顶栏）：
 
-    ← 返回  玄不救非 · Config_1   [运行中]    ▶启动 ⏸暂停  📷截图  📁日志  ⚙配置设置
-    ┌ 任务分类 ────────┐┌ 任务队列 ────────┐┌ 实时日志 ─────────┐
-    │ 每日 (4)      [ ]││ [001] 每日 执行中 ││ 23:47:10 INFO ... │
-    │  每日分享     ●  ││ 下次执行: ...     ││                   │
-    └──────────────────┘└───────────────────┘└───────────────────┘
+    ←  玄不救非  [未启动]  (启动/暂停合并按钮)   📷  📁  ⚙
 """
 
 from __future__ import annotations
@@ -23,9 +19,9 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSplitter,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSplitter,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -34,6 +30,7 @@ from ui.resources.theme import COLORS, px
 from ui.widgets.cards import STATE_BADGE, CardData
 from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
+from ui.widgets.switch import LineSwitch
 from ui.widgets.task_list import TaskList, TaskModel, TaskRow, demo_tasks
 
 
@@ -56,19 +53,22 @@ class DetailPage(QWidget):
         self.card: CardData | None = None
         self._all_tasks: list[TaskRow] = []
         self._current_group: str | None = None
-        self._switches: dict[str, QCheckBox] = {}
+        self._switches: dict[str, LineSwitch] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(14), px(10), px(14), px(12))
         root.setSpacing(px(8))
 
-        # ---------------- 头部（二级页自己的功能栏）----------------
+        # ---------------- 头部 ----------------
         head = QHBoxLayout()
-        head.setSpacing(px(8))
-        self.back_btn = QPushButton("  返回")
-        self.back_btn.setProperty("variant", "text")
-        self.back_btn.setIcon(icons.icon("ArrowBackOutlined", COLORS["text_secondary"], px(16)))
-        self.back_btn.setIconSize(QSize(px(16), px(16)))
+        head.setSpacing(px(10))
+        # 返回：只留加粗箭头（去掉"返回"文字）
+        self.back_btn = QPushButton()
+        self.back_btn.setProperty("variant", "square")
+        self.back_btn.setFixedSize(px(30), px(30))
+        self.back_btn.setIcon(icons.icon("ArrowBackBold", COLORS["text"], px(20)))
+        self.back_btn.setIconSize(QSize(px(20), px(20)))
+        self.back_btn.setToolTip("返回首页")
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self.back)
         head.addWidget(self.back_btn)
@@ -76,25 +76,21 @@ class DetailPage(QWidget):
         self.title = QLabel("—")
         self.title.setProperty("role", "title")
         head.addWidget(self.title)
-        self.subtitle = QLabel("")
-        self.subtitle.setProperty("role", "tertiary")
-        head.addWidget(self.subtitle)
 
         self.status = QLabel("未启动")
         self.status.setProperty("tag", "idle")
+        self.status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         head.addWidget(self.status)
+
+        # 启动/暂停合并成一个按钮：未启动=绿色播放，运行中=红色暂停
+        self.btn_toggle = QPushButton()
+        self.btn_toggle.setProperty("variant", "square")
+        self.btn_toggle.setFixedSize(px(32), px(32))
+        self.btn_toggle.setIconSize(QSize(px(20), px(20)))
+        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle.clicked.connect(self._on_toggle)
+        head.addWidget(self.btn_toggle)
         head.addStretch(1)
-
-        self.btn_start = QPushButton("启动")
-        self.btn_start.setProperty("variant", "primary")
-        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_start.clicked.connect(self._on_start)
-        head.addWidget(self.btn_start)
-
-        self.btn_pause = QPushButton("暂停")
-        self.btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_pause.clicked.connect(self._on_pause)
-        head.addWidget(self.btn_pause)
 
         self.btn_shot = icon_button("CameraOutlined", "截一张图（保存到日志目录）")
         self.btn_shot.clicked.connect(self._on_screenshot)
@@ -109,11 +105,15 @@ class DetailPage(QWidget):
         head.addWidget(self.btn_config)
         root.addLayout(head)
 
+        # 兼容旧接口（app.py 会 set_connection 更新"实时/离线"提示）
+        self.log_hint = QLabel("")
+        self.log_hint.setVisible(False)
+
         # ---------------- 三栏 ----------------
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
 
-        # 左：任务树（管理面）
+        # 左：任务树（管理面，固定宽度、无滚动条）
         left = QFrame()
         left.setObjectName("Panel")
         left_layout = QVBoxLayout(left)
@@ -121,7 +121,7 @@ class DetailPage(QWidget):
         left_layout.setSpacing(px(6))
         left_head = QHBoxLayout()
         left_title = QLabel("任务分类")
-        left_title.setProperty("role", "section")
+        left_title.setProperty("role", "panel_title")
         left_head.addWidget(left_title)
         left_head.addStretch(1)
         self.show_disabled = QCheckBox("显示禁用")
@@ -133,18 +133,16 @@ class DetailPage(QWidget):
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setFrameShape(QFrame.Shape.NoFrame)
-        self.tree.setIndentation(px(10))
-        self.tree.setTextElideMode(Qt.TextElideMode.ElideNone)
-        # 单列拉伸：否则右侧开关会被列宽裁掉
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.tree.setIndentation(px(12))
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tree.itemClicked.connect(self._on_tree_click)
         left_layout.addWidget(self.tree, 1)
-        left.setMinimumWidth(px(190))
-        left.setMaximumWidth(px(320))
+        left.setFixedWidth(px(210))
         splitter.addWidget(left)
 
-        # 中：任务队列（运行态）
+        # 中：任务队列（运行态，固定宽度、无滚动条）
         center = QFrame()
         center.setObjectName("Panel")
         center_layout = QVBoxLayout(center)
@@ -152,7 +150,7 @@ class DetailPage(QWidget):
         center_layout.setSpacing(px(6))
         center_head = QHBoxLayout()
         center_title = QLabel("任务队列")
-        center_title.setProperty("role", "section")
+        center_title.setProperty("role", "panel_title")
         self.task_count = QLabel("")
         self.task_count.setProperty("role", "tertiary")
         center_head.addWidget(center_title)
@@ -163,46 +161,48 @@ class DetailPage(QWidget):
         self.task_model = TaskModel([], self)
         self.task_list = TaskList()
         self.task_list.setModel(self.task_model)
+        self.task_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.task_list.execute_requested.connect(self._on_execute)
         center_layout.addWidget(self.task_list, 1)
-        center.setMinimumWidth(px(390))
-        center.setMaximumWidth(px(580))
+        center.setFixedWidth(px(430))
         splitter.addWidget(center)
 
-        # 右：实时日志
+        # 右：实时日志（标题与过滤项同一行）
         right = QFrame()
         right.setObjectName("Panel")
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(px(10), px(8), px(10), px(10))
-        right_layout.setSpacing(px(6))
-        right_head = QHBoxLayout()
-        right_title = QLabel("实时日志")
-        right_title.setProperty("role", "section")
-        self.log_hint = QLabel("最多保留 800 条")
-        self.log_hint.setProperty("role", "tertiary")
-        right_head.addWidget(right_title)
-        right_head.addWidget(self.log_hint)
-        right_head.addStretch(1)
-        right_layout.addLayout(right_head)
-        self.logs = LogView()
+        right_layout.setSpacing(px(4))
+        self.logs = LogView(title="实时日志")
         right_layout.addWidget(self.logs, 1)
         splitter.addWidget(right)
 
-        splitter.setSizes([px(190), px(400), px(340)])
-        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([px(210), px(430), px(420)])
+        splitter.setStretchFactor(2, 1)
         root.addWidget(splitter, 1)
 
     # ---------------------------------------------------------------- 数据
     def set_card(self, data: CardData) -> None:
         self.card = data
         self.title.setText(data.name)
-        self.subtitle.setText(f"{data.id} · {'任务预设' if data.kind == 'preset' else '账号配置'}")
         text, tag = STATE_BADGE.get(data.state, STATE_BADGE["idle"])
         self.status.setText(text)
         set_prop(self.status, "tag", tag)
         running = data.state in ("running", "starting")
-        self.btn_pause.setEnabled(running)
-        self.btn_start.setEnabled(not running)
+        self._apply_toggle(running)
+        self.btn_toggle.setEnabled(data.state != "starting")
+
+    def _apply_toggle(self, running: bool) -> None:
+        """一个按钮两种形态：绿播放 = 启动；红暂停 = 停止。"""
+        if running:
+            self.btn_toggle.setIcon(icons.icon("PauseOutlined", COLORS["danger"], px(20)))
+            self.btn_toggle.setToolTip("暂停调度器")
+        else:
+            self.btn_toggle.setIcon(icons.icon("PlayArrowOutlined", COLORS["success"], px(20)))
+            self.btn_toggle.setToolTip("启动调度器")
+
+    def is_running(self) -> bool:
+        return self.card is not None and self.card.state in ("running", "starting")
 
     def set_connection(self, ok: bool) -> None:
         self.log_hint.setText("实时" if ok else "离线（历史）")
@@ -220,18 +220,18 @@ class DetailPage(QWidget):
         self.logs.append_many(rows)
 
     # ---------------------------------------------------------------- 内部
-    #: 任务树分组顺序（与后端 TaskType 语义一致；未知分组排最后）
     GROUP_ORDER = ["每日", "每周", "每月", "周期", "活动", "任务"]
 
     def _emit(self, signal) -> None:
         if self.card is not None:
             signal.emit(self.card.id)
 
-    def _on_start(self) -> None:
-        self._emit(self.start_requested)
-
-    def _on_pause(self) -> None:
-        self._emit(self.pause_requested)
+    def _on_toggle(self) -> None:
+        """合并按钮：运行中就暂停，否则启动。"""
+        if self.is_running():
+            self._emit(self.pause_requested)
+        else:
+            self._emit(self.start_requested)
 
     def _on_screenshot(self) -> None:
         self._emit(self.screenshot_requested)
@@ -240,10 +240,15 @@ class DetailPage(QWidget):
         self._emit(self.feedback_requested)
 
     def _rebuild_tree(self) -> None:
-        """任务树：分组 + 每个任务一个右侧开关；不再有"全部任务"节点。"""
         self.tree.clear()
         self._switches.clear()
         show_disabled = self.show_disabled.isChecked()
+        group_font = QFont(self.font())
+        group_font.setPixelSize(px(15))
+        group_font.setBold(True)
+        child_font = QFont(self.font())
+        child_font.setPixelSize(px(14))
+
         groups: dict[str, list[TaskRow]] = {}
         for row in self._all_tasks:
             groups.setdefault(row.group, []).append(row)
@@ -255,16 +260,18 @@ class DetailPage(QWidget):
             visible = [r for r in rows if show_disabled or r.enabled]
             item = QTreeWidgetItem([f"{group} ({len(rows)})"])
             item.setData(0, Qt.ItemDataRole.UserRole, group)
+            item.setFont(0, group_font)
+            item.setSizeHint(0, QSize(0, px(32)))
             for row in visible:
                 child = QTreeWidgetItem([row.name])
                 child.setData(0, Qt.ItemDataRole.UserRole, ("task", row.name))
-                child.setSizeHint(0, QSize(0, px(26)))
+                child.setFont(0, child_font)
+                child.setSizeHint(0, QSize(0, px(34)))       # 子项上下间距加大
                 if not row.enabled:
                     child.setForeground(0, QColor(COLORS["text_tertiary"]))
                 item.addChild(child)
-                switch = QCheckBox()
+                switch = LineSwitch()
                 switch.setChecked(row.enabled)
-                switch.setProperty("role", "switch")
                 switch.setToolTip("启用/禁用该任务")
                 switch.toggled.connect(
                     lambda on, name=row.name: self._on_tree_toggle(name, on))
@@ -282,7 +289,6 @@ class DetailPage(QWidget):
     def _on_tree_click(self, item: QTreeWidgetItem, _column: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(data, tuple):
-            # 点任务名 = 打开该任务的配置（介绍 + 执行参数）
             self.task_config_requested.emit(data[1])
             self._select_task(data[1])
         elif data is not None:
@@ -338,7 +344,7 @@ def demo_logs(count: int = 26) -> list[LogRow]:
         ("INFO", "TransitionManager: 主场景->每日分享"),
         ("DEBUG", "元素查找 [分享按钮] 命中，耗时 12ms"),
         ("INFO", "每日分享: 已点击分享，等待 3s"),
-        ("WARNING", "网络不畅通 弹窗，已自动关闭"),
+        ("WARNING", "网络不畅通 弹窗，已自动关闭（这条故意写长，用来验证超出单行的日志点击可以展开成多行）"),
         ("INFO", "每日分享: 任务完成（1/14）"),
         ("ERROR", "任务失败: 忍界指引（已挂条幅，需手动重启）"),
         ("DEBUG", "连点器已启动（点击间隔 120ms）"),
@@ -351,4 +357,3 @@ def demo_logs(count: int = 26) -> list[LogRow]:
 
 def demo_tasks_for(_config_id: str) -> list[TaskRow]:
     return demo_tasks()
-

@@ -36,7 +36,8 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
     parser.add_argument("--dialog", default="",
-                        choices=("", "task_params", "update", "startup", "limit"),
+                        choices=("", "task_params", "config_settings", "update",
+                                 "startup", "limit"),
                         help="启动后弹出一个对话框并截图（评审用；不需要真实数据时配 --demo）")
     return parser.parse_args(argv)
 
@@ -67,6 +68,20 @@ def _demo_dialog(kind: str, window, app):
             }
         dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window,
                                   intro=intro or "购买体力任务（按次数购买，可设定买完是否立刻消耗）")
+    elif kind == "config_settings":
+        import json as _json
+
+        from ui.dialogs.config_settings import ConfigSettingsDialog
+
+        try:
+            cfg_path = Path(__file__).resolve().parent.parent / "config" / "Config_1.json"
+            data = _json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"读取配置失败，用最小样张: {exc}")
+            data = {"用户名": "示例", "串口": "emulator-5560", "截图模式": 4,
+                    "雷电实例索引": 3, "扫描间隔": 1000, "二级密码": "111111",
+                    "调试模式": 0, "保存截图": 0, "错误自动截图": True}
+        dialog = ConfigSettingsDialog("Config_1", data, window, http=window.http)
     elif kind == "update":
         from ui.dialogs.update import UpdateDialog
 

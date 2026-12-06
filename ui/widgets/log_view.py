@@ -1,17 +1,16 @@
 # -*- coding: utf-8 -*-
 """现代日志流：``QAbstractListModel`` + 自绘 delegate（零额外内存）。
 
-为什么不用 QTextBrowser / QML（见 docs/ui-qt-full-rewrite-plan.md 的选型）：
-* 富文本每条是一个 ``QTextBlock``，1000 行 +8~20MB 且随文档线性增长；
-* QML 要恢复 Qt6Qml/Quick（安装包 +25~30MB、进程 +30~60MB）；
-* 每行一个 QWidget 更极端（50~200KB/行）。
+设计要点（M4.4 按用户反馈调整）：
 
-本实现的成本只跟"模型里的行对象"有关：环形缓冲封顶 800 行，视图只绘制**可视行**，
-delegate 自己画时间戳 / 级别色块 / 消息，所以既有现代观感又不吃内存。
+* **标题与过滤项同一行**：``LogView(title="主程序日志")`` 时标题画在过滤条左侧，
+  不再单独占一行（二级页的「实时日志」同理）；
+* 「跟随最新」改叫 **自动滚动**；清空按钮是**正方形、图标居中**；
+* 日志字号比正文小一号（px(13)），级别色块加宽以容下 ``WARNING``；
+* 单行放不下的日志**点一下就地展开**（最多 3 行，再点收起）；
+* 右键菜单支持 **复制选中（多选）** / 复制本条 / 复制全部。
 
-滚轮：子类 ``_LogListView`` 里按"3 行/格"直接推进滚动条。
-（历史 bug：以前用 ``QPropertyAnimation`` + ``view.wheelEvent = ...`` 猴补丁，
-实测滚轮几乎不动、只能拖滚动块。）
+为什么不用 QTextBrowser / QML：见 docs/ui-qt-full-rewrite-plan.md 的选型（内存）。
 """
 
 from __future__ import annotations
@@ -20,9 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import (
-    QAbstractListModel, QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt,
-)
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu,
@@ -37,12 +34,12 @@ LEVEL_ROLE = Qt.ItemDataRole.UserRole + 2
 MESSAGE_ROLE = Qt.ItemDataRole.UserRole + 3
 CONFIG_ROLE = Qt.ItemDataRole.UserRole + 4
 
-ROW_H = px(28)
-CHIP_W = px(50)
+ROW_H = px(26)
+EXPAND_H = px(26 * 3)          # 展开后最多 3 行
+CHIP_W = px(62)                # 够放 WARNING
 CHIP_H = px(18)
-TIME_W = px(64)
+TIME_W = px(58)
 
-#: 级别 → (文字色, 底色)
 LEVEL_STYLE = {
     "DEBUG": (COLORS["text_tertiary"], COLORS["surface_alt"]),
     "INFO": (COLORS["success"], COLORS["success_bg"]),
@@ -68,24 +65,22 @@ def normalize_level(level: str) -> str:
 class LogRow:
     level: str
     message: str
-    ts: float = 0.0          # 秒级时间戳（0 = 用到达时间）
+    ts: float = 0.0
     config_id: str = ""
 
     @property
     def clock(self) -> str:
-        ts = self.ts or time.time()
-        return time.strftime("%H:%M:%S", time.localtime(ts))
+        return time.strftime("%H:%M:%S", time.localtime(self.ts or time.time()))
 
 
 class LogModel(QAbstractListModel):
-    """环形缓冲：超过 ``max_rows`` 丢最早的（与后端日志节流策略对齐）。"""
+    """环形缓冲：超过 ``max_rows`` 丢最早的。"""
 
     def __init__(self, max_rows: int = 800, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[LogRow] = []
         self._max_rows = max_rows
 
-    # ---- Qt 接口 ----
     def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._rows)
 
@@ -94,7 +89,7 @@ class LogModel(QAbstractListModel):
             return None
         row = self._rows[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return f"{row.clock} [{row.level}] {row.message}"
+            return f"{row.clock} [{normalize_level(row.level)}] {row.message}"
         if role == TIME_ROLE:
             return row.clock
         if role == LEVEL_ROLE:
@@ -105,7 +100,6 @@ class LogModel(QAbstractListModel):
             return row.config_id
         return None
 
-    # ---- 写入 ----
     def append(self, row: LogRow) -> None:
         if self._max_rows and len(self._rows) >= self._max_rows:
             drop = len(self._rows) - self._max_rows + 1
@@ -137,8 +131,6 @@ class LogModel(QAbstractListModel):
 
 
 class LogFilterProxy(QSortFilterProxyModel):
-    """级别 + 关键字过滤（在模型层过滤，比 delegate 里逐行判断更省）。"""
-
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._levels: set[str] = set()
@@ -155,8 +147,7 @@ class LogFilterProxy(QSortFilterProxyModel):
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:  # noqa: N802
         model = self.sourceModel()
         idx = model.index(source_row, 0, source_parent)
-        level = model.data(idx, LEVEL_ROLE)
-        if self._levels and level not in self._levels:
+        if self._levels and model.data(idx, LEVEL_ROLE) not in self._levels:
             return False
         if self._text:
             message = str(model.data(idx, MESSAGE_ROLE) or "").lower()
@@ -166,15 +157,22 @@ class LogFilterProxy(QSortFilterProxyModel):
 
 
 class LogDelegate(QStyledItemDelegate):
-    """单行绘制：时间戳 + 级别色块 + 消息（省略号）。"""
+    """单行绘制；放不下的日志点一下展开成 3 行。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.expanded: set[int] = set()
+        self.elided: set[int] = set()
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
-        return QSize(0, ROW_H)
+        return QSize(0, EXPAND_H if index.row() in self.expanded else ROW_H)
 
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = option.rect
+        row = index.row()
+        expanded = row in self.expanded
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
@@ -187,62 +185,67 @@ class LogDelegate(QStyledItemDelegate):
         level = normalize_level(str(index.data(LEVEL_ROLE) or "INFO"))
         message = str(index.data(MESSAGE_ROLE) or "")
 
-        # 时间戳（灰、小字）
+        # 时间戳 + 级别色块（展开时也贴在第一行顶部）
+        line_center = rect.top() + ROW_H // 2
         time_font = QFont(option.font)
-        time_font.setPixelSize(px(12))
+        time_font.setPixelSize(px(11))
         painter.setFont(time_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        time_rect = QRect(rect.left() + px(10), rect.top(), TIME_W, rect.height())
+        time_rect = QRect(rect.left() + px(8), rect.top(), TIME_W, ROW_H)
         painter.drawText(time_rect, int(Qt.AlignmentFlag.AlignVCenter), time_text)
 
-        # 级别色块
         fg, bg = LEVEL_STYLE.get(level, LEVEL_STYLE["INFO"])
-        chip = QRect(time_rect.right() + px(4), rect.center().y() - CHIP_H // 2,
-                     CHIP_W, CHIP_H)
+        chip = QRect(time_rect.right() + px(4), line_center - CHIP_H // 2, CHIP_W, CHIP_H)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(bg))
         painter.drawRoundedRect(chip, CHIP_H / 2, CHIP_H / 2)
         level_font = QFont(option.font)
-        level_font.setPixelSize(px(11))
+        level_font.setPixelSize(px(10))
         level_font.setBold(True)
         painter.setFont(level_font)
         painter.setPen(QPen(QColor(fg)))
         painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), level)
 
-        # 消息（省略 + 悬停看全文）
         msg_font = QFont(option.font)
-        msg_font.setPixelSize(px(14))
+        msg_font.setPixelSize(px(13))
         painter.setFont(msg_font)
         color = COLORS["danger"] if level == "ERROR" else COLORS["text"]
         painter.setPen(QPen(QColor(color)))
-        msg_rect = QRect(chip.right() + px(10), rect.top(),
-                         max(0, rect.right() - chip.right() - px(16)), rect.height())
-        metrics = painter.fontMetrics()
-        painter.drawText(msg_rect, int(Qt.AlignmentFlag.AlignVCenter),
-                         metrics.elidedText(message, Qt.TextElideMode.ElideRight,
-                                            msg_rect.width()))
+        msg_left = chip.right() + px(8)
+        width = max(0, rect.right() - msg_left - px(10))
+
+        if expanded:
+            body = QRect(msg_left, rect.top() + px(3), width, rect.height() - px(6))
+            painter.drawText(body, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                                       | Qt.TextFlag.TextWordWrap), message)
+            self.elided.discard(row)
+        else:
+            metrics = painter.fontMetrics()
+            shown = metrics.elidedText(message, Qt.TextElideMode.ElideRight, width)
+            if shown != message:
+                self.elided.add(row)
+            else:
+                self.elided.discard(row)
+            painter.drawText(QRect(msg_left, rect.top(), width, ROW_H),
+                             int(Qt.AlignmentFlag.AlignVCenter), shown)
         painter.restore()
 
 
 class _LogListView(QListView):
-    """日志列表：自己处理滚轮（3 行/格，像素级）。
-
-    历史 bug：以前把 ``view.wheelEvent`` 换成自定义方法并用 ``QPropertyAnimation``
-    缓动，实测滚轮几乎不动、只能拖滚动条。现在改成子类重写 + 直接推进滚动条值。
-    """
+    """日志列表：滚轮 3 行/格；点被省略的行就地展开/收起。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(ROW_H)
+        self._press_pos = None
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         bar = self.verticalScrollBar()
         angle = event.angleDelta().y()
         pixel = event.pixelDelta().y()
         if angle:
-            steps = angle / 120.0          # 一格滚轮 = 120
-            bar.setValue(bar.value() - int(round(steps * ROW_H * 3)))
+            bar.setValue(bar.value() - int(round(angle / 120.0 * ROW_H * 3)))
             event.accept()
             return
         if pixel:
@@ -251,11 +254,32 @@ class _LogListView(QListView):
             return
         super().wheelEvent(event)
 
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        same = self._press_pos is not None and (pos - self._press_pos).manhattanLength() <= 4
+        index = self.indexAt(pos)
+        delegate = self.itemDelegate()
+        if (same and index.isValid() and isinstance(delegate, LogDelegate)
+                and index.row() in delegate.elided | delegate.expanded):
+            row = index.row()
+            if row in delegate.expanded:
+                delegate.expanded.discard(row)
+            else:
+                delegate.expanded.add(row)
+            self.scheduleDelayedItemsLayout()
+            self.viewport().update()
+        super().mouseReleaseEvent(event)
+
 
 class LogView(QWidget):
-    """日志面板 = 过滤条 + 日志流 + 空态。"""
+    """日志面板 = 过滤条（可带标题）+ 日志流 + 空态。"""
 
-    def __init__(self, parent: QWidget | None = None, max_rows: int = 800) -> None:
+    def __init__(self, parent: QWidget | None = None, max_rows: int = 800,
+                 title: str = "") -> None:
         super().__init__(parent)
         self.model = LogModel(max_rows, self)
         self.proxy = LogFilterProxy(self)
@@ -265,9 +289,13 @@ class LogView(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(px(6))
 
-        # ---- 过滤条 ----
+        # ---- 过滤条（标题 + 级别 + 搜索 + 自动滚动 + 清空，同一行）----
         bar = QHBoxLayout()
         bar.setSpacing(px(6))
+        self.title_label = QLabel(title)
+        self.title_label.setProperty("role", "section")
+        if title:
+            bar.addWidget(self.title_label)
         self._chips: dict[str, QPushButton] = {}
         for level in LEVEL_ORDER:
             chip = QPushButton(level.capitalize())
@@ -281,11 +309,12 @@ class LogView(QWidget):
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索日志…")
-        self.search.setFixedWidth(px(170))
+        self.search.setMinimumWidth(px(110))
+        self.search.setMaximumWidth(px(150))
         self.search.textChanged.connect(self._apply_filter)
         bar.addWidget(self.search)
 
-        self.follow_btn = QPushButton("跟随最新")
+        self.follow_btn = QPushButton("自动滚动")
         self.follow_btn.setCheckable(True)
         self.follow_btn.setChecked(True)
         self.follow_btn.setProperty("variant", "chip")
@@ -293,11 +322,13 @@ class LogView(QWidget):
         self.follow_btn.toggled.connect(self._on_follow_toggled)
         bar.addWidget(self.follow_btn)
 
-        self.clear_btn = QPushButton(
-            icons.icon("DeleteOutlined", COLORS["text_secondary"], px(14)), "")
-        self.clear_btn.setProperty("variant", "text")
+        # 正方形 + 图标居中（QSS 里去掉 padding，否则图标会偏）
+        self.clear_btn = QPushButton()
+        self.clear_btn.setProperty("variant", "square")
         self.clear_btn.setToolTip("清空面板（不影响日志文件）")
-        self.clear_btn.setFixedSize(px(26), px(26))
+        self.clear_btn.setFixedSize(px(28), px(28))
+        self.clear_btn.setIcon(icons.icon("DeleteOutlined", COLORS["text_secondary"], px(15)))
+        self.clear_btn.setIconSize(QSize(px(15), px(15)))
         self.clear_btn.clicked.connect(self.clear)
         bar.addWidget(self.clear_btn)
         root.addLayout(bar)
@@ -306,9 +337,9 @@ class LogView(QWidget):
         self.view = _LogListView()
         self.view.setModel(self.proxy)
         self.view.setItemDelegate(LogDelegate(self.view))
-        self.view.setUniformItemSizes(True)   # 行高固定 → 只布局可视区，快
+        self.view.setUniformItemSizes(False)      # 展开行需要不同行高
         self.view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.view.setMouseTracking(True)      # 悬停高亮需要
+        self.view.setMouseTracking(True)
         self.view.setFrameShape(QListView.Shape.NoFrame)
         self.view.setWordWrap(False)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -343,6 +374,10 @@ class LogView(QWidget):
 
     def clear(self) -> None:
         self.model.clear()
+        delegate = self.view.itemDelegate()
+        if isinstance(delegate, LogDelegate):
+            delegate.expanded.clear()
+            delegate.elided.clear()
         self._update_empty()
 
     # ---- 内部 ----
@@ -364,24 +399,33 @@ class LogView(QWidget):
             self.view.scrollToBottom()
 
     def _on_scrolled(self, value: int) -> None:
-        """用户手动往上翻时自动取消跟随（和现代日志工具一致）。"""
         bar = self.view.verticalScrollBar()
-        at_bottom = value >= bar.maximum() - 4
-        if not at_bottom and self.follow_btn.isChecked():
+        if value < bar.maximum() - 4 and self.follow_btn.isChecked():
             self.follow_btn.setChecked(False)
+
+    def selected_text(self) -> str:
+        indexes = sorted(self.view.selectionModel().selectedIndexes(),
+                         key=lambda i: i.row())
+        return "\n".join(str(i.data(Qt.ItemDataRole.DisplayRole)) for i in indexes)
 
     def _show_menu(self, pos) -> None:
         from PySide6.QtWidgets import QApplication
 
         menu = QMenu(self)
         idx = self.view.indexAt(pos)
+        selected = self.selected_text()
+        count = len(self.view.selectionModel().selectedIndexes())
+        act_selected = menu.addAction(f"复制选中（{count} 条）" if count > 1 else "复制选中")
+        act_selected.setEnabled(bool(selected))
         act_copy = menu.addAction(
             icons.icon("ContentCopyOutlined", COLORS["text_secondary"], px(14)), "复制本条")
         act_copy.setEnabled(idx.isValid())
         act_all = menu.addAction("复制全部")
         act_clear = menu.addAction("清空面板")
         chosen = menu.exec(self.view.viewport().mapToGlobal(pos))
-        if chosen is act_copy and idx.isValid():
+        if chosen is act_selected:
+            QApplication.clipboard().setText(selected)
+        elif chosen is act_copy and idx.isValid():
             QApplication.clipboard().setText(str(idx.data(Qt.ItemDataRole.DisplayRole)))
         elif chosen is act_all:
             QApplication.clipboard().setText(self.model.plain_text())

@@ -330,22 +330,13 @@ class MainWindow(QMainWindow):
         self.home.card_clicked.connect(self._on_card_clicked)
         self.home.card_action.connect(self._on_card_action)
 
-        # 主程序日志（页面底部）：与各配置独立的日志分开，配置日志在二级页里看
+        # 主程序日志（页面底部）：标题与过滤项同一行，不再单独占一行
         log_panel = QFrame()
         log_panel.setObjectName("Panel")
         log_layout = QVBoxLayout(log_panel)
-        log_layout.setContentsMargins(px(10), px(8), px(10), px(10))
-        log_layout.setSpacing(px(6))
-        log_head = QHBoxLayout()
-        log_title = QLabel("主程序日志")
-        log_title.setProperty("role", "section")
-        log_hint = QLabel("与各配置的独立日志分开；配置日志请点卡片进二级页看")
-        log_hint.setProperty("role", "tertiary")
-        log_head.addWidget(log_title)
-        log_head.addWidget(log_hint)
-        log_head.addStretch(1)
-        log_layout.addLayout(log_head)
-        self.main_logs = LogView(max_rows=500)
+        log_layout.setContentsMargins(px(10), px(8), px(10), px(8))
+        log_layout.setSpacing(px(4))
+        self.main_logs = LogView(max_rows=500, title="主程序日志")
         log_layout.addWidget(self.main_logs, 1)
 
         self.split = QSplitter(Qt.Orientation.Vertical)
@@ -942,7 +933,7 @@ class MainWindow(QMainWindow):
             return
         from ui.dialogs.config_settings import ConfigSettingsDialog
 
-        dialog = ConfigSettingsDialog(config_id, data, self)
+        dialog = ConfigSettingsDialog(config_id, data, self, http=self._http)
         dialog.saved.connect(self._save_config_settings)
         dialog.exec()
 

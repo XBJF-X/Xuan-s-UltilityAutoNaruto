@@ -25,7 +25,7 @@ from ui.resources.theme import COLORS, px
 
 CARD_W = px(240)
 COVER_H = px(135)      # 16:9
-CARD_H = px(212)       # 封面 + 信息区
+CARD_H = px(186)       # 封面 + 信息区（少了 "Config_N·账号配置" 一行）
 PAD = px(10)
 
 #: 卡片状态 → (角标文字, tag 颜色)
@@ -215,17 +215,8 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                      int(Qt.AlignmentFlag.AlignCenter), badge_text)
     y += px(22)
 
-    # 第二行：Config_1 · 账号配置
-    meta_font = QFont(painter.font())
-    meta_font.setPixelSize(px(13))
-    painter.setFont(meta_font)
-    painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-    meta = f"{data.id} · {'任务预设' if data.kind == 'preset' else '账号配置'}"
-    painter.drawText(QRect(left, y, width, px(18)),
-                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), meta)
-    y += px(20)
-
-    # 第三行：任务进度 · 下次执行
+    # 第二行：任务进度 · 下次执行（不再显示 "Config_1 · 账号配置"：
+    # 顶栏已经用 账号配置/任务预设 两个 tab 区分了，卡片里重复）
     info_font = QFont(painter.font())
     info_font.setPixelSize(px(14))
     painter.setFont(info_font)
