@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, px
 from ui.widgets.cards import (
     ACCOUNT_ACTIONS, CARD_H, CARD_W, PRESET_ACTIONS, CardData, draw_card,
 )
@@ -103,7 +103,7 @@ class CardView(QListView):
         self.setMovement(QListView.Movement.Static)
         # 自己定网格尺寸（含间距），否则 IconMode 会把 spacing 算两次，1300 宽只能放 3 列
         self.setSpacing(0)
-        self.setGridSize(QSize(CARD_W + 14, CARD_H + 14))
+        self.setGridSize(QSize(CARD_W + px(14), CARD_H + px(14)))
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)

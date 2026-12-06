@@ -30,7 +30,7 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="渲染后保存 PNG 并退出")
     parser.add_argument("--offscreen", action="store_true",
                         help="使用 Qt offscreen 平台插件（无窗口）")
-    parser.add_argument("--size", default="1300x860", help="窗口尺寸 宽x高")
+    parser.add_argument("--size", default="1560x960", help="窗口尺寸 宽x高")
     parser.add_argument("--page", default="home", choices=("home", "detail", "settings"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,

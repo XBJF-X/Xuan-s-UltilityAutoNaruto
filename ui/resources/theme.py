@@ -14,7 +14,23 @@
 
 from __future__ import annotations
 
+import os
+import re
+
 from PySide6.QtGui import QFont
+
+#: 全局缩放（字/图标/间距/行高一起放大）。默认 1.5 —— 用户在 1920×1080 上
+#: 觉得原来的 15px 基准偏小。可用环境变量 ``XUAN_UI_SCALE`` 临时改（1.0~2.0）。
+#: 说明：**所有像素尺寸都必须走 ``px()``**，否则缩放不彻底（delegate 里的
+#: 硬编码像素最容易漏）。
+SCALE = float(os.environ.get("XUAN_UI_SCALE") or 1.5)
+SCALE = min(2.0, max(1.0, SCALE))
+
+
+def px(value: float) -> int:
+    """按 ``SCALE`` 缩放一个像素值（至少 1px）。"""
+    return max(1, int(round(float(value) * SCALE)))
+
 
 #: 颜色 token ｜ 括号内是它在现有前端源码里的出现次数
 COLORS = {
@@ -42,17 +58,23 @@ COLORS = {
 }
 
 #: 圆角（Naive UI 默认 4px；卡片 6~8px）
-RADIUS = {"sm": 4, "md": 6, "lg": 8}
+RADIUS = {"sm": px(4), "md": px(6), "lg": px(8)}
 
 #: 间距
-SPACE = {"xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24}
+SPACE = {"xs": px(4), "sm": px(8), "md": px(12), "lg": px(16), "xl": px(24)}
 
-#: 字号（对齐 App.vue themeOverrides）
-FONT_SIZE = {"mini": 12, "tiny": 13, "small": 14, "medium": 15, "large": 17, "huge": 20}
+#: 字号（对齐 App.vue themeOverrides，再整体乘 SCALE）
+FONT_SIZE = {
+    "mini": px(12), "tiny": px(13), "small": px(14), "medium": px(15),
+    "large": px(17), "huge": px(20), "title": px(23),
+}
 FONT_FAMILY = "Microsoft YaHei UI"
 
 #: 控件统一高度（Naive 的 medium 尺寸约 34px，这里取 30 更紧凑）
-CONTROL_HEIGHT = 30
+CONTROL_HEIGHT = px(30)
+
+#: 图标默认尺寸
+ICON_SIZE = px(20)
 
 
 def app_font() -> QFont:
@@ -278,9 +300,31 @@ QFrame#Panel { background: %(card_bg)s; border: 1px solid %(border)s; border-rad
 
 
 def qss() -> str:
-    """生成完整 QSS（token 变更后无需刷新步骤，重启 UI 即生效）。"""
+    """生成完整 QSS（token 变更后无需刷新步骤，重启 UI 即生效）。
+
+    模板里按**基准像素**书写（15px/30px/10px…），最后统一用 ``_scale_px_css``
+    乘 ``SCALE`` —— 这样不会漏掉某个 padding/radius（delegate 与 QSS 共用一套缩放）。
+    """
     values = dict(COLORS)
     values["font_family"] = FONT_FAMILY
-    values["font_medium"] = FONT_SIZE["medium"]
-    values["control_h"] = CONTROL_HEIGHT
-    return _QSS % values
+    values["font_medium"] = BASE_FONT_SIZE["medium"]
+    values["control_h"] = BASE_CONTROL_HEIGHT
+    return _scale_px_css(_QSS % values)
+
+
+#: QSS 模板里书写的基准值（真实值再乘 SCALE）
+BASE_FONT_SIZE = {"medium": 15}
+BASE_CONTROL_HEIGHT = 30
+
+_PX_RE = re.compile(r"(?<![\w.%])(\d+)px")
+
+
+def _scale_px_css(css: str) -> str:
+    """把 QSS 里的 ``Npx`` 统一乘 ``SCALE``（1px 边框保持 1px，放大后更干净）。"""
+    def _one(match: re.Match) -> str:
+        value = int(match.group(1))
+        if value <= 1:
+            return f"{value}px"
+        return f"{px(value)}px"
+
+    return _PX_RE.sub(_one, css)

@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
 from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
-from ui.resources.theme import COLORS, qss
+from ui.resources.theme import COLORS, px, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
@@ -89,13 +89,13 @@ class TopBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("TopBar")
-        self.setFixedHeight(58)
+        self.setFixedHeight(px(58))
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 8, 16, 8)
+        layout.setContentsMargins(px(16), px(8), px(16), px(8))
         layout.setSpacing(10)
 
         logo = QLabel()
-        logo.setFixedSize(28, 28)
+        logo.setFixedSize(px(28), px(28))
         icon_path = RESOURCES / "logo.ico"
         if icon_path.exists():
             pm = QPixmap(str(icon_path))
@@ -104,7 +104,7 @@ class TopBar(QFrame):
                                          Qt.TransformationMode.SmoothTransformation))
         layout.addWidget(logo)
 
-        brand = GradientLabel("Xuan-s-UltilityAutoNaruto", 23)
+        brand = GradientLabel("Xuan-s-UltilityAutoNaruto", px(23))
         brand.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addWidget(brand)
 
@@ -253,11 +253,13 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.demo = demo
         self.setWindowTitle("Xuan 火影忍者日常助手")
-        self.resize(1300, 860)
+        self.resize(px(1040), px(640))
 
         self._all_cards = make_demo_cards() if demo else []
         self._detail_cid = ""
         self._config_tasks: dict[str, dict] = {}
+        #: 一键启动链的阶段（终态 done/error 时停止轮询，防 409 刷屏）
+        self._launch_phase: dict[str, str] = {}
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
         self._thumbs: ThumbnailPoller | None = None
@@ -295,7 +297,7 @@ class MainWindow(QMainWindow):
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(16, 12, 16, 14)
+        body_layout.setContentsMargins(px(16), px(12), px(16), px(14))
         body_layout.setSpacing(10)
 
         head = QHBoxLayout()
@@ -424,6 +426,7 @@ class MainWindow(QMainWindow):
         if action in ("start", "pause", "run_once"):
             QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
         if action == "launch_chain":
+            self._launch_phase.pop(card_id, None)   # 新一轮：清掉上一轮的终态
             self._launch_poll(card_id, 0)
 
     def open_detail(self, card_id: str) -> None:
@@ -640,7 +643,7 @@ class MainWindow(QMainWindow):
         for name, task in (data.get("tasks") or {}).items():
             enabled = bool(task.get("是否启用"))
             ts = task.get("下次执行时间") or 0
-            next_run = _time.strftime("%H:%M", _time.localtime(ts)) if ts else "—"
+            next_run = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(ts)) if ts else "—"
             rows.append(TaskRow(
                 name=str(name),
                 group=self.TASK_GROUP.get(task.get("类型"), "任务"),
@@ -668,12 +671,20 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _next_run(tasks: list) -> str:
+        """卡片用：只显示 ``HH:MM``（卡片空间小）。"""
         values = sorted(str(t.get("next_execute") or "") for t in tasks
                         if t.get("next_execute"))
         if not values:
             return ""
         raw = values[0]
         return raw.split(" ")[-1][:5] if " " in raw else raw[:5]
+
+    @staticmethod
+    def _next_execute(tasks: list) -> str:
+        """任务队列用：**完整日期时间**（原前端就是 ``下次执行：YYYY-MM-DD HH:MM:SS``）。"""
+        values = sorted(str(t.get("next_execute") or "") for t in tasks
+                        if t.get("next_execute"))
+        return values[0] if values else ""
 
     def _tasks_from_snapshot(self, snap: dict) -> list:
         from ui.widgets.task_list import TaskRow
@@ -696,7 +707,7 @@ class MainWindow(QMainWindow):
                 group=str(task.get("group") or "任务"),
                 priority=int(task.get("priority") or 0),
                 status=status,
-                next_run=self._next_run([task]) or "—",
+                next_run=self._next_execute([task]) or "—",
                 enabled=enabled,
             ))
         return rows
@@ -746,10 +757,19 @@ class MainWindow(QMainWindow):
 
     # ---- 一键启动链（后台跑，前端轮询）----
     def _launch_poll(self, config_id: str, attempt: int) -> None:
+        """轮询一键启动状态；**到了终态就停**（否则会一直打接口）。
+
+        历史 bug：``done`` 之后仍每 800ms 轮询一次，而每次 ``done`` 都会再发一次
+        ``/scheduler/start`` → 后端返回 409（"正在启动或已在运行"），日志里刷出
+        几十条 409。
+        """
         if self._http is None:
+            return
+        if self._launch_phase.get(config_id) in ("done", "error"):
             return
         if attempt > 90:
             self._status(f"{config_id}：一键启动超时")
+            self._launch_phase[config_id] = "timeout"
             return
         self._http.get(f"/api/device/{config_id}/launch-chain/status")
         QTimer.singleShot(800, lambda: self._launch_poll(config_id, attempt + 1))
@@ -757,11 +777,21 @@ class MainWindow(QMainWindow):
     def _on_launch_status(self, config_id: str, state: dict) -> None:
         phase = str(state.get("phase") or "idle")
         message = str(state.get("message") or "")
-        self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
-        if phase == "done" and self._http is not None:
-            # 一键启动的最后一步：起调度器（前端编排，后端保持单一职责）
-            self._http.post(f"/api/scheduler/start/{config_id}")
+        previous = self._launch_phase.get(config_id)
+        if phase != previous:
+            self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
+        self._launch_phase[config_id] = phase
+        if phase == "done":
             self.detail.set_connection(True)
+            snap = self._snapshots.get(config_id) or {}
+            if snap.get("running"):
+                return          # 已经在跑，不要再发 start（这正是 409 的来源）
+            if self._http is not None:
+                # 一键启动的最后一步：起调度器（前端编排，后端保持单一职责）
+                self._http.post(f"/api/scheduler/start/{config_id}")
+                self._status(f"{config_id}：一键启动完成，已请求启动调度器")
+        elif phase == "error":
+            self._status(f"{config_id}：一键启动失败 —— {message}")
 
     # ---- 配置增删改 ----
     def _card_name(self, config_id: str) -> str:

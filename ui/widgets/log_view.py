@@ -30,17 +30,17 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, px
 
 TIME_ROLE = Qt.ItemDataRole.UserRole + 1
 LEVEL_ROLE = Qt.ItemDataRole.UserRole + 2
 MESSAGE_ROLE = Qt.ItemDataRole.UserRole + 3
 CONFIG_ROLE = Qt.ItemDataRole.UserRole + 4
 
-ROW_H = 26
-CHIP_W = 50
-CHIP_H = 18
-TIME_W = 62
+ROW_H = px(28)
+CHIP_W = px(50)
+CHIP_H = px(18)
+TIME_W = px(64)
 
 #: 级别 → (文字色, 底色)
 LEVEL_STYLE = {
@@ -189,20 +189,21 @@ class LogDelegate(QStyledItemDelegate):
 
         # 时间戳（灰、小字）
         time_font = QFont(option.font)
-        time_font.setPixelSize(12)
+        time_font.setPixelSize(px(12))
         painter.setFont(time_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        time_rect = QRect(rect.left() + 10, rect.top(), TIME_W, rect.height())
+        time_rect = QRect(rect.left() + px(10), rect.top(), TIME_W, rect.height())
         painter.drawText(time_rect, int(Qt.AlignmentFlag.AlignVCenter), time_text)
 
         # 级别色块
         fg, bg = LEVEL_STYLE.get(level, LEVEL_STYLE["INFO"])
-        chip = QRect(time_rect.right() + 4, rect.center().y() - CHIP_H // 2, CHIP_W, CHIP_H)
+        chip = QRect(time_rect.right() + px(4), rect.center().y() - CHIP_H // 2,
+                     CHIP_W, CHIP_H)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(bg))
         painter.drawRoundedRect(chip, CHIP_H / 2, CHIP_H / 2)
         level_font = QFont(option.font)
-        level_font.setPixelSize(11)
+        level_font.setPixelSize(px(11))
         level_font.setBold(True)
         painter.setFont(level_font)
         painter.setPen(QPen(QColor(fg)))
@@ -210,12 +211,12 @@ class LogDelegate(QStyledItemDelegate):
 
         # 消息（省略 + 悬停看全文）
         msg_font = QFont(option.font)
-        msg_font.setPixelSize(14)
+        msg_font.setPixelSize(px(14))
         painter.setFont(msg_font)
         color = COLORS["danger"] if level == "ERROR" else COLORS["text"]
         painter.setPen(QPen(QColor(color)))
-        msg_rect = QRect(chip.right() + 10, rect.top(),
-                         max(0, rect.right() - chip.right() - 16), rect.height())
+        msg_rect = QRect(chip.right() + px(10), rect.top(),
+                         max(0, rect.right() - chip.right() - px(16)), rect.height())
         metrics = painter.fontMetrics()
         painter.drawText(msg_rect, int(Qt.AlignmentFlag.AlignVCenter),
                          metrics.elidedText(message, Qt.TextElideMode.ElideRight,
@@ -252,7 +253,7 @@ class LogView(QWidget):
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索日志…")
-        self.search.setFixedWidth(170)
+        self.search.setFixedWidth(px(170))
         self.search.textChanged.connect(self._apply_filter)
         bar.addWidget(self.search)
 
@@ -268,7 +269,7 @@ class LogView(QWidget):
             icons.icon("DeleteOutlined", COLORS["text_secondary"], 14), "")
         self.clear_btn.setProperty("variant", "text")
         self.clear_btn.setToolTip("清空面板（不影响日志文件）")
-        self.clear_btn.setFixedSize(26, 26)
+        self.clear_btn.setFixedSize(px(26), px(26))
         self.clear_btn.clicked.connect(self.clear)
         bar.addWidget(self.clear_btn)
         root.addLayout(bar)

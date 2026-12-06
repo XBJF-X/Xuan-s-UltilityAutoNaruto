@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, px
 from ui.widgets.cards import CardData, STATE_BADGE
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.log_view import LogRow, LogView
@@ -54,7 +54,7 @@ class DetailPage(QWidget):
         self.back_btn = QPushButton("  返回")
         self.back_btn.setProperty("variant", "text")
         self.back_btn.setIcon(icons.icon("ArrowBackOutlined", COLORS["text_secondary"], 16))
-        self.back_btn.setIconSize(QSize(16, 16))
+        self.back_btn.setIconSize(QSize(px(16), px(16)))
         self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.back_btn.clicked.connect(self.back)
         head.addWidget(self.back_btn)
@@ -109,6 +109,8 @@ class DetailPage(QWidget):
         self.tree.setFrameShape(QFrame.Shape.NoFrame)
         self.tree.itemClicked.connect(self._on_tree_click)
         left_layout.addWidget(self.tree, 1)
+        left.setMinimumWidth(px(150))
+        left.setMaximumWidth(px(230))
         splitter.addWidget(left)
 
         # 中：任务队列
@@ -133,6 +135,9 @@ class DetailPage(QWidget):
         self.task_list.execute_requested.connect(self._on_execute)
         self.task_list.toggle_requested.connect(self._on_toggle)
         center_layout.addWidget(self.task_list, 1)
+        # 任务队列固定宽度观感（原前端也是固定宽度列表；窗口变宽不会把行拉变形）
+        center.setMinimumWidth(px(360))
+        center.setMaximumWidth(px(540))
         splitter.addWidget(center)
 
         # 右：日志
@@ -154,7 +159,7 @@ class DetailPage(QWidget):
         right_layout.addWidget(self.logs, 1)
         splitter.addWidget(right)
 
-        splitter.setSizes([200, 560, 520])
+        splitter.setSizes([px(150), px(380), px(340)])
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
 

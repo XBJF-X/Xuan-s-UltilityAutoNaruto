@@ -21,12 +21,12 @@ from PySide6.QtGui import (
     QPen, QPixmap,
 )
 
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, px
 
-CARD_W = 300
-COVER_H = 169          # 16:9
-CARD_H = 246           # 封面 + 信息区
-PAD = 12
+CARD_W = px(300)
+COVER_H = px(169)      # 16:9
+CARD_H = px(246)       # 封面 + 信息区
+PAD = px(12)
 
 #: 卡片状态 → (角标文字, tag 颜色)
 #
@@ -93,8 +93,9 @@ class CardData:
     tags: list[str] = field(default_factory=list)
 
 
-def _cover_path(rect: QRectF, radius: float = 8.0) -> QPainterPath:
+def _cover_path(rect: QRectF, radius: float = 0.0) -> QPainterPath:
     """封面路径：只圆上两角（卡片顶边），下沿与信息区平接。"""
+    radius = radius or px(8)
     w, h = rect.width(), rect.height()
     r = min(radius, w / 2, h / 2)
     path = QPainterPath()
@@ -145,17 +146,17 @@ def draw_cover(painter: QPainter, rect: QRect, data: CardData) -> None:
         painter.fillPath(path, QBrush(grad))
         if data.state == "idle":
             big = QFont(painter.font())
-            big.setPixelSize(52)
+            big.setPixelSize(px(52))
             big.setBold(True)
             painter.setFont(big)
             painter.setPen(QPen(fg))
-            painter.drawText(QRectF(cover_rect).adjusted(0, -18, 0, -24),
+            painter.drawText(QRectF(cover_rect).adjusted(0, -px(18), 0, -px(24)),
                              int(Qt.AlignmentFlag.AlignCenter), (data.name or "?")[:1])
         small = QFont(painter.font())
-        small.setPixelSize(13)
+        small.setPixelSize(px(13))
         painter.setFont(small)
         painter.setPen(QPen(fg))
-        painter.drawText(QRectF(cover_rect).adjusted(0, 0, 0, -12),
+        painter.drawText(QRectF(cover_rect).adjusted(0, 0, 0, -px(12)),
                          int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom),
                          hint)
     painter.restore()
@@ -170,9 +171,9 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
     # 卡片底 + 边框（悬停/选中时主色描边）
     body = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
     painter.setPen(QPen(QColor(COLORS["primary"] if (hovered or selected)
-                               else COLORS["border"]), 2 if selected else 1))
+                               else COLORS["border"]), px(2) if selected else 1))
     painter.setBrush(QColor(COLORS["card_bg"]))
-    painter.drawRoundedRect(body, 8, 8)
+    painter.drawRoundedRect(body, px(8), px(8))
 
     # 封面
     draw_cover(painter, QRect(rect.left() + 1, rect.top() + 1,
@@ -180,53 +181,53 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
 
     left = rect.left() + PAD
     width = rect.width() - PAD * 2
-    y = rect.top() + COVER_H + 10
+    y = rect.top() + COVER_H + px(10)
 
     # 第一行：名称 + 状态角标
     name_font = QFont(painter.font())
-    name_font.setPixelSize(15)
+    name_font.setPixelSize(px(15))
     name_font.setBold(True)
     painter.setFont(name_font)
     painter.setPen(QPen(QColor(COLORS["text"])))
     badge_text, badge_tag = STATE_BADGE.get(data.state, STATE_BADGE["idle"])
     badge_font = QFont(painter.font())
-    badge_font.setPixelSize(12)
-    dot = 6
-    badge_width = QFontMetrics(badge_font).horizontalAdvance(badge_text) + 16 + dot + 4
-    name_rect = QRect(left, y, width - badge_width - 6, 20)
+    badge_font.setPixelSize(px(12))
+    dot = px(6)
+    badge_width = QFontMetrics(badge_font).horizontalAdvance(badge_text) + px(16) + dot + px(4)
+    name_rect = QRect(left, y, width - badge_width - px(6), px(20))
     metrics = QFontMetrics(name_font)
     painter.drawText(name_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      metrics.elidedText(data.name, Qt.TextElideMode.ElideRight,
                                         name_rect.width()))
 
     fg, bg = _TAG_COLORS.get(badge_tag, _TAG_COLORS["idle"])
-    badge_rect = QRect(left + width - int(badge_width), y - 1, int(badge_width), 20)
+    badge_rect = QRect(left + width - int(badge_width), y - 1, int(badge_width), px(20))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(bg))
-    painter.drawRoundedRect(badge_rect, 10, 10)
+    painter.drawRoundedRect(badge_rect, px(10), px(10))
     # 状态圆点（画出来的，不用字形——见 STATE_BADGE 上的说明）
     painter.setBrush(QColor(fg))
-    painter.drawEllipse(QRectF(badge_rect.left() + 8, badge_rect.center().y() - dot / 2,
-                              dot, dot))
+    painter.drawEllipse(QRectF(badge_rect.left() + px(8),
+                               badge_rect.center().y() - dot / 2, dot, dot))
     painter.setFont(badge_font)
     painter.setPen(QPen(QColor(fg)))
-    painter.drawText(badge_rect.adjusted(dot + 4, 0, 0, 0),
+    painter.drawText(badge_rect.adjusted(dot + px(4), 0, 0, 0),
                      int(Qt.AlignmentFlag.AlignCenter), badge_text)
-    y += 22
+    y += px(22)
 
     # 第二行：Config_1 · 账号配置
     meta_font = QFont(painter.font())
-    meta_font.setPixelSize(13)
+    meta_font.setPixelSize(px(13))
     painter.setFont(meta_font)
     painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
     meta = f"{data.id} · {'任务预设' if data.kind == 'preset' else '账号配置'}"
-    painter.drawText(QRect(left, y, width, 18),
+    painter.drawText(QRect(left, y, width, px(18)),
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), meta)
-    y += 20
+    y += px(20)
 
     # 第三行：任务进度 · 下次执行
     info_font = QFont(painter.font())
-    info_font.setPixelSize(14)
+    info_font.setPixelSize(px(14))
     painter.setFont(info_font)
     painter.setPen(QPen(QColor(COLORS["text_secondary"])))
     parts = []
@@ -236,7 +237,7 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         parts.append(f"下次 {data.next_run}")
     if not parts and data.subtitle:
         parts.append(data.subtitle)
-    painter.drawText(QRect(left, y, width, 18),
+    painter.drawText(QRect(left, y, width, px(18)),
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      " · ".join(parts) or "—")
     painter.restore()

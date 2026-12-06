@@ -48,19 +48,24 @@ class ThemeTokenTest(unittest.TestCase):
         self.assertEqual(c["success"], "#52c41a")
 
     def test_font_scale_matches_app_vue(self):
-        # App.vue 的 themeOverrides：mini 12 / tiny 13 / small 14 / medium 15 / large 17 / huge 20
-        self.assertEqual(
-            self.theme.FONT_SIZE,
-            {"mini": 12, "tiny": 13, "small": 14, "medium": 15, "large": 17, "huge": 20},
-        )
+        # App.vue 的 themeOverrides 是基准值，这里再乘全局 SCALE（默认 1.5）
+        base = {"mini": 12, "tiny": 13, "small": 14, "medium": 15,
+                "large": 17, "huge": 20, "title": 23}
+        for key, value in base.items():
+            with self.subTest(key=key):
+                self.assertEqual(self.theme.FONT_SIZE[key], self.theme.px(value))
         self.assertEqual(self.theme.FONT_FAMILY, "Microsoft YaHei UI")
+        self.assertGreaterEqual(self.theme.SCALE, 1.0)
+        self.assertEqual(self.theme.px(10), round(10 * self.theme.SCALE))
 
     def test_qss_renders_with_tokens(self):
         qss = self.theme.qss()
         self.assertGreater(len(qss), 1500, "QSS 太短，可能模板没渲染")
-        for token in ("#1677ff", "#fafafa", "#e8e8e8", "Microsoft YaHei UI", "15px"):
+        scaled_font = f"{self.theme.px(15)}px"
+        for token in ("#1677ff", "#fafafa", "#e8e8e8", "Microsoft YaHei UI", scaled_font):
             self.assertIn(token, qss, f"QSS 缺少 token {token}")
         self.assertNotIn("%(", qss, "QSS 里残留未替换的占位符")
+        self.assertNotIn("font-size: 15px", qss, "字号必须已经乘过 SCALE")
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
@@ -287,7 +292,8 @@ class M3WiringTest(unittest.TestCase):
             self.assertEqual(status["每日分享"], "running")
             self.assertEqual(status["金币招财"], "failed", "有 alert 的任务标失败")
             self.assertEqual(status["每周胜场"], "disabled", "未激活即禁用")
-            self.assertEqual(rows[0].next_run, "05:01")
+            self.assertEqual(rows[0].next_run, "2026-12-07 05:01:00",
+                             "任务队列要带完整日期（原前端语义）")
         finally:
             win.close()
             win.deleteLater()
