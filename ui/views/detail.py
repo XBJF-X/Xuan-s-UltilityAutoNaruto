@@ -54,6 +54,8 @@ class DetailPage(QWidget):
     field_changed = Signal(str)
     #: 配置设置页保存成功 → 外部刷新配置
     config_changed = Signal(str)
+    #: 任务参数页保存：(config_id, task_name, [(参数, 值)])
+    task_params_saved = Signal(str, str, list)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -190,11 +192,12 @@ class DetailPage(QWidget):
         self.debug_switch.setToolTip("开启后任务会输出更多 DEBUG 日志")
         self.shot_switch = LineSwitch()
         self.shot_switch.setToolTip("关闭后不再自动存图（错误/超时/卡死仍会截图）")
-        self.logs.set_extra_widgets([("调试", self.debug_switch),
-                                     ("存图", self.shot_switch)])
+        self.logs.set_extra_widgets([("调试模式", self.debug_switch),
+                                     ("保存截图", self.shot_switch)])
         self._loading_toggles = False
         self.debug_switch.toggled.connect(lambda on: self._emit_field("调试模式", 1 if on else 0))
         self.shot_switch.toggled.connect(lambda on: self._emit_field("保存截图", 1 if on else 0))
+        self.logs.setMinimumWidth(px(640))
         right_layout.addWidget(self.logs, 1)
 
         # 工作区 = 任务队列 + 日志；配置设置页**叠加在这块区域上**（左侧任务树保持可见，
@@ -214,6 +217,7 @@ class DetailPage(QWidget):
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
         self._config_page = None
+        self._task_page = None
 
     # ---------------------------------------------------------------- 数据
     def set_card(self, data: CardData) -> None:
@@ -253,7 +257,7 @@ class DetailPage(QWidget):
         self.logs.clear()
         self.logs.append_many(rows)
 
-    # ---- 配置设置页（叠加在队列&日志区域上）----
+    # ---- 配置设置页 / 任务参数页（都叠加在队列&日志区域上）----
     def show_config_page(self, data: dict, http=None) -> None:
         if self.card is None:
             return
@@ -267,6 +271,24 @@ class DetailPage(QWidget):
         page.back.connect(self.show_work_page)
         page.saved.connect(self.config_changed)
         self._config_page = page
+        self.right_stack.addWidget(page)
+        self.right_stack.setCurrentWidget(page)
+
+    def show_task_page(self, task_name: str, schema: dict, current: dict,
+                       intro: str = "") -> None:
+        """点任务树里的任务：任务参数页同样叠加在队列+日志区域上。"""
+        if self.card is None:
+            return
+        old = self._task_page
+        if old is not None:
+            self.right_stack.removeWidget(old)
+            old.deleteLater()
+        from ui.views.task_page import TaskParamsPage
+
+        page = TaskParamsPage(self.card.id, task_name, schema, current, intro, self)
+        page.back.connect(self.show_work_page)
+        page.saved.connect(self.task_params_saved)
+        self._task_page = page
         self.right_stack.addWidget(page)
         self.right_stack.setCurrentWidget(page)
 

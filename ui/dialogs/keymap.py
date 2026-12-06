@@ -159,7 +159,8 @@ class KeymapDialog(QDialog):
 
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
-        if route.endswith("/precheck"):
+        # 注意是 /precheck/{config_id}，不能用 endswith("/precheck") 判
+        if "/precheck" in route:
             errors = [str(x) for x in (data or {}).get("errors") or []]
             if errors:
                 self._refuse("；".join(errors))
@@ -194,7 +195,7 @@ class KeymapDialog(QDialog):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
-        if route.endswith("/precheck") or "/screenshot" in route:
+        if "/precheck" in route or "/screenshot" in route:
             self._refuse(message)
 
     def _refuse(self, reason: str) -> None:

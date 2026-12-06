@@ -815,7 +815,21 @@ UI 发的是 `{"username": ...}` → 缺 `key`/`value` 两个必填字段。
 * `verify_ui_api_contract.py` 的配置页断言改指 `ui/views/config_page.py`；
 * `ui/dialogs/config_settings.py` 删除；`--page config` 可单独出图评审。
 
-### 11.21 尚未做
+### 11.22 七轮反馈：行布局反转、任务参数页、控件伸缩、滚轮防误触（2026-12-06）
+
+| 反馈 | 做法 |
+|---|---|
+| 队列行改成 `[状态] [优先级] 名字  立即执行` | `layout_row()` 重排：pill 在最左，`[优先级] 名字` 紧随，按钮**跟名字走**（名字短就靠左，不再靠右对齐）；名字按剩余宽度 elide，按钮与**标题行**对齐（之前垂直居中会压住"下次执行"那行） |
+| 任务参数窗口改成配置设置那种版式 | 新增 `ui/views/task_page.py::TaskParamsPage`：同样是"叠加在队列+日志区域"的页面（`DetailPage.show_task_page`），带 `返回任务队列` + 任务介绍 + 执行参数面板；`TaskParamsDialog` 删除 |
+| 勾选框改绿色拨杆 | 任务参数页 `BOOL` → `LineSwitch`（配置页早就是） |
+| 下拉框/文本框要伸缩 | 新增 `common.expanding()`（`SizePolicy.Expanding` + minWidth）+ `common.stretch_form()`（`AllNonFixedFieldsGrow`），配置页/任务参数页/设置页统一应用 |
+| 数字框不允许滚轮 | 新增 `ui/widgets/spin.py::NoWheelSpinBox`：`wheelEvent` 直接 `ignore()`（交给页面滚动），按钮用 `NoButtons` |
+| 日志面板「存图」→「保存截图」；最小宽度加大 | 标签改回 `调试模式 / 保存截图`，并给 label 设 `SizePolicy.Fixed`（否则被压缩成"保存"）；日志面板 `setMinimumWidth(px(640))` |
+| 键位窗口一直卡在"检查串口/截图参数" | **路由匹配 bug**：`POST /precheck/{config_id}` 的响应路径以 `/precheck/Config_1` 结尾，`endswith("/precheck")` 永远不成立 → 改成 `"/precheck" in route`（失败回调同理） |
+
+**回归**：新增 `TaskParamsPageTest`（4 项：schema→控件映射含拨杆/无滚轮数字框、只提交改动且 COMBOX 交下标、无改动提示、空 schema 禁用保存）；`verify_qt_dialogs` 删除已废弃的 TaskParamsDialog 用例；`--page task` 可单独出图评审。
+
+### 11.23 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

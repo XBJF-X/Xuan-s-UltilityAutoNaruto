@@ -32,43 +32,19 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1380x860", help="窗口尺寸 宽x高")
     parser.add_argument("--page", default="home",
-                        choices=("home", "detail", "settings", "config"),
+                        choices=("home", "detail", "settings", "config", "task"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
     parser.add_argument("--dialog", default="",
-                        choices=("", "task_params", "update", "startup", "limit"),
+                        choices=("", "update", "startup", "limit"),
                         help="启动后弹出一个对话框并截图（评审用；不需要真实数据时配 --demo）")
     return parser.parse_args(argv)
 
 
 def _demo_dialog(kind: str, window, app):
     """给截图/评审用的对话框样张（不依赖后端）。"""
-    if kind == "task_params":
-        from ui.dialogs.task_params import TaskParamsDialog
-
-        schema: dict = {}
-        intro = ""
-        try:      # 优先用真实的 DefaultConfig，截图/评审与线上一致
-            import json
-
-            path = Path(__file__).resolve().parent.parent / "src" / "DefaultConfig.json"
-            data = json.loads(path.read_text(encoding="utf-8"))
-            task = (data.get("任务") or {}).get("购买体力") or {}
-            schema = task.get("执行参数") or {}
-            intro = str(task.get("描述") or "")
-        except Exception as exc:
-            print(f"读取 DefaultConfig 失败，改用内置样张: {exc}")
-        if not schema:
-            schema = {
-                "购买体力次数": {"描述": "设为0则不会购买体力", "类型": "INT",
-                                 "最小值": 0, "最大值": 100, "当前值": 0},
-                "购买后消耗体力": {"描述": "购买体力完成后自动执行[消耗体力]任务", "类型": "BOOL",
-                                   "当前值": True},
-            }
-        dialog = TaskParamsDialog("购买体力", schema, {"购买体力次数": 3}, window,
-                                  intro=intro or "购买体力任务（按次数购买，可设定买完是否立刻消耗）")
-    elif kind == "update":
+    if kind == "update":
         from ui.dialogs.update import UpdateDialog
 
         dialog = UpdateDialog(window.http, "v0.18.0", window)   # 演示模式 window.http 为 None
@@ -113,13 +89,21 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(delay, window.open_detail_demo)
     elif args.page == "settings":
         QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
+    elif args.page == "task":
+        # 进二级页后再点任务树里的某个任务（评审任务参数页）
+        def _open_task() -> None:
+            window.open_detail_demo()
+            QTimer.singleShot(1500, lambda: window._open_task_params(
+                window._detail_cid, "购买体力"))
+
+        QTimer.singleShot(0 if args.demo else 4000, _open_task)
     elif args.page == "config":
         # 进二级页后再点 ⚙（评审配置设置页叠加效果）
         def _open_config() -> None:
             window.open_detail_demo()
             QTimer.singleShot(1200, lambda: window._open_config_page(window._detail_cid))
 
-        QTimer.singleShot(0 if args.demo else 2600, _open_config)
+        QTimer.singleShot(0 if args.demo else 5000, _open_config)
     window.show()
 
     if args.screenshot:

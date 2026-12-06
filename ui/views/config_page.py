@@ -26,11 +26,12 @@ import re
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
-    QSpinBox, QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import text_button
+from ui.widgets.common import expanding, stretch_form, text_button
+from ui.widgets.spin import NoWheelSpinBox
 
 SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
@@ -46,7 +47,7 @@ def _panel(title: str) -> tuple[QFrame, QFormLayout]:
     head = QLabel(title)
     head.setProperty("role", "panel_title")
     layout.addWidget(head)
-    form = QFormLayout()
+    form = stretch_form(QFormLayout())      # 字段跟着宽度拉伸（固定宽度很丑）
     form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     form.setHorizontalSpacing(px(12))
     form.setVerticalSpacing(px(8))
@@ -127,6 +128,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("连接")
         self.serial = QComboBox()
         self.serial.setEditable(False)
+        expanding(self.serial)
         current = str(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
         serial_row = QWidget()
@@ -151,6 +153,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("截图")
         self.screen_mode = QComboBox()
         self.screen_mode.setEditable(False)
+        expanding(self.screen_mode)
         for label, value in SCREEN_MODES:
             self.screen_mode.addItem(label, value)
         index = self.screen_mode.findData(int(self.fields.get("截图模式") or 0))
@@ -182,6 +185,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("账号")
         self.password = QLineEdit(str(self.fields.get("二级密码") or ""))
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        expanding(self.password)
         self.password.setPlaceholderText("六位数字，留空表示没有")
         form.addRow(QLabel("二级密码"), self.password)
         return panel
@@ -224,14 +228,14 @@ class ConfigSettingsPage(QWidget):
         return panel
 
     @staticmethod
-    def _int_spin(value, low: int, high: int) -> QSpinBox:
-        spin = QSpinBox()
+    def _int_spin(value, low: int, high: int) -> QWidget:
+        spin = NoWheelSpinBox()          # 不响应滚轮，避免滚页面时误改
         spin.setRange(low, high)
         try:
             spin.setValue(int(value))
         except (TypeError, ValueError):
             spin.setValue(low)
-        return spin
+        return expanding(spin)
 
     # ---------------------------------------------------------------- 联动
     def _apply_mode_visibility(self, *_args) -> None:

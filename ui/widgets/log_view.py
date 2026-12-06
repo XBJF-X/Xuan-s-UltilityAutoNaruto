@@ -23,7 +23,7 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, QSortF
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu,
-    QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from ui.resources import icons
@@ -393,6 +393,7 @@ class LogView(QWidget):
         for label, widget in items:
             text = QLabel(label)
             text.setProperty("role", "tertiary")
+            text.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             self._extra_layout.addWidget(text)
             self._extra_layout.addWidget(widget)
 

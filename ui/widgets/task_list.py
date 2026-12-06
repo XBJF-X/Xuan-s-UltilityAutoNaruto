@@ -37,7 +37,7 @@ ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
 ROW_H = px(64)
 BAR_W = px(3)
 RUN_W = px(76)
-RUN_H = px(28)
+RUN_H = px(24)
 PILL_H = px(20)
 BUTTON_GAP = px(16)          # 状态 pill 与「立即执行」之间留一个字
 
@@ -61,8 +61,8 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
                title_font: QFont, pill_font: QFont) -> dict:
     """计算一行的排版（delegate 画、view 命中测试都必须用这一份）。
 
-    布局：``[优先级] 任务名……  [状态] 一个字 [立即执行]``
-    —— 状态紧跟名字，按钮紧跟状态（用户反馈：别把按钮甩到最右边）。
+    布局：``[状态] [优先级] 任务名 [立即执行]`` —— 全部**左对齐**，按钮紧跟在名字后面，
+    这样既不用纠结"居右"，窄面板下也不会把状态顶到右边去。
     """
     pill_text, _color, _bg = pill_color_for(status, enabled)
     title_metrics = QFontMetrics(title_font)
@@ -70,26 +70,28 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
     prefix_w = title_metrics.horizontalAdvance(prefix)
     pill_w = max(px(48), QFontMetrics(pill_font).horizontalAdvance(pill_text) + px(16))
 
-    x_text = rect.left() + BAR_W + px(12)
-    # 名字用剩余宽度 elide：保证 pill / 按钮位置稳定且贴在一起
-    room = rect.width() - (x_text - rect.left()) - prefix_w - pill_w - BUTTON_GAP - RUN_W - px(10)
-    name_space = max(px(24), room)
-    shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, name_space)
+    x_text = rect.left() + BAR_W + px(10)
     y_title = rect.top() + px(8)
+    pill_rect = QRect(x_text, y_title + (px(22) - PILL_H) // 2, pill_w, PILL_H)
 
-    prefix_rect = QRect(x_text, y_title, prefix_w, px(22))
-    name_rect = QRect(x_text + prefix_w, y_title, name_space, px(22))
-    pill_rect = QRect(name_rect.right() + px(8), y_title + (px(22) - PILL_H) // 2,
-                     pill_w, PILL_H)
-    button = QRect(pill_rect.right() + BUTTON_GAP, rect.center().y() - RUN_H // 2,
+    name_left = pill_rect.right() + px(10)
+    # 只给"名字"留到按钮之前的空间；名字短就短，按钮跟着名字走（不右对齐）
+    room = rect.right() - px(10) - BUTTON_GAP - RUN_W - (name_left + prefix_w)
+    shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(px(24), room))
+    name_w = title_metrics.horizontalAdvance(shown)
+
+    prefix_rect = QRect(name_left, y_title, prefix_w, px(22))
+    name_rect = QRect(name_left + prefix_w, y_title, name_w, px(22))
+    # 按钮与第一行（标题行）对齐，别压到"下次执行"那一行
+    button = QRect(name_rect.right() + BUTTON_GAP, y_title + (px(22) - RUN_H) // 2,
                    RUN_W, RUN_H)
     return {
         "prefix": prefix, "prefix_rect": prefix_rect,
         "name_rect": name_rect, "shown": shown,
         "pill_rect": pill_rect, "pill_text": pill_text,
         "button_rect": button,
-        "meta_rect": QRect(x_text, rect.top() + px(36), name_space + prefix_w + pill_w,
-                           px(18)),
+        "meta_rect": QRect(name_left, rect.top() + px(36),
+                           max(px(80), rect.right() - name_left - px(10)), px(18)),
     }
 
 

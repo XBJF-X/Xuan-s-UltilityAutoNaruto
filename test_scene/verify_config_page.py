@@ -186,5 +186,88 @@ class KeymapDialogTest(unittest.TestCase):
             board.deleteLater()
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过配置页回归")
+class TaskParamsPageTest(unittest.TestCase):
+    """任务参数页（原 TaskParamsDialog，已改成和配置页同一套版式）。"""
+
+    _SCHEMA = {
+        "购买体力次数": {"描述": "设为0则不会购买体力", "类型": "INT",
+                         "最小值": 0, "最大值": 100, "当前值": 0},
+        "购买后消耗体力": {"描述": "买完自动消耗", "类型": "BOOL", "当前值": True},
+        "每周几": {"描述": "每周第几天执行", "类型": "COMBOX",
+                   "枚举列表": ["周一", "周二", "周三"], "当前值": 0},
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def _make(self, current=None, intro="需要配置二级密码"):
+        from ui.views.task_page import TaskParamsPage
+        return TaskParamsPage("Config_1", "购买体力", self._SCHEMA, current or {}, intro)
+
+    def test_widgets_match_schema(self):
+        from PySide6.QtWidgets import QComboBox, QLabel
+
+        from ui.widgets.spin import NoWheelSpinBox
+        from ui.widgets.switch import LineSwitch
+
+        page = self._make({"购买体力次数": 3})
+        try:
+            widgets = {row.name: row.widget for row in page._rows}
+            self.assertIsInstance(widgets["购买体力次数"], NoWheelSpinBox)
+            self.assertIsInstance(widgets["购买后消耗体力"], LineSwitch, "BOOL 要用绿色拨杆")
+            self.assertIsInstance(widgets["每周几"], QComboBox)
+            self.assertEqual(widgets["购买体力次数"].value(), 3)
+            self.assertTrue(widgets["购买后消耗体力"].isChecked())
+            self.assertEqual(widgets["每周几"].count(), 3)
+            texts = [w.text() for w in page.findChildren(QLabel)]
+            self.assertTrue(any("需要配置二级密码" in t for t in texts), "要显示任务介绍")
+        finally:
+            page.deleteLater()
+
+    def test_save_only_changed_and_submit_index(self):
+        page = self._make({"购买体力次数": 3})
+        captured = []
+        page.saved.connect(lambda cid, name, items: captured.append((cid, name, items)))
+        try:
+            for row in page._rows:
+                if row.name == "每周几":
+                    row.widget.setCurrentIndex(2)
+            page._on_save()
+            self.assertEqual(len(captured), 1)
+            cid, task, items = captured[0]
+            self.assertEqual((cid, task), ("Config_1", "购买体力"))
+            self.assertEqual(dict(items), {"每周几": 2}, "COMBOX 提交下标")
+        finally:
+            page.deleteLater()
+
+    def test_save_without_change(self):
+        page = self._make()
+        captured = []
+        page.saved.connect(lambda *a: captured.append(a))
+        try:
+            page._on_save()
+            self.assertEqual(captured, [])
+            self.assertIn("没有改动", page.hint.text())
+        finally:
+            page.deleteLater()
+
+    def test_empty_schema(self):
+        from PySide6.QtWidgets import QLabel
+
+        from ui.views.task_page import TaskParamsPage
+
+        page = TaskParamsPage("Config_1", "空任务", {}, {}, "")
+        try:
+            self.assertEqual(page._rows, [])
+            self.assertFalse(page.save_btn.isEnabled())
+            texts = [w.text() for w in page.findChildren(QLabel)]
+            self.assertTrue(any("没有可配置的参数" in t for t in texts))
+        finally:
+            page.deleteLater()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

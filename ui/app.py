@@ -300,6 +300,7 @@ class MainWindow(QMainWindow):
         self.detail.config_requested.connect(self._open_config_page)
         self.detail.field_changed.connect(self._on_detail_field_changed)
         self.detail.config_changed.connect(self._on_config_changed)
+        self.detail.task_params_saved.connect(self._on_task_params_saved)
         self.detail.feedback_requested.connect(self._open_log_dir)
         self.detail.task_config_requested.connect(self._on_task_config_requested)
         self.detail.execute_task.connect(self._on_execute_task)
@@ -940,12 +941,8 @@ class MainWindow(QMainWindow):
         schema = task_schema.get("执行参数") or {}
         intro = str(task_schema.get("描述") or "")
         current = ((self._config_tasks.get(config_id) or {}).get(task_name) or {}).get("执行参数") or {}
-        from ui.dialogs.task_params import TaskParamsDialog
-
-        dialog = TaskParamsDialog(task_name, schema, current, self, intro=intro)
-        dialog.saved.connect(
-            lambda items, cid=config_id, tn=task_name: self._save_task_params(cid, tn, items))
-        dialog.exec()
+        # 任务参数页与"配置设置页"同一套版式，叠加在队列+日志区域（不再是弹窗）
+        self.detail.show_task_page(task_name, schema, current, intro)
 
     def _on_task_config_requested(self, task_name: str) -> None:
         """任务树里点任务 → 打开该任务的配置（介绍 + 执行参数）。"""
@@ -978,6 +975,10 @@ class MainWindow(QMainWindow):
             return
         self._http.get(f"/api/configs/{config_id}")
         self._status(f"{config_id}：配置已更新")
+
+    def _on_task_params_saved(self, config_id: str, task_name: str, items: list) -> None:
+        """任务参数页保存 → 逐个 PUT 参数（接口要求 {key, value}）。"""
+        self._save_task_params(config_id, task_name, items)
 
     def _save_task_params(self, config_id: str, task_name: str, items: list) -> None:
         if self._http is None:

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QPushButton, QWidget
+from PySide6.QtWidgets import QFormLayout, QPushButton, QSizePolicy, QWidget
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
@@ -17,6 +17,19 @@ def set_prop(widget: QWidget, name: str, value: str) -> None:
     style.unpolish(widget)
     style.polish(widget)
     widget.update()
+
+
+def expanding(widget: QWidget) -> QWidget:
+    """让输入类控件横向**跟着表单拉伸**（固定宽度的下拉框/文本框很丑）。"""
+    widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    widget.setMinimumWidth(px(80))
+    return widget
+
+
+def stretch_form(form: QFormLayout) -> QFormLayout:
+    """表单里非固定字段一律横向拉伸（配合 ``expanding()`` 使用）。"""
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    return form
 
 
 def icon_button(icon_name: str, tooltip: str, size: int | None = None,

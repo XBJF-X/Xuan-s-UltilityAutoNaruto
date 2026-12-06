@@ -22,12 +22,13 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
-from ui.widgets.common import text_button
+from ui.widgets.common import expanding, stretch_form, text_button
+from ui.widgets.spin import NoWheelSpinBox
 
 SECTION = "助手设置"
 
@@ -175,7 +176,7 @@ class SettingsPage(QWidget):
             section_label.setProperty("role", "section")
             panel_layout.addWidget(section_label)
 
-            form = QFormLayout()
+            form = stretch_form(QFormLayout())
             form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             form.setHorizontalSpacing(px(12))
             form.setVerticalSpacing(px(8))
@@ -241,14 +242,14 @@ class SettingsPage(QWidget):
                 combo.setCurrentText(text)
                 if hint:
                     combo.setToolTip(hint)
-                return combo, "choice"
-            spin = QSpinBox()
+                return expanding(combo), "choice"
+            spin = NoWheelSpinBox()
             spin.setRange(100 if key == "每日截图上限" else 0, 100000)
             spin.setValue(int(text) if _is_int(text) else 0)
             spin.setSingleStep(10)
             if hint:
                 spin.setToolTip(hint)
-            return spin, "int"
+            return expanding(spin), "int"
 
         edit = QLineEdit(text)
         if hint:
