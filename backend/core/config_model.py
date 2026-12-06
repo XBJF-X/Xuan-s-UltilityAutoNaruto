@@ -26,8 +26,14 @@ class Config:
         self.default_config_path = get_real_path("src/DefaultConfig.json")
         self.setting_dics: Dict[str, Any] = {}
         self.tasks: Dict[str, Any] = {}
+        #: 配置是否成功读入（False 时**绝不写盘**，避免用默认配置覆盖用户文件）
+        self._load_ok = True
         self.load_and_merge_config()
-        self.save_config_to_file()
+        if self._load_ok:
+            self.save_config_to_file()
+        else:
+            self.logger.warning(
+                "配置读取失败：本次不写盘，避免默认配置覆盖用户文件（%s）", self.config_path)
         self._attach_config_log_handler()
         self.logger.debug("初始化完成...")
 
@@ -243,9 +249,11 @@ class Config:
             except Exception as e:
                 import traceback
 
+                self._load_ok = False
                 self.logger.error(f"加载用户配置失败，将使用默认配置: {str(e)}")
                 self.logger.error(traceback.format_exc())
-                # 真正回落到默认配置（旧实现只打日志不赋值，导致 tasks 为空/配置被清空）
+                # 真正回落到默认配置（旧实现只打日志不赋值），但**不写盘**：
+                # 用户文件读失败时写回默认配置 = 静默清空用户配置。
                 self.setting_dics = copy.deepcopy(default_config)
         else:
             self.setting_dics = default_config
