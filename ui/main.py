@@ -31,7 +31,7 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--offscreen", action="store_true",
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1300x860", help="窗口尺寸 宽x高")
-    parser.add_argument("--page", default="home", choices=("home", "detail"),
+    parser.add_argument("--page", default="home", choices=("home", "detail", "settings"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
@@ -64,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         # 真实模式下配置是异步加载的，等一拍再进详情；演示模式直接进
         delay = 0 if args.demo else 2500
         QTimer.singleShot(delay, window.open_detail_demo)
+    elif args.page == "settings":
+        QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
     window.show()
 
     if args.screenshot:

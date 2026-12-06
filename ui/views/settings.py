@@ -1,0 +1,287 @@
+# -*- coding: utf-8 -*-
+"""全局设置页（M4.1）。
+
+**表单由 ``GET /api/settings`` 的返回自动生成**，不硬编码字段清单：
+以后后端往 `setting.ini` 加一个键，这里会自动出现一行（零代码）。
+控件类型按「键名 + 值的形态」推断：
+
+| 判定 | 控件 |
+|---|---|
+| 值形如 ``True``/``False`` | 复选框（写回 ``True``/``False``） |
+| 键名含「路径」 | 文本框 + 「浏览…」目录选择 |
+| 键名含 ``PAT``/``Token`` | 密码框（不显示明文，也不写日志） |
+| 值全是数字 | 数字框（「每日截图上限」最小 100） |
+| 已知候选值（更新源/OCR 设备…） | **可编辑**下拉（允许手输，避免枚举猜错） |
+| 其它 | 文本框 |
+
+保存时**只提交改过的项**（一个键一次 PUT，与后端 ``SetSettingRequest`` 对齐）。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from ui.resources import icons
+from ui.resources.theme import COLORS
+from ui.widgets.common import text_button
+
+SECTION = "助手设置"
+
+#: 已知候选值（**可编辑**，允许用户手输其它合法值）
+CHOICES: dict[str, list[str]] = {
+    "更新源": ["auto", "github", "gitee"],
+    "更新分支": ["v17", "dev", "master"],
+    "OCR加速设备": ["cpu", "gpu"],
+    "OCR子进程": ["auto", "on", "off"],
+    "OCR低内存模式": ["true", "false"],
+}
+
+#: 文案补充说明（tooltip）
+HINTS: dict[str, str] = {
+    "MuMu安装路径": "填 MuMu 根目录（里面能找到 MuMuManager.exe），一键启动/启停模拟器要用",
+    "雷电安装路径": "填雷电根目录（里面能找到 ldconsole.exe）",
+    "GithubPAT": "提高 GitHub 接口限额；留空也可以，属于敏感信息，不会写进日志",
+    "每日截图上限": "每个配置每天最多保留多少张自动截图，最小 100",
+    "OCR加速设备": "核显机器建议 cpu，独显可用 gpu",
+    "OCR低内存模式": "开启后 OCR 常驻内存更小，速度略慢",
+    "OCR子进程": "auto=按低内存模式自动决定；on/off 强制开关",
+    "连点间隔": "连点器每次点击的间隔（毫秒）",
+}
+
+#: 这些键允许为空（路径/Token），其余不允许空值
+ALLOW_EMPTY = {"MuMu安装路径", "雷电安装路径", "GithubPAT"}
+
+
+def _is_bool(value: str) -> bool:
+    return str(value).strip().lower() in ("true", "false")
+
+
+def _is_int(value: str) -> bool:
+    return str(value).strip().isdigit()
+
+
+class _Row:
+    """一行：键 + 控件 + 原值。"""
+
+    def __init__(self, section: str, key: str, kind: str, widget: QWidget,
+                 original: str) -> None:
+        self.section = section
+        self.key = key
+        self.kind = kind
+        self.widget = widget
+        self.original = original
+
+    def value(self) -> str:
+        if self.kind == "bool":
+            return "True" if self.widget.isChecked() else "False"
+        if self.kind == "int":
+            return str(self.widget.value())
+        if self.kind == "choice":
+            return str(self.widget.currentText()).strip()
+        if self.kind == "path":
+            # 路径行是「QLineEdit + 浏览按钮」的容器，输入框挂在 _edit 上
+            edit = getattr(self.widget, "_edit", None)
+            return str(edit.text()).strip() if edit is not None else ""
+        return str(self.widget.text()).strip()
+
+
+class SettingsPage(QWidget):
+    back = Signal()
+    save_requested = Signal(list)      # [{"section","key","value"}, ...] 只含改动项
+    reload_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._rows: list[_Row] = []
+        self._values: dict[str, dict[str, str]] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        self.back_btn = QPushButton("  返回")
+        self.back_btn.setProperty("variant", "text")
+        self.back_btn.setIcon(icons.icon("ArrowBackOutlined", COLORS["text_secondary"], 16))
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.clicked.connect(self.back)
+        head.addWidget(self.back_btn)
+
+        title = QLabel("全局设置")
+        title.setProperty("role", "title")
+        head.addWidget(title)
+        self.hint = QLabel("")
+        self.hint.setProperty("role", "tertiary")
+        head.addWidget(self.hint)
+        head.addStretch(1)
+
+        self.reload_btn = text_button("重新载入")
+        self.reload_btn.clicked.connect(self._on_reload)
+        head.addWidget(self.reload_btn)
+        self.save_btn = text_button("保存修改", "CheckCircleOutlined", "primary")
+        self.save_btn.clicked.connect(self._on_save)
+        head.addWidget(self.save_btn)
+        root.addLayout(head)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.container = QWidget()
+        self.container_layout = QVBoxLayout(self.container)
+        self.container_layout.setContentsMargins(0, 0, 0, 0)
+        self.container_layout.setSpacing(12)
+        self.scroll.setWidget(self.container)
+        root.addWidget(self.scroll, 1)
+
+        self.status = QLabel("加载中…")
+        self.status.setProperty("role", "tertiary")
+        root.addWidget(self.status)
+
+    # ---------------------------------------------------------------- 数据
+    def set_values(self, data: dict[str, dict[str, str]]) -> None:
+        self._values = data or {}
+        self._rebuild()
+        section = data.get(SECTION) if isinstance(data, dict) else None
+        count = len(section or {})
+        self.status.setText(f"已载入「{SECTION}」{count} 项设置" if count else "没有可显示的设置")
+
+    def _rebuild(self) -> None:
+        while self.container_layout.count():
+            item = self.container_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._rows.clear()
+
+        for section_name, items in self._values.items():
+            panel = QFrame()
+            panel.setObjectName("Panel")
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.setContentsMargins(14, 12, 14, 14)
+            panel_layout.setSpacing(8)
+
+            section_label = QLabel(section_name)
+            section_label.setProperty("role", "section")
+            panel_layout.addWidget(section_label)
+
+            form = QFormLayout()
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(8)
+            for key, value in items.items():
+                widget, kind = self._make_widget(key, value)
+                form.addRow(self._label(key), widget)
+                self._rows.append(_Row(section_name, key, kind, widget, str(value)))
+            panel_layout.addLayout(form)
+            self.container_layout.addWidget(panel)
+
+        self.container_layout.addStretch(1)
+
+    @staticmethod
+    def _label(key: str) -> QLabel:
+        label = QLabel(key)
+        hint = HINTS.get(key)
+        if hint:
+            label.setToolTip(hint)
+        return label
+
+    def _make_widget(self, key: str, value: str) -> tuple[QWidget, str]:
+        text = str(value)
+        hint = HINTS.get(key, "")
+        if _is_bool(text):
+            box = QCheckBox("开启" if text.strip().lower() == "true" else "关闭")
+            box.setChecked(text.strip().lower() == "true")
+            box.toggled.connect(lambda on, b=box: b.setText("开启" if on else "关闭"))
+            if hint:
+                box.setToolTip(hint)
+            return box, "bool"
+
+        if "路径" in key:
+            holder = QWidget()
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            edit = QLineEdit(text)
+            edit.setPlaceholderText("未配置")
+            if hint:
+                edit.setToolTip(hint)
+            browse = text_button("浏览…")
+            browse.clicked.connect(lambda _=False, e=edit, k=key: self._browse(e, k))
+            row.addWidget(edit, 1)
+            row.addWidget(browse)
+            holder._edit = edit          # 供 _Row.value() 取值（见 _Row）
+            return holder, "path"
+
+        if "PAT" in key or "Token" in key:
+            edit = QLineEdit(text)
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            edit.setPlaceholderText("留空表示不使用")
+            if hint:
+                edit.setToolTip(hint)
+            return edit, "text"
+
+        if key in CHOICES or (_is_int(text) and key in ("每日截图上限", "连点间隔")):
+            if key in CHOICES:
+                combo = QComboBox()
+                combo.setEditable(True)          # 允许手输，不押注枚举
+                combo.addItems(CHOICES[key])
+                if text and text not in CHOICES[key]:
+                    combo.addItem(text)
+                combo.setCurrentText(text)
+                if hint:
+                    combo.setToolTip(hint)
+                return combo, "choice"
+            spin = QSpinBox()
+            spin.setRange(100 if key == "每日截图上限" else 0, 100000)
+            spin.setValue(int(text) if _is_int(text) else 0)
+            spin.setSingleStep(10)
+            if hint:
+                spin.setToolTip(hint)
+            return spin, "int"
+
+        edit = QLineEdit(text)
+        if hint:
+            edit.setToolTip(hint)
+        return edit, "text"
+
+    def _browse(self, edit: QLineEdit, key: str) -> None:
+        start = edit.text().strip() or "C:\\"
+        chosen = QFileDialog.getExistingDirectory(self, f"选择「{key}」", start)
+        if chosen:
+            edit.setText(chosen)
+
+    # ---------------------------------------------------------------- 动作
+    def _on_reload(self) -> None:
+        self.status.setText("正在重新载入…")
+        self.reload_requested.emit()
+
+    def _on_save(self) -> None:
+        changes = []
+        for row in self._rows:
+            new = row.value()
+            if new != row.original:
+                if not new and row.key not in ALLOW_EMPTY:
+                    QMessageBox.warning(self, "无法保存", f"「{row.key}」不能为空")
+                    return
+                changes.append({"section": row.section, "key": row.key, "value": new})
+        if not changes:
+            self.status.setText("没有改动")
+            return
+        for item in changes:
+            row = next((r for r in self._rows
+                        if r.section == item["section"] and r.key == item["key"]), None)
+            if row is not None:
+                row.original = item["value"]
+        self.save_requested.emit(changes)
+        self.status.setText(f"已提交 {len(changes)} 项修改")
+
+    def pending_count(self) -> int:
+        return sum(1 for r in self._rows if r.value() != r.original)
+
+
+__all__ = ["SettingsPage", "SECTION", "CHOICES", "HINTS", "ALLOW_EMPTY"]

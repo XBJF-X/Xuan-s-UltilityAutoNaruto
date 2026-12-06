@@ -199,6 +199,17 @@ QCheckBox { spacing: 6px; }
 QCheckBox::indicator { width: 16px; height: 16px; border-radius: 3px; border: 1px solid %(border_strong)s; background: #ffffff; }
 QCheckBox::indicator:checked { background: %(primary)s; border-color: %(primary)s; }
 
+/* 数字框的上下按钮：不设会挤成一条竖杠（设置页实测） */
+/* 数字框：直接隐藏上下按钮（Naive UI 风格；键盘输入/滚轮仍然可用），
+   否则默认样式在 30px 高度里会被挤成一条竖杠（设置页实测）。 */
+QSpinBox, QDoubleSpinBox { padding-right: 8px; }
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    width: 0;
+    height: 0;
+    border: none;
+}
+
 /* ===== 表格（日志/任务列表，天然虚拟化）===== */
 QTableView, QTreeView, QListView {
     background: %(card_bg)s;

@@ -25,6 +25,7 @@ from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
 from ui.resources.theme import COLORS, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
+from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
@@ -268,21 +269,27 @@ class MainWindow(QMainWindow):
         outer.setSpacing(0)
 
         self.topbar = TopBar()
-        self.topbar.refresh.connect(lambda: self._status("刷新（M3 接后端）"))
-        self.topbar.settings.connect(lambda: self._status("设置页（M4）"))
-        self.topbar.update.connect(lambda: self._status("更新弹窗（M5）"))
+        self.topbar.refresh.connect(self._refresh_all)
+        self.topbar.settings.connect(self.open_settings)
+        self.topbar.update.connect(lambda: self._status("更新弹窗：M5（未接）"))
+        self.topbar.screenshot.connect(self._screenshot_current)
         outer.addWidget(self.topbar)
+
+        # 设置页（与首页/详情页同一个 QStackedWidget）
+        self.settings_page = SettingsPage()
+        self.settings_page.back.connect(self._back_to_home)
+        self.settings_page.save_requested.connect(self._on_settings_save)
+        self.settings_page.reload_requested.connect(self._load_settings)
 
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
         self.detail.start_requested.connect(
             lambda cid: self._status(f"{cid}：启动调度器（M3 接后端）"))
-        self.detail.pause_requested.connect(
-            lambda cid: self._status(f"{cid}：暂停调度器（M3 接后端）"))
-        self.detail.screenshot_requested.connect(
-            lambda cid: self._status(f"{cid}：截图（M3 接后端）"))
+        self.detail.start_requested.connect(self._start_scheduler)
+        self.detail.pause_requested.connect(self._stop_scheduler)
+        self.detail.screenshot_requested.connect(self._save_screenshot)
         self.detail.settings_requested.connect(
-            lambda cid: self._status(f"{cid}：配置参数（M4）"))
+            lambda cid: self._status(f"{cid}：配置参数（M4.2 未接）"))
         self.detail.execute_task.connect(self._on_execute_task)
         self.detail.toggle_task.connect(self._on_toggle_task)
 
@@ -323,10 +330,11 @@ class MainWindow(QMainWindow):
             self.sample = None
 
         outer.addWidget(body)
-        # 首页 ↔ 二级页（点卡片进入；返回按钮回首页）
+        # 首页 ↔ 二级页 ↔ 设置页（同一个 QStackedWidget，返回按钮都回首页）
         self.stack = QStackedWidget()
         self.stack.addWidget(body)
         self.stack.addWidget(self.detail)
+        self.stack.addWidget(self.settings_page)
         self._home = body
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
@@ -393,7 +401,14 @@ class MainWindow(QMainWindow):
             self._delete_config(card_id)
             return
         if action == "open_log":
-            self._status("打开日志目录：M4 接入（顶栏「反馈」已能打开最近日志目录）")
+            self._http.get(f"/api/utils/open-log-dir?config_id={card_id}")
+            self._status(f"{card_id}：正在打开日志目录…")
+            return
+        if action in ("start", "run_once"):
+            self._start_scheduler(card_id)
+            return
+        if action == "pause":
+            self._stop_scheduler(card_id)
             return
         path = paths.get(action)
         if path is None:
@@ -432,6 +447,8 @@ class MainWindow(QMainWindow):
             if self._http is not None:
                 self._http.get(f"/api/configs/{card_id}")
                 self._request_state(card_id)
+                # 历史日志：重开窗口/重连后也能看到之前的日志（最多 200 条）
+                self._http.get(f"/api/utils/log-history?config_id={card_id}&limit=200")
         self.stack.setCurrentWidget(self.detail)
 
     def open_detail_demo(self, index: int = 0) -> None:
@@ -443,6 +460,93 @@ class MainWindow(QMainWindow):
     def _back_to_home(self) -> None:
         self._detail_cid = ""
         self.stack.setCurrentWidget(self._home)
+
+    # ---- 设置页 ----
+    def open_settings(self) -> None:
+        self.stack.setCurrentWidget(self.settings_page)
+        self._load_settings()
+
+    def _load_settings(self) -> None:
+        if self._http is None:
+            self.settings_page.set_values({})
+            return
+        self.settings_page.status.setText("正在载入设置…")
+        self._http.get("/api/settings/")
+
+    def _on_settings_save(self, changes: list) -> None:
+        if self._http is None:
+            self._status("演示模式：不写后端")
+            return
+        for item in changes:
+            self._http.put("/api/settings/", {
+                "section": item.get("section", "助手设置"),
+                "key": item.get("key", ""),
+                "value": str(item.get("value", "")),
+            })
+            self._status(f"已保存：{item.get('key')}")
+        # 保存后回读一次，确保界面与磁盘一致（也顺带刷新"原值"）
+        QTimer.singleShot(700, self._load_settings)
+
+    def _on_log_history(self, data) -> None:
+        """历史日志补齐（``/api/utils/log-history`` 返回 {ok, config_id, entries}）。"""
+        from ui.widgets.log_view import LogRow
+
+        entries = data.get("entries") if isinstance(data, dict) else data
+        if not isinstance(entries, list):
+            return
+        rows: list[LogRow] = []
+        for item in entries[-800:]:
+            if not isinstance(item, dict):
+                continue
+            ts = item.get("ts") or 0
+            try:
+                ts = float(ts)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if ts > 1e11:          # 毫秒 → 秒（LogRow.clock 用秒）
+                ts /= 1000.0
+            rows.append(LogRow(str(item.get("level") or "INFO"),
+                               str(item.get("message") or ""), ts,
+                               str(item.get("config_id") or "")))
+        if self.stack.currentWidget() is self.detail and rows:
+            self.detail.load_logs(rows)
+        self._status(f"已补 {len(rows)} 条历史日志")
+
+    # ---- 顶栏 ----
+    def _refresh_all(self) -> None:
+        self._load_configs()
+        if self.stack.currentWidget() is self.detail and self._detail_cid:
+            self._request_state(self._detail_cid)
+        self._status("已刷新")
+
+    def _screenshot_current(self) -> None:
+        cid = self._detail_cid or (self._all_cards[0].id if self._all_cards else "")
+        if not cid:
+            self._status("没有可截图的配置")
+            return
+        self._save_screenshot(cid)
+
+    def _save_screenshot(self, config_id: str) -> None:
+        if self._http is None:
+            self._status("演示模式：不截图")
+            return
+        self._http.post(f"/api/device/{config_id}/save-screenshot")
+        self._status(f"{config_id}：已请求截图（保存到日志目录 screenshot/用户截图）")
+
+    # ---- 调度器 ----
+    def _start_scheduler(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        self._http.post(f"/api/scheduler/start/{config_id}")
+        self._status(f"{config_id}：正在启动调度器…")
+        QTimer.singleShot(800, lambda: self._request_state(config_id))
+
+    def _stop_scheduler(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        self._http.post(f"/api/scheduler/stop/{config_id}")
+        self._status(f"{config_id}：正在停止调度器…")
+        QTimer.singleShot(800, lambda: self._request_state(config_id))
 
     # ---- 后端数据（配置列表 / 调度器快照 / 缩略图）----
     def _load_configs(self) -> None:
@@ -459,6 +563,17 @@ class MainWindow(QMainWindow):
         self._status(f"{path} 失败：{err}")
 
     def _on_json(self, path: str, data) -> None:
+        if path.startswith("/api/settings/"):
+            if isinstance(data, dict) and data and all(isinstance(v, dict)
+                                                       for v in data.values()):
+                self.settings_page.set_values(data)
+            return
+        if path.startswith("/api/utils/log-history"):
+            self._on_log_history(data)
+            return
+        if path.startswith("/api/utils/open-log-dir"):
+            self._status("已打开日志目录")
+            return
         if path == "/api/configs/" or (isinstance(data, list)
                                        and path.startswith("/api/configs/")):
             if isinstance(data, list):

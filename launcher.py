@@ -542,14 +542,14 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str):
 
 
 def _schedule_autoclose(window, seconds: int):
-    """测试/演示用：N 秒后自动关闭窗口（正常使用不传 --autoclose）。"""
+    """测试/演示用：N 秒后自动关闭窗口（正常使用不传 --autoclose）。
+
+    ``window`` 可以是 pywebview 窗口，也可以是 Qt UI 的 Popen（见 ``_close_ui``）。
+    """
     if seconds and seconds > 0:
         def _closer():
             time.sleep(seconds)
-            try:
-                window.destroy()
-            except Exception:
-                pass
+            _close_ui(window)
         threading.Thread(target=_closer, daemon=True).start()
 
 
@@ -600,7 +600,11 @@ def stop_adb_server(base_dir: str = ""):
 
 
 def _poll_restart_request(window, base_dir: str, pending_restart: dict):
-    """后台线程轮询 log/restart_request.json，检测到更新重启请求后关闭窗口。"""
+    """后台线程轮询 log/restart_request.json，检测到更新重启请求后关闭 UI。
+
+    ``window`` 可以是 pywebview 的窗口（有 ``destroy()``），也可以是
+    Qt UI 的 ``subprocess.Popen``（有 ``terminate()``）——M4 起 Qt UI 是正式入口。
+    """
     req_path = os.path.join(base_dir, "log", "restart_request.json")
     while True:
         try:
@@ -610,14 +614,70 @@ def _poll_restart_request(window, base_dir: str, pending_restart: dict):
                 if req and req.get("mode") in ("hot", "full"):
                     LOG.info("检测到更新重启请求: %s", req)
                     pending_restart.update(req)
-                    try:
-                        window.destroy()
-                    except Exception as e:
-                        LOG.warning("关闭窗口失败: %s", e)
+                    _close_ui(window)
                     return
-        except Exception:
-            pass
+        except Exception as e:
+            # 轮询是后台守护线程：单次异常不该让它静默退出（否则更新后不重启）
+            LOG.debug("轮询重启请求异常: %s", e)
         time.sleep(1)
+
+
+def _close_ui(window) -> None:
+    """关闭 UI：pywebview 窗口用 destroy()，Qt UI 子进程用 terminate()。"""
+    destroy = getattr(window, "destroy", None)
+    if callable(destroy):
+        try:
+            destroy()
+            return
+        except Exception as e:
+            LOG.warning("关闭窗口失败: %s", e)
+    terminate = getattr(window, "terminate", None)
+    if callable(terminate):
+        try:
+            terminate()
+            LOG.info("已结束 Qt UI 子进程")
+        except Exception as e:
+            LOG.warning("结束 Qt UI 子进程失败: %s", e)
+
+
+def _ui_mode(base_dir: str) -> str:
+    """UI 后端：``qt``（默认，v0.18 起）/ ``vue``（旧的 pywebview + WebView2）。
+
+    优先级：环境变量 ``XUAN_UI`` > ``setting.ini [助手设置] UI后端`` > ``qt``。
+    留 vue 分支是为了热更新/回滚期间还能用旧界面（见方案 §8）。
+    """
+    env = (os.environ.get("XUAN_UI") or "").strip().lower()
+    if env in ("qt", "vue"):
+        return env
+    try:
+        import configparser
+        ini = os.path.join(base_dir, "setting.ini")
+        parser = configparser.ConfigParser()
+        parser.read(ini, encoding="utf-8")
+        value = (parser.get("助手设置", "UI后端", fallback="") or "").strip().lower()
+        if value in ("qt", "vue"):
+            return value
+    except Exception as e:
+        LOG.debug("读取 UI后端 设置失败（按 qt 处理）: %s", e)
+    return "qt"
+
+
+def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
+    """以子进程启动 Qt UI（``python -m ui.main --port N``），返回 Popen 或 None。"""
+    env = dict(os.environ)
+    paths = [base_dir]
+    if internal and os.path.isdir(internal):
+        paths.append(internal)
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["PYTHONIOENCODING"] = "utf-8"
+    cmd = [py_exe, "-X", "utf8", "-m", "ui.main", "--port", str(port)]
+    try:
+        proc = subprocess.Popen(cmd, cwd=base_dir, env=env)
+    except Exception as e:
+        LOG.error("启动 Qt UI 失败: %s", e)
+        return None
+    LOG.info("Qt UI 已启动 (pid=%s, port=%d)", proc.pid, port)
+    return proc
 
 
 def _run(show_window: bool, autoclose: int = 0) -> int:
@@ -684,25 +744,46 @@ def _run(show_window: bool, autoclose: int = 0) -> int:
         LOG.info("自检完成")
         return _finish(0, "自检完成，正常退出")
 
-    # 正常模式：启动 WebView 窗口
-    _apply_webview_memory_flags()
-    import webview
-
-    window = webview.create_window(
-        "Xuan 火影忍者日常助手",
-        f"http://127.0.0.1:{used_port}",
-        width=1300,
-        height=600,
-        min_size=(900, 500),
-    )
-    _schedule_autoclose(window, autoclose)
-
-    # 后台轮询重启请求（更新完成后程序自动重启，无需用户手动操作）
+    # 正常模式：按 UI 后端启动窗口
+    #   qt  = Qt UI 子进程（v0.18 起的正式入口，内存 ~90MB 且不再依赖 WebView2）
+    #   vue = 旧的 pywebview + WebView2（回滚用，热更新期间还能跑）
     pending_restart: dict = {}
-    threading.Thread(
-        target=_poll_restart_request, args=(window, base_dir, pending_restart), daemon=True
-    ).start()
-    webview.start()
+    ui_mode = _ui_mode(base_dir)
+    LOG.info("UI 后端: %s", ui_mode)
+
+    ui_handle = None
+    if ui_mode == "qt":
+        # WebView2 参数只影响"资源页子窗口"，Qt 主窗用不到；先设好环境，子进程继承
+        _apply_webview_memory_flags()
+        ui_handle = _start_qt_ui(base_dir, py_exe, internal, used_port)
+
+    if ui_handle is not None:
+        _schedule_autoclose(ui_handle, autoclose)
+        threading.Thread(
+            target=_poll_restart_request, args=(ui_handle, base_dir, pending_restart),
+            daemon=True).start()
+        exit_code = ui_handle.wait()
+        LOG.info("Qt UI 已退出 (exit=%s)", exit_code)
+    else:
+        if ui_mode == "qt":
+            LOG.warning("Qt UI 启动失败，回退到 pywebview")
+        _apply_webview_memory_flags()
+        import webview
+
+        window = webview.create_window(
+            "Xuan 火影忍者日常助手",
+            f"http://127.0.0.1:{used_port}",
+            width=1300,
+            height=600,
+            min_size=(900, 500),
+        )
+        _schedule_autoclose(window, autoclose)
+
+        # 后台轮询重启请求（更新完成后程序自动重启，无需用户手动操作）
+        threading.Thread(
+            target=_poll_restart_request, args=(window, base_dir, pending_restart),
+            daemon=True).start()
+        webview.start()
 
     # 窗口关闭后清理后端
     proc.terminate()

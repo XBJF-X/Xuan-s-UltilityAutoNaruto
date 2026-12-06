@@ -370,6 +370,116 @@ class _FakeSignal:  # noqa: D101 - 测试替身
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class SettingsPageTest(unittest.TestCase):
+    """设置页：表单由接口返回自动生成，只提交改动项。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    _SAMPLE = {
+        "助手设置": {
+            "自动更新": "False",
+            "更新源": "auto",
+            "MuMu安装路径": "",
+            "雷电安装路径": "D:\\LDPlayer9",
+            "GithubPAT": "abc123",
+            "每日截图上限": "100",
+            "OCR加速设备": "cpu",
+        }
+    }
+
+    def test_form_built_from_payload(self):
+        from PySide6.QtWidgets import QCheckBox, QLineEdit, QSpinBox, QComboBox
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values(self._SAMPLE)
+            kinds = {row.key: row.kind for row in page._rows}
+            self.assertEqual(kinds["自动更新"], "bool")
+            self.assertEqual(kinds["MuMu安装路径"], "path")
+            self.assertEqual(kinds["雷电安装路径"], "path")
+            self.assertEqual(kinds["每日截图上限"], "int")
+            self.assertEqual(kinds["OCR加速设备"], "choice")
+            self.assertEqual(kinds["GithubPAT"], "text")
+            self.assertEqual(len(page._rows), 7, "每个设置项都要有一行")
+
+            widgets = {row.key: row.widget for row in page._rows}
+            self.assertIsInstance(widgets["自动更新"], QCheckBox)
+            self.assertIsInstance(widgets["每日截图上限"], QSpinBox)
+            self.assertIsInstance(widgets["OCR加速设备"], QComboBox)
+            pat_edit = widgets["GithubPAT"]
+            self.assertEqual(pat_edit.echoMode(), QLineEdit.EchoMode.Password,
+                             "Token 不能明文显示")
+            self.assertEqual(page.pending_count(), 0)
+        finally:
+            page.deleteLater()
+
+    def test_save_only_changed(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        captured = []
+        page.save_requested.connect(lambda items: captured.append(items))
+        try:
+            page.set_values(self._SAMPLE)
+            for row in page._rows:
+                if row.key == "每日截图上限":
+                    row.widget.setValue(300)
+                if row.key == "自动更新":
+                    row.widget.setChecked(True)
+            self.assertEqual(page.pending_count(), 2)
+            page._on_save()
+            self.assertEqual(len(captured), 1)
+            changes = {item["key"]: item["value"] for item in captured[0]}
+            self.assertEqual(changes["每日截图上限"], "300")
+            self.assertEqual(changes["自动更新"], "True")
+            self.assertNotIn("雷电安装路径", changes, "没改的项不该提交")
+        finally:
+            page.deleteLater()
+
+    def test_save_without_change_does_nothing(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        captured = []
+        page.save_requested.connect(lambda items: captured.append(items))
+        try:
+            page.set_values(self._SAMPLE)
+            page._on_save()
+            self.assertEqual(captured, [])
+            self.assertIn("没有改动", page.status.text())
+        finally:
+            page.deleteLater()
+
+    def test_empty_path_allowed_but_required_field_rejected(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        captured = []
+        page.save_requested.connect(lambda items: captured.append(items))
+        try:
+            page.set_values(self._SAMPLE)
+            for row in page._rows:
+                if row.key == "更新源":
+                    row.widget.setCurrentText("")
+            # 非空校验会弹 QMessageBox，用打桩避免阻塞
+            from PySide6.QtWidgets import QMessageBox
+
+            orig = QMessageBox.warning
+            QMessageBox.warning = staticmethod(lambda *a, **k: None)
+            try:
+                page._on_save()
+            finally:
+                QMessageBox.warning = orig
+            self.assertEqual(captured, [], "必填项为空时不能提交")
+        finally:
+            page.deleteLater()
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
 class ProtocolParseTest(unittest.TestCase):
     """WS 帧归一（与 frontend/src/api/ws/protocol.ts 同语义）。"""
 
@@ -428,7 +538,7 @@ class ProtocolParseTest(unittest.TestCase):
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
-                 ProtocolParseTest):
+                 SettingsPageTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

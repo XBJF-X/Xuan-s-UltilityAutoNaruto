@@ -580,7 +580,24 @@ fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退�
 → 雷电可以一键启动；**MuMu 需要在设置里填「MuMu安装路径」**，否则报
 "未找到模拟器控制台程序（mumu安装路径=未配置）"。
 
-### 11.5 尚未做（M4/M5 清单）
+### 11.6 M4 第一批（2026-12-06）：正式入口 + 设置页 + 日志补齐
+
+| 项 | 内容 | 文件 |
+|---|---|---|
+| **M4.0 正式入口** | `launcher.py` 现在默认拉起 **Qt UI 子进程**（`python -m ui.main --port N`）；`setting.ini [助手设置] UI后端 = qt/vue` 与 `XUAN_UI` 环境变量可切回 pywebview（回滚通道）；更新重启/`--autoclose` 同时支持 `window.destroy()` 与 `proc.terminate()` | `launcher.py` |
+| **M4.1 设置页** | `GET /api/settings` 返回什么就渲染什么（**零硬编码**）：bool→复选框、含「路径」→文本框+浏览、含 PAT/Token→密码框、纯数字→数字框、「每日截图上限」最小 100、已知枚举→**可编辑**下拉；保存只提交改动项（一个键一次 PUT），失败不静默 | `ui/views/settings.py` |
+| **M4.3 日志/目录** | 进入详情页拉 `/api/utils/log-history?config_id=..&limit=200` 补齐历史（毫秒/秒自适应）；卡片右键「打开日志目录」接 `/api/utils/open-log-dir`；顶栏刷新 = 配置+状态一起刷新 | `ui/app.py` |
+
+顺带：详情页的启动/暂停/截图按钮、顶栏刷新/截图都接上了真实接口（不再是"未接"提示）。
+
+**实测**：设置页在真机后端上渲染出 **14 项**（见 `docs/ui-m4-settings.png`，Token 已脱敏显示）；
+`launcher.py --autoclose 15` 实测：后端就绪 → `UI 后端: qt` → `Qt UI 已启动 (pid=…, port=4199)`
+→ 15s 后 `已结束 Qt UI 子进程` → 停 adb → 正常退出（exit=0）。
+
+**新增回归**：`verify_launcher_ui_mode.py`（8 项：选择优先级/非法值回落/两种关闭句柄）；
+`verify_qt_widgets_smoke.py` 扩到 **27 项**（设置页表单映射、只提交改动、空值校验）。
+
+### 11.7 尚未做（M4.2 / M5 清单）
 
 - 设置页（M4）、更新弹窗/启动引导/截图超限弹窗（M5）
 - 日志历史补齐（连上后拉 `/api/utils/log-history` 合并去重）
