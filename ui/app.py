@@ -12,24 +12,40 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableView,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QStackedWidget,
+    QTableView, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
+from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
 from ui.resources.theme import COLORS, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
-from ui.widgets.card_view import CardModel, CardView
+from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.table import SimpleTableModel, level_color
 
 RESOURCES = Path(__file__).resolve().parent / "resources"
+
+#: 右键菜单动作 → 状态栏提示文案
+ACTION_LABEL = {
+    "start": "启动调度器",
+    "pause": "暂停调度器",
+    "run_once": "执行一次",
+    "emu_start": "启动模拟器",
+    "emu_stop": "关闭模拟器",
+    "game_start": "启动火影",
+    "launch_chain": "一键启动",
+    "copy": "复制配置",
+    "rename": "重命名",
+    "delete": "删除",
+    "open_log": "打开日志目录",
+}
 
 
 # ------------------------------------------------------------------ 基础控件
@@ -150,23 +166,15 @@ class ModeTabs(QWidget):
             self.changed.emit(key)
 
 
-class CardGrid(QWidget):
-    """（已废弃）M2 的 QWidget 卡片网格 → 已由 ``ui.widgets.card_view.CardView`` 取代。
-
-    保留这段说明是因为实测结论很重要（docs/ui-qt-full-rewrite-plan.md §10.7）：
-    * FlowLayout + QScrollArea 因 heightForWidth 与滚动条互相触发 → +107MB；
-    * 改成 QGridLayout 后仍有 +100MB（≥2 行时触发），且与 QSS 无关；
-    * 最终改为 ``QListView`` IconMode + 自绘 delegate：74MB / 私有 36MB，且不随配置数增长。
-    **不要**回退到"一行一个 QWidget"的卡片。
-    """
-
-
-class HomePage(QScrollArea):
-    """（已废弃）见 ``CardGrid`` 说明；首页现在直接是 ``CardView``。"""
-
-
 class SamplePanel(QFrame):
-    """控件样张（只在 ``--demo`` 出现）：一次性看全按钮/输入/表格/日志的观感。"""
+    """控件样张（只在 ``--sample`` 出现）：一次性看全按钮/输入/表格/日志的观感。
+
+    历史结论（docs/ui-qt-full-rewrite-plan.md §10.7/§10.8）——别再走回去：
+    * FlowLayout + QScrollArea 因 heightForWidth 与滚动条互相触发 → +107MB；
+    * "一行一个 QWidget" 的卡片网格（QGridLayout）≥2 行时仍多出 ~100MB；
+    * 最终方案：``QListView`` IconMode + 自绘 delegate（首页卡片墙，
+      ``ui/widgets/card_view.py``），74MB / 私有 36MB，且不随配置数增长。
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -247,8 +255,11 @@ class MainWindow(QMainWindow):
         self.resize(1300, 860)
 
         self._all_cards = make_demo_cards() if demo else []
+        self._detail_cid = ""
+        self._config_tasks: dict[str, dict] = {}
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
+        self._thumbs: ThumbnailPoller | None = None
 
         root = QWidget()
         root.setObjectName("PageRoot")
@@ -272,11 +283,8 @@ class MainWindow(QMainWindow):
             lambda cid: self._status(f"{cid}：截图（M3 接后端）"))
         self.detail.settings_requested.connect(
             lambda cid: self._status(f"{cid}：配置参数（M4）"))
-        self.detail.execute_task.connect(
-            lambda cid, name: self._status(f"{cid}：立即执行 {name}（M3 接后端）"))
-        self.detail.toggle_task.connect(
-            lambda cid, name, on: self._status(
-                f"{cid}：{'启用' if on else '禁用'} {name}（M3 接后端）"))
+        self.detail.execute_task.connect(self._on_execute_task)
+        self.detail.toggle_task.connect(self._on_toggle_task)
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
@@ -325,14 +333,22 @@ class MainWindow(QMainWindow):
         self._refresh_cards()
 
         if not demo:
+            self._snapshots: dict[str, dict] = {}
             self._http = HttpClient(port, self)
-            self._http.failed.connect(lambda path, err: self._status(f"{path} 失败：{err}"))
+            self._http.json_ready.connect(self._on_json)
+            self._http.failed.connect(self._on_http_failed)
+            self._thumbs = ThumbnailPoller(self._http, self)
+            self._thumbs.thumb_ready.connect(self._on_thumb)
             self._ws = WsClient(port, self)
-            self._ws.connected.connect(self.topbar.set_connected)
+            self._ws.connected.connect(self._on_connected)
             self._ws.notice.connect(self._status)
             self._ws.parsed.connect(self._on_parsed)
             self._ws.start()
             self._status(f"正在连接 127.0.0.1:{port} …")
+            QTimer.singleShot(0, self._load_configs)
+        else:
+            self._snapshots = {}
+            self._thumbs = None
 
     # ---- 卡片区 ----
     def _refresh_cards(self) -> None:
@@ -357,17 +373,65 @@ class MainWindow(QMainWindow):
         if action == "detail":
             self.open_detail(card_id)
             return
-        self._status(f"{card_id} → {action}（M3 接后端 API）")
+        if self._http is None:
+            self._status(f"{card_id}：{action}（演示模式，不连后端）")
+            return
+        paths = {
+            "start": f"/api/scheduler/start/{card_id}",
+            "pause": f"/api/scheduler/stop/{card_id}",
+            "run_once": f"/api/scheduler/start/{card_id}",
+            "emu_start": f"/api/device/{card_id}/emulator/start",
+            "emu_stop": f"/api/device/{card_id}/emulator/stop",
+            "game_start": f"/api/device/{card_id}/game/start",
+            "launch_chain": f"/api/device/{card_id}/launch-chain",
+            "copy": f"/api/configs/{card_id}/duplicate",
+        }
+        if action == "rename":
+            self._rename_config(card_id)
+            return
+        if action == "delete":
+            self._delete_config(card_id)
+            return
+        if action == "open_log":
+            self._status("打开日志目录：M4 接入（顶栏「反馈」已能打开最近日志目录）")
+            return
+        path = paths.get(action)
+        if path is None:
+            self._status(f"{card_id}：未知操作 {action}")
+            return
+        self._status(f"{card_id}：{ACTION_LABEL.get(action, action)}…")
+        if action in ("emu_start", "emu_stop", "game_start", "launch_chain"):
+            self._http.post(path, timeout=60.0)
+        else:
+            self._http.post(path)
+        if action in ("copy", "delete"):
+            QTimer.singleShot(800, self._load_configs)
+        if action in ("start", "pause", "run_once"):
+            QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
+        if action == "launch_chain":
+            self._launch_poll(card_id, 0)
 
     def open_detail(self, card_id: str) -> None:
-        """进入二级页；演示模式下顺带灌假任务与假日志。"""
+        """进入二级页：演示模式灌假数据，真实模式用最近的 snapshot。"""
         data = next((c for c in self._all_cards if c.id == card_id), None)
         if data is None:
             return
+        self._detail_cid = card_id
         self.detail.set_card(data)
         if self.demo:
             self.detail.load_tasks(demo_tasks_for(card_id))
             self.detail.load_logs(demo_logs())
+        else:
+            snap = self._snapshots.get(card_id) or {}
+            if snap.get("tasks"):
+                self.detail.load_tasks(self._tasks_from_snapshot(snap))
+            else:
+                self.detail.load_tasks(self._tasks_from_config(
+                    {"tasks": self._config_tasks.get(card_id) or {}}))
+            self.detail.load_logs([])
+            if self._http is not None:
+                self._http.get(f"/api/configs/{card_id}")
+                self._request_state(card_id)
         self.stack.setCurrentWidget(self.detail)
 
     def open_detail_demo(self, index: int = 0) -> None:
@@ -377,30 +441,302 @@ class MainWindow(QMainWindow):
             self.open_detail(kinds[index].id)
 
     def _back_to_home(self) -> None:
+        self._detail_cid = ""
         self.stack.setCurrentWidget(self._home)
+
+    # ---- 后端数据（配置列表 / 调度器快照 / 缩略图）----
+    def _load_configs(self) -> None:
+        if self._http is not None:
+            self._http.get("/api/configs/")
+
+    def _on_connected(self, ok: bool) -> None:
+        self.topbar.set_connected(ok)
+        self.detail.set_connection(ok)
+        if ok:
+            self._load_configs()
+
+    def _on_http_failed(self, path: str, err: str) -> None:
+        self._status(f"{path} 失败：{err}")
+
+    def _on_json(self, path: str, data) -> None:
+        if path == "/api/configs/" or (isinstance(data, list)
+                                       and path.startswith("/api/configs/")):
+            if isinstance(data, list):
+                self._apply_configs(data)
+            return
+        if path.startswith("/api/configs/") and isinstance(data, dict):
+            self._on_config_detail(path.rsplit("/", 1)[-1], data)
+            return
+        if path.startswith("/api/scheduler/status/"):
+            cid = path.rsplit("/", 1)[-1]
+            snap = self._snapshots.setdefault(cid, {})
+            if isinstance(data, dict):
+                snap.update(data)
+                snap["config_id"] = cid
+            self._apply_snapshot(snap)
+            return
+        if path.startswith("/api/scheduler/tasks/"):
+            cid = path.rsplit("/", 1)[-1]
+            snap = self._snapshots.setdefault(cid, {})
+            if isinstance(data, list):
+                snap["tasks"] = data
+                snap["config_id"] = cid
+                snap.setdefault("running", bool(data))
+                self._apply_snapshot(snap)
+            return
+        if path.endswith("/launch-chain/status"):
+            cid = path.strip("/").split("/")[2]
+            self._on_launch_status(cid, data if isinstance(data, dict) else {})
+            return
+
+    def _apply_configs(self, configs: list) -> None:
+        cards = cards_from_configs(configs)
+        previous = {c.id: c for c in self._all_cards}
+        for card in cards:
+            old = previous.get(card.id)
+            if old is not None:
+                card.state, card.progress = old.state, old.progress
+                card.next_run, card.cover = old.next_run, old.cover
+        self._all_cards = cards
+        self._refresh_cards()
+        for card in cards:
+            self._request_state(card.id)
+            if self._http is not None:
+                # 配置详情：调度器没在跑时用它渲染任务队列（离线也能看清单）
+                self._http.get(f"/api/configs/{card.id}")
+        self._status(f"已加载 {len(cards)} 个配置")
+
+    def _request_state(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        self._http.get(f"/api/scheduler/status/{config_id}")
+        self._http.get(f"/api/scheduler/tasks/{config_id}")
+
+    #: 任务类型（后端 TaskType 枚举）→ 详情页任务树分组名
+    TASK_GROUP = {0: "每日", 1: "每周", 2: "每月", 3: "周期", 4: "活动"}
+
+    def _tasks_from_config(self, data: dict) -> list:
+        """调度器没在跑时，用配置详情里的任务表构造任务队列（离线也能看清单）。"""
+        import time as _time
+
+        from ui.widgets.task_list import TaskRow
+
+        rows: list[TaskRow] = []
+        for name, task in (data.get("tasks") or {}).items():
+            enabled = bool(task.get("是否启用"))
+            ts = task.get("下次执行时间") or 0
+            next_run = _time.strftime("%H:%M", _time.localtime(ts)) if ts else "—"
+            rows.append(TaskRow(
+                name=str(name),
+                group=self.TASK_GROUP.get(task.get("类型"), "任务"),
+                priority=int(task.get("基础优先级") or 0),
+                status="waiting" if enabled else "disabled",
+                next_run=next_run,
+                enabled=enabled,
+            ))
+        rows.sort(key=lambda r: (r.priority, r.name))
+        return rows
+
+    def _on_config_detail(self, config_id: str, data: dict) -> None:
+        self._config_tasks[config_id] = data.get("tasks") or {}
+        snap = self._snapshots.get(config_id) or {}
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if not snap.get("tasks"):
+            rows = self._tasks_from_config(data)
+            if self._detail_cid == config_id:
+                self.detail.load_tasks(rows)
+            if card is not None:
+                total = len(rows)
+                enabled = sum(1 for r in rows if r.enabled)
+                card.progress = f"{enabled}/{total}" if total else ""
+                self.home.update_card(card)
+
+    @staticmethod
+    def _next_run(tasks: list) -> str:
+        values = sorted(str(t.get("next_execute") or "") for t in tasks
+                        if t.get("next_execute"))
+        if not values:
+            return ""
+        raw = values[0]
+        return raw.split(" ")[-1][:5] if " " in raw else raw[:5]
+
+    def _tasks_from_snapshot(self, snap: dict) -> list:
+        from ui.widgets.task_list import TaskRow
+
+        tasks = snap.get("tasks") or []
+        failed = {a.get("task_name") for a in (snap.get("alerts") or [])
+                  if a.get("scope") == "task"}
+        status_map = {0: "running", 1: "ready", 2: "waiting"}
+        rows: list[TaskRow] = []
+        for task in tasks:
+            name = str(task.get("name") or "")
+            status = status_map.get(task.get("status"), "waiting")
+            if name in failed:
+                status = "failed"
+            enabled = bool(task.get("activated", True))
+            if not enabled:
+                status = "disabled"
+            rows.append(TaskRow(
+                name=name,
+                group=str(task.get("group") or "任务"),
+                priority=int(task.get("priority") or 0),
+                status=status,
+                next_run=self._next_run([task]) or "—",
+                enabled=enabled,
+            ))
+        return rows
+
+    def _apply_snapshot(self, snap: dict) -> None:
+        cid = str(snap.get("config_id") or "")
+        if not cid:
+            return
+        self._snapshots[cid] = snap
+        card = next((c for c in self._all_cards if c.id == cid), None)
+        if card is None:
+            return
+        tasks = snap.get("tasks") or []
+        failed = {a.get("task_name") for a in (snap.get("alerts") or [])
+                  if a.get("scope") == "task"}
+        enabled = [t for t in tasks
+                   if t.get("activated", True) and t.get("name") not in failed]
+        running = bool(snap.get("running"))
+        card.state = "running" if running else ("error" if failed else "idle")
+        if tasks:
+            # 只有真的拿到任务快照才覆盖进度/下次执行；否则保留"配置详情"算出的值
+            # （调度器没启动时 status 快照里没有 tasks，不能把列表清空）
+            card.progress = f"{len(enabled)}/{len(tasks)}"
+            card.next_run = self._next_run(enabled)
+        self.home.update_card(card)
+        if self._detail_cid == cid:
+            self.detail.set_card(card)
+            if tasks:
+                self.detail.load_tasks(self._tasks_from_snapshot(snap))
+        self._refresh_thumbs()
+
+    def _refresh_thumbs(self) -> None:
+        if self._thumbs is None:
+            return
+        self._thumbs.set_ids([c.id for c in self._all_cards
+                              if c.state in ("running", "starting")])
+
+    def _on_thumb(self, config_id: str, data: bytes) -> None:
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is None:
+            return
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return
+        card.cover = pix
+        self.home.update_card(card)
+
+    # ---- 一键启动链（后台跑，前端轮询）----
+    def _launch_poll(self, config_id: str, attempt: int) -> None:
+        if self._http is None:
+            return
+        if attempt > 90:
+            self._status(f"{config_id}：一键启动超时")
+            return
+        self._http.get(f"/api/device/{config_id}/launch-chain/status")
+        QTimer.singleShot(800, lambda: self._launch_poll(config_id, attempt + 1))
+
+    def _on_launch_status(self, config_id: str, state: dict) -> None:
+        phase = str(state.get("phase") or "idle")
+        message = str(state.get("message") or "")
+        self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
+        if phase == "done" and self._http is not None:
+            # 一键启动的最后一步：起调度器（前端编排，后端保持单一职责）
+            self._http.post(f"/api/scheduler/start/{config_id}")
+            self.detail.set_connection(True)
+
+    # ---- 配置增删改 ----
+    def _card_name(self, config_id: str) -> str:
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        return card.name if card is not None else config_id
+
+    def _rename_config(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        name, ok = QInputDialog.getText(self, "重命名", "新的配置名：",
+                                        text=self._card_name(config_id))
+        if ok and name.strip():
+            self._http.put(f"/api/configs/{config_id}/rename",
+                           {"username": name.strip()})
+            QTimer.singleShot(600, self._load_configs)
+
+    def _delete_config(self, config_id: str) -> None:
+        if self._http is None:
+            return
+        answer = QMessageBox.question(
+            self, "删除配置",
+            f"确定删除「{self._card_name(config_id)}」（{config_id}）？该操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self._http.delete(f"/api/configs/{config_id}")
+            QTimer.singleShot(600, self._load_configs)
+
+    # ---- 详情页动作 ----
+    def _on_execute_task(self, config_id: str, task_name: str) -> None:
+        if self._http is None:
+            self._status(f"演示模式：立即执行 {task_name}")
+            return
+        self._http.post(f"/api/scheduler/tasks/{config_id}/{task_name}/execute?force=true")
+        self._status(f"{config_id}：立即执行 {task_name}")
+
+    def _on_toggle_task(self, config_id: str, task_name: str, enabled: bool) -> None:
+        if self._http is None:
+            return
+        flag = "true" if enabled else "false"
+        self._http.put(
+            f"/api/scheduler/tasks/{config_id}/{task_name}/activation?state={flag}")
+        self._status(f"{config_id}：{'启用' if enabled else '禁用'} {task_name}")
 
     # ---- 通信 ----
     def _on_parsed(self, frame: dict) -> None:
         kind = frame.get("kind")
         if kind == "logs":
+            on_detail = self.stack.currentWidget() is self.detail
             for entry in frame.get("entries") or []:
-                line = f"[{entry.get('level')}] {entry.get('message')}"
-                print(line)
+                cid = str(entry.get("config_id") or "")
+                level = str(entry.get("level") or "INFO")
+                message = str(entry.get("message") or "")
+                if on_detail and (not cid or cid == self._detail_cid):
+                    self.detail.append_log(level, message)
                 if self.sample is not None:
                     self.sample.log_model.append_row(
-                        ["—", entry.get("level", "INFO"), entry.get("message", "")],
-                        max_rows=800)
+                        ["—", level, message], max_rows=800)
         elif kind == "message":
             msg = frame.get("message") or {}
-            if msg.get("type") == "hello":
+            mtype = msg.get("type")
+            if mtype == "hello":
                 self._status(f"已连接后端，协议 v{msg.get('protocol')}")
-            elif msg.get("type") in ("status", "scheduler_snapshot"):
-                self._status("收到调度器快照（M3 渲染卡片）")
+            elif mtype in ("scheduler_snapshot", "status"):
+                payload = msg.get("data") or {}
+                if isinstance(payload, dict):
+                    payload.setdefault("config_id", msg.get("config_id") or "")
+                    self._apply_snapshot(payload)
         else:
             print(f"[ws] 忽略未知帧：{frame.get('type')}")
 
     def _status(self, text: str) -> None:
         self.status.setText(text)
+
+    # ---- 焦点/可见性：卡片缩略图的刷新节流（D2 决策）----
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_thumbs", None) is not None:
+            self._thumbs.set_interval(1000)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_thumbs", None) is not None:
+            self._thumbs.set_interval(2000)
+        super().focusOutEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if (event.type() == QEvent.Type.WindowStateChange
+                and getattr(self, "_thumbs", None) is not None):
+            self._thumbs.set_enabled(not self.isMinimized())
+        super().changeEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._ws is not None:
@@ -421,4 +757,4 @@ def build_app(argv: list[str] | None = None):
 
 
 __all__ = ["MainWindow", "build_app", "GradientLabel", "TopBar", "ModeTabs",
-           "CardGrid", "HomePage", "SamplePanel", "QTimer", "QSizePolicy"]
+           "SamplePanel", "QTimer", "QSizePolicy"]

@@ -126,6 +126,7 @@ class HttpClient(QObject):
     """轻量 HTTP 客户端：所有请求在线程池里跑，结果用信号回主线程。"""
 
     json_ready = Signal(str, object)   # path, data
+    bytes_ready = Signal(str, bytes)   # path, 原始字节（缩略图用）
     failed = Signal(str, str)          # path, message
 
     def __init__(self, port: int = DEFAULT_PORT, parent: QObject | None = None) -> None:
@@ -142,6 +143,31 @@ class HttpClient(QObject):
 
     def post(self, path: str, payload: dict | None = None, timeout: float = 15.0) -> None:
         self._request("POST", path, payload, timeout)
+
+    def put(self, path: str, payload: dict | None = None, timeout: float = 15.0) -> None:
+        self._request("PUT", path, payload, timeout)
+
+    def delete(self, path: str, timeout: float = 15.0) -> None:
+        self._request("DELETE", path, None, timeout)
+
+    def get_bytes(self, path: str, timeout: float = 4.0) -> None:
+        """取原始字节（缩略图 JPEG）：不走 json 解析。"""
+        import requests
+
+        url = base_url(self._port) + path
+
+        def call():
+            resp = requests.get(url, timeout=timeout)
+            resp.raise_for_status()
+            return resp.content
+
+        def ok(data):
+            self.bytes_ready.emit(path, bytes(data or b""))
+
+        def err(exc):
+            self.failed.emit(path, str(exc))
+
+        self._pool.start(_HttpJob(call, ok, err))
 
     def _request(self, method: str, path: str, payload: dict | None,
                  timeout: float) -> None:

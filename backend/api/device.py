@@ -1,8 +1,11 @@
 """设备相关 API 路由：截图、串口列表等"""
 import base64
 import logging
+import subprocess
+import threading
+import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
 from backend.services.config_service import shared_config_service as config_service
 from backend.api.schemas import (
@@ -315,4 +318,244 @@ def clean_stale_contacts(config_id: str):
         "before": before,
         "after": after,
     }
+
+
+# ================================================================
+# 卡片墙（多实例总览）：缩略图 / 模拟器启停 / 启动火影 / 一键启动链
+# ================================================================
+# 设计（docs/ui-qt-full-rewrite-plan.md §2.3 / §3）：
+# * 缩略图**复用识别帧**，只有 UI 在看时才编码（frame_cache 的 demand + 节流）；
+# * 模拟器启停直接复用 Device.start_emulator / stop_emulator（LD/MuMu 控制台命令已实现）；
+# * 一键启动链在后台线程跑，前端轮询 status（不阻塞 HTTP、也不占用事件循环）。
+
+LAUNCH_WAIT_DEVICE_SECONDS = 45.0
+_LAUNCH_LOCK = threading.Lock()
+_LAUNCH_STATE: dict[str, dict] = {}
+
+
+class _SingleFlight:
+    """同一 key 同时只允许一个"取画面"在飞（慢截图不能把请求堆起来）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._busy: set[str] = set()
+
+    def acquire(self, key: str) -> bool:
+        with self._lock:
+            if key in self._busy:
+                return False
+            self._busy.add(key)
+            return True
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            self._busy.discard(key)
+
+    def busy(self) -> set[str]:
+        with self._lock:
+            return set(self._busy)
+
+
+_thumb_flight = _SingleFlight()
+
+
+@router.get("/{config_id}/thumbnail")
+def get_thumbnail(config_id: str):
+    """320 宽 JPEG 缩略图（卡片墙的实时画面，≈20KB/帧）。
+
+    刻意**不复用** ``/{config_id}/screenshot``：那个返回 1600×900 的 base64 PNG
+    （1~3MB + base64 膨胀），一轮 6 张卡会把 UI 拖死。
+
+    冷缓存时才会真的去截一帧（慢：要建 Device / 连模拟器），所以用 single-flight
+    保证同一配置只有一个请求在飞——否则 1fps 的轮询会在模拟器卡的时候堆成雪崩。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+
+    from backend.services.frame_cache import frame_cache
+
+    frame_cache.request(config_id)      # 告诉识别循环"有人在看"
+    data = frame_cache.get(config_id)
+    if data is None:
+        if not _thumb_flight.acquire(config_id):
+            raise HTTPException(status_code=503, detail="正在取画面，请稍候")
+        try:
+            frame = _capture_frame(config_id, cfg)
+            data = frame_cache.encode_now(config_id, frame) if frame is not None else None
+        finally:
+            _thumb_flight.release(config_id)
+    if data is None:
+        raise HTTPException(status_code=503,
+                            detail="暂时拿不到画面（模拟器未连接或截图失败）")
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Xuan-Thumb": "1"})
+
+
+def _with_device(config_id: str, action):
+    """用「运行中的调度器 device」或临时 Device 执行 action(device)。"""
+    from backend.api.scheduler import _schedulers
+
+    sched = _schedulers.get(config_id)
+    if (sched is not None and getattr(sched, "running", False)
+            and getattr(sched, "device", None) is not None):
+        return action(sched.device)
+
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+
+    from backend.core.legacy.Device import Device
+
+    device = Device(cfg, logger)
+    try:
+        return action(device)
+    finally:
+        for manager in (getattr(device, "screen_manager", None),
+                        getattr(device, "control_manager", None)):
+            release = getattr(manager, "release", None)
+            if callable(release):
+                try:
+                    release()
+                except Exception as e:   # 释放失败不影响结果，但要留痕
+                    logger.warning("释放临时设备资源失败: %s", e)
+
+
+@router.post("/{config_id}/emulator/start")
+def start_emulator(config_id: str):
+    ok = bool(_with_device(config_id, lambda d: d.start_emulator()))
+    if not ok:
+        raise HTTPException(status_code=500,
+                            detail="启动模拟器失败（仅 MuMu/雷电支持按实例启停，"
+                                   "或安装路径/实例索引未配置）")
+    return {"ok": True, "action": "emulator.start"}
+
+
+@router.post("/{config_id}/emulator/stop")
+def stop_emulator(config_id: str):
+    ok = bool(_with_device(config_id, lambda d: d.stop_emulator()))
+    if not ok:
+        raise HTTPException(status_code=500, detail="关闭模拟器失败（同上）")
+    return {"ok": True, "action": "emulator.stop"}
+
+
+def _config_serial(cfg) -> str:
+    return str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
+
+
+def _launch_game(cfg) -> tuple[bool, str]:
+    """用 adb 直接拉起游戏（不依赖 MiniTouch 是否初始化）。"""
+    from backend.runtime.adb_env import build_adb_command
+
+    serial = _config_serial(cfg)
+    cmd = build_adb_command(["shell", "monkey", "-p", "com.tencent.KiHan",
+                             "-c", "android.intent.category.LAUNCHER", "1"])
+    if serial and cmd:
+        cmd = [cmd[0], "-s", serial, *cmd[1:]]
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=25,
+                              encoding="utf-8", errors="ignore")
+    except subprocess.TimeoutExpired:
+        return False, "启动火影超时（adb 无响应）"
+    except Exception as e:
+        return False, f"启动火影失败: {e}"
+    if done.returncode != 0:
+        err = (done.stderr or done.stdout or "").strip().splitlines()
+        return False, f"启动火影失败: {err[-1] if err else 'adb 返回非 0'}"
+    return True, "已发送启动指令"
+
+
+@router.post("/{config_id}/game/start")
+def start_game(config_id: str):
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    ok, message = _launch_game(cfg)
+    if not ok:
+        raise HTTPException(status_code=500, detail=message)
+    return {"ok": True, "action": "game.start", "message": message}
+
+
+def _launch_update(config_id: str, **fields) -> None:
+    with _LAUNCH_LOCK:
+        state = _LAUNCH_STATE.setdefault(config_id, {})
+        state.update(fields)
+        state["updated_at"] = time.time()
+
+
+def _launch_snapshot(config_id: str) -> dict:
+    with _LAUNCH_LOCK:
+        state = dict(_LAUNCH_STATE.get(config_id) or {})
+    state.setdefault("phase", "idle")
+    state.setdefault("ok", None)
+    state.setdefault("message", "")
+    return state
+
+
+def _run_launch_chain(config_id: str) -> None:
+    """一键启动：模拟器（未连则拉起）→ 等 adb → 启动火影。调度器由前端再调。"""
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        _launch_update(config_id, phase="error", ok=False, message="配置不存在")
+        return
+    serial = _config_serial(cfg)
+    try:
+        _launch_update(config_id, phase="emulator", ok=None, message="检查模拟器连接…")
+        connected = bool(get_adb_serials())
+        if not connected:
+            _launch_update(config_id, message="正在启动模拟器…")
+            ok = bool(_with_device(config_id, lambda d: d.start_emulator()))
+            if not ok:
+                _launch_update(config_id, phase="error", ok=False,
+                               message="启动模拟器失败（检查安装路径/实例索引）")
+                return
+
+        _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
+        deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
+        ready = False
+        while time.time() < deadline:
+            serials = get_adb_serials()
+            if serial and serial in serials:
+                ready = True
+                break
+            if not serial and serials:
+                ready = True
+                break
+            time.sleep(1.0)
+        if not ready:
+            _launch_update(config_id, phase="error", ok=False,
+                           message=f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）")
+            return
+
+        _launch_update(config_id, phase="game", message="启动火影…")
+        ok, message = _launch_game(cfg)
+        if not ok:
+            _launch_update(config_id, phase="error", ok=False, message=message)
+            return
+        _launch_update(config_id, phase="done", ok=True,
+                       message="模拟器+火影已就绪，现在可以启动调度器")
+    except Exception as e:      # 后台线程顶层兜底：必须把失败原因写进状态
+        logger.exception("一键启动链异常")
+        _launch_update(config_id, phase="error", ok=False, message=f"异常: {e}")
+
+
+@router.post("/{config_id}/launch-chain")
+def launch_chain(config_id: str):
+    """启动"模拟器 → 等 adb → 火影"（后台线程）；用 status 接口轮询进度。"""
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    state = _launch_snapshot(config_id)
+    if state.get("phase") in ("emulator", "adb", "game"):
+        return {"ok": True, "already_running": True, "state": state}
+    _launch_update(config_id, phase="starting", ok=None, message="已开始",
+                   started_at=time.time())
+    threading.Thread(target=_run_launch_chain, args=(config_id,),
+                     name=f"launch-chain-{config_id}", daemon=True).start()
+    return {"ok": True, "already_running": False, "state": _launch_snapshot(config_id)}
+
+
+@router.get("/{config_id}/launch-chain/status")
+def launch_chain_status(config_id: str):
+    return _launch_snapshot(config_id)
 

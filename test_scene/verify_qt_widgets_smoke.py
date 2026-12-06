@@ -234,6 +234,142 @@ class DetailPageTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class M3WiringTest(unittest.TestCase):
+    """M3 接线：配置→卡片、snapshot→卡片/任务队列、缩略图轮询器。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_cards_from_configs(self):
+        from ui.widgets.card_view import cards_from_configs
+
+        cards = cards_from_configs([
+            {"id": "Config_1", "username": "玄不救非", "config_type": "持久"},
+            {"id": "Preset_1", "username": "一条龙", "config_type": "临时"},
+            {"username": "没有 id 的脏数据"},
+        ])
+        self.assertEqual([c.id for c in cards], ["Config_1", "Preset_1"])
+        self.assertEqual(cards[0].kind, "account")
+        self.assertEqual(cards[1].kind, "preset")
+        self.assertEqual(cards[0].name, "玄不救非")
+        self.assertEqual(cards[0].state, "idle", "初始状态必须是未启动")
+
+    def test_apply_snapshot_updates_card_and_tasks(self):
+        from ui.app import MainWindow
+        from ui.widgets.card_view import cards_from_configs
+
+        win = MainWindow(demo=True)
+        try:
+            win._all_cards = cards_from_configs(
+                [{"id": "Config_1", "username": "甲", "config_type": "持久"}])
+            win._refresh_cards()
+            snap = {
+                "config_id": "Config_1",
+                "running": True,
+                "tasks": [
+                    {"name": "每日分享", "status": 0, "priority": 1, "activated": True,
+                     "next_execute": "2026-12-07 05:01:00"},
+                    {"name": "金币招财", "status": 2, "priority": 2, "activated": True},
+                    {"name": "每周胜场", "status": 2, "priority": 3, "activated": False},
+                ],
+                "alerts": [{"scope": "task", "task_name": "金币招财", "message": "失败"}],
+            }
+            win._apply_snapshot(snap)
+            card = win._all_cards[0]
+            self.assertEqual(card.state, "running")
+            self.assertEqual(card.progress, "1/3", "失败任务不计入已启用数")
+            self.assertEqual(card.next_run, "05:01")
+
+            rows = win._tasks_from_snapshot(snap)
+            status = {r.name: r.status for r in rows}
+            self.assertEqual(status["每日分享"], "running")
+            self.assertEqual(status["金币招财"], "failed", "有 alert 的任务标失败")
+            self.assertEqual(status["每周胜场"], "disabled", "未激活即禁用")
+            self.assertEqual(rows[0].next_run, "05:01")
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_apply_snapshot_not_running_marks_error_when_failed(self):
+        from ui.app import MainWindow
+        from ui.widgets.card_view import cards_from_configs
+
+        win = MainWindow(demo=True)
+        try:
+            win._all_cards = cards_from_configs([{"id": "C", "username": "x"}])
+            win._refresh_cards()
+            win._apply_snapshot({"config_id": "C", "running": False, "tasks": [],
+                                 "alerts": [{"scope": "task", "task_name": "T"}]})
+            self.assertEqual(win._all_cards[0].state, "error")
+            win._apply_snapshot({"config_id": "C", "running": False, "tasks": [],
+                                 "alerts": []})
+            self.assertEqual(win._all_cards[0].state, "idle")
+        finally:
+            win.close()
+            win.deleteLater()
+
+    def test_thumbnail_poller_tracks_ids_only(self):
+        from ui.api.thumbs import ThumbnailPoller
+
+        class _FakeClient:
+            def __init__(self):
+                self.calls = []
+                self.bytes_ready = _FakeSignal()
+                self.failed = _FakeSignal()
+
+            def get_bytes(self, path, timeout=4.0):
+                self.calls.append(path)
+
+        client = _FakeClient()
+        poller = ThumbnailPoller(client)
+        poller.set_ids(["Config_1", "Config_2"])
+        self.assertEqual(len(client.calls), 2, "每拍最多并发 2 个请求")
+        self.assertTrue(all("/thumbnail" in c for c in client.calls))
+        poller.set_ids([])
+        self.assertEqual(poller.ids, [])
+
+    def test_thumbnail_poller_releases_inflight_on_failure(self):
+        from ui.api.thumbs import ThumbnailPoller
+
+        class _FakeSignal:
+            def connect(self, _fn):
+                return None
+
+        class _FakeClient:
+            bytes_ready = _FakeSignal()
+            failed = _FakeSignal()
+
+            def get_bytes(self, path, timeout=4.0):
+                return None
+
+        poller = ThumbnailPoller(_FakeClient())
+        self.assertEqual(poller._cid_from_path("/api/device/Config_9/thumbnail"), "Config_9")
+        poller._inflight.add("Config_9")
+        poller._on_failed("/api/device/Config_9/thumbnail", "boom")
+        self.assertNotIn("Config_9", poller._inflight, "失败后必须释放 inflight")
+
+
+def _make_fake_signal():
+    """兼容旧命名（保留一版以便外部脚本引用）。"""
+    return _FakeSignal()
+
+
+# 给上面两个用例提供 _FakeSignal（在类定义前不可用，故在模块级注入）
+class _FakeSignal:  # noqa: D101 - 测试替身
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, fn):
+        self._slots.append(fn)
+
+    def emit(self, *args):
+        for fn in list(self._slots):
+            fn(*args)
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
 class ProtocolParseTest(unittest.TestCase):
     """WS 帧归一（与 frontend/src/api/ws/protocol.ts 同语义）。"""
 
@@ -291,7 +427,8 @@ class ProtocolParseTest(unittest.TestCase):
 
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
-    for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, ProtocolParseTest):
+    for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
+                 ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

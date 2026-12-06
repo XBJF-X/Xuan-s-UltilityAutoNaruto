@@ -488,6 +488,74 @@ shiboken6==6.12.1
 预期整窗 **−115MB WS / −53MB Private**，并且**配置数量再多也不涨**（100 个配置同样只画可见的几个）。
 → 列为 **M3.0**（优先于接后端数据）。
 
+### 10.8 真正的元凶：字体回退（比卡片网格还贵）
+
+M3.0 期间逐项归因发现：把 6 张卡片用 `QListView` + delegate 画出来之后，**窗口 show 仍然 +133MB**。
+二分到 delegate 的角标绘制时：
+
+| 阶段 | show 增量 | 内容 |
+|---|---|---|
+| stage1 | +27.1MB | 卡片底 + 封面（渐变/圆角/首字） |
+| stage2 | +26.1MB | + 任务名（elide） |
+| **stage3** | **+130.4MB** | **+ 状态角标（"● 运行中"）** |
+| stage5 | +132.3MB | + 第二/三行 |
+
+原因：**`● ○ ◐ ⏸` 这些符号在 `Microsoft YaHei UI` 里没有字形**，Qt 会去找
+fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退链的引擎与缓存全建起来，
+约 **100MB**。旁证：用 `Segoe UI` 画中文同样 +129MB（同一机制）。
+
+**修法**：界面文案里**禁止**出现这类符号；状态圆点用 `QPainter.drawEllipse` 画。
+改完后 stage3 = **+27.3MB**，整窗 196.9 → **90.4MB**。已加回归断言
+`test_no_fallback_glyphs_in_ui_strings`（检查角标文案与顶栏连接状态）。
+
+> 推论：以后新增任何图标/符号，要么用 SVG（`ui/resources/icons`），要么用 QPainter 画，
+> **不要**往文字里塞特殊 Unicode 字符。
+
+## 11. M3 实施记录（2026-12-06）
+
+### 11.1 交付物
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| 前端 | `ui/widgets/card_view.py` | `QListView(IconMode)` + `CardDelegate` + `cards_from_configs`（配置→卡片） |
+| 前端 | `ui/widgets/cards.py` | 纯绘制：`CardData` / `draw_card` / `draw_cover`（delegate 与截图共用） |
+| 前端 | `ui/api/thumbs.py` | `ThumbnailPoller`：只为**运行中**卡片拉缩略图，焦点 1fps / 失焦 2s / 最小化停表，失败释放 inflight |
+| 前端 | `ui/app.py` | 配置列表→卡片、`scheduler.snapshot`→卡片+任务队列、WS 日志→二级页、右键动作接后端、焦点/最小化节流 |
+| 后端 | `backend/services/frame_cache.py` | 最新帧缓存：**demand + 节流 + 复用识别帧**（无人看时零编码开销） |
+| 后端 | `backend/core/legacy/Device.py` | `screen_cap` 增加 `frame_sink` 回调（缩略图数据源） |
+| 后端 | `backend/services/scheduler_service.py` | 调度器把 `frame_sink` 挂到 `frame_cache.publish` |
+| 后端 | `backend/api/device.py` | `thumbnail`（JPEG）、`emulator/start|stop`、`game/start`、`launch-chain`(+status) |
+| 测试 | `test_scene/verify_thumbnail_api.py` | **15 项**：缓存/demand/节流/编码/路由/接线/启动链状态机 |
+| 测试 | `test_scene/verify_qt_widgets_smoke.py` | 18 → **23 项**：新增 M3 接线（配置→卡片、snapshot→状态与任务、缩略图轮询器） |
+
+### 11.2 实测（真机后端 + 真实配置）
+
+| 项 | 结果 |
+|---|---|
+| 首页整窗内存 | **90.4MB WS / 46.8MB Private**（改造前 196.9 / 96.4） |
+| 二级页内存 | ~92MB WS（纯绘制，无图片） |
+| 配置加载 | `/api/configs/` → 6 个配置，卡片显示真实用户名 |
+| 任务进度 | 调度器未启动时用配置详情算："任务 32/39"、"0/39"、"3/39" |
+| 任务队列 | 39 个任务按类型分 5 组（每日 20 / 每周 11 / 每月 3 / 活动 3 / 周期 2） |
+| 缩略图接口 | `200` + `image/jpeg` + `X-Xuan-Thumb: 1`（JPEG `FF D8` 开头，<60KB） |
+| 关键回归 | `verify_layering_rules` / `verify_undefined_names` / `verify_api_contracts` / `verify_qt_widgets_smoke` / `verify_thumbnail_api` 全绿 |
+
+### 11.3 踩坑（已修，写进注释）
+
+1. **status 快照会清空任务列表**：`/api/scheduler/status/{id}` 的快照里没有 `tasks`，
+   而 `_apply_snapshot` 无条件 `load_tasks()` → 把"配置详情兜底"渲染出来的 39 行冲掉了
+   （表现为：刚打开是满的，一秒后变空）。修法：只有 `snap["tasks"]` 非空时才覆盖。
+2. **一键启动链的调度器启动放到前端**：后端 `launch-chain` 只做"模拟器→等 adb→火影"，
+   调度器由前端在 `phase=done` 时再调 `/api/scheduler/start`——后端保持单一职责，
+   也避免 api 层互相调用。
+
+### 11.4 尚未做（M4/M5 清单）
+
+- 设置页（M4）、更新弹窗/启动引导/截图超限弹窗（M5）
+- 日志历史补齐（连上后拉 `/api/utils/log-history` 合并去重）
+- 卡片右键「打开日志目录」（需要按 username 定位目录）
+- 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）
+
 ## 附录 A：设计 token（实测，来自现有前端源码统计）
 
 ```

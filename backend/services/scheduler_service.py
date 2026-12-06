@@ -444,6 +444,17 @@ class SchedulerService:
 
         self.transition_manager = TransitionManager(self.config, self.logger)
         self.device = Device(self.config, parent_logger=self.logger)
+        # 卡片墙的实时缩略图：把识别帧顺手喂给共享缓存（只有 UI 在看时才编码，
+        # 见 backend/services/frame_cache.py）。挂不上不影响任何识别逻辑。
+        try:
+            from backend.services.frame_cache import frame_cache
+
+            config_id = str(getattr(self.config, "config_id", "") or "")
+            if config_id:
+                self.device.frame_sink = (
+                    lambda frame, cid=config_id: frame_cache.publish(cid, frame))
+        except Exception as e:
+            self.logger.warning("挂载缩略图帧回调失败（卡片墙将按需截图）: %s", e)
         self.operationer = Operationer(
             "",
             self.config,

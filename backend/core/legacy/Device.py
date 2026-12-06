@@ -17,6 +17,9 @@ class Device:
         # 用户只看到"服务器内部错误"而看不到真正原因（例如截图模式配置非法）。
         self.control_manager = None
         self.screen_manager = None
+        # 最新帧回调（由调度器注入）：识别循环每帧截图后顺手喂给缩略图缓存。
+        # 形如 ``callable(frame)``；为 None 表示没人在看卡片墙，不做任何额外工作。
+        self.frame_sink = None
         # 初始化失败原因（供调度器 start_with_outcome 的错误提示使用）
         self.init_error = ""
         try:
@@ -75,7 +78,15 @@ class Device:
             # 截图实例构造失败（如截图模式配置非法）：返回 None 让上层按"截图为空"处理，
             # 而不是抛 AttributeError 把 /scheduler/start 变成 500
             return None
-        return self.screen_manager.screencap()
+        frame = self.screen_manager.screencap()
+        sink = self.frame_sink
+        if sink is not None and frame is not None:
+            try:
+                sink(frame)
+            except Exception as e:
+                # 缩略图是"顺带"的能力，绝不能影响识别主流程；但要留痕便于排查
+                self.logger.debug("缩略图帧回调失败（忽略）: %s", e)
+        return frame
 
     def click(self, coordinate_x, coordinate_y, times=1):
         if self.control_manager is None:

@@ -33,6 +33,8 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--size", default="1300x860", help="窗口尺寸 宽x高")
     parser.add_argument("--page", default="home", choices=("home", "detail"),
                         help="启动后直接打开的页面（截图/评审用）")
+    parser.add_argument("--shot-delay", type=int, default=600,
+                        help="截图前等待的毫秒数（连后端时要留时间加载配置）")
     return parser.parse_args(argv)
 
 
@@ -59,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(port=args.port, demo=args.demo, sample=args.sample)
     window.resize(width, height)
     if args.page == "detail":
-        window.open_detail_demo()
+        # 真实模式下配置是异步加载的，等一拍再进详情；演示模式直接进
+        delay = 0 if args.demo else 2500
+        QTimer.singleShot(delay, window.open_detail_demo)
     window.show()
 
     if args.screenshot:
@@ -71,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"screenshot={'ok' if ok else 'failed'} {out}")
             app.quit()
 
-        QTimer.singleShot(600, _grab)
+        QTimer.singleShot(max(0, args.shot_delay), _grab)
 
     return app.exec()
 

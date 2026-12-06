@@ -186,6 +186,9 @@ class DetailPage(QWidget):
         self.logs.append_many(rows)
 
     # ---------------------------------------------------------------- 内部
+    #: 任务树分组顺序（与后端 TaskType 语义一致；未知分组排最后）
+    GROUP_ORDER = ["每日", "每周", "每月", "周期", "活动", "任务"]
+
     def _rebuild_tree(self) -> None:
         self.tree.clear()
         groups: dict[str, list[TaskRow]] = {}
@@ -194,7 +197,11 @@ class DetailPage(QWidget):
         all_item = QTreeWidgetItem([f"全部任务 ({len(self._all_tasks)})"])
         all_item.setData(0, Qt.ItemDataRole.UserRole, None)
         self.tree.addTopLevelItem(all_item)
-        for group, rows in groups.items():
+        ordered = sorted(groups.items(),
+                         key=lambda kv: (self.GROUP_ORDER.index(kv[0])
+                                         if kv[0] in self.GROUP_ORDER
+                                         else len(self.GROUP_ORDER)))
+        for group, rows in ordered:
             item = QTreeWidgetItem([f"{group} ({len(rows)})"])
             item.setData(0, Qt.ItemDataRole.UserRole, group)
             for row in rows:
