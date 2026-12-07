@@ -27,10 +27,10 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QSpinBox, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QDialog, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
@@ -123,6 +123,8 @@ class ResourcePage(QWidget):
         #: 写操作成功后要恢复的选中项（刷新后重新定位）
         self._restore_scene = ""
         self._restore_element = ""
+        #: 新建元素待上传的图片（两步：先建元素拿 id，再上传图片）
+        self._pending_element_image = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(12), px(16), px(12))
@@ -200,7 +202,20 @@ class ResourcePage(QWidget):
         middle.addWidget(self.scene_image)
         self.elements_title = QLabel("场景元素")
         self.elements_title.setProperty("role", "section")
-        middle.addWidget(self.elements_title)
+        elements_head = QHBoxLayout()
+        elements_head.setSpacing(px(6))
+        elements_head.addWidget(self.elements_title)
+        elements_head.addStretch(1)
+        self.replace_base_btn = text_button("更换底图…")
+        self.replace_base_btn.setToolTip(
+            "上传新底图（保存为 test_scene/<场景名>.png，S2.2 场景编辑器会用到）")
+        self.replace_base_btn.clicked.connect(self._on_replace_base_image)
+        elements_head.addWidget(self.replace_base_btn)
+        self.add_element_btn = text_button("新增元素", "AddOutlined")
+        self.add_element_btn.setToolTip("在当前场景新增元素（可同时上传图片）")
+        self.add_element_btn.clicked.connect(self._on_add_element)
+        elements_head.addWidget(self.add_element_btn)
+        middle.addLayout(elements_head)
         self.element_table = QTableWidget(0, 4)
         self.element_table.setHorizontalHeaderLabels(["元素", "类型", "匹配", "阈值"])
         self.element_table.verticalHeader().setVisible(False)
@@ -643,15 +658,79 @@ class ResourcePage(QWidget):
         self.hint.setText("正在删除元素…")
         self._http.delete(f"/api/resource/elements/{self._element_id}")
 
+    def _on_replace_base_image(self) -> None:
+        """更换场景底图：POST /scenes/{id}/base_image（multipart，后端统一转 PNG）。"""
+        if not self._require_http():
+            return
+        scene = self._scene_by_id(self._scene_id)
+        if not scene:
+            self.hint.setText("先选中一个场景再换底图")
+            return
+        file_path, _f = QFileDialog.getOpenFileName(
+            self, "选择场景底图", "", "图片 (*.png *.jpg *.jpeg *.bmp);;所有文件 (*.*)")
+        if not file_path:
+            return
+        self.hint.setText("正在上传场景底图…")
+        self._http.post_file(f"/api/resource/scenes/{self._scene_id}/base_image",
+                             file_path)
+
+    def _on_add_element(self) -> None:
+        """新增元素：对话框收集字段 → POST /elements；选了图片则两步上传。"""
+        if not self._require_http():
+            return
+        scene = self._scene_by_id(self._scene_id)
+        if not scene:
+            self.hint.setText("先选中一个场景再新增元素")
+            return
+        from ui.dialogs.element_create import ElementCreateDialog
+
+        dialog = ElementCreateDialog(str(scene.get("name", "")), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        payload = dialog.payload()
+        image_path = dialog.image_path()
+        payload["scene_id"] = self._scene_id
+        self._pending_element_image = image_path
+        self.hint.setText(f"正在新增元素「{payload['name']}」…")
+        self._http.post("/api/resource/elements", payload)
+
     # ---------------------------------------------------------------- 响应
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
         result = data if isinstance(data, dict) else {}
+        # ---- 场景底图上传回执（S2.1c）：成功后重新拉底图 ----
+        if route.endswith("/base_image") and "ok" in result:
+            if result.get("ok"):
+                self.hint.setText("场景底图已更新，正在重新加载…")
+                self._http.get_bytes(f"/api/resource/scenes/{self._scene_id}/base_image",
+                                     timeout=30.0)
+            else:
+                self.hint.setText(f"底图上传失败：{result.get('detail') or result}")
+            return
         if route.endswith("/resource/full"):
             if isinstance(data, dict):
                 self._apply_full(data)
             else:
                 self.hint.setText("资源库返回格式不正确")
+            return
+        # ---- 元素创建回执（S2.1c）：有图片则继续第二步上传 ----
+        if "/resource/elements" in route and "element" in result \
+                and not route.endswith("/image"):
+            element = result.get("element") or {}
+            new_id = str(element.get("id") or "")
+            image_path = self._pending_element_image
+            self._pending_element_image = ""
+            if image_path and new_id:
+                self.hint.setText("元素已创建，正在上传图片…")
+                self._http.post_file(f"/api/resource/elements/{new_id}/image",
+                                     image_path)
+                return
+            self.hint.setText(f"已新增元素：{element.get('name', '')}")
+            self._restore_scene = self._scene_id
+            self._restore_element = new_id
+            message = self.hint.text()
+            self.refresh()
+            self.hint.setText(message + "（正在刷新列表…）")
             return
         # ---- 写操作回执（S2.1b）----
         if "/resource/scenes" in route and "/base_image" not in route:

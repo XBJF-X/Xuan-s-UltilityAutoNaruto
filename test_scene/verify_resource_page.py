@@ -438,7 +438,174 @@ class ResourceEditTest(unittest.TestCase):
         page.refresh()
         page._on_add_scene()
         page._on_save_element()
+        page._on_add_element()
+        page._on_replace_base_image()
         self.assertIn("演示模式", page.hint.text())
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class ElementCreateDialogTest(unittest.TestCase):
+    """S2.1c：新增元素对话框（字段/校验/可选图片）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _dialog(self):
+        from ui.dialogs.element_create import ElementCreateDialog
+
+        dialog = ElementCreateDialog("主场景")
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def test_default_payload(self):
+        dialog = self._dialog()
+        payload = dialog.payload()
+        self.assertEqual(payload["element_type"], 0)
+        self.assertEqual(payload["match_type"], 0)
+        self.assertAlmostEqual(payload["ratio_x"], 0.5, places=3)
+        self.assertAlmostEqual(payload["ratio_y"], 0.5, places=3)
+        self.assertEqual(dialog.image_path(), "")
+
+    def test_payload_reflects_controls(self):
+        dialog = self._dialog()
+        dialog.name_edit.setText("  新元素  ")
+        dialog.type_box.setCurrentIndex(2)
+        dialog.match_box.setCurrentIndex(1)
+        dialog.ratio_x.setValue(0.25)
+        payload = dialog.payload()
+        self.assertEqual(payload["name"], "新元素")
+        self.assertEqual(payload["element_type"], 2)
+        self.assertEqual(payload["match_type"], 1)
+        self.assertAlmostEqual(payload["ratio_x"], 0.25, places=3)
+
+    def test_empty_name_blocks_accept(self):
+        dialog = self._dialog()
+        dialog._on_accept()
+        self.assertEqual(dialog.result(), 0, "空名称不能关闭对话框")
+        self.assertIn("不能为空", dialog.hint.text())
+
+    def test_browse_image_sets_path(self):
+        from unittest.mock import patch
+
+        dialog = self._dialog()
+        with patch("ui.dialogs.element_create.QFileDialog.getOpenFileName",
+                   return_value=("D:/tmp/e.png", "PNG")):
+            dialog._browse_image()
+        self.assertEqual(dialog.image_path(), "D:/tmp/e.png")
+        self.assertEqual(dialog.image_edit.text(), "D:/tmp/e.png")
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class ResourceAddElementTest(unittest.TestCase):
+    """S2.1c：资源页「新增元素」「更换底图」两步流程。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _loaded(self):
+        from ui.views.resource_page import ResourcePage
+
+        http = _FakeHttp()
+        page = ResourcePage(http)
+        self.addCleanup(page.deleteLater)
+        page.refresh()
+        http.emit_json("/api/resource/full", PAYLOAD)
+        http.calls.clear()
+        return page, http
+
+    class _FakeDialog:
+        _payload = {"name": "新元素", "element_type": 0, "match_type": 0,
+                    "ratio_x": 0.5, "ratio_y": 0.5}
+        _image = ""
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def exec(self):
+            from PySide6.QtWidgets import QDialog
+
+            return QDialog.DialogCode.Accepted
+
+        def payload(self):
+            return dict(self._payload)
+
+        def image_path(self):
+            return self._image
+
+    def _add_element(self, page, *, image=""):
+        from unittest.mock import patch
+
+        fake = type("_D", (self._FakeDialog,), {"_image": image})
+        with patch("ui.dialogs.element_create.ElementCreateDialog", fake):
+            page._on_add_element()
+
+    def test_add_element_without_image_posts_and_refreshes(self):
+        page, http = self._loaded()
+        self._add_element(page)
+        posts = [call for call in http.calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0][1].endswith("/api/resource/elements"))
+        self.assertEqual(posts[0][2]["scene_id"], "scene-a")
+        self.assertEqual(posts[0][2]["name"], "新元素")
+        http.emit_json("/api/resource/elements",
+                       {"element": {"id": "new-1", "name": "新元素"}})
+        self.assertIn("已新增元素", page.hint.text())
+        self.assertTrue(any(call[0] == "GET" and call[1].endswith("/resource/full")
+                            for call in http.calls), "建完要刷新列表")
+
+    def test_add_element_with_image_uploads_in_second_step(self):
+        page, http = self._loaded()
+        self._add_element(page, image="D:/tmp/new.png")
+        http.emit_json("/api/resource/elements",
+                       {"element": {"id": "new-1", "name": "新元素"}})
+        uploads = [call for call in http.calls if call[0] == "POST_FILE"]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0][1], "/api/resource/elements/new-1/image")
+        self.assertEqual(uploads[0][2], "D:/tmp/new.png")
+        http.emit_json("/api/resource/elements/new-1/image", {"ok": True})
+        self.assertTrue(any(call[0] == "GET" and call[1].endswith("/resource/full")
+                            for call in http.calls))
+
+    def test_add_element_cancel_does_nothing(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QDialog
+
+        page, http = self._loaded()
+        fake = type("_D", (self._FakeDialog,), {
+            "exec": lambda self: QDialog.DialogCode.Rejected})
+        with patch("ui.dialogs.element_create.ElementCreateDialog", fake):
+            page._on_add_element()
+        self.assertEqual([call for call in http.calls if call[0] == "POST"], [])
+
+    def test_replace_base_image_upload(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QFileDialog.getOpenFileName",
+                   return_value=("D:/tmp/scene.png", "PNG")):
+            page._on_replace_base_image()
+        uploads = [call for call in http.calls if call[0] == "POST_FILE"]
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0][1], "/api/resource/scenes/scene-a/base_image")
+        http.calls.clear()
+        http.emit_json("/api/resource/scenes/scene-a/base_image",
+                       {"ok": True, "path": "test_scene/主场景.png"})
+        self.assertIn("底图已更新", page.hint.text())
+        self.assertTrue(any(call[0] == "BYTES" and "base_image" in call[1]
+                            for call in http.calls), "上传成功要重新拉底图")
+
+    def test_add_element_requires_scene(self):
+        page, http = self._loaded()
+        page._clear_scene_view()
+        page._on_add_element()
+        self.assertIn("先选中", page.hint.text())
+        self.assertEqual([call for call in http.calls if call[0] == "POST"], [])
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
