@@ -825,3 +825,16 @@ frontend/src/stores/app/   index.ts + snapshot.ts
 emulator_env、base_task_consolidation、layering_rules(28 项)、task_state_store、layout_composables、
 api_endpoints_split、enable_single_write、scan_plan_execute）；`tsc` OK；`vite build` OK；
 `verify_ws_dual_write_e2e.py` 3/3；HEAVY 基线脚本始终 2 failures / 23 errors（与阶段 4 起点一致，无新增）。
+
+---
+
+## 8. 待办收敛（2026-12-07）
+
+本文件阶段 1–3 主体已完成（见 §7.9 / §7.26）。仍未完成的三项已收敛到
+`docs/v18开发计划.md` §13.2，避免两处口径不一致：
+
+| 本文件条目 | 统一编号 | 说明 |
+|---|---|---|
+| §7.7-1 敏感设置掩码（`GithubPAT`/`二级密码` 明文返回） | **F1** | 隐私，优先做：`get_all()` 掩码 + `?reveal=true` 单独接口 + 设置页适配 |
+| §7.3 待办② `services/scheduler_registry.py` | **F2** | 调度器实例管理从 `api/scheduler.py` 下沉到 services |
+| §7.3 待办①③ `runtime/events.py` 事件总线 / 更新进度事件 | **F3** | 内部工程化，优先级最低 |
