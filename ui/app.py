@@ -479,6 +479,9 @@ class MainWindow(QMainWindow):
             self._http.get(f"/api/utils/open-log-dir?config_id={card_id}")
             self._status(f"{card_id}：正在打开日志目录…")
             return
+        if action == "schedule_start":
+            self._open_schedule_dialog(card_id)
+            return
         # 一键启动已经包含了「开模拟器 → 开火影 → 启动调度器」，
         # 进行中就不允许再执行其中任何一步（用户第 2 条）。
         if action in LAUNCH_ACTIONS and self._launch_busy(card_id):
@@ -1376,6 +1379,18 @@ class MainWindow(QMainWindow):
         self._http.put("/api/settings/",
                        {"section": "助手设置", "key": "启动提示", "value": "False"})
         self._status("已关闭启动提示（设置 → 启动提示）")
+
+    def _open_schedule_dialog(self, config_id: str) -> None:
+        """预约启动（Todo B1）：到点由后端跑一键启动链。"""
+        if self._http is None:
+            self._status("演示模式：预约启动需要后端")
+            return
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        name = card.name if card is not None else ""
+        from ui.dialogs.schedule import ScheduleStartDialog
+
+        dialog = ScheduleStartDialog(self._http, config_id, name, self)
+        dialog.exec()
 
     def _open_feedback_dialog(self, config_id: str = "") -> None:
         """生成反馈包（统一待办 U1）：没后端/没配置时退回"打开日志目录"。"""

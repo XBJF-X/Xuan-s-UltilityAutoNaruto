@@ -74,6 +74,7 @@ ACCOUNT_ACTIONS = [
     ("emu_start", "启动模拟器", "RestartAltOutlined"),
     ("emu_stop", "关闭模拟器", "CloseOutlined"),
     ("launch_chain", "一键启动（模拟器+火影+调度）", "SystemUpdateOutlined"),
+    ("schedule_start", "预约启动…", "RefreshOutlined"),
     (None, None, None),
     ("copy", "复制配置", "ContentCopyOutlined"),
     ("rename", "重命名", "EditOutlined"),
@@ -85,6 +86,7 @@ ACCOUNT_ACTIONS = [
 #: 右键菜单（任务预设模式）
 PRESET_ACTIONS = [
     ("run_once", "执行一次", "PlayArrowOutlined"),
+    ("schedule_start", "预约启动…", "RefreshOutlined"),
     (None, None, None),
     ("copy", "复制预设", "ContentCopyOutlined"),
     ("rename", "重命名", "EditOutlined"),

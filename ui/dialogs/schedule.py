@@ -1,0 +1,202 @@
+# -*- coding: utf-8 -*-
+"""预约启动对话框（Todo B1，统一待办 T2）。
+
+用户选一个时间，到点由后端自动跑「一键启动」链（开模拟器 → 等 adb → 开火影），
+可选顺带启动调度器。原则不变：**模拟器只能由本程序拉起**，后端走的是与手动
+点「一键启动」完全相同的 `EmulatorController` 链路。
+
+约束（界面上直接说明，避免误解）：
+* 预约是**内存态**：助手退出/重启后失效（"到点启动"必须由助手进程执行）；
+* 到点触发后条目自动消失；可随时取消。
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QTime, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
+)
+
+from ui.api.client import HttpClient
+from ui.resources.theme import px
+from ui.widgets.common import text_button
+
+#: 预约列表刷新间隔（后端到点触发后条目会自己消失）
+REFRESH_MS = 5000
+
+DAY_CHOICES = [
+    ("自动（未到时间就是今天，否则明天）", "auto"),
+    ("今天", "today"),
+    ("明天", "tomorrow"),
+]
+
+
+class ScheduleStartDialog(QDialog):
+    """登记/查看/取消预约启动。"""
+
+    def __init__(self, http: HttpClient, config_id: str, config_name: str = "",
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("预约启动")
+        self.resize(px(520), px(420))
+        self._http = http
+        self.config_id = config_id
+        self._items: list[dict] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(px(16), px(14), px(16), px(14))
+        root.setSpacing(px(10))
+
+        title = QLabel(f"预约启动 · {config_name or config_id}")
+        title.setProperty("role", "title")
+        root.addWidget(title)
+        hint = QLabel("到点自动执行「开模拟器 → 等 adb → 开火影」。"
+                      "预约只在本次运行内有效（助手退出后失效）。")
+        hint.setProperty("role", "tertiary")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        # ---- 时间 ----
+        row_time = QHBoxLayout()
+        row_time.addWidget(QLabel("启动时间"))
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setWrapping(True)
+        # 默认 5 分钟后：比"整点"更接近用户随手预约的真实意图
+        self.time_edit.setTime(QTime.currentTime().addSecs(300))
+        row_time.addWidget(self.time_edit)
+        self.day_box = QComboBox()
+        self.day_box.setEditable(False)
+        for label, _value in DAY_CHOICES:
+            self.day_box.addItem(label)
+        self.day_box.setMinimumWidth(px(230))
+        row_time.addWidget(self.day_box)
+        row_time.addStretch(1)
+        root.addLayout(row_time)
+
+        self.start_scheduler = QCheckBox("启动火影后同时启动调度器")
+        self.start_scheduler.setChecked(False)
+        root.addWidget(self.start_scheduler)
+
+        row_btn = QHBoxLayout()
+        row_btn.addStretch(1)
+        self.submit_btn = text_button("预约启动", "RefreshOutlined", "primary")
+        self.submit_btn.clicked.connect(self._on_submit)
+        row_btn.addWidget(self.submit_btn)
+        root.addLayout(row_btn)
+
+        self.status = QLabel("")
+        self.status.setProperty("role", "tertiary")
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+
+        # ---- 已有预约 ----
+        label = QLabel("已登记的预约")
+        label.setProperty("role", "section")
+        root.addWidget(label)
+        self.list_widget = QListWidget()
+        root.addWidget(self.list_widget, 1)
+        row_cancel = QHBoxLayout()
+        self.cancel_btn = text_button("取消选中的预约")
+        self.cancel_btn.clicked.connect(self._on_cancel)
+        row_cancel.addWidget(self.cancel_btn)
+        row_cancel.addStretch(1)
+        close = text_button("关闭")
+        close.clicked.connect(self.accept)
+        row_cancel.addWidget(close)
+        root.addLayout(row_cancel)
+
+        if self._http is not None:
+            self._http.json_ready.connect(self._on_json)
+            self._http.failed.connect(self._on_failed)
+            self._timer = QTimer(self)
+            self._timer.setInterval(REFRESH_MS)
+            self._timer.timeout.connect(self.refresh)
+            self._timer.start()
+            self.refresh()
+        else:
+            self.status.setText("未连接后端：只能查看界面（预约需要后端）")
+
+    # ---------------------------------------------------------------- 请求
+    def payload(self) -> dict:
+        return {
+            "time": self.time_edit.time().toString("HH:mm"),
+            "day": DAY_CHOICES[self.day_box.currentIndex()][1],
+            "start_scheduler": bool(self.start_scheduler.isChecked()),
+        }
+
+    def refresh(self) -> None:
+        if self._http is not None:
+            self._http.get("/api/device/schedule-start", timeout=10.0)
+
+    def _on_submit(self) -> None:
+        if self._http is None:
+            return
+        data = self.payload()
+        self.submit_btn.setEnabled(False)
+        self.status.setText("正在登记预约…")
+        self._http.post(f"/api/device/{self.config_id}/schedule-start", data, timeout=15.0)
+
+    def _on_cancel(self) -> None:
+        if self._http is None:
+            return
+        current = self.list_widget.currentItem()
+        if current is None:
+            self.status.setText("先在列表里选中一条预约")
+            return
+        entry_id = current.data(0x0100)
+        if not entry_id:
+            return
+        self._http.delete(f"/api/device/schedule-start/{entry_id}", timeout=10.0)
+
+    # ---------------------------------------------------------------- 响应
+    def _on_json(self, path: str, data) -> None:
+        route = path.split("?")[0]
+        result = data if isinstance(data, dict) else {}
+        if route == "/api/device/schedule-start" and "items" in result:
+            self._apply_items(result.get("items") or [])
+            return
+        if route.endswith("/schedule-start") and "entry" in result:
+            entry = result.get("entry") or {}
+            self.submit_btn.setEnabled(True)
+            self.status.setText(
+                f"已预约：{entry.get('at', '')}（到点自动启动）")
+            self.refresh()
+            return
+        if "/schedule-start/" in route:
+            self.status.setText("已取消预约" if result.get("ok") else "取消失败（可能已被触发）")
+            self.refresh()
+
+    def _apply_items(self, items: list) -> None:
+        self._items = list(items)
+        self.list_widget.clear()
+        for entry in self._items:
+            text = (f"{entry.get('at', '')} · {entry.get('config_id', '')}"
+                    f"（{self._countdown(entry)}）")
+            if entry.get("start_scheduler"):
+                text += " · 启动调度器"
+            item = QListWidgetItem(text)
+            item.setData(0x0100, entry.get("id"))
+            self.list_widget.addItem(item)
+        if not self._items and not self.status.text():
+            self.status.setText("暂无预约")
+
+    @staticmethod
+    def _countdown(entry: dict) -> str:
+        seconds = int(entry.get("in_seconds") or 0)
+        if seconds <= 0:
+            return "即将触发"
+        hours, rest = divmod(seconds, 3600)
+        minutes = rest // 60
+        if hours:
+            return f"还有 {hours} 小时 {minutes} 分"
+        return f"还有 {max(1, minutes)} 分钟"
+
+    def _on_failed(self, path: str, message: str) -> None:
+        if "schedule-start" in path:
+            self.submit_btn.setEnabled(True)
+            self.status.setText(f"请求失败：{message}")
+
+
+__all__ = ["ScheduleStartDialog", "DAY_CHOICES", "REFRESH_MS"]

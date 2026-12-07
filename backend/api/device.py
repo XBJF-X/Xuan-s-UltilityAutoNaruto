@@ -6,6 +6,7 @@ import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel
 
 from backend.services.config_service import shared_config_service as config_service
 from backend.api.schemas import (
@@ -14,6 +15,7 @@ from backend.api.schemas import (
     StaleContactsResponse,
 )
 from backend.runtime.adb_env import ensure_bundled_adb
+from backend.services.start_schedule import start_schedule
 
 # 本模块是 adb 查询的公共入口：导入即固定为依赖库自带的 adb，避免与用户
 # 本机 adb 争用同一个 adb server。
@@ -624,3 +626,66 @@ def launch_chain(config_id: str):
 def launch_chain_status(config_id: str):
     return _launch_snapshot(config_id)
 
+
+# ============================================================
+# 预约启动（Todo B1，统一待办 T2）
+# ============================================================
+class ScheduleStartRequest(BaseModel):
+    time: str = ""                 # "HH:MM"
+    day: str = "auto"              # auto / today / tomorrow
+    start_scheduler: bool = False  # 启动火影后是否顺带启动调度器
+
+
+def _scheduled_fire(entry: dict) -> None:
+    """预约到点：走与「一键启动」**完全相同**的链路（开模拟器 → 等 adb → 开火影）。"""
+    config_id = str(entry.get("config_id") or "")
+    _launch_update(config_id, phase="starting", ok=None,
+                   message=f"预约启动触发（{entry.get('at', '')}）", started_at=time.time())
+    _run_launch_chain(config_id)          # 线程内阻塞执行，结束写最终状态
+    state = _launch_snapshot(config_id)
+    if not state.get("ok") or not entry.get("start_scheduler"):
+        return
+    # 勾选了"同时启动调度器"：复用正式启动端点（它自带环境预检与异步受理）
+    try:
+        import asyncio
+
+        from backend.api.scheduler import start_scheduler as _start_scheduler
+
+        asyncio.run(_start_scheduler(config_id))
+        logger.info("预约启动已顺带请求启动调度器：%s", config_id)
+    except Exception as e:
+        logger.warning("预约启动触发后启动调度器失败（%s）: %s", config_id, e)
+
+
+start_schedule.configure(_scheduled_fire)
+
+
+@router.post("/{config_id}/schedule-start")
+def schedule_start(config_id: str, req: ScheduleStartRequest):
+    """登记一条预约启动（内存态；程序退出即失效）。"""
+    from backend.services.start_schedule import resolve_at
+
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    try:
+        at = resolve_at(start_schedule.now(), req.time, req.day)
+        entry = start_schedule.add(config_id, at,
+                                   start_scheduler=bool(req.start_scheduler))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True, "entry": {
+        "id": entry["id"], "config_id": entry["config_id"],
+        "at": entry["at"].strftime("%Y-%m-%d %H:%M"),
+        "start_scheduler": entry["start_scheduler"],
+    }}
+
+
+@router.get("/schedule-start")
+def list_schedule_start():
+    return {"ok": True, "items": start_schedule.snapshot()}
+
+
+@router.delete("/schedule-start/{entry_id}")
+def cancel_schedule_start(entry_id: int):
+    return {"ok": start_schedule.cancel(entry_id)}
