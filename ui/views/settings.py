@@ -54,6 +54,10 @@ HINTS: dict[str, str] = {
     "连点间隔": "连点器每次点击的间隔（毫秒）",
 }
 
+#: 敏感键的掩码占位串（与后端 `backend/core/settings_store.py::MASK` 保持一致，
+#: 属于接口契约）：值等于它表示"已配置但不可见"，输入框留空即"不修改"。
+SENSITIVE_MASK = "********"
+
 #: 这些键允许为空（路径/Token），其余不允许空值
 ALLOW_EMPTY = {"MuMu安装路径", "雷电安装路径", "GithubPAT"}
 
@@ -78,12 +82,15 @@ class _Row:
     """一行：键 + 控件 + 原值。"""
 
     def __init__(self, section: str, key: str, kind: str, widget: QWidget,
-                 original: str) -> None:
+                 original: str, sensitive: bool = False) -> None:
         self.section = section
         self.key = key
         self.kind = kind
         self.widget = widget
         self.original = original
+        #: 敏感键（后端返回掩码）：留空 = 不修改；点「显示」后才拿明文
+        self.sensitive = sensitive
+        self.revealed = False
 
     def value(self) -> str:
         if self.kind == "bool":
@@ -100,13 +107,16 @@ class _Row:
             # 路径行是「QLineEdit + 浏览按钮」的容器，输入框挂在 _edit 上
             edit = getattr(self.widget, "_edit", None)
             return str(edit.text()).strip() if edit is not None else ""
-        return str(self.widget.text()).strip()
+        edit = getattr(self.widget, "_edit", self.widget)
+        return str(edit.text()).strip() if isinstance(edit, QLineEdit) else ""
 
 
 class SettingsPage(QWidget):
     back = Signal()
     save_requested = Signal(list)      # [{"section","key","value"}, ...] 只含改动项
     reload_requested = Signal()
+    #: 请求显示敏感键明文：(section, key) → app 去 GET `...?reveal=true`
+    reveal_requested = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -192,7 +202,8 @@ class SettingsPage(QWidget):
             for key, value in items.items():
                 widget, kind = self._make_widget(key, value)
                 form.addRow(self._label(key), widget)
-                self._rows.append(_Row(section_name, key, kind, widget, str(value)))
+                self._rows.append(_Row(section_name, key, kind, widget, str(value),
+                                       sensitive=str(value or "") == SENSITIVE_MASK))
             panel_layout.addLayout(form)
             self.container_layout.addWidget(panel)
 
@@ -236,14 +247,7 @@ class SettingsPage(QWidget):
             return holder, "path"
 
         if "PAT" in key or "Token" in key:
-            edit = QLineEdit(text)
-            edit.setEchoMode(QLineEdit.EchoMode.Password)
-            edit.setPlaceholderText("留空表示不使用")
-            # GitHub PAT 有 40+ 位，窄了根本看不出填的是哪个 token
-            _widen(edit)
-            if hint:
-                edit.setToolTip(hint)
-            return edit, "text"
+            return self._make_secret_widget(key, text, hint)
 
         if key in CHOICES or (_is_int(text) and key in ("每日截图上限", "连点间隔")):
             if key in CHOICES:
@@ -270,6 +274,36 @@ class SettingsPage(QWidget):
             edit.setToolTip(hint)
         return edit, "text"
 
+    def _make_secret_widget(self, key: str, text: str, hint: str) -> tuple[QWidget, str]:
+        """敏感键（PAT/Token）：**后端只给掩码**，这里留空 + 「显示」按钮。
+
+        交互约定（防误删）：
+        * 输入框默认空白，占位文案说明"已配置（留空不修改）"；
+        * 点「显示」才请求明文（`?reveal=true`），此时输入框取消密码模式；
+        * 用户什么都不改 → `_on_save` 跳过该项，绝不会把 PAT 抹掉。
+        """
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(px(6))
+        masked = str(text or "") == SENSITIVE_MASK
+        # 掩码 → 留空（防把 ******** 写回）；明文（老后端/刚 reveal）→ 照常回填
+        edit = QLineEdit("" if masked else str(text or ""))
+        edit.setEchoMode(QLineEdit.EchoMode.Password)
+        edit.setPlaceholderText("已配置（留空不修改）" if masked else "留空表示不使用")
+        # GitHub PAT 有 40+ 位，窄了根本看不出填的是哪个 token
+        _widen(edit)
+        if hint:
+            edit.setToolTip(hint)
+        reveal = text_button("显示")
+        reveal.setToolTip("显示当前值（明文只在本机接口返回，不写日志）")
+        reveal.clicked.connect(lambda _=False, k=key: self.reveal_requested.emit(SECTION, k))
+        row.addWidget(edit, 1)
+        row.addWidget(reveal)
+        holder._edit = edit
+        holder._reveal_btn = reveal
+        return holder, "text"
+
     def _browse(self, edit: QLineEdit, key: str) -> None:
         start = edit.text().strip() or "C:\\"
         chosen = QFileDialog.getExistingDirectory(self, f"选择「{key}」", start)
@@ -281,10 +315,30 @@ class SettingsPage(QWidget):
         self.status.setText("正在重新载入…")
         self.reload_requested.emit()
 
+    def set_revealed_value(self, section: str, key: str, value: str) -> None:
+        """「显示」按钮拿到明文后：填进输入框并取消密码模式。"""
+        row = next((r for r in self._rows
+                    if r.section == section and r.key == key), None)
+        if row is None:
+            return
+        edit = getattr(row.widget, "_edit", None)
+        if not isinstance(edit, QLineEdit):
+            return
+        edit.setEchoMode(QLineEdit.EchoMode.Normal)
+        edit.setText(str(value or ""))
+        edit.setPlaceholderText("留空表示不使用")
+        # 拿到的就是当前真实值 → 作为"原值"，不改就不提交
+        row.original = str(value or "")
+        row.revealed = True
+
     def _on_save(self) -> None:
         changes = []
         for row in self._rows:
             new = row.value()
+            if row.sensitive and not row.revealed and not new:
+                # 后端只给了掩码、用户也没点「显示」也没输入：**视为不修改**，
+                # 否则空串会把已配置的 PAT 抹掉。
+                continue
             if new != row.original:
                 if not new and row.key not in ALLOW_EMPTY:
                     QMessageBox.warning(self, "无法保存", f"「{row.key}」不能为空")
@@ -298,11 +352,19 @@ class SettingsPage(QWidget):
                         if r.section == item["section"] and r.key == item["key"]), None)
             if row is not None:
                 row.original = item["value"]
+                row.revealed = False
+                edit = getattr(row.widget, "_edit", None)
+                if isinstance(edit, QLineEdit):
+                    edit.setEchoMode(QLineEdit.EchoMode.Password)
+                    edit.setText("")
+                    edit.setPlaceholderText("已保存（留空不修改）")
         self.save_requested.emit(changes)
         self.status.setText(f"已提交 {len(changes)} 项修改")
 
     def pending_count(self) -> int:
-        return sum(1 for r in self._rows if r.value() != r.original)
+        return sum(1 for r in self._rows
+                   if not (r.sensitive and not r.revealed and not r.value())
+                   and r.value() != r.original)
 
 
 __all__ = ["SettingsPage", "SECTION", "CHOICES", "HINTS", "ALLOW_EMPTY"]

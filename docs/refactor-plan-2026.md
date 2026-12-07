@@ -835,6 +835,6 @@ api_endpoints_split、enable_single_write、scan_plan_execute）；`tsc` OK；`v
 
 | 本文件条目 | 统一编号 | 说明 |
 |---|---|---|
-| §7.7-1 敏感设置掩码（`GithubPAT`/`二级密码` 明文返回） | **F1** | 隐私，优先做：`get_all()` 掩码 + `?reveal=true` 单独接口 + 设置页适配 |
+| §7.7-1 敏感设置掩码（`GithubPAT` 明文返回） | **F1** ✅ | 已实施：`core/settings_store.MASK` + `get_all(reveal=False)` + `get_for_api(reveal)` + PUT 拒绝掩码 + 设置页「显示」按钮；配置级 `二级密码` 另列 **F1b** |
 | §7.3 待办② `services/scheduler_registry.py` | **F2** | 调度器实例管理从 `api/scheduler.py` 下沉到 services |
 | §7.3 待办①③ `runtime/events.py` 事件总线 / 更新进度事件 | **F3** | 内部工程化，优先级最低 |

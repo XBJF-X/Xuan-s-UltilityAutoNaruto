@@ -493,7 +493,8 @@ class SettingsPageTest(unittest.TestCase):
             self.assertIsInstance(widgets["自动更新"], QCheckBox)
             self.assertIsInstance(widgets["每日截图上限"], QSpinBox)
             self.assertIsInstance(widgets["OCR加速设备"], QComboBox)
-            pat_edit = widgets["GithubPAT"]
+            # 敏感键现在是「输入框 + 显示按钮」的容器（F1 掩码），输入框挂在 _edit 上
+            pat_edit = widgets["GithubPAT"]._edit
             self.assertEqual(pat_edit.echoMode(), QLineEdit.EchoMode.Password,
                              "Token 不能明文显示")
             self.assertEqual(page.pending_count(), 0)

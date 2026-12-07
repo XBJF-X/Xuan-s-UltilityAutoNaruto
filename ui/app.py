@@ -289,6 +289,8 @@ class MainWindow(QMainWindow):
         self._runtime_state: dict[str, dict] = {}
         #: 等待门禁结果再执行的启动动作 {config_id: action}
         self._pending_run_action: dict[str, str] = {}
+        #: 等待"显示明文"结果的敏感设置 {(section, key): True}
+        self._settings_reveal_pending: dict[tuple[str, str], bool] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
         self._startup_shown = False
@@ -317,6 +319,7 @@ class MainWindow(QMainWindow):
         self.settings_page.back.connect(self._back_to_home)
         self.settings_page.save_requested.connect(self._on_settings_save)
         self.settings_page.reload_requested.connect(self._load_settings)
+        self.settings_page.reveal_requested.connect(self._on_settings_reveal)
 
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
@@ -603,6 +606,14 @@ class MainWindow(QMainWindow):
         self.settings_page.status.setText("正在载入设置…")
         self._http.get("/api/settings/")
 
+    def _on_settings_reveal(self, section: str, key: str) -> None:
+        """「显示」敏感设置明文：单独走 `?reveal=true` 接口，绝不随整表返回。"""
+        if self._http is None:
+            return
+        self._settings_reveal_pending[(section, key)] = True
+        self._http.get(f"/api/settings/{section}/{key}?reveal=true")
+        self.settings_page.status.setText(f"正在读取「{key}」…")
+
     def _on_settings_save(self, changes: list) -> None:
         if self._http is None:
             self._status("演示模式：不写后端")
@@ -756,6 +767,14 @@ class MainWindow(QMainWindow):
                                                        for v in data.values()):
                 self.settings_page.set_values(data)
                 self._maybe_show_startup_notice(data)
+                return
+            # 单键读取（含 `?reveal=true` 的敏感设置明文）
+            if isinstance(data, dict) and "value" in data and self._settings_reveal_pending:
+                section, key = next(iter(self._settings_reveal_pending))
+                self._settings_reveal_pending.pop((section, key), None)
+                self.settings_page.set_revealed_value(section, key,
+                                                      str(data.get("value") or ""))
+                self.settings_page.status.setText(f"已显示「{key}」当前值")
             return
         if path.startswith("/api/utils/log-history"):
             self._on_log_history(data, to_main="__global__" in path)

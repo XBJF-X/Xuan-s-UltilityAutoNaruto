@@ -22,6 +22,38 @@ from backend.core.setting_model import Setting
 
 logger = logging.getLogger("SettingsService")
 
+# ---- 敏感设置（接口层必须掩码；见 docs/refactor-plan-2026.md §7.7-1 / 统一待办 F1）----
+#
+# 旧实现 `GET /api/settings/` 直接明文返回整段 `[助手设置]`，其中含 GithubPAT
+# —— 任何能访问 127.0.0.1:4199 的进程/页面都能读到。UI 层早已按"敏感项"做密文显示，
+# 说明这是接口层的遗漏。
+#
+# 注意：`二级密码` 是**配置级**字段（`DefaultConfig.json` 的 config 段，
+# `GET /api/configs/{id}` 的 `setting_dics` 里），不在 setting.ini；它的掩码是
+# 另一个接口契约改动，登记为 F1b 单列（本轮不动 config 接口，避免大面积回归）。
+#
+# 规则：
+# * `get_all()` 默认**掩码**（非空 → ``********``，空仍为空）；
+# * 单键接口默认也掩码，显式 `?reveal=true` 才给明文；
+# * 写入接口拒绝把掩码串写进去（防前端把掩码回传导致真实值被抹掉）。
+SENSITIVE_SECTIONS: dict[str, set[str]] = {
+    "助手设置": {"GithubPAT"},
+}
+#: 掩码占位串（前端用同一常量识"已配置但不可见"）
+MASK = "********"
+
+
+def is_sensitive_key(section: str, key: str) -> bool:
+    """该键是否属于敏感设置（接口层必须掩码）。"""
+    keys = SENSITIVE_SECTIONS.get(str(section or "").strip())
+    return bool(keys) and str(key or "").strip() in keys
+
+
+def mask_value(value: str) -> str:
+    """非空值 → 掩码；空值保持空（前端可区分"已配置/未配置"）。"""
+    return MASK if str(value or "") else ""
+
+
 # 进程级唯一实例（首次使用时构造）
 _SETTINGS: Optional[Setting] = None
 _SETTINGS_LOCK = threading.Lock()
@@ -94,10 +126,26 @@ class SettingsService:
         setting.set(section, key, value)
         return True
 
-    def get_all(self) -> dict:
-        """获取所有设置"""
+    def get_all(self, reveal: bool = False) -> dict:
+        """获取所有设置。
+
+        ``reveal=False``（默认，接口层用）：敏感键**掩码**（非空 → ``********``）；
+        ``reveal=True``：明文（仅进程内部/测试用，**不要**暴露给 HTTP 层）。
+        """
         s = self._get_setting()
         result = {}
         for section in s.config.sections():
-            result[section] = dict(s.config.items(section))
+            items = dict(s.config.items(section))
+            if not reveal:
+                for key in list(items):
+                    if is_sensitive_key(section, key):
+                        items[key] = mask_value(items[key])
+            result[section] = items
         return result
+
+    def get_for_api(self, section: str, key: str, reveal: bool = False) -> str:
+        """单键读取（走接口）：敏感键默认掩码，显式 reveal 才明文。"""
+        value = self.get(section, key)
+        if reveal or not is_sensitive_key(section, key):
+            return value
+        return mask_value(value)
