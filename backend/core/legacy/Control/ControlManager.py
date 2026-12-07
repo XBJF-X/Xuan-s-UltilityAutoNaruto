@@ -19,6 +19,9 @@ class ControlManager:
         self.control_mode = resolve_control_mode(
             self.config.get_config('控制模式'), self.logger)
         self._control_lock = threading.RLock()
+        # "控制实例不可用"告警的边沿标记（避免重试循环把 WARNING 刷成日志洪水）
+        self._not_ready_lock = threading.Lock()
+        self._not_ready_warned = False
         self.current_control: Control | Any = self.create_control_instance()
 
     def __del__(self):
@@ -141,13 +144,45 @@ class ControlManager:
             return old_control
 
     # ------------------- 统一对外控制接口 -------------------
+    def _warn_not_ready(self, action: str) -> None:
+        """控制实例不可用：**每个"从就绪到不可用"的状态变化只告警一次**。
+
+        现场教训（2026-12-07 19:40）：控制实例失效后，任务的重试循环每 45 次/秒
+        调一次 ``click``，每次打一条 WARNING → 94 秒刷了 1.2 万行日志。这里改成
+        边沿触发（附带原因），真正的"点不动"由 watchdog 的 CONTROL_LOST 统一处理。
+        """
+        reason = "未知"
+        try:
+            control = self.current_control
+            if control is None:
+                reason = "未创建"
+            else:
+                released = getattr(control, "_released", None)
+                core = getattr(control, "_mt_core", "n/a")
+                reason = (f"已释放={released} 核心={'空' if core is None else '在'}")
+        except Exception:
+            pass
+        with self._not_ready_lock:
+            if self._not_ready_warned:
+                return
+            self._not_ready_warned = True
+        self.logger.warning(f"控制实例未就绪，{action}被丢弃（{reason}）；"
+                            f"恢复前不再重复告警（由监视器判定输入通道失效）")
+
+    def _mark_ready_again(self) -> None:
+        with self._not_ready_lock:
+            if self._not_ready_warned:
+                self._not_ready_warned = False
+                self.logger.info("控制实例恢复可用")
+
     def click(self, x, y) -> bool:
         with self._control_lock:
             if not self.ready:
-                self.logger.warning("控制实例未就绪")
+                self._warn_not_ready("点击")
                 return False
             try:
                 self.current_control.click(x, y)
+                self._mark_ready_again()
                 return True
             except Exception as e:
                 self.logger.warning(f"控制点击失败: {e}")
@@ -156,10 +191,11 @@ class ControlManager:
     def swipe(self, start_coordinate, end_coordinate, duration=0.5) -> bool:
         with self._control_lock:
             if not self.ready:
-                self.logger.warning("控制实例未就绪")
+                self._warn_not_ready("滑动")
                 return False
             try:
                 self.current_control.swipe(start_coordinate, end_coordinate, duration)
+                self._mark_ready_again()
                 return True
             except Exception as e:
                 self.logger.warning(f"控制滑动失败: {e}")

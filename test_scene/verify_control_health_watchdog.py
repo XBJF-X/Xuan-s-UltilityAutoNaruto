@@ -366,5 +366,84 @@ class MiniTouchBackoffTest(unittest.TestCase):
         self.assertTrue(control_health.snapshot().ok)
 
 
+class StormSuppressionTest(unittest.TestCase):
+    """现场事故（19:40）：控制实例失效后重试循环 45 次/秒刷 1.2 万行 WARNING。
+
+    这里锁住两条护栏：①告警边沿触发（一次故障只一条）；②失败时主动降速。
+    """
+
+    def _manager(self):
+        from backend.core.legacy.Control.ControlManager import ControlManager
+
+        mgr = ControlManager.__new__(ControlManager)     # 跳过 __init__（会连真设备）
+        mgr.logger = _Logger()
+        mgr._control_lock = threading.RLock()
+        mgr._not_ready_lock = threading.Lock()
+        mgr._not_ready_warned = False
+        mgr.current_control = None
+        return mgr
+
+    def test_not_ready_warns_once_until_recovered(self):
+        mgr = self._manager()
+        for _ in range(50):
+            self.assertFalse(mgr.click(10, 10))
+        warns = [t for t in mgr.logger.texts("WARNING") if "控制实例未就绪" in t]
+        self.assertEqual(len(warns), 1, f"50 次失败只该报警一次：{len(warns)}")
+
+        class _Ok:
+            ready = True
+
+            def click(self, x, y):
+                return None
+
+        mgr.current_control = _Ok()
+        self.assertTrue(mgr.click(10, 10))
+        self.assertTrue(any("恢复可用" in t for t in mgr.logger.texts("INFO")))
+        mgr.current_control = None
+        mgr.click(10, 10)
+        warns = [t for t in mgr.logger.texts("WARNING") if "控制实例未就绪" in t]
+        self.assertEqual(len(warns), 2, "恢复后再次失效要再报一次")
+
+    def test_click_throttles_when_control_fails(self):
+        from backend.core.legacy import Device as device_mod
+
+        dev = device_mod.Device.__new__(device_mod.Device)
+        dev.logger = _Logger()
+        dev.resolution = (1600, 900)
+        dev._size_warned = False
+
+        class _Dead:
+            ready = False
+
+            def click(self, x, y):
+                return False
+
+        class _Mgr:
+            ready = False
+            current_control = None
+
+            def get_current_control(self):
+                return None
+
+            def click(self, x, y):
+                return False
+
+        dev.control_manager = _Mgr()
+        old = device_mod._CONTROL_UNAVAILABLE_SLEEP
+        device_mod._CONTROL_UNAVAILABLE_SLEEP = 0.05
+        try:
+            started = time.monotonic()
+            for _ in range(5):
+                self.assertFalse(dev.click(800, 450))
+            elapsed = time.monotonic() - started
+        finally:
+            device_mod._CONTROL_UNAVAILABLE_SLEEP = old
+        self.assertGreaterEqual(elapsed, 0.2,
+                                "失败必须降速，否则上层搜索循环会空转刷屏")
+        size_warns = [t for t in dev.logger.texts("WARNING") if "使用默认分辨率" in t]
+        self.assertEqual(len(size_warns), 1,
+                         f"坐标换算的告警也要边沿触发，实际 {len(size_warns)} 条")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

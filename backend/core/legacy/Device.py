@@ -1,9 +1,13 @@
 import logging
+import time
 
 from backend.core.frame_hub import frame_hub
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Control.ControlManager import ControlManager
 from backend.core.legacy.Screen.ScreenManager import ScreenManager
+
+#: 控制通道不可用时每次点击的主动降速（秒）：防止上层搜索循环空转刷屏
+_CONTROL_UNAVAILABLE_SLEEP = 0.4
 
 
 class Device:
@@ -30,6 +34,8 @@ class Device:
         self.frame_sink = None
         # 初始化失败原因（供调度器 start_with_outcome 的错误提示使用）
         self.init_error = ""
+        # "分辨率回退"告警的边沿标记（控制实例失效时避免高频刷屏）
+        self._size_warned = False
         try:
             self.control_manager = ControlManager(config, self.logger)
         except Exception as e:
@@ -56,8 +62,16 @@ class Device:
     def screen_size(self):
         control = self.control_manager.get_current_control()
         if control is None or not control.ready:
-            self.logger.warning("控制实例为空或未就绪，使用默认分辨率")
+            # 只告警一次（state 变化）：控制实例失效时坐标换算会被高频调用，
+            # 每次都打 WARNING 会在几十秒内刷出上万行日志（2026-12-07 现场）。
+            if not self._size_warned:
+                self._size_warned = True
+                self.logger.warning("控制实例为空或未就绪，使用默认分辨率"
+                                    "（恢复前不再重复告警）")
             return self.resolution
+        if self._size_warned:
+            self._size_warned = False
+            self.logger.info("控制实例已恢复，改用真实分辨率")
         try:
             return control.screen_size
         except Exception as e:
@@ -117,6 +131,12 @@ class Device:
         for _ in range(times):
             self.logger.debug(f"[Click] ({coordinate_x},{coordinate_y})[{x},{y}]")
             success = self.control_manager.click(x, y) and success
+        if not success:
+            # 控制通道不可用：**主动降速**。旧实现返回 False 后调用方（元素的
+            # 搜索循环 + "画面已稳定"立即返回）会以 ~45 次/秒重试，把日志和 CPU
+            # 一起打满（2026-12-07 现场：94 秒 1.2 万行）。这里只做节流，
+            # 真正的"输入通道失效"由 watchdog 的 CONTROL_LOST 判定并停任务。
+            time.sleep(_CONTROL_UNAVAILABLE_SLEEP)
         return success
 
 
