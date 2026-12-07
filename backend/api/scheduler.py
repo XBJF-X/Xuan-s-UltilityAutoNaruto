@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
 # 阶段 3.4：版本工具的唯一实现在 core/version_info（不再经由 api.utils 中转）
 from backend.core.version_info import (
@@ -166,6 +167,13 @@ def destroy_scheduler(config_id: str):
     if sched is None:
         return
     try:
+        # 删除配置前必须**同步**停完：异步停止时设备/串口还没释放就删文件，
+        # 下一个用同一串口的配置会连不上。先等正在跑的停止线程收尾，再走同步 stop。
+        stop_thread = getattr(sched, "_stop_thread", None)
+        if stop_thread is not None and stop_thread.is_alive():
+            stop_thread.join(timeout=5.0)
+            if stop_thread.is_alive():
+                _logger.warning(f"配置 {config_id} 的停止线程未在 5s 内结束，继续销毁")
         if getattr(sched, "running", False):
             sched.stop("配置删除")
         _logger.info(f"已销毁配置 {config_id} 的调度器实例")
@@ -354,19 +362,20 @@ def precheck_scheduler(config_id: str):
 
 
 @router.post("/start/{config_id}", response_model=OkResponse)
-def start_scheduler(config_id: str):
-    """启动调度器。
+async def start_scheduler(config_id: str):
+    """启动调度器（**异步受理**，v0.18 M4）。
 
-    注意是**同步** `def`：`sched.start_with_outcome()` 会做秒级阻塞工作（`_lazy_init`
-    建设备、环境预检里的 `subprocess.run(timeout=15)`、adb 残留触点自检、共享
-    SceneGraph 首次解码，以及**设备未就绪时的有界重试**）。旧的 `async def` 会把这些
-    跑在事件循环线程上，冻结整个服务（含 WS 日志 30ms 批量推送）——用户感受为
-    "点启动后界面卡死、日志停更"。同步路由由 FastAPI 自动投递到 anyio 线程池。
+    旧实现是同步 `def` + `start_with_outcome()`：里面有 `_lazy_init` 建设备、
+    `subprocess.run(timeout=15)` 的环境预检、adb 残留触点自检、SceneGraph 首次解码，
+    正常也要 10~30 秒，客户端 15s 超时必然 Read timeout。
 
-    返回语义（区分"正在启动中"与"真失败"，避免假报错）：
-    - 200：启动成功；
-    - 409：调度器已在启动/运行中（用户重复点击，或另一处入口正在启动）；
-    - 400：真失败，``detail`` 里带具体原因（版本被拦 / 设备未就绪 / 环境检测未通过）。
+    现在只做**快速校验 + 受理**，真正的工作在后台 daemon 线程里跑，进度写进
+    `SchedulerState` 的生命周期字段（`GET /status` 与 WS `scheduler.snapshot` 都能看到）。
+
+    返回语义：
+    - 202：已受理，``state="starting"``（前端据此进入"启动中"，不必等 HTTP 完成）；
+    - 409：已在启动/运行中，或正在停止中（前端按 info 处理，不报错）；
+    - 400：快速失败（版本被拦），``detail`` 带原因。
     """
     # 依赖库版本硬拦截：本 commit 需要的最旧依赖库 ReleaseTag（MIN_RELEASE_TAG）不满足时
     # 禁止启动调度器——热更新只替换代码、不携带依赖库（OCR 模型/DLL 等），若本地 _version.py
@@ -383,12 +392,16 @@ def start_scheduler(config_id: str):
         )
 
     sched = _get_scheduler(config_id)
-    outcome = sched.start_with_outcome()
+    outcome = sched.start_async()
     if outcome.ok:
-        # 启动成功后失效预检缓存：下次启动应重新检查（例如换了串口/模拟器）
+        # 启动受理成功后失效预检缓存：下次启动应重新检查（例如换了串口/模拟器）
         _precheck_cache.pop(config_id, None)
-        return {"ok": True}
-    if outcome.already_running:
+        return JSONResponse(
+            status_code=202,
+            content={"ok": True, "accepted": True, "state": "starting"},
+            headers={"Location": f"/api/scheduler/status/{config_id}"},
+        )
+    if outcome.already_running or outcome.code in ("already_stopping",):
         raise HTTPException(status_code=409, detail=outcome.detail or "调度器正在启动中，请稍候")
     raise HTTPException(
         status_code=400,
@@ -396,11 +409,25 @@ def start_scheduler(config_id: str):
 
 
 @router.post("/stop/{config_id}", response_model=OkResponse)
-def stop_scheduler(config_id: str):
-    """停止调度器（同步路由：`stop()` 含连点线程等待、任务线程 join、adb 自检等阻塞动作）"""
-    sched = _get_scheduler(config_id)
-    sched.stop("用户手动停止")
-    return {"ok": True}
+async def stop_scheduler(config_id: str):
+    """停止调度器（**异步受理**）：只置 ``running=False`` 并起后台线程释放设备。
+
+    幂等语义：
+    - 未运行 → 200 ``{"ok": true, "state": "stopped"}``（重复点停止不报错）；
+    - 正在停止 → 202 ``{"state": "stopping"}``；
+    - 受理成功 → 202 ``{"ok": true, "accepted": true, "state": "stopping"}``。
+    """
+    sched = peek_scheduler(config_id)
+    if sched is None:
+        return {"ok": True, "state": "stopped"}
+    outcome = sched.stop_async("用户手动停止")
+    if not outcome.ok:
+        return {"ok": True, "state": "stopped"}
+    return JSONResponse(
+        status_code=202,
+        content={"ok": True, "accepted": True, "state": "stopping"},
+        headers={"Location": f"/api/scheduler/status/{config_id}"},
+    )
 
 
 @router.get("/status/{config_id}", response_model=SchedulerStatus)
@@ -414,7 +441,10 @@ async def get_scheduler_status(config_id: str):
         raise HTTPException(status_code=404, detail="配置不存在")
     # 未创建调度器：返回与 SchedulerState.get_status() 同形状的"未运行"快照
     return {"running": False, "task_count": 0,
-            "mode": "once" if cfg.config_type == "临时" else "persistent"}
+            "mode": "once" if cfg.config_type == "临时" else "persistent",
+            # v0.18 M4：生命周期字段保持一致（前端读不到也不会出错，但形状要统一）
+            "starting": False, "start_phase": "", "start_message": "", "start_error": "",
+            "stopping": False, "stop_phase": "", "stop_message": "", "stop_error": ""}
 
 
 @router.get("/tasks/{config_id}", response_model=list[TaskRuntimeItem])

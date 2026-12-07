@@ -155,13 +155,30 @@ class PushAndSubscribeTest(unittest.TestCase):
     def test_mark_running_and_reset_tasks(self):
         svc = _bare_service()
         svc.task_state_store.mark_running(True, 4, mode="once")
-        self.assertEqual(svc.get_status(),
+        status = svc.get_status()
+        self.assertEqual({k: status[k] for k in ("running", "task_count", "mode")},
                          {"running": True, "task_count": 4, "mode": "once"})
+        # v0.18 M4：status 额外带 8 个生命周期字段（异步启停进度）
+        for key in ("starting", "stopping", "start_phase", "stop_phase",
+                    "start_message", "stop_message", "start_error", "stop_error"):
+            self.assertIn(key, status)
+        self.assertFalse(status["starting"] or status["stopping"])
         svc.task_state_store.sync_task_state(types.SimpleNamespace(
             task_name="任务A", current_status=2))
         self.assertEqual(len(svc.get_tasks_status()), 1)
         svc.task_state_store.reset_tasks()
         self.assertEqual(svc.get_tasks_status(), [])
+
+    def test_set_lifecycle_roundtrip(self):
+        svc = _bare_service()
+        svc.task_state_store.set_lifecycle("stop", "stop:release", "正在释放设备")
+        status = svc.get_status()
+        self.assertTrue(status["stopping"])
+        self.assertFalse(status["starting"])
+        self.assertEqual(status["stop_phase"], "stop:release")
+        svc.task_state_store.set_lifecycle("", "stop:done", "", "")
+        status = svc.get_status()
+        self.assertFalse(status["stopping"], "收尾后不该继续显示停止中")
 
 
 class SourceGuardTest(unittest.TestCase):

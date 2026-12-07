@@ -30,6 +30,7 @@ from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.log_view import LogRow, LogView
+from ui.widgets.toast import ToastManager
 from ui.widgets.table import SimpleTableModel, level_color
 
 RESOURCES = Path(__file__).resolve().parent / "resources"
@@ -255,7 +256,9 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.demo = demo
         self.setWindowTitle("Xuan 火影忍者日常助手")
-        self.resize(px(1100), px(660))
+        self.resize(px(1120), px(560))
+        # 最小尺寸：宽到能放下 3 张卡片（约 1000px），高不再撑满屏幕
+        self.setMinimumSize(px(800), px(520))
 
         self._all_cards = make_demo_cards() if demo else []
         self._detail_cid = ""
@@ -263,6 +266,12 @@ class MainWindow(QMainWindow):
         self._config_detail: dict[str, dict] = {}
         #: 一键启动链的阶段（终态 done/error 时停止轮询，防 409 刷屏）
         self._launch_phase: dict[str, str] = {}
+        #: 曾运行过的配置（用来区分"已暂停"与"未启动"）
+        self._was_running: set[str] = set()
+        #: 已提示过的错误（避免每次快照都弹一次 toast）
+        self._notified_error: dict[str, str] = {}
+        #: 启动/停止期间的兜底轮询计数
+        self._lifecycle_polls: dict[str, int] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
         self._startup_shown = False
@@ -373,6 +382,7 @@ class MainWindow(QMainWindow):
         self._home = home_page
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
+        self.toast_mgr = ToastManager(self)
         self._refresh_cards()
 
         if not demo:
@@ -576,23 +586,47 @@ class MainWindow(QMainWindow):
         if self._http is None:
             self._status("演示模式：不截图")
             return
-        self._http.post(f"/api/device/{config_id}/save-screenshot")
-        self._status(f"{config_id}：已请求截图（保存到日志目录 screenshot/用户截图）")
+        self._http.post(f"/api/device/{config_id}/save-screenshot", timeout=30.0)
+        self._status(f"{config_id}：正在截图…")
 
     # ---- 调度器 ----
     def _start_scheduler(self, config_id: str) -> None:
         if self._http is None:
             return
-        self._http.post(f"/api/scheduler/start/{config_id}")
-        self._status(f"{config_id}：正在启动调度器…")
-        QTimer.singleShot(800, lambda: self._request_state(config_id))
+        # 后端已改成"受理即返回"（202），超时给 10s 足够；真正的进度走 status/snapshot
+        self._http.post(f"/api/scheduler/start/{config_id}", timeout=10.0)
+        self._begin_lifecycle(config_id, "start", "正在启动调度器…（约 10~30 秒）")
 
     def _stop_scheduler(self, config_id: str) -> None:
         if self._http is None:
             return
-        self._http.post(f"/api/scheduler/stop/{config_id}")
-        self._status(f"{config_id}：正在停止调度器…")
-        QTimer.singleShot(800, lambda: self._request_state(config_id))
+        self._http.post(f"/api/scheduler/stop/{config_id}", timeout=10.0)
+        self._begin_lifecycle(config_id, "stop", "正在停止调度器…")
+
+    def _begin_lifecycle(self, config_id: str, kind: str, message: str) -> None:
+        """本地立即进入 starting/stopping，并启动兜底轮询（WS 断了也能收敛）。"""
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None:
+            card.state = "starting" if kind == "start" else "stopping"
+            self.home.update_card(card)
+            if self._detail_cid == config_id:
+                self.detail.set_card(card)
+        self._status(f"{config_id}：{message}")
+        self._lifecycle_polls[config_id] = 0
+        QTimer.singleShot(1200, lambda: self._poll_lifecycle(config_id))
+
+    def _poll_lifecycle(self, config_id: str) -> None:
+        """兜底轮询 `/scheduler/status`，直到 starting/stopping 都为 False。"""
+        if self._http is None or config_id not in self._lifecycle_polls:
+            return
+        attempts = self._lifecycle_polls[config_id]
+        if attempts >= 60:          # ≈120s
+            self._lifecycle_polls.pop(config_id, None)
+            self._status(f"{config_id}：启动/停止等待超时，请查看日志面板")
+            return
+        self._lifecycle_polls[config_id] = attempts + 1
+        self._http.get(f"/api/scheduler/status/{config_id}")
+        QTimer.singleShot(2000, lambda: self._poll_lifecycle(config_id))
 
     # ---- 后端数据（配置列表 / 调度器快照 / 缩略图）----
     def _load_configs(self) -> None:
@@ -611,6 +645,15 @@ class MainWindow(QMainWindow):
             self._http.get("/api/utils/log-history?config_id=__global__&limit=200")
 
     def _on_http_failed(self, path: str, err: str) -> None:
+        route = path.split("?")[0]
+        if ("/scheduler/start" in route or "/scheduler/stop" in route) and "409" in err:
+            # 后端语义：已在启动/运行中（或正在停止中）——不是错误，别吓用户
+            self._status(f"{route.rsplit('/', 2)[-2]}：已在启动/运行中，请稍候")
+            return
+        if route.endswith("/save-screenshot"):
+            self.toast(f"截图失败：{err}", "error", 5000)
+            self._status(f"截图失败：{err}")
+            return
         self._status(f"{path} 失败：{err}")
 
     def _on_json(self, path: str, data) -> None:
@@ -627,6 +670,16 @@ class MainWindow(QMainWindow):
             return
         if path.startswith("/api/utils/log-history"):
             self._on_log_history(data, to_main="__global__" in path)
+            return
+        if path.split("?")[0].endswith("/save-screenshot"):
+            ok = bool((data or {}).get("ok"))
+            file_path = str((data or {}).get("path") or "")
+            if ok:
+                name = file_path.replace("\\", "/").rsplit("/", 1)[-1] if file_path else "已保存"
+                self.toast(f"截图已保存：{name}", "success")
+                self._status(f"截图已保存：{file_path or name}")
+            else:
+                self.toast("截图失败：后端未返回 ok", "error", 5000)
             return
         if path.startswith("/api/utils/open-log-dir"):
             self._status("已打开日志目录")
@@ -791,7 +844,41 @@ class MainWindow(QMainWindow):
         enabled = [t for t in tasks
                    if t.get("activated", True) and t.get("name") not in failed]
         running = bool(snap.get("running"))
-        card.state = "running" if running else ("error" if failed else "idle")
+        starting = bool(snap.get("starting"))
+        stopping = bool(snap.get("stopping"))
+        start_error = str(snap.get("start_error") or "")
+        stop_error = str(snap.get("stop_error") or "")
+
+        # ---- 生命周期 → 卡片状态（异步启停带来的 starting / stopping 两态）----
+        if starting:
+            card.state = "starting"
+            self._status(f"{cid}：{snap.get('start_message') or '正在启动调度器…'}")
+        elif stopping:
+            card.state = "stopping"
+            self._status(f"{cid}：{snap.get('stop_message') or '正在停止调度器…'}")
+        elif running:
+            card.state = "running"
+        elif start_error or failed:
+            card.state = "error"
+        elif cid in self._was_running:
+            card.state = "paused"
+        else:
+            card.state = "idle"
+
+        if running:
+            self._was_running.add(cid)
+        if not running and not stopping:
+            # 停止后回到默认封面（不留最后一帧）
+            card.cover = None
+        self._notify_lifecycle(cid, start_error, stop_error)
+        if not starting and not stopping:
+            # 生命周期收敛：停掉兜底轮询，并给一次成功提示（只提示一次）
+            if cid in self._lifecycle_polls:
+                self._lifecycle_polls.pop(cid, None)
+                if not start_error and not stop_error:
+                    self.toast(f"{cid}：{'已启动' if running else '已停止'}",
+                               "success" if running else "info")
+
         if tasks:
             # 只有真的拿到任务快照才覆盖进度/下次执行；否则保留"配置详情"算出的值
             # （调度器没启动时 status 快照里没有 tasks，不能把列表清空）
@@ -803,6 +890,18 @@ class MainWindow(QMainWindow):
             if tasks:
                 self.detail.load_tasks(self._tasks_from_snapshot(snap))
         self._refresh_thumbs()
+
+    def _notify_lifecycle(self, cid: str, start_error: str, stop_error: str) -> None:
+        """启动/停止失败只提示一次（同一个错误不重复弹）。"""
+        for error, label in ((start_error, "启动失败"), (stop_error, "停止异常")):
+            if not error:
+                continue
+            key = f"{label}:{error}"
+            if self._notified_error.get(cid) == key:
+                continue
+            self._notified_error[cid] = key
+            self.toast(f"{cid} {label}：{error}", "error", 6000)
+            self._status(f"{cid}：{label} —— {error}")
 
     def _refresh_thumbs(self) -> None:
         if self._thumbs is None:
@@ -958,16 +1057,21 @@ class MainWindow(QMainWindow):
             return
         self.detail.show_config_page(data, self._http)
 
-    def _on_detail_field_changed(self, key: str) -> None:
-        """日志面板上的开关（调试模式 / 保存截图）——切换即写盘。"""
+    def _on_detail_field_changed(self, key: str, value) -> None:
+        """日志面板上的开关（调试模式 / 保存截图）——切换即写盘。
+
+        值随信号一起到达（`field_changed(str, object)`），不再事后从 detail 里捞，
+        否则连拨两个开关时会串线（写完 A 的键、写 A 的值给 B）。
+        """
         if self._http is None or not self._detail_cid:
             return
-        pending = self.detail.pending_field()
-        if not pending or pending[0] != key:
-            return
+        payload = 1 if value else 0
         self._http.put(f"/api/configs/{self._detail_cid}/setting",
-                       {"key": key, "value": pending[1]})
-        self._status(f"{self._detail_cid}：{key} 已{'开启' if pending[1] else '关闭'}")
+                       {"key": key, "value": payload})
+        # 回读配置：以磁盘为准同步开关（失败也能自动纠正界面）
+        self._http.get(f"/api/configs/{self._detail_cid}")
+        self._status(f"{self._detail_cid}：{key} 已{'开启' if payload else '关闭'}")
+        self.toast(f"{key} 已{'开启' if payload else '关闭'}", "success")
 
     def _on_config_changed(self, config_id: str) -> None:
         """配置页保存成功 → 回读配置，让任务树/卡片同步。"""
@@ -1086,6 +1190,12 @@ class MainWindow(QMainWindow):
 
     def _status(self, text: str) -> None:
         self.status.setText(text)
+
+    def toast(self, text: str, level: str = "info", timeout: int = 3000) -> None:
+        """右下角轻提示（不弹窗、不打断操作）。"""
+        manager = getattr(self, "toast_mgr", None)
+        if manager is not None:
+            manager.show_message(text, level, timeout)
 
     # ---- 焦点/可见性：卡片缩略图的刷新节流（D2 决策）----
     def focusInEvent(self, event) -> None:  # noqa: N802

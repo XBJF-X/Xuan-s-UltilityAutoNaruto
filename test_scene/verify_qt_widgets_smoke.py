@@ -653,10 +653,143 @@ class ProtocolParseTest(unittest.TestCase):
         self.assertEqual(frame["config_ids"], ["Config_1"])
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round8LayoutTest(unittest.TestCase):
+    """第八轮反馈：队列行右列按钮、三栏无 splitter、日志自动滚动、开关带值、停止回默认图。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_queue_row_button_on_right(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QFont
+
+        from ui.widgets import task_list as tl
+
+        rect = QRect(0, 0, tl.ROW_H * 8, tl.ROW_H)
+        font = QFont()
+        font.setPixelSize(15)
+        pill_font = QFont()
+        pill_font.setPixelSize(12)
+        geo = tl.layout_row(rect, "天地战场", -5, "waiting", True, font, pill_font)
+
+        button = geo["button_rect"]
+        self.assertEqual(button.width(), tl.RUN_W)
+        self.assertLessEqual(button.right(), rect.right() - tl.px(8),
+                             "按钮应贴右列，不越界")
+        self.assertGreater(button.left(), rect.width() // 2,
+                           "按钮在右半边（左列留给状态+名字）")
+        self.assertLessEqual(geo["pill_rect"].left(), tl.px(20),
+                             "状态 pill 在行首")
+        # 两行不重叠：第二行从标题行下方开始
+        self.assertGreaterEqual(geo["meta_rect"].top(), geo["name_rect"].bottom())
+
+    def test_detail_has_no_splitter_and_pages_cover_log_only(self):
+        from PySide6.QtWidgets import QSplitter
+
+        from ui.views.detail import DetailPage
+
+        page = DetailPage()
+        try:
+            self.assertEqual(page.findChildren(QSplitter), [],
+                             "详情页不该再有可拖拽的 splitter（用户要求去掉灰条）")
+            self.assertEqual(page.right_stack.count(), 1)
+            first = page.right_stack.widget(0)
+            self.assertIs(first, page.logs.parentWidget(),
+                          "right_stack 第一页应该就是日志面板容器")
+        finally:
+            page.deleteLater()
+
+    def test_log_autoscroll_default_and_survives_append(self):
+        from ui.widgets.log_view import LogView, LogRow
+
+        view = LogView(max_rows=50, title="t")
+        try:
+            self.assertTrue(view.follow_btn.isChecked(), "默认应勾选自动滚动")
+            for i in range(5):
+                view.append("INFO", f"第 {i} 条", 0.0)
+            self.assertTrue(view.follow_btn.isChecked(),
+                            "程序追加日志不能把自动滚动关掉")
+            view.append_many([LogRow("INFO", "批量", 0.0)])
+            self.assertTrue(view.follow_btn.isChecked())
+            # 用户主动滚动才取消
+            view.view.user_scrolled.emit()
+            self.assertFalse(view.follow_btn.isChecked())
+            view.reset_follow()
+            self.assertTrue(view.follow_btn.isChecked())
+        finally:
+            view.deleteLater()
+
+    def test_toggle_signal_carries_value(self):
+        from ui.views.detail import DetailPage
+        from ui.widgets.cards import CardData
+
+        page = DetailPage()
+        captured = []
+        page.field_changed.connect(lambda key, value: captured.append((key, value)))
+        try:
+            page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
+            page.debug_switch.setChecked(True)
+            page.shot_switch.setChecked(True)
+            page.debug_switch.setChecked(False)
+            self.assertEqual(captured, [("调试模式", 1), ("保存截图", 1), ("调试模式", 0)],
+                             "每次开关变化都要带上自己的值（不能串线）")
+            # set_toggles 不能反向触发写回
+            captured.clear()
+            page.set_toggles(True, True)
+            self.assertEqual(captured, [], "程序同步开关时不应发信号")
+        finally:
+            page.deleteLater()
+
+    def test_stopping_badge_exists(self):
+        from ui.widgets.cards import STATE_BADGE
+
+        self.assertIn("stopping", STATE_BADGE)
+        self.assertEqual(STATE_BADGE["stopping"][0], "停止中")
+        self.assertEqual(STATE_BADGE["starting"][0], "启动中")
+
+    def test_stopped_card_drops_cover(self):
+        from PySide6.QtGui import QColor, QPixmap
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            pix = QPixmap(40, 20)
+            pix.fill(QColor("#ff0000"))
+            card.cover = pix
+            card.state = "running"
+            window._snapshots[card.id] = {}
+            window._apply_snapshot({"config_id": card.id, "running": False,
+                                    "starting": False, "stopping": False})
+            self.assertIsNone(card.cover, "停止后卡片要回默认封面")
+            self.assertIn(card.state, ("paused", "idle", "error"))
+        finally:
+            window.deleteLater()
+
+    def test_snapshot_marks_stopping_state(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            window._snapshots[card.id] = {}
+            window._apply_snapshot({"config_id": card.id, "running": False,
+                                    "starting": False, "stopping": True,
+                                    "stop_message": "正在释放设备…"})
+            self.assertEqual(card.state, "stopping")
+            self.assertIn("正在释放设备", window.status.text())
+        finally:
+            window.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
-                 SettingsPageTest, ProtocolParseTest):
+                 SettingsPageTest, Round8LayoutTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

@@ -4,6 +4,7 @@
 WS 层据此推送 scheduler_snapshot 给前端（前端零轮询）。
 """
 import threading
+import time
 
 
 class SchedulerState:
@@ -15,6 +16,9 @@ class SchedulerState:
         self._mode = "persistent"  # persistent（持久配置）/ once（临时预设）
         self._task_count = 0
         self._tasks: dict[str, dict] = {}
+        #: 启动/停止阶段（"" / "start" / "stop" + phase/message/error/since）
+        self._lifecycle: dict = {"kind": "", "last_kind": "", "phase": "",
+                                 "message": "", "error": "", "since": 0.0}
 
     # ---- 写 ----
 
@@ -48,6 +52,7 @@ class SchedulerState:
                 "running": self._running,
                 "task_count": self._task_count,
                 "mode": self._mode,
+                **self._lifecycle_fields(),
             }
 
     def get_tasks(self) -> list[dict]:
@@ -62,4 +67,47 @@ class SchedulerState:
                 "mode": self._mode,
                 "task_count": self._task_count,
                 "tasks": list(self._tasks.values()),
+                **self._lifecycle_fields(),
             }
+
+    # ---- 生命周期（异步启停的进度真源）----
+
+    def set_lifecycle(self, kind: str = "", phase: str = "", message: str = "",
+                      error: str = "") -> None:
+        """更新启动/停止阶段。
+
+        ``kind`` ∈ ``""`` / ``"start"`` / ``"stop"``；``phase`` 形如 ``stop:release``。
+        前端据此显示"启动中/停止中"和阶段文案，无需额外轮询接口。
+
+        ``kind=""`` 表示"收尾"：``starting/stopping`` 立刻变 False，但**保留**
+        最后的 kind（``last_kind``）与 phase/error，这样失败原因不会随收尾一起丢。
+        """
+        with self._lock:
+            last_kind = str(kind) if kind else str(self._lifecycle.get("last_kind") or "")
+            self._lifecycle = {
+                "kind": str(kind or ""),
+                "last_kind": last_kind,
+                "phase": str(phase or ""),
+                "message": str(message or ""),
+                "error": str(error or ""),
+                "since": time.time(),
+            }
+
+    def _lifecycle_fields(self) -> dict:
+        """把内部生命周期展开成 8 个扁平字段（调用方已持锁）。"""
+        info = getattr(self, "_lifecycle", None) or {}
+        kind = str(info.get("kind") or "")
+        last_kind = str(info.get("last_kind") or kind)
+        phase = str(info.get("phase") or "")
+        message = str(info.get("message") or "")
+        error = str(info.get("error") or "")
+        return {
+            "starting": kind == "start",
+            "start_phase": phase if last_kind == "start" else "",
+            "start_message": message if last_kind == "start" else "",
+            "start_error": error if last_kind == "start" else "",
+            "stopping": kind == "stop",
+            "stop_phase": phase if last_kind == "stop" else "",
+            "stop_message": message if last_kind == "stop" else "",
+            "stop_error": error if last_kind == "stop" else "",
+        }

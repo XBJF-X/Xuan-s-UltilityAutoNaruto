@@ -97,6 +97,69 @@ class LauncherUiModeTest(unittest.TestCase):
     def test_close_ui_on_none_is_safe(self):
         self.launcher._close_ui(None)   # 不抛异常即可
 
+    def test_single_instance_signature_has_force_restart(self):
+        """启动幂等：`ensure_single_instance` 必须支持 force_restart 开关。"""
+        import inspect
+
+        params = inspect.signature(self.launcher.ensure_single_instance).parameters
+        self.assertIn("force_restart", params)
+        self.assertFalse(params["force_restart"].default,
+                         "默认必须是幂等（不杀旧进程）")
+
+    def test_single_instance_exits_without_killing(self):
+        """存活实例存在时：直接 sys.exit(0)，不调用 kill_process。"""
+        import io
+        from contextlib import redirect_stdout
+
+        base = self._write_pid_file(os.getpid())      # 用当前进程当"旧实例"
+        killed: list[int] = []
+        notified: list[int] = []
+        originals = (self.launcher.kill_process, self.launcher._notify_existing_ui,
+                     self.launcher._tasklist_image, self.launcher._remove_pid_file)
+        self.launcher.kill_process = lambda pid: killed.append(pid)
+        self.launcher._notify_existing_ui = lambda: notified.append(1) or True
+        self.launcher._tasklist_image = lambda pid: "xuan.exe"
+        self.launcher._remove_pid_file = lambda _b: None
+        try:
+            with self.assertRaises(SystemExit) as ctx, redirect_stdout(io.StringIO()):
+                self.launcher.ensure_single_instance(base, interactive=True)
+            self.assertEqual(ctx.exception.code, 0, "幂等退出码应为 0")
+            self.assertEqual(killed, [], "默认不该杀旧进程")
+            self.assertEqual(notified, [1], "应通知已有窗口置前")
+        finally:
+            (self.launcher.kill_process, self.launcher._notify_existing_ui,
+             self.launcher._tasklist_image, self.launcher._remove_pid_file) = originals
+
+    def test_force_restart_kills_old_process(self):
+        import io
+        from contextlib import redirect_stdout
+
+        base = self._write_pid_file(os.getpid())
+        killed: list[int] = []
+        originals = (self.launcher.kill_process, self.launcher._tasklist_image,
+                     self.launcher._remove_pid_file, self.launcher.time.sleep,
+                     self.launcher._ensure_default_port_free)
+        self.launcher.kill_process = lambda pid: killed.append(pid)
+        self.launcher._tasklist_image = lambda pid: "xuan.exe"
+        self.launcher._remove_pid_file = lambda _b: None
+        self.launcher.time = type("T", (), {"sleep": staticmethod(lambda _s: None)})
+        self.launcher._ensure_default_port_free = lambda: None
+        try:
+            with redirect_stdout(io.StringIO()):
+                self.launcher.ensure_single_instance(base, interactive=True,
+                                                     force_restart=True)
+            self.assertEqual(killed, [os.getpid()], "--force-restart 应杀掉旧进程")
+        finally:
+            (self.launcher.kill_process, self.launcher._tasklist_image,
+             self.launcher._remove_pid_file, self.launcher.time,
+             self.launcher._ensure_default_port_free) = originals
+
+    def _write_pid_file(self, pid: int) -> str:
+        base = self._tmp.name
+        with open(os.path.join(base, "xuan.pid"), "w", encoding="utf-8") as f:
+            f.write(str(pid))
+        return base
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

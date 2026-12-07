@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import expanding, stretch_form, text_button
+from ui.widgets.common import (content_form, fit_combo, fit_content, icon_button,
+                              text_button)
 from ui.widgets.spin import NoWheelSpinBox
 
 SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
@@ -47,7 +48,7 @@ def _panel(title: str) -> tuple[QFrame, QFormLayout]:
     head = QLabel(title)
     head.setProperty("role", "panel_title")
     layout.addWidget(head)
-    form = stretch_form(QFormLayout())      # 字段跟着宽度拉伸（固定宽度很丑）
+    form = content_form(QFormLayout())      # 字段跟着宽度拉伸（固定宽度很丑）
     form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     form.setHorizontalSpacing(px(12))
     form.setVerticalSpacing(px(8))
@@ -80,7 +81,8 @@ class ConfigSettingsPage(QWidget):
         # ---- 头部 ----
         head = QHBoxLayout()
         head.setSpacing(px(8))
-        self.back_btn = text_button("返回任务队列", "ArrowBackBold")
+        # 纯箭头 + tooltip（用户要求：不要文字，悬停提示"返回日志面板"）
+        self.back_btn = icon_button("ArrowBackBold", "返回日志面板")
         self.back_btn.clicked.connect(self.back)
         head.addWidget(self.back_btn)
         title = QLabel(f"{self.username} · 配置设置")
@@ -128,7 +130,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("连接")
         self.serial = QComboBox()
         self.serial.setEditable(False)
-        expanding(self.serial)
+        fit_combo(self.serial)
         current = str(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
         serial_row = QWidget()
@@ -153,7 +155,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("截图")
         self.screen_mode = QComboBox()
         self.screen_mode.setEditable(False)
-        expanding(self.screen_mode)
+        fit_combo(self.screen_mode)
         for label, value in SCREEN_MODES:
             self.screen_mode.addItem(label, value)
         index = self.screen_mode.findData(int(self.fields.get("截图模式") or 0))
@@ -185,7 +187,7 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("账号")
         self.password = QLineEdit(str(self.fields.get("二级密码") or ""))
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
-        expanding(self.password)
+        fit_content(self.password, px(140))
         self.password.setPlaceholderText("六位数字，留空表示没有")
         form.addRow(QLabel("二级密码"), self.password)
         return panel
@@ -235,7 +237,7 @@ class ConfigSettingsPage(QWidget):
             spin.setValue(int(value))
         except (TypeError, ValueError):
             spin.setValue(low)
-        return expanding(spin)
+        return fit_content(spin, px(90))
 
     # ---------------------------------------------------------------- 联动
     def _apply_mode_visibility(self, *_args) -> None:

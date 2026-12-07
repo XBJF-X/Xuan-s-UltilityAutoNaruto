@@ -18,7 +18,6 @@ import logging
 import os
 import sys
 import unittest
-from pathlib import Path
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,8 +27,10 @@ from backend.api import scheduler as sched_api  # noqa: E402
 
 # 端点 → 是否必须同步（True=必须 def，False=允许 async）
 _BLOCKING_ENDPOINTS = {
-    "start_scheduler": True,        # 建设备/环境预检 subprocess/SceneGraph 解码
-    "stop_scheduler": True,         # 连点线程等待 + 任务线程 join + adb 自检
+    # v0.18 M4：start/stop 改成"受理型 async"——路由本身只做快速校验 + 起后台线程，
+    # 阻塞工作在 daemon 线程里跑，所以不再要求 `def`（见 test_start_stop_are_acceptors）
+    "start_scheduler": False,
+    "stop_scheduler": False,
     "precheck_scheduler": True,     # ensure_adb_device + adb devices
     "execute_task": True,           # 可能触发 scan（启任务线程 + 写配置）
     "toggle_task_activation": True,  # 写配置文件
@@ -53,7 +54,23 @@ class EndpointLoopSafetyTest(unittest.TestCase):
                 else:
                     self.assertTrue(
                         is_async,
-                        f"{name} 只读内存快照，保持 async def（不占线程池）")
+                        f"{name} 只读内存快照/只做受理，保持 async def（不占线程池）")
+
+    def test_start_stop_are_acceptors(self):
+        """start/stop 是受理型 async：**不得**在路由体内直接跑阻塞原语。"""
+        cases = (
+            ("start_scheduler", "sched.start_with_outcome("),   # 调用式，不是文档里的提及
+            ("stop_scheduler", "sched.stop("),
+        )
+        for name, blocking in cases:
+            with self.subTest(endpoint=name):
+                fn = getattr(sched_api, name)
+                self.assertTrue(inspect.iscoroutinefunction(fn), f"{name} 应为 async")
+                source = inspect.getsource(fn)
+                self.assertNotIn(
+                    blocking, source,
+                    f"{name} 不该直接调用阻塞原语（应交给 start_async/stop_async 的后台线程）")
+                self.assertIn("_async(", source, f"{name} 应调用 *_async 受理接口")
 
     def test_device_blocking_endpoints_are_sync(self):
         """设备层端点（截图/adb/环境检测）同样不得跑在事件循环线程上"""

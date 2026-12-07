@@ -19,17 +19,32 @@ def set_prop(widget: QWidget, name: str, value: str) -> None:
     widget.update()
 
 
-def expanding(widget: QWidget) -> QWidget:
-    """让输入类控件横向**跟着表单拉伸**（固定宽度的下拉框/文本框很丑）。"""
-    widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    widget.setMinimumWidth(px(80))
+def fit_content(widget: QWidget, min_w: int | None = None) -> QWidget:
+    """输入类控件**按内容收缩**（不再撑满整行）。
+
+    用户反馈的原话："伸缩是指按照展示完全内容收缩，不是按照容器宽度收缩"。
+    所以这里用 ``Preferred``（尺寸=sizeHint，可被最小宽兜底），
+    下拉框另配 ``AdjustToContents``（宽度=最长选项）。
+    """
+    widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+    if min_w:
+        widget.setMinimumWidth(min_w)
     return widget
 
 
-def stretch_form(form: QFormLayout) -> QFormLayout:
-    """表单里非固定字段一律横向拉伸（配合 ``expanding()`` 使用）。"""
-    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+def content_form(form: QFormLayout) -> QFormLayout:
+    """表单字段保持 sizeHint 宽度（配合 ``fit_content()``；不是 AllNonFixedFieldsGrow）。"""
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
     return form
+
+
+def fit_combo(combo) -> object:
+    """下拉框按"最长选项"定宽（Qt 自带策略，比自己算宽度稳）。"""
+    from PySide6.QtWidgets import QComboBox
+
+    if isinstance(combo, QComboBox):
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+    return fit_content(combo)
 
 
 def icon_button(icon_name: str, tooltip: str, size: int | None = None,

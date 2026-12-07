@@ -22,8 +22,8 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from ui.resources import icons
@@ -51,7 +51,8 @@ class DetailPage(QWidget):
     #: ⚙ 请求打开配置设置页（app 拉数据后调 show_config_page）
     config_requested = Signal(str)
     #: 日志面板上的开关（调试模式 / 保存截图）改了值
-    field_changed = Signal(str)
+    #: 日志面板开关变化：(字段名, 值 0/1) —— 值随信号走，避免两个开关串线
+    field_changed = Signal(str, object)
     #: 配置设置页保存成功 → 外部刷新配置
     config_changed = Signal(str)
     #: 任务参数页保存：(config_id, task_name, [(参数, 值)])
@@ -118,9 +119,11 @@ class DetailPage(QWidget):
         self.log_hint = QLabel("")
         self.log_hint.setVisible(False)
 
-        # ---------------- 三栏 ----------------
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
+        # ---------------- 三栏（固定宽度，不用 splitter：中间不留拖拽灰条）----------------
+        columns = QWidget()
+        columns_layout = QHBoxLayout(columns)
+        columns_layout.setContentsMargins(0, 0, 0, 0)
+        columns_layout.setSpacing(px(8))
 
         # 左：任务树（管理面，固定宽度、无滚动条）
         left = QFrame()
@@ -154,8 +157,8 @@ class DetailPage(QWidget):
         self.tree.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.tree.itemClicked.connect(self._on_tree_click)
         left_layout.addWidget(self.tree, 1)
-        left.setFixedWidth(px(210))
-        splitter.addWidget(left)
+        left.setFixedWidth(px(202))
+        columns_layout.addWidget(left)
 
         # 中：任务队列（运行态，固定宽度、无滚动条）
         center = QFrame()
@@ -179,7 +182,8 @@ class DetailPage(QWidget):
         self.task_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.task_list.execute_requested.connect(self._on_execute)
         center_layout.addWidget(self.task_list, 1)
-        center.setFixedWidth(px(340))
+        center.setFixedWidth(px(292))
+        columns_layout.addWidget(center)
 
         # 右：实时日志（标题与过滤项同一行；右上角挂"调试模式/保存截图"开关）
         right = QFrame()
@@ -194,28 +198,17 @@ class DetailPage(QWidget):
         self.shot_switch.setToolTip("关闭后不再自动存图（错误/超时/卡死仍会截图）")
         self.logs.set_extra_widgets([("调试模式", self.debug_switch),
                                      ("保存截图", self.shot_switch)])
-        self._loading_toggles = False
         self.debug_switch.toggled.connect(lambda on: self._emit_field("调试模式", 1 if on else 0))
         self.shot_switch.toggled.connect(lambda on: self._emit_field("保存截图", 1 if on else 0))
-        self.logs.setMinimumWidth(px(640))
+        self.logs.setMinimumWidth(px(520))
         right_layout.addWidget(self.logs, 1)
 
-        # 工作区 = 任务队列 + 日志；配置设置页**叠加在这块区域上**（左侧任务树保持可见，
-        # 与旧版体验一致），所以这里用 QStackedWidget 而不是新开一个顶层页面。
-        work = QWidget()
-        work_layout = QHBoxLayout(work)
-        work_layout.setContentsMargins(0, 0, 0, 0)
-        work_layout.setSpacing(px(8))
-        work_layout.addWidget(center)
-        work_layout.addWidget(right, 1)
-
+        # 右侧槽位：日志面板 ↔ 配置设置页 ↔ 任务参数页（页面**只覆盖日志面板**）
         self.right_stack = QStackedWidget()
-        self.right_stack.addWidget(work)
-        splitter.addWidget(self.right_stack)
+        self.right_stack.addWidget(right)
+        columns_layout.addWidget(self.right_stack, 1)
 
-        splitter.setSizes([px(210), px(880)])
-        splitter.setStretchFactor(1, 1)
-        root.addWidget(splitter, 1)
+        root.addWidget(columns, 1)
         self._config_page = None
         self._task_page = None
 
@@ -228,7 +221,10 @@ class DetailPage(QWidget):
         set_prop(self.status, "tag", tag)
         running = data.state in ("running", "starting")
         self._apply_toggle(running)
-        self.btn_toggle.setEnabled(data.state != "starting")
+        # starting / stopping 期间都禁用这个合并按钮，避免连点
+        self.btn_toggle.setEnabled(data.state not in ("starting", "stopping"))
+        # 进入卡片默认恢复"自动滚动"（用户反馈：日志面板默认应该自动滚动）
+        self.logs.reset_follow()
 
     def _apply_toggle(self, running: bool) -> None:
         """一个按钮两种形态：绿播放 = 启动；红暂停 = 停止。"""
@@ -296,23 +292,19 @@ class DetailPage(QWidget):
         self.right_stack.setCurrentIndex(0)
 
     def set_toggles(self, debug: bool, shot: bool) -> None:
-        """同步日志面板右上角的两个开关（不要触发写回）。"""
-        self._loading_toggles = True
-        try:
-            self.debug_switch.setChecked(bool(debug))
-            self.shot_switch.setChecked(bool(shot))
-        finally:
-            self._loading_toggles = False
+        """同步日志面板右上角的两个开关（``blockSignals`` 保证不触发写回）。"""
+        for switch, value in ((self.debug_switch, debug), (self.shot_switch, shot)):
+            switch.blockSignals(True)
+            try:
+                switch.setChecked(bool(value))
+            finally:
+                switch.blockSignals(False)
 
     def _emit_field(self, key: str, value) -> None:
-        if self._loading_toggles or self.card is None:
+        """把开关变化**连值一起**发出去（旧实现只发 key，两个开关会串线）。"""
+        if self.card is None:
             return
-        self.field_changed.emit(key)
-        # 立即写盘由 app 负责；这里只把字段名带出去
-        self._last_field = (key, value)
-
-    def pending_field(self) -> tuple[str, object] | None:
-        return getattr(self, "_last_field", None)
+        self.field_changed.emit(key, value)
 
     # ---------------------------------------------------------------- 内部
     GROUP_ORDER = ["每日", "每周", "每月", "周期", "活动", "任务"]

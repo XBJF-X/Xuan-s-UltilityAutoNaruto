@@ -196,7 +196,7 @@ QPushButton[variant="chipmini"] {
     border: 1px solid %(border_strong)s;
     border-radius: 11px;
     padding: 2px 0px;
-    min-width: 26px;
+    min-width: 22px;
     min-height: 20px;
     font-size: 12px;
     color: %(text_secondary)s;

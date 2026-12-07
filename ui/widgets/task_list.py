@@ -36,10 +36,10 @@ ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
 
 ROW_H = px(64)
 BAR_W = px(3)
-RUN_W = px(76)
-RUN_H = px(24)
+RUN_W = px(60)               # 按钮改窄（文案「执行」）
+RUN_H = px(26)
 PILL_H = px(20)
-BUTTON_GAP = px(16)          # 状态 pill 与「立即执行」之间留一个字
+BUTTON_GAP = px(8)           # 名字列与右侧按钮之间的最小间隔
 
 #: 状态 → (pill 文案, 主色, 整行底色)
 STATUS_STYLE = {
@@ -61,8 +61,11 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
                title_font: QFont, pill_font: QFont) -> dict:
     """计算一行的排版（delegate 画、view 命中测试都必须用这一份）。
 
-    布局：``[状态] [优先级] 任务名 [立即执行]`` —— 全部**左对齐**，按钮紧跟在名字后面，
-    这样既不用纠结"居右"，窄面板下也不会把状态顶到右边去。
+    布局（用户确认版）：
+
+        左列：``[状态] [优先级] 任务名``
+              ``下次执行: …``
+        右列：``[执行]``（竖居中，固定宽度）
     """
     pill_text, _color, _bg = pill_color_for(status, enabled)
     title_metrics = QFontMetrics(title_font)
@@ -74,24 +77,24 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
     y_title = rect.top() + px(8)
     pill_rect = QRect(x_text, y_title + (px(22) - PILL_H) // 2, pill_w, PILL_H)
 
-    name_left = pill_rect.right() + px(10)
-    # 只给"名字"留到按钮之前的空间；名字短就短，按钮跟着名字走（不右对齐）
-    room = rect.right() - px(10) - BUTTON_GAP - RUN_W - (name_left + prefix_w)
-    shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(px(24), room))
+    # 右侧按钮固定（竖居中），左列的名字按剩余宽度 elide
+    button = QRect(rect.right() - RUN_W - px(10), rect.center().y() - RUN_H // 2,
+                   RUN_W, RUN_H)
+    name_left = pill_rect.right() + px(8)
+    room = max(px(24), button.left() - BUTTON_GAP - (name_left + prefix_w))
+    shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, room)
     name_w = title_metrics.horizontalAdvance(shown)
 
     prefix_rect = QRect(name_left, y_title, prefix_w, px(22))
     name_rect = QRect(name_left + prefix_w, y_title, name_w, px(22))
-    # 按钮与第一行（标题行）对齐，别压到"下次执行"那一行
-    button = QRect(name_rect.right() + BUTTON_GAP, y_title + (px(22) - RUN_H) // 2,
-                   RUN_W, RUN_H)
     return {
         "prefix": prefix, "prefix_rect": prefix_rect,
         "name_rect": name_rect, "shown": shown,
         "pill_rect": pill_rect, "pill_text": pill_text,
         "button_rect": button,
-        "meta_rect": QRect(name_left, rect.top() + px(36),
-                           max(px(80), rect.right() - name_left - px(10)), px(18)),
+        # 第二行横跨整个左列（从状态 pill 左沿到按钮左侧）
+        "meta_rect": QRect(x_text, rect.top() + px(36),
+                           max(px(80), button.left() - BUTTON_GAP - x_text), px(18)),
     }
 
 
@@ -211,7 +214,7 @@ class TaskDelegate(QStyledItemDelegate):
                              f"下次执行: {next_run}", Qt.TextElideMode.ElideRight,
                              meta_rect.width()))
 
-        # ---- 右侧：立即执行（紧跟状态）----
+        # ---- 右侧：执行（固定右列）----
         button = geometry["button_rect"]
         hot = self.hover_run == index.row()
         painter.setBrush(QColor(COLORS["primary"] if hot else COLORS["card_bg"]))
@@ -222,12 +225,12 @@ class TaskDelegate(QStyledItemDelegate):
         btn_font.setBold(True)
         painter.setFont(btn_font)
         painter.setPen(QPen(QColor("#ffffff" if hot else COLORS["primary"])))
-        painter.drawText(button, int(Qt.AlignmentFlag.AlignCenter), "立即执行")
+        painter.drawText(button, int(Qt.AlignmentFlag.AlignCenter), "执行")
         painter.restore()
 
 
 class TaskList(QListView):
-    """任务队列视图：每行右侧常驻「立即执行」，右键菜单保留执行入口。"""
+    """任务队列视图：每行右侧常驻「执行」，右键菜单也保留执行入口。"""
 
     execute_requested = Signal(str)
 
@@ -295,7 +298,7 @@ class TaskList(QListView):
         if not index.isValid():
             return
         menu = QMenu(self)
-        act_run = menu.addAction("立即执行")
+        act_run = menu.addAction("执行")
         chosen = menu.exec(self.viewport().mapToGlobal(pos))
         if chosen is act_run:
             self.execute_requested.emit(self._row_name(index))

@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import expanding, stretch_form, text_button
+from ui.widgets.common import (content_form, fit_combo, fit_content, icon_button,
+                              text_button)
 from ui.widgets.spin import NoWheelSpinBox
 from ui.widgets.switch import LineSwitch
 
@@ -62,7 +63,8 @@ class TaskParamsPage(QWidget):
         # ---- 头部 ----
         head = QHBoxLayout()
         head.setSpacing(px(8))
-        back_btn = text_button("返回任务队列", "ArrowBackBold")
+        # 纯箭头 + tooltip（与配置设置页一致）
+        back_btn = icon_button("ArrowBackBold", "返回日志面板")
         back_btn.clicked.connect(self.back)
         head.addWidget(back_btn)
         title = QLabel(f"{task_name} · 任务参数")
@@ -100,7 +102,7 @@ class TaskParamsPage(QWidget):
         panel_title.setProperty("role", "panel_title")
         panel_layout.addWidget(panel_title)
 
-        form = stretch_form(QFormLayout())
+        form = content_form(QFormLayout())
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         form.setHorizontalSpacing(px(12))
         form.setVerticalSpacing(px(10))
@@ -159,7 +161,7 @@ class TaskParamsPage(QWidget):
             index = combo.findData(target)
             if index >= 0:
                 combo.setCurrentIndex(index)
-            return expanding(combo)
+            return fit_combo(combo)
         spin = NoWheelSpinBox()
         low = int(spec.get("最小值") or 0)
         high = int(spec.get("最大值") or 99999)
@@ -168,7 +170,7 @@ class TaskParamsPage(QWidget):
             spin.setValue(int(value if value is not None else spec.get("当前值") or 0))
         except (TypeError, ValueError):
             spin.setValue(low)
-        return expanding(spin)
+        return fit_content(spin, px(90))
 
     # ---------------------------------------------------------------- 保存
     def changes(self) -> list:

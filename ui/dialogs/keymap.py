@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import base64
+
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
@@ -148,7 +150,6 @@ class KeymapDialog(QDialog):
             self.hint.setText("未连接后端，无法打开键位配置")
             return
         self._http.json_ready.connect(self._on_json)
-        self._http.bytes_ready.connect(self._on_bytes)
         self._http.failed.connect(self._on_failed)
 
     # ---------------------------------------------------------------- 流程
@@ -167,15 +168,24 @@ class KeymapDialog(QDialog):
                 return
             self._precheck_ok = True
             self.hint.setText("正在获取设备截图…")
-            self._http.get_bytes(f"/api/device/{self.config_id}/screenshot", timeout=60.0)
-
-    def _on_bytes(self, path: str, payload) -> None:
-        if "/screenshot" not in path.split("?")[0]:
+            self._http.get(f"/api/device/{self.config_id}/screenshot", timeout=60.0)
             return
-        if isinstance(payload, tuple):
-            payload = payload[0]
+        if route.endswith("/screenshot"):
+            # 后端返回的是 JSON：{"image": "<base64 PNG>"}（不是原始图片字节）
+            self._on_screenshot(data if isinstance(data, dict) else {})
+
+    def _on_screenshot(self, data: dict) -> None:
+        encoded = str(data.get("image") or "")
+        if not encoded:
+            self._refuse("截图接口未返回图像")
+            return
+        try:
+            payload = base64.b64decode(encoded)
+        except (ValueError, TypeError):
+            self._refuse("截图解码失败（base64 非法）")
+            return
         pixmap = QPixmap()
-        if not isinstance(payload, (bytes, bytearray)) or not pixmap.loadFromData(payload):
+        if not pixmap.loadFromData(payload):
             self._refuse("截图解码失败")
             return
         if pixmap.isNull() or pixmap.width() < 100:

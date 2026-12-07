@@ -19,7 +19,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt
+from PySide6.QtCore import (
+    QAbstractListModel, QModelIndex, QRect, QSize, QSortFilterProxyModel, Qt, Signal,
+)
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu,
@@ -232,7 +234,13 @@ class LogDelegate(QStyledItemDelegate):
 
 
 class _LogListView(QListView):
-    """日志列表：滚轮 3 行/格；点被省略的行就地展开/收起。"""
+    """日志列表：滚轮 3 行/格；点被省略的行就地展开/收起。
+
+    ``user_scrolled`` 只在**用户主动滚动**（滚轮 / 拖滚动条）时发出——
+    程序自动滚动（追加日志）绝不能触发它，否则"自动滚动"会被自己关掉。
+    """
+
+    user_scrolled = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -247,10 +255,12 @@ class _LogListView(QListView):
         pixel = event.pixelDelta().y()
         if angle:
             bar.setValue(bar.value() - int(round(angle / 120.0 * ROW_H * 3)))
+            self.user_scrolled.emit()
             event.accept()
             return
         if pixel:
             bar.setValue(bar.value() - pixel)
+            self.user_scrolled.emit()
             event.accept()
             return
         super().wheelEvent(event)
@@ -306,7 +316,7 @@ class LogView(QWidget):
 
         # ---- 过滤条（标题 + 级别 + 搜索 + 自动滚动 + 清空，同一行）----
         bar = QHBoxLayout()
-        bar.setSpacing(px(6))
+        bar.setSpacing(px(4))
         self.title_label = QLabel(title)
         self.title_label.setProperty("role", "section")
         if title:
@@ -326,8 +336,8 @@ class LogView(QWidget):
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索日志…")
-        self.search.setMinimumWidth(px(110))
-        self.search.setMaximumWidth(px(150))
+        self.search.setMinimumWidth(px(56))
+        self.search.setMaximumWidth(px(140))
         self.search.textChanged.connect(self._apply_filter)
         bar.addWidget(self.search)
 
@@ -350,7 +360,7 @@ class LogView(QWidget):
         self.clear_btn = QPushButton()
         self.clear_btn.setProperty("variant", "square")
         self.clear_btn.setToolTip("清空面板（不影响日志文件）")
-        self.clear_btn.setFixedSize(px(28), px(28))
+        self.clear_btn.setFixedSize(px(24), px(24))
         self.clear_btn.setIcon(icons.icon("DeleteOutlined", COLORS["text_secondary"], px(15)))
         self.clear_btn.setIconSize(QSize(px(15), px(15)))
         self.clear_btn.clicked.connect(self.clear)
@@ -368,7 +378,10 @@ class LogView(QWidget):
         self.view.setWordWrap(False)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._show_menu)
-        self.view.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+        # 只有"用户滚动"才取消自动滚动（程序追加日志导致的 valueChanged 不算）
+        self.view.user_scrolled.connect(self._on_user_scrolled)
+        self.view.verticalScrollBar().sliderMoved.connect(
+            lambda _value: self._on_user_scrolled())
 
         self.empty = QLabel("暂无日志")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -402,13 +415,13 @@ class LogView(QWidget):
         self.model.append(LogRow(level, message, ts, config_id))
         self._update_empty()
         if self.follow_btn.isChecked():
-            self.view.scrollToBottom()
+            self._scroll_to_bottom()
 
     def append_many(self, rows: list[LogRow]) -> None:
         self.model.extend(rows)
         self._update_empty()
         if self.follow_btn.isChecked():
-            self.view.scrollToBottom()
+            self._scroll_to_bottom()
 
     def clear(self) -> None:
         self.model.clear()
@@ -418,7 +431,16 @@ class LogView(QWidget):
             delegate.elided.clear()
         self._update_empty()
 
+    def reset_follow(self) -> None:
+        """恢复「自动滚动」为勾选并滚到底部（每次进入二级页调用）。"""
+        self.follow_btn.setChecked(True)
+        self._scroll_to_bottom()
+
     # ---- 内部 ----
+    def _scroll_to_bottom(self) -> None:
+        """程序滚动。**不会**触发 user_scrolled / sliderMoved，所以不会被误判成用户上翻。"""
+        self.view.scrollToBottom()
+
     def _update_empty(self) -> None:
         has_rows = self.proxy.rowCount() > 0
         self.view.setVisible(has_rows)
@@ -430,15 +452,15 @@ class LogView(QWidget):
         self.proxy.set_text(self.search.text())
         self._update_empty()
         if self.follow_btn.isChecked():
-            self.view.scrollToBottom()
+            self._scroll_to_bottom()
 
     def _on_follow_toggled(self, on: bool) -> None:
         if on:
-            self.view.scrollToBottom()
+            self._scroll_to_bottom()
 
-    def _on_scrolled(self, value: int) -> None:
-        bar = self.view.verticalScrollBar()
-        if value < bar.maximum() - 4 and self.follow_btn.isChecked():
+    def _on_user_scrolled(self) -> None:
+        """用户主动滚动 → 取消自动滚动（程序滚动不会走到这里）。"""
+        if self.follow_btn.isChecked():
             self.follow_btn.setChecked(False)
 
     def selected_text(self) -> str:

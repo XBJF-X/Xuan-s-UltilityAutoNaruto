@@ -219,6 +219,12 @@ class SchedulerService:
         # 扫描防重入标志与后台线程自阶段 4.5 起由 ScanLoop 持有（同名 property）
         self._lock = threading.Lock()
 
+        # 异步启停（v0.18 M4）：HTTP 只受理，真正的工作在后台线程；进度写进
+        # SchedulerState 的生命周期字段 → WS snapshot 与 GET /status 都能看到。
+        self._life_lock = threading.Lock()
+        self._start_thread: Optional[threading.Thread] = None
+        self._stop_thread: Optional[threading.Thread] = None
+
         # 临时预设（配置类型=临时）：只执行一遍、按顺序执行，跑完自动关闭调度器
         self.run_once = (config.config_type == "临时")
         # 阶段 4.2：预设状态（待执行队列/计数）由 PresetRunner 持有，
@@ -753,6 +759,113 @@ class SchedulerService:
         """
         return self.start_with_outcome().ok
 
+    # ---------------------------------------------------------------- 异步启停
+    def _set_phase(self, kind: str, phase: str, message: str = "",
+                   error: str = "") -> None:
+        """写入启动/停止阶段并推一次快照（前端"实时回报"的来源）。
+
+        **必须在锁外调用 ``_push_snapshot()``**：这里不由调用方持锁，避免死锁。
+        """
+        try:
+            self.task_state_store.set_lifecycle(kind, phase, message, error)
+        except Exception:      # 状态写入失败不能影响启停主流程
+            self.logger.debug("写入生命周期状态失败: %s", phase, exc_info=True)
+        if message:
+            self.logger.info(message)
+        try:
+            self._push_snapshot()
+        except Exception:
+            self.logger.debug("推送生命周期快照失败: %s", phase, exc_info=True)
+
+    def _finish_lifecycle(self, kind: str, error: str = "") -> None:
+        """收尾（kind=""）：启动成功/停止完成/失败后调用。
+
+        ``kind=""`` 让前端立刻退出"启动中/停止中"；但 ``SchedulerState`` 会保留
+        ``last_kind`` 与 phase/error —— 失败原因不会随收尾一起丢掉。
+        """
+        phase = f"{kind}:failed" if error else f"{kind}:done"
+        message = f"{'启动' if kind == 'start' else '停止'}失败: {error}" if error else ""
+        try:
+            self.task_state_store.set_lifecycle("", phase, message, error)
+        except Exception:
+            self.logger.debug("清理生命周期状态失败", exc_info=True)
+        try:
+            self._push_snapshot()
+        except Exception:
+            self.logger.debug("推送生命周期快照失败", exc_info=True)
+
+    def start_async(self) -> StartOutcome:
+        """受理启动请求（异步）：立即返回，真正的工作在后台线程里跑。
+
+        - 已在运行 / 正在停止 → ``already_running``（API 返回 409，前端按 info 处理）；
+        - 受理成功 → ``StartOutcome(ok=True)``，进度见 ``get_status()['start_phase']``。
+        """
+        with self._life_lock:
+            if self._stop_thread is not None and self._stop_thread.is_alive():
+                return StartOutcome(
+                    ok=False, code=START_CODE_ALREADY_RUNNING,
+                    detail="调度器正在停止中，请稍候再启动")
+            if self._start_thread is not None and self._start_thread.is_alive():
+                return StartOutcome(
+                    ok=False, code=START_CODE_ALREADY_RUNNING,
+                    detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
+            if self.running:
+                return StartOutcome(
+                    ok=False, code=START_CODE_ALREADY_RUNNING,
+                    detail="调度器已在运行中，无需重复启动")
+            self.running = True
+            self._set_phase("start", "start:version", "正在检查版本…")
+            self._start_thread = threading.Thread(
+                target=self._run_start, name=f"start-{id(self)}", daemon=True)
+            self._start_thread.start()
+        return StartOutcome(ok=True, code="accepted", detail="已开始启动")
+
+    def _run_start(self) -> None:
+        """后台线程：跑同步启动流程，异常也必须收敛成 start_error。"""
+        try:
+            outcome = self.start_with_outcome()
+            if outcome.ok:
+                self._finish_lifecycle("start")
+            else:
+                # 兜底：任何失败分支都不能让 running 保持 True（否则前端永远"启动中"）
+                self.running = False
+                self._finish_lifecycle("start", error=outcome.detail or outcome.code)
+        except Exception as e:                       # 线程内异常不能静默
+            self.logger.error("后台启动线程异常: %s", e, exc_info=True)
+            self.running = False
+            self._finish_lifecycle("start", error=f"{type(e).__name__}: {e}")
+        finally:
+            with self._life_lock:
+                self._start_thread = None
+
+    def stop_async(self, reason: str = "") -> StartOutcome:
+        """受理停止请求（异步）：``running`` 立刻置 False，释放工作在后台继续。"""
+        with self._life_lock:
+            if self._stop_thread is not None and self._stop_thread.is_alive():
+                return StartOutcome(ok=True, code="already_stopping",
+                                    detail="正在停止中")
+            if not self.running:
+                return StartOutcome(ok=False, code="not_running",
+                                    detail="调度器未在运行")
+            self._set_phase("stop", "stop:begin", "正在停止调度器…")
+            self._stop_thread = threading.Thread(
+                target=self._run_stop, args=(reason,),
+                name=f"stop-{id(self)}", daemon=True)
+            self._stop_thread.start()
+        return StartOutcome(ok=True, code="accepted", detail="已开始停止")
+
+    def _run_stop(self, reason: str) -> None:
+        try:
+            self.stop(reason)
+            self._finish_lifecycle("stop")
+        except Exception as e:
+            self.logger.error("后台停止线程异常: %s", e, exc_info=True)
+            self.running = False
+            self._finish_lifecycle("stop", error=f"{type(e).__name__}: {e}")
+        finally:
+            with self._life_lock:
+                self._stop_thread = None
+
     def start_with_outcome(self) -> StartOutcome:
         with self._lock:
             if self.running:
@@ -790,6 +903,7 @@ class SchedulerService:
             pass  # 版本检查异常不阻塞启动，避免误伤正常用户
 
         self.logger.info("正在启动调度器...")
+        self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")
         init_result = self._init_device_with_retry()
         if init_result is None:
             self.running = False
@@ -802,9 +916,11 @@ class SchedulerService:
         # 残留触点自检/自愈（v0.17.46）：上一轮连点若在触点按下期间被终止，设备端
         # evdev 的 MT slot 会永久停在按下态（此后任何一次点击都会同时触发这些坐标，
         # 只能重启模拟器），启动前先检测并清理，避免异常状态被继承到本轮。
+        self._set_phase("start", "start:stale_contacts", "正在自检残留触点…")
         self._ensure_no_stale_contacts("调度器启动前自检")
 
         # 启动前环境检测：截图路径文件 / 实例 / 分辨率16:9 / 后台保活，不通过则提示且不启动
+        self._set_phase("start", "start:env", "正在检查截图环境…")
         env_ok, env_msgs = self._pre_start_environment_check()
         if not env_ok:
             for msg in env_msgs:
@@ -840,6 +956,8 @@ class SchedulerService:
                 if task_info.get("是否临时", False):
                     self.config.set_task_base_config(task_name, "是否启用", False)
 
+        self._set_phase("start", "start:tasks",
+                        f"正在加载 {len(self.config.tasks)} 个任务…")
         for task_name, task_info in self.config.tasks.items():
             task_class = TASK_TYPE_MAP.get(task_name)
             if not task_class:
@@ -860,6 +978,8 @@ class SchedulerService:
             self._sync_task_state(task_instance)
 
         self.logger.info(f"调度器启动完成，共 {len(self.task_queue.heap)} 个任务")
+        self._set_phase("start", "start:ready",
+                        f"启动完成，共 {len(self.task_queue.heap)} 个任务")
         # 先把本配置标记为"活跃"：System.log 只写它一份，避免同一行写进 N 个用户目录
         self._mark_active_config()
         # 登记"本配置在跑"：OCR 资源只有在零活跃调度器时才允许释放（B+F）
@@ -1000,6 +1120,13 @@ class SchedulerService:
                     self.logger.debug(f"释放 {name} 失败（忽略）: {e}")
 
     def stop(self, reason: str = "") -> bool:
+        # 启动线程还在跑就先等它收尾（最长 2s）：设备初始化不可中断，等不到也只告警
+        start_thread = self._start_thread
+        if start_thread is not None and start_thread.is_alive() \
+                and start_thread is not threading.current_thread():
+            start_thread.join(timeout=2.0)
+            if start_thread.is_alive():
+                self.logger.warning("启动线程仍在运行，继续执行停止流程（可能有竞争）")
         with self._lock:
             if not self.running:
                 return False
@@ -1037,6 +1164,7 @@ class SchedulerService:
         self._stop_reason = ""
 
         self.logger.info("正在停止调度器...")
+        self._set_phase("stop", "stop:tasks", "正在停止运行中的任务…")
 
         # 停止所有正在运行的任务（与原版一致）
         running_tasks = self.task_queue.get_tasks_by_status(0)
@@ -1045,6 +1173,7 @@ class SchedulerService:
         # 先等连点线程真正退出，再释放控制实例（v0.17.46）：否则在途的 multi_tap
         # 批次会被「抬起命令 + 杀进程」打断，设备端 slot 永久停在按下态，
         # 之后任何一次点击都会同时触发所有预设连点坐标。
+        self._set_phase("stop", "stop:clicker", "正在等待连点线程退出…")
         for task in running_tasks:
             self._wait_clicker_stopped(task)
 
@@ -1052,11 +1181,13 @@ class SchedulerService:
         # `operationer` 内继续跑，而下面已经把设备/控制实例 release 并置 None ——
         # 告警派生的脱困线程也会对已释放的设备继续下命令。这里给一个**共享预算**，
         # 超时只告警不阻塞退出（daemon 线程会随进程结束）。
+        self._set_phase("stop", "stop:threads", "正在等待任务线程收尾…")
         self._join_task_threads(running_tasks, timeout=5.0)
 
         # 连点引擎是按设备全局单例、线程长驻（v0.17.60），必须在释放控制实例
         # **之前**显式关闭：否则引擎线程会在 socket 被 release 后继续尝试投递，
         # 且该设备的下一次调度会复用一个持有已失效控制实例的引擎。
+        self._set_phase("stop", "stop:release", "正在释放设备连接…")
         self._shutdown_clicker_engine()
 
         # 停止超时监视器
@@ -1079,6 +1210,7 @@ class SchedulerService:
             self.device = None
         # 释放后再自检一次：释放过程中若抬起失败（连接已断/进程已死），
         # 这里用裸 evdev 兜底清除残留触点，避免残留被带到下一轮（v0.17.46）
+        self._set_phase("stop", "stop:stale", "正在清理残留触点…")
         self._ensure_no_stale_contacts("调度器停止后自检")
         if self.operationer:
             self.operationer.stop()

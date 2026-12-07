@@ -35,6 +35,7 @@ PAD = px(10)
 # 状态圆点由 draw_card 用 QPainter 画，不需要字形。
 STATE_BADGE = {
     "running": ("运行中", "success"),
+    "stopping": ("停止中", "warning"),
     "starting": ("启动中", "info"),
     "paused": ("已暂停", "warning"),
     "error": ("错误", "error"),

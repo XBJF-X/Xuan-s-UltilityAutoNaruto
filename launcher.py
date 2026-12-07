@@ -400,67 +400,31 @@ def _remove_pid_file(base_dir: str):
         pass
 
 
-def _ask_close_old_instance(old_pid: int, image: str | None) -> bool:
-    """tk 弹窗询问：软件已在运行，是否关闭上一个进程后继续启动。
 
-    返回 True = 关闭旧进程并继续；False = 用户选择退出（非交互环境默认关闭旧进程继续）。
+def _notify_existing_ui() -> bool:
+    """把已有窗口拉到最前（Qt 侧 QLocalServer 在 Windows 上就是一个命名管道）。
+
+    不依赖 PySide6：launcher 是 PyInstaller 冻结包，里面没有 Qt。直接往
+    ``\\\\.\\pipe\\Xuan-UI`` 写一条 "raise" 即可（QLocalSocket 读到的就是原始字节）。
     """
+    if sys.platform != "win32":
+        return False
     try:
-        import tkinter as tk
-    except Exception:
-        LOG.warning("无法创建提示窗口（缺少 tkinter），默认关闭旧进程继续")
+        with open(r"\\.\pipe\Xuan-UI", "wb", buffering=0) as pipe:
+            pipe.write(b"raise")
         return True
-
-    root = tk.Tk()
-    root.title("Xuan - 软件已在运行")
-    root.resizable(False, False)
-    # 屏幕居中
-    root.update_idletasks()
-    w, h = 460, 180
-    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-    root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
-
-    result = {"kill": False}
-    extra = f"，进程 PID={old_pid}" + (f"（{image}）" if image else "")
-
-    tk.Label(
-        root,
-        text="软件已在运行" + extra,
-        wraplength=420, justify="left",
-        font=("Microsoft YaHei", 11, "bold"),
-    ).pack(pady=(18, 4))
-    tk.Label(
-        root,
-        text="如需重新启动，请先关闭上一个进程，或点击下方按钮关闭。",
-        wraplength=420, justify="left",
-        font=("Microsoft YaHei", 9),
-    ).pack(pady=(0, 12))
-
-    def _do_kill():
-        result["kill"] = True
-        root.destroy()
-
-    def _do_exit():
-        result["kill"] = False
-        root.destroy()
-
-    btn_frame = tk.Frame(root)
-    btn_frame.pack(pady=12)
-    tk.Button(btn_frame, text="关闭上一个进程", width=18, font=("Microsoft YaHei", 10),
-              command=_do_kill).pack(side="left", padx=10)
-    tk.Button(btn_frame, text="退出", width=10, font=("Microsoft YaHei", 10),
-              command=_do_exit).pack(side="left", padx=10)
-
-    root.protocol("WM_DELETE_WINDOW", _do_exit)  # 点窗口关闭视为退出
-    root.mainloop()
-    return result["kill"]
+    except OSError as e:
+        LOG.debug("通知已有窗口失败（可能 UI 未启动）: %s", e)
+        return False
 
 
-def ensure_single_instance(base_dir: str, interactive: bool = True):
-    """检查并清理旧的 XUAN 进程，保证单实例运行。
+def ensure_single_instance(base_dir: str, interactive: bool = True,
+                           force_restart: bool = False):
+    """保证单实例：已有实例就**直接退出**（幂等），不再询问/杀进程。
 
-    interactive=True：发现旧进程时用 tk 弹窗询问用户——关闭上一个进程后继续 / 退出；
-    interactive=False（如 --selftest）：保持原有自动清理行为，不弹窗。
+    * 默认（``force_restart=False``）：发现存活实例 → 尽力把它的窗口拉到最前 → 退出 0；
+    * ``force_restart=True``（更新器 / 手动 ``--force-restart``）：保留旧的"杀掉再启动"，
+      用于热更新后必须换进程的场景。
 
     两条防线：
       1. pid 文件记录的旧启动器进程（校验映像名，避免 PID 复用误杀其他程序）
@@ -477,20 +441,14 @@ def ensure_single_instance(base_dir: str, interactive: bool = True):
         if old_pid is not None and _pid_is_alive(old_pid):
             image = _tasklist_image(old_pid) if sys.platform == "win32" else None
             if image is None or "xuan" in image.lower():
-                LOG.info("发现旧的 XUAN 进程 (PID=%d%s)...",
-                         old_pid, f", {image}" if image else "")
-                kill = True
-                if interactive:
-                    LOG.info("等待用户确认是否关闭旧进程 ...")
-                    kill = _ask_close_old_instance(old_pid, image)
-                if kill:
-                    LOG.info("正在终止旧进程 (PID=%d) ...", old_pid)
-                    kill_process(old_pid)
-                    time.sleep(0.5)  # 等待进程完全退出
-                else:
-                    LOG.info("用户选择退出，程序退出")
-                    _remove_pid_file(base_dir)
+                if not force_restart:
+                    LOG.info("检测到已在运行的实例 (PID=%d)，本次启动直接退出", old_pid)
+                    if _notify_existing_ui():
+                        LOG.info("已请求把现有窗口置于最前")
                     sys.exit(0)
+                LOG.info("--force-restart：终止旧进程 (PID=%d) ...", old_pid)
+                kill_process(old_pid)
+                time.sleep(0.5)  # 等待进程完全退出
             else:
                 LOG.warning("PID %d 已被其他程序占用（%s），跳过终止", old_pid, image)
         _remove_pid_file(base_dir)
@@ -680,7 +638,7 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
     return proc
 
 
-def _run(show_window: bool, autoclose: int = 0) -> int:
+def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> int:
     base_dir = get_base_dir()
     log_dir = os.path.join(base_dir, "log")
     os.makedirs(log_dir, exist_ok=True)
@@ -699,7 +657,7 @@ def _run(show_window: bool, autoclose: int = 0) -> int:
 
     # 单实例检测（必须在日志初始化之后，但要在其他操作之前）
     # 交互模式（有窗口）检测到旧进程时弹窗询问；--selftest 不弹窗，自动清理旧进程
-    ensure_single_instance(base_dir, interactive=show_window)
+    ensure_single_instance(base_dir, interactive=show_window, force_restart=force_restart)
 
     py_exe, internal = get_python_and_internal(base_dir)
     LOG.info("base_dir=%s python=%s", base_dir, py_exe)
@@ -824,6 +782,7 @@ def _run(show_window: bool, autoclose: int = 0) -> int:
 def main():
     args = sys.argv[1:]
     autoclose = 0
+    force_restart = "--force-restart" in args
     for i, a in enumerate(args):
         if a == "--autoclose" and i + 1 < len(args):
             try:
@@ -831,7 +790,8 @@ def main():
             except ValueError:
                 pass
     try:
-        return _run(show_window="--selftest" not in args, autoclose=autoclose)
+        return _run(show_window="--selftest" not in args, autoclose=autoclose,
+                    force_restart=force_restart)
     except Exception:
         # 未捕获异常：记录退出横幅（含原因）后以失败码退出，便于在 launcher.log 定位
         LOG.exception("程序异常退出")

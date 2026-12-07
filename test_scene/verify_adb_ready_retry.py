@@ -16,6 +16,7 @@
 - `StartOutcome`：已在运行返回 already_running（而不是普通的"失败"）；
 - `Device` 判空：截图实例构造失败时 device_ready/screen_cap 不抛 AttributeError。
 """
+import asyncio
 import logging
 import subprocess
 import sys
@@ -319,12 +320,13 @@ class StartOutcomeApiTest(unittest.TestCase):
         from backend.services.scheduler_service import StartOutcome
 
         class _FakeScheduler:
-            def start_with_outcome(self_inner):
+            def start_async(self_inner):
                 return outcome
 
         api._schedulers["Config_unittest"] = _FakeScheduler()
         try:
-            return api.start_scheduler("Config_unittest")
+            # v0.18 M4：路由改成 async 受理（202），这里直接跑协程
+            return asyncio.run(api.start_scheduler("Config_unittest"))
         except HTTPException as e:
             return ("http_error", e.status_code, e.detail)
         finally:
@@ -334,7 +336,9 @@ class StartOutcomeApiTest(unittest.TestCase):
     def test_success_returns_ok(self):
         from backend.services.scheduler_service import StartOutcome
         result = self._call(StartOutcome(ok=True))
-        self.assertEqual(result, {"ok": True})
+        self.assertEqual(result.status_code, 202,
+                         "受理成功应回 202（不再是阻塞到启动完成的 200）")
+        self.assertIn(b'"accepted":true', result.body)
 
     def test_already_running_maps_to_409(self):
         from backend.services.scheduler_service import StartOutcome

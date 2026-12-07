@@ -829,7 +829,71 @@ UI 发的是 `{"username": ...}` → 缺 `key`/`value` 两个必填字段。
 
 **回归**：新增 `TaskParamsPageTest`（4 项：schema→控件映射含拨杆/无滚轮数字框、只提交改动且 COMBOX 交下标、无改动提示、空 schema 禁用保存）；`verify_qt_dialogs` 删除已废弃的 TaskParamsDialog 用例；`--page task` 可单独出图评审。
 
-### 11.23 尚未做
+### 11.24 八轮反馈：异步启停（202 + 阶段回报）+ 布局/控件/单实例（2026-12-06）
+
+**A. 调度器启停全部改成异步（后端核心变更）**
+
+旧实现：`POST /scheduler/start|stop` 是同步路由，内部要建 MiniTouch、跑
+`subprocess.run(timeout=15)` 环境预检、等连点线程、join 任务线程（≤5s）——客户端 15s
+超时必然 `Read timeout`。
+
+新实现：
+
+```
+UI ──POST /start|stop──▶ async 路由：快速校验（404/版本拦截/409）后立刻返回 202
+                         └─ daemon 线程跑真正的 start_with_outcome()/stop()
+                              每阶段 _set_phase() → SchedulerState → WS snapshot + /status
+```
+
+* `backend/core/scheduler/state.py`：新增 `set_lifecycle(kind, phase, message, error)`，
+  `get_status()`/`get_snapshot()` 都带 8 个扁平字段
+  （`starting/start_phase/start_message/start_error` + `stopping/...`）。
+  **`kind=""` 表示收尾**：`starting/stopping` 立刻为 False，但保留 `last_kind` 与
+  phase/error —— 失败原因不会随收尾丢掉。
+* `backend/services/scheduler/scheduler_service.py`（实为 `services/scheduler_service.py`）：
+  `start_async()` / `stop_async()`（幂等：已在跑/正在停 → `already_running`；
+  未运行 stop → `not_running`）、`_set_phase()`（锁外推快照）、`_finish_lifecycle()`。
+  阶段：`start:version→device→stale_contacts→env→tasks→ready/failed`、
+  `stop:begin→tasks→clicker→threads→release→stale→done/failed`。
+* 路由：`start/stop` 都改 `async def`，受理返回 **202** `{ok,accepted,state}` +
+  `Location`；`stop` 用 `peek_scheduler` 避免给未启动的配置建实例；未运行 stop 返回
+  200 `{"state":"stopped"}`（幂等）。
+* `destroy_scheduler`（删配置）**保持同步**：先 `join(_stop_thread, 5.0)` 再 `stop()`，
+  否则设备/串口没释放就删文件。
+* `SchedulerStatus` 是 `PassthroughModel(extra="allow")` → 加字段**不用改 pydantic 模型**。
+
+**B. 前端配合**
+
+* `_start_scheduler/_stop_scheduler`：POST 超时 10s（受理即可），本地立刻进
+  `starting/stopping`（按钮置灰、状态栏显示阶段），200/202/409 都当"已受理"，409 走
+  info 而不是报错；2s 兜底轮询 `/status` 直到收敛（最长 120s）。
+* `_apply_snapshot`：按 `starting/stopping/start_error/stop_error` 派生卡片状态；
+  **停止后 `card.cover=None`**（回默认封面）；失败 toast + 状态栏保留原因（方案 A）。
+* `STATE_BADGE` 增 `stopping: ("停止中", "warning")`。
+
+**C. 其余 11 条**
+
+| 需求 | 做法 |
+|---|---|
+| 队列行 `[状态] [优先级] 名字` / 换行`下次执行` / 右侧「执行」 | `layout_row()` 改为左列两行 + 右列固定按钮（`RUN_W=px(60)`，文案「执行」），队列固定宽 `px(300)` |
+| 配置/任务参数页**只覆盖日志面板** | 详情页三栏改 `QHBoxLayout`（树 202｜队列 292｜`right_stack` stretch），`right_stack` 只装日志/配置/任务页 → 顺带**去掉中间可拖拽灰条** |
+| 返回按钮改纯箭头 | 两页的 `text_button("返回任务队列")` → `icon_button("ArrowBackBold","返回日志面板")` |
+| 输入/数字/下拉**按内容收缩** | `common.fit_content(min_w)`（`Preferred`）+ `fit_combo`（`AdjustToContents`）+ `content_form`（`FieldsStayAtSizeHint`） |
+| 数字框禁滚轮 | `NoWheelSpinBox.wheelEvent → ignore()`（滚动页面不再误改数值） |
+| 日志默认自动滚动 | 取消勾选只由 `user_scrolled`（滚轮）与 `sliderMoved`（拖条）触发；程序 `scrollToBottom` 不再误关；进二级页 `reset_follow()` |
+| 主窗最小/默认尺寸 | `minimumSize px(800)×px(520)`、默认 `px(1120)×px(560)`；队列/树/日志最小宽调优后 1380 宽即可完整显示 |
+| 键位截图解码失败 | `GET /device/{id}/screenshot` 返回的是 **JSON `{"image": base64}`**，旧代码 `get_bytes` 直接喂 `QPixmap` 必失败 → 改 `get()` + `base64.b64decode` |
+| 启动幂等 | `ui/main.py` 用 `QLocalServer("Xuan-UI")`：二次启动发 `raise` 后退出 0，已有窗口 `showNormal/raise_/activateWindow`；`launcher.py` 发现存活实例**直接退出**（不再弹窗杀进程），`--force-restart` 才走 kill |
+| 截图成功/失败提示 | 新增 `ui/widgets/toast.py`（右下角、3s 自动消失、不拦鼠标、最多 3 条）；`save-screenshot` 的 `{ok,path}` / 500 `detail` 分别 success/error |
+| 任务参数页/配置页的开关信号 | `field_changed = Signal(str, object)`（**值随信号走**，修掉两个开关串线）、`set_toggles` 用 `blockSignals` |
+
+**回归**：新增 `verify_scheduler_async_lifecycle.py`（12 项）、`verify_toast.py`（6 项）、
+`verify_keymap_screenshot.py`（5 项）；更新 `verify_api_event_loop_safety.py`（start/stop
+改为"受理型 async"断言）、`verify_adb_ready_retry.py`（202）、`verify_task_state_store.py`
+（生命周期字段）、`verify_qt_widgets_smoke.py`（+`Round8LayoutTest` 7 项）、
+`verify_launcher_ui_mode.py`（+幂等/force-restart 3 项）。全量 **81 脚本**通过。
+
+### 11.25 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

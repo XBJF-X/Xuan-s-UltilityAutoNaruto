@@ -61,6 +61,53 @@ def _demo_dialog(kind: str, window, app):
     return dialog
 
 
+#: 单实例通道名（Windows 上就是命名管道 \\.\pipe\Xuan-UI，
+#: launcher 用裸文件写入通知，不必依赖 PySide6）
+SINGLE_INSTANCE_NAME = "Xuan-UI"
+
+
+def _acquire_single_instance():
+    """返回 (是否主实例, QLocalServer|None)。
+
+    - 已有实例 → 发一条 "raise" 让它把窗口置前，然后本次启动直接退出（幂等）；
+    - 监听失败（名字被非本程序占用）→ 打日志后照常启动（降级，不阻塞用户）。
+    """
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+    probe = QLocalSocket()
+    probe.connectToServer(SINGLE_INSTANCE_NAME)
+    if probe.waitForConnected(300):
+        probe.write(b"raise")
+        probe.waitForBytesWritten(300)
+        probe.disconnectFromServer()
+        return False, None
+
+    server = QLocalServer()
+    server.removeServer(SINGLE_INSTANCE_NAME)     # 清理上一次的残留
+    if not server.listen(SINGLE_INSTANCE_NAME):
+        print(f"[ui] 单实例监听失败：{server.errorString()}（继续启动）", flush=True)
+        return True, None
+    return True, server
+
+
+def _wire_raise(server, window) -> None:
+    """已有实例收到 "raise" → 把窗口拉到最前。"""
+
+    def _on_new_connection() -> None:
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is None:
+                continue
+            conn.waitForReadyRead(200)
+            conn.readAll()
+            conn.disconnectFromServer()
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    server.newConnection.connect(_on_new_connection)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv if argv is not None else sys.argv[1:])
     if args.offscreen:
@@ -76,6 +123,14 @@ def main(argv: list[str] | None = None) -> int:
     from ui.app import MainWindow, build_app
 
     app = build_app([sys.argv[0] if sys.argv else "ui.main"])
+
+    # 单实例：已有 UI 在跑就把它拉到最前并退出（启动幂等）
+    primary, single_server = _acquire_single_instance()
+    if not primary:
+        print("[ui] 已有实例在运行，已请求置前；本次启动退出", flush=True)
+        return 0
+    app._single_server = single_server      # 保住引用，别被 GC
+
     try:
         width, height = (int(x) for x in args.size.lower().split("x", 1))
     except ValueError:
@@ -83,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow(port=args.port, demo=args.demo, sample=args.sample)
     window.resize(width, height)
+    if single_server is not None:
+        _wire_raise(single_server, window)
     if args.page == "detail":
         # 真实模式下配置是异步加载的，等一拍再进详情；演示模式直接进
         delay = 0 if args.demo else 2500
