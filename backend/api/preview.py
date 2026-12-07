@@ -109,10 +109,10 @@ class PreviewStream:
         返回 ``(frame, seq)``；拿不到返回 ``(None, 0)``。
         """
         try:
-            from backend.api.scheduler import _schedulers
+            from backend.api.scheduler import peek_scheduler
             from backend.core.frame_hub import frame_hub
 
-            sched = _schedulers.get(config_id)
+            sched = peek_scheduler(config_id)
             if sched is None or not getattr(sched, "running", False):
                 return None, 0
             device = getattr(sched, "device", None)

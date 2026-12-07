@@ -34,8 +34,8 @@ def _capture_frame(config_id: str, cfg=None):
     frame = None
     try:
         # 若调度器已启动，直接复用其 device 截图，避免重复建立截图连接
-        from backend.api.scheduler import _schedulers
-        sched = _schedulers.get(config_id)
+        from backend.api.scheduler import peek_scheduler
+        sched = peek_scheduler(config_id)
         if (sched is not None and getattr(sched, "running", False)
                 and sched.device is not None):
             frame = sched.device.screen_cap()

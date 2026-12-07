@@ -2,11 +2,11 @@
 import asyncio
 import logging
 import re
-import threading
 import time
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
+from backend.services.scheduler_registry import scheduler_registry
 # 阶段 3.4：版本工具的唯一实现在 core/version_info（不再经由 api.utils 中转）
 from backend.core.version_info import (
     read_client_version as _read_local_version,
@@ -16,11 +16,11 @@ from backend.core.version_info import (
 from backend.api.schemas import OkResponse, SchedulerStatus, TaskRuntimeItem
 
 router = APIRouter()
+# 实例字典仍留在 api 层：既有测试直接 patch 这个模块变量（`sched_api._schedulers[...]`）。
+# 锁、构造去重、销毁/停机编排已下沉到 services/scheduler_registry.py（统一待办 F2）。
 _schedulers: dict[str, object] = {}
-# 注册表锁：`_get_scheduler` 是 check-then-create，两个并发请求（Dashboard 轮询 +
-# 用户点启动）会各建一个 SchedulerService → 两次设备/串口初始化，且后被覆盖者为
-# 无法停止的孤儿（同串口双连接）。
-_schedulers_lock = threading.RLock()
+#: 兼容别名：注册表的全局锁（保护实例字典快照/写入）
+_schedulers_lock = scheduler_registry.lock
 
 # precheck 结果 TTL 缓存（秒）：避免短时间内重复启动触发多次 adb 查询。
 # 只缓存**通过**的结果：失败结果若也缓存，用户在 5s 内重试会直接复用旧错误
@@ -78,82 +78,85 @@ def peek_scheduler(config_id: str):
     SchedulerService（挂 logger handler、进注册表、构造 planner/executor），而
     Dashboard 5s 轮询会让每个被看过的配置常驻对象；销毁只在删配置时发生。
     """
-    with _schedulers_lock:
-        return _schedulers.get(config_id)
+    return scheduler_registry.peek(_schedulers, config_id)
 
 
 def _get_scheduler(config_id: str):
-    """取（必要时创建）指定配置的调度器实例 —— 仅限有副作用的写/启动路径调用。"""
-    with _schedulers_lock:
-        sched = _schedulers.get(config_id)
-        if sched is not None:
-            return sched
+    """取（必要时创建）指定配置的调度器实例 —— 仅限有副作用的写/启动路径调用。
 
-        from backend.services.scheduler_service import SchedulerService
-        from backend.api.ws import manager
+    实例的"取或建"由 `services/scheduler_registry.py` 的 per-config 锁保证：
+    同一配置并发只会构造一个实例，不同配置并行构造。
+    """
+    return scheduler_registry.ensure(_schedulers, config_id,
+                                     lambda: _build_scheduler(config_id))
 
-        cfg = _config_service.get_config(config_id)
-        if not cfg:
-            raise HTTPException(status_code=404, detail="配置不存在")
-        # 注意：不再在此构建 SceneGraph（解码全部元素图，秒级）。
-        # SceneGraph 延迟到调度器 start() 时构建，且为全局共享单例（跨配置复用）。
 
-        # 状态变更回调：通过 WebSocket 推送（线程安全版）
-        async def on_status_change(status: dict):
-            status["config_id"] = config_id
-            await manager.broadcast_status(status)
+def _build_scheduler(config_id: str):
+    """真正构造 SchedulerService（只由注册表在缺实例时调用）。"""
+    from backend.services.scheduler_service import SchedulerService
+    from backend.api.ws import manager
 
-        async def on_task_state_change(task_data: dict):
-            task_data["config_id"] = config_id
-            await manager.broadcast_task_state(task_data)
+    cfg = _config_service.get_config(config_id)
+    if not cfg:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    # 注意：不再在此构建 SceneGraph（解码全部元素图，秒级）。
+    # SceneGraph 延迟到调度器 start() 时构建，且为全局共享单例（跨配置复用）。
 
-        async def on_snapshot(snapshot: dict):
-            msg = dict(snapshot)
-            msg["config_id"] = config_id
-            await manager.broadcast_snapshot(msg)
+    # 状态变更回调：通过 WebSocket 推送（线程安全版）
+    async def on_status_change(status: dict):
+        status["config_id"] = config_id
+        await manager.broadcast_status(status)
 
-        async def on_screenshot_limit(payload: dict):
-            """本次运行截图数超过每日上限 → 提醒前端弹窗（提示关闭截图开关）。
+    async def on_task_state_change(task_data: dict):
+        task_data["config_id"] = config_id
+        await manager.broadcast_task_state(task_data)
 
-            走 v1 信封 + legacy 双写：旧前端按未知 type 安全忽略，新前端展示不可自动关闭的弹窗。
-            """
-            data = dict(payload)
-            data["config_id"] = config_id
-            await manager.broadcast_dual(
-                {"type": "screenshot_limit", "data": data},
-                "screenshot.limit", data, config_id=config_id)
+    async def on_snapshot(snapshot: dict):
+        msg = dict(snapshot)
+        msg["config_id"] = config_id
+        await manager.broadcast_snapshot(msg)
 
-        def _submit(coro) -> None:
-            """把状态推送投递到主事件循环（投递失败只告警，不影响任务执行）"""
-            loop = _get_main_loop_or_none()
-            if loop is None:
-                _logger.warning("主事件循环未就绪，丢弃一次 WebSocket 状态推送")
-                return
-            try:
-                asyncio.run_coroutine_threadsafe(coro, loop)
-            except RuntimeError as e:
-                _logger.warning("投递 WebSocket 状态推送失败: %s", e)
+    async def on_screenshot_limit(payload: dict):
+        """本次运行截图数超过每日上限 → 提醒前端弹窗（提示关闭截图开关）。
 
-        def sync_on_status(status: dict):
-            _submit(on_status_change(status))
+        走 v1 信封 + legacy 双写：旧前端按未知 type 安全忽略，新前端展示不可自动关闭的弹窗。
+        """
+        data = dict(payload)
+        data["config_id"] = config_id
+        await manager.broadcast_dual(
+            {"type": "screenshot_limit", "data": data},
+            "screenshot.limit", data, config_id=config_id)
 
-        def sync_on_task(task_data: dict):
-            _submit(on_task_state_change(task_data))
+    def _submit(coro) -> None:
+        """把状态推送投递到主事件循环（投递失败只告警，不影响任务执行）"""
+        loop = _get_main_loop_or_none()
+        if loop is None:
+            _logger.warning("主事件循环未就绪，丢弃一次 WebSocket 状态推送")
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as e:
+            _logger.warning("投递 WebSocket 状态推送失败: %s", e)
 
-        def sync_on_snapshot(snapshot: dict):
-            _submit(on_snapshot(snapshot))
+    def sync_on_status(status: dict):
+        _submit(on_status_change(status))
 
-        def sync_on_screenshot_limit(payload: dict):
-            _submit(on_screenshot_limit(payload))
+    def sync_on_task(task_data: dict):
+        _submit(on_task_state_change(task_data))
 
-        _schedulers[config_id] = SchedulerService(
-            cfg,
-            on_status_change=sync_on_status,
-            on_task_state_change=sync_on_task,
-            on_snapshot=sync_on_snapshot,
-            on_screenshot_limit=sync_on_screenshot_limit,
-        )
-        return _schedulers[config_id]
+    def sync_on_snapshot(snapshot: dict):
+        _submit(on_snapshot(snapshot))
+
+    def sync_on_screenshot_limit(payload: dict):
+        _submit(on_screenshot_limit(payload))
+
+    return SchedulerService(
+        cfg,
+        on_status_change=sync_on_status,
+        on_task_state_change=sync_on_task,
+        on_snapshot=sync_on_snapshot,
+        on_screenshot_limit=sync_on_screenshot_limit,
+    )
 
 
 def destroy_scheduler(config_id: str):
@@ -162,56 +165,20 @@ def destroy_scheduler(config_id: str):
     调度器持有设备/控制/截图连接（含串口占用），若只删配置文件不销毁调度器，
     旧连接不会被释放，导致后续使用同一串口的配置无法连接。
     """
-    with _schedulers_lock:
-        sched = _schedulers.pop(config_id, None)
-    if sched is None:
-        return
-    try:
-        # 删除配置前必须**同步**停完：异步停止时设备/串口还没释放就删文件，
-        # 下一个用同一串口的配置会连不上。先等正在跑的停止线程收尾，再走同步 stop。
-        stop_thread = getattr(sched, "_stop_thread", None)
-        if stop_thread is not None and stop_thread.is_alive():
-            stop_thread.join(timeout=5.0)
-            if stop_thread.is_alive():
-                _logger.warning(f"配置 {config_id} 的停止线程未在 5s 内结束，继续销毁")
-        if getattr(sched, "running", False):
-            sched.stop("配置删除")
-        _logger.info(f"已销毁配置 {config_id} 的调度器实例")
-    except Exception as e:
-        _logger.error(f"销毁配置 {config_id} 的调度器实例失败: {e}")
+    scheduler_registry.destroy(_schedulers, config_id)
 
 
-def shutdown_all_schedulers(timeout: float = SHUTDOWN_TIMEOUT) -> list[str]:
+def shutdown_all_schedulers(timeout: float = None) -> list[str]:
     """停止全部调度器实例（程序退出路径），返回未能正常收尾的 config_id 列表。
 
     旧实现没有任何退出清理：带运行中调度器关闭程序时，任务线程被硬杀在 multi_tap
     半途 → 设备端 evdev MT slot 停在按下态（v0.17.46 记录的"残留触点"故障），只能
     靠下次启动时的自检兜底。
     """
-    with _schedulers_lock:
-        items = list(_schedulers.items())
-    if not items:
-        return []
-    deadline = time.time() + max(0.0, timeout)
-    failed: list[str] = []
-    for config_id, sched in items:
-        try:
-            if getattr(sched, "running", False):
-                sched.stop("程序退出")
-            scan_thread = getattr(sched, "_scan_thread", None)
-            while scan_thread is not None and scan_thread.is_alive() \
-                    and time.time() < deadline:
-                time.sleep(0.1)
-            if scan_thread is not None and scan_thread.is_alive():
-                failed.append(config_id)
-        except Exception as e:
-            _logger.error("停止配置 %s 的调度器失败: %s", config_id, e, exc_info=e)
-            failed.append(config_id)
-    if failed:
-        _logger.warning("以下调度器未在 %.1fs 内完成收尾: %s", timeout, failed)
-    else:
-        _logger.info("已停止 %d 个调度器实例", len(items))
-    return failed
+    if timeout is None:
+        from backend.services.scheduler_registry import SHUTDOWN_TIMEOUT
+        timeout = SHUTDOWN_TIMEOUT
+    return scheduler_registry.shutdown_all(_schedulers, timeout)
 
 
 def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
@@ -230,7 +197,7 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         return errors, warnings
 
     # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
-    for other_id, other in _schedulers.items():
+    for other_id, other in scheduler_registry.items(_schedulers):
         if other_id == cfg.config_path.stem or not getattr(other, "running", False):
             continue
         other_serial = str(
