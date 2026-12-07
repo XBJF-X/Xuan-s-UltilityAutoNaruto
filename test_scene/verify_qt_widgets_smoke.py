@@ -783,11 +783,14 @@ class Round8LayoutTest(unittest.TestCase):
         try:
             card = window._all_cards[0]
             window._snapshots[card.id] = {}
+            window.main_logs.clear()
             window._apply_snapshot({"config_id": card.id, "running": False,
                                     "starting": False, "stopping": True,
                                     "stop_message": "正在释放设备…"})
             self.assertEqual(card.state, "stopping")
-            self.assertIn("正在释放设备", window.status.text())
+            # 第十四轮起状态文案进日志（首页顶部横条已去掉）
+            texts = [r.message for r in window.main_logs.model._rows]
+            self.assertTrue(any("正在释放设备" in t for t in texts), texts)
         finally:
             window.deleteLater()
 
@@ -1446,12 +1449,94 @@ class Round12FeedbackTest(unittest.TestCase):
             dialog.deleteLater()
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round14FeedbackTest(unittest.TestCase):
+    """第十四轮：首页顶部"状态横条"去掉，文案改走主程序日志 / 配置日志。
+
+    用户反馈：那条横条只是最后一条消息的残留，"程序已经启动了，它还在等待…"；
+    状态交给卡片左上角角标表达就够了。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_home_has_no_status_strip(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            self.assertFalse(hasattr(window, "status"),
+                             "首页顶部不该再有状态横条（用户第十四轮）")
+        finally:
+            window.deleteLater()
+
+    def test_status_goes_to_main_log(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            window.main_logs.clear()
+            window._status("Config_1：一键启动完成，已请求启动调度器")
+            rows = window.main_logs.model._rows
+            self.assertEqual(len(rows), 1)
+            self.assertIn("一键启动完成", rows[0].message)
+            self.assertEqual(rows[0].level, "INFO")
+        finally:
+            window.deleteLater()
+
+    def test_failure_words_become_warning(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            window.main_logs.clear()
+            window._status("Config_1：启动失败 —— 火影未进入可识别画面")
+            rows = window.main_logs.model._rows
+            self.assertEqual(rows[0].level, "WARNING", "失败类文案按 WARNING 记，便于过滤")
+        finally:
+            window.deleteLater()
+
+    def test_config_message_also_goes_to_that_config_log(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            window._detail_cid = card.id          # 二级页正停在该配置
+            window.detail.logs.clear()
+            window._status(f"{card.id}：正在等待模拟器 adb 就绪…")
+            rows = window.detail.logs.model._rows
+            self.assertTrue(any("等待模拟器" in r.message for r in rows),
+                            "配置级消息要同时写进该配置自己的日志")
+            self.assertEqual(rows[-1].config_id, card.id)
+
+            # 别的配置的消息不能串到当前页面
+            window.detail.logs.clear()
+            window._status("Config_999：别的配置的消息")
+            self.assertEqual(window.detail.logs.model._rows, [])
+        finally:
+            window.deleteLater()
+
+    def test_demo_banner_lands_in_log_not_on_page(self):
+        """开局的"主题样张…"提示也不能再挂在页面顶部，应该在主程序日志里。"""
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            texts = [r.message for r in window.main_logs.model._rows]
+            self.assertTrue(any("主题样张" in t for t in texts), texts)
+        finally:
+            window.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
                  SettingsPageTest, Round8LayoutTest, Round9FeedbackTest,
                  Round10FeedbackTest, Round11FeedbackTest, Round12FeedbackTest,
-                 ProtocolParseTest):
+                 Round14FeedbackTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

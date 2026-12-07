@@ -124,8 +124,13 @@ def main(argv: list[str] | None = None) -> int:
 
     app = build_app([sys.argv[0] if sys.argv else "ui.main"])
 
-    # 单实例：已有 UI 在跑就把它拉到最前并退出（启动幂等）
-    primary, single_server = _acquire_single_instance()
+    # 单实例：已有 UI 在跑就把它拉到最前并退出（启动幂等）。
+    # `--screenshot` 是一次性离屏渲染（回归/评审用），即使主程序开着也要能出图，
+    # 否则自动化截图会被"已有实例"挡掉。
+    if args.screenshot:
+        primary, single_server = True, None
+    else:
+        primary, single_server = _acquire_single_instance()
     if not primary:
         print("[ui] 已有实例在运行，已请求置前；本次启动退出", flush=True)
         return 0

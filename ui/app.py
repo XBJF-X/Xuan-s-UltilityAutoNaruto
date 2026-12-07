@@ -9,7 +9,9 @@ M2 只交付"能跑的壳 + 主题样张"：卡片数据是假数据（``--demo`
 
 from __future__ import annotations
 
+import logging
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
@@ -352,10 +354,10 @@ class MainWindow(QMainWindow):
         head.addWidget(self.new_btn)
         body_layout.addLayout(head)
 
-        self.status = QLabel("—")
-        self.status.setProperty("role", "tertiary")
-        body_layout.addWidget(self.status)
-
+        # 首页顶部原来有一条"状态横条"（QLabel），用户第十四轮要求去掉：
+        # 它只是最后一条消息的残留，常常"程序已经启动了还停在等待…"，而且挤占卡片区。
+        # 现在这些文案统一写进主程序日志（配置级消息同时写进该配置自己的日志），
+        # 卡片状态只由左上角角标表达。
         self.home = CardView()
         self.home.set_action_gate(self._card_action_gate)
         self.home.setModel(CardModel([], self.home))
@@ -1409,8 +1411,50 @@ class MainWindow(QMainWindow):
         else:
             print(f"[ws] 忽略未知帧：{frame.get('type')}")
 
+    #: 文案里出现这些词就按 WARNING 记日志（否则 INFO）
+    _WARN_WORDS = ("失败", "异常", "错误", "断开", "超时", "无法", "未就绪", "取消")
+
     def _status(self, text: str) -> None:
-        self.status.setText(text)
+        """把"操作状态文案"写进日志，不再占用首页顶部的横条（用户第十四轮）。
+
+        为什么改：那条 QLabel 只会显示**最后一条**消息，生命周期结束后没人清空，
+        于是出现"程序已经启动了，它还在等待…"这种过期状态。日志是追加的流水，
+        天然没有"残留过期状态"的问题；配置状态由上角标表达。
+
+        路由规则：
+        * 一律写进主程序日志（底部面板）；
+        * 形如 ``Config_1：…`` 的配置级消息，若二级页正停在该配置，同时写进它的日志；
+        * 含"失败/异常/超时"等词的按 WARNING 记，便于用日志面板的 W 过滤。
+        """
+        text = str(text or "").strip()
+        if not text:
+            return
+        level = "WARNING" if any(w in text for w in self._WARN_WORDS) else "INFO"
+        ts = time.time()
+        logs = getattr(self, "main_logs", None)
+        if logs is not None:
+            logs.append(level, text, ts)
+        else:                                   # 构造早期（日志面板还没建好）
+            logging.getLogger("Xuan.UI").log(
+                logging.WARNING if level == "WARNING" else logging.INFO, text)
+        config_id = self._status_config_id(text)
+        if config_id and getattr(self, "_detail_cid", "") == config_id:
+            detail_logs = getattr(getattr(self, "detail", None), "logs", None)
+            if detail_logs is not None:
+                detail_logs.append(level, text, ts, config_id=config_id)
+
+    def _status_config_id(self, text: str) -> str:
+        """``Config_1：xxx`` → ``Config_1``（只认真实存在的配置 id，避免误判）。"""
+        prefix, sep, _rest = text.partition("：")
+        if not sep:
+            return ""
+        prefix = prefix.strip()
+        if not prefix:
+            return ""
+        known = {c.id for c in getattr(self, "_all_cards", []) or []}
+        if prefix in known:
+            return prefix
+        return prefix if prefix.startswith("Config_") else ""
 
     def toast(self, text: str, level: str = "info", timeout: int = 3000) -> None:
         """右下角轻提示（不弹窗、不打断操作）。"""
