@@ -4,7 +4,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.services.config_service import shared_config_service as config_service
+from backend.services.config_service import (
+    is_sensitive_config_key,
+    shared_config_service as config_service,
+)
+from backend.core.settings_store import MASK
 
 logger = logging.getLogger("ConfigAPI")
 
@@ -54,10 +58,33 @@ async def get_default_tasks():
 
 @router.get("/{config_id}", response_model=ConfigDetail)
 async def get_config(config_id: str):
+    """配置详情：``setting_dics`` 里的敏感字段（``二级密码``）**已掩码**。
+
+    前端要看明文时用下面的单键接口 + ``?reveal=true``，不要指望详情接口给明文。
+    """
     data = config_service.get_config_full(config_id)
     if not data:
         raise HTTPException(status_code=404, detail="配置不存在")
     return data
+
+
+@router.get("/{config_id}/setting/{key}")
+async def get_config_setting(config_id: str, key: str, reveal: bool = False):
+    """读取单个配置字段：敏感字段默认掩码，``?reveal=true`` 才给明文。
+
+    非敏感字段原样返回（但只允许配置里真实存在的键，避免变成任意读取入口）。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    if key not in (cfg.setting_dics or {}) and not is_sensitive_config_key(key):
+        raise HTTPException(status_code=404, detail=f"配置中没有字段：{key}")
+    value = cfg.get_config(key, "")
+    if is_sensitive_config_key(key):
+        if reveal:
+            return {"value": str(value or "")}
+        return {"value": MASK if value else ""}
+    return {"value": value}
 
 
 @router.post("/", response_model=ConfigSummary)
@@ -73,6 +100,9 @@ async def create_config(req: CreateConfigRequest):
 
 @router.put("/{config_id}/setting")
 async def update_setting(config_id: str, req: UpdateConfigRequest):
+    if is_sensitive_config_key(req.key) and str(req.value) == MASK:
+        # 掩码是"只读占位"，不可能是真实值；写进去会把用户的密码抹成 ********
+        raise HTTPException(status_code=400, detail="不能把掩码值保存为敏感配置")
     ok = config_service.set_config_value(config_id, req.key, req.value)
     if not ok:
         raise HTTPException(status_code=400, detail="更新失败")

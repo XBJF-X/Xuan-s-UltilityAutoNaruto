@@ -7,6 +7,25 @@ from typing import Any, Dict, List, Optional
 
 from backend.utils import get_real_path
 from backend.core.config_model import Config
+from backend.core.settings_store import MASK
+
+#: 配置级敏感字段（HTTP 接口必须掩码）：后端内部一律用 ``config.get_config`` 取明文，
+#: 掩码只发生在 ``get_config_full`` 出口，避免 UI/API 读到一个以明文形式常驻的密码。
+CONFIG_SENSITIVE_KEYS = frozenset({"二级密码"})
+
+
+def is_sensitive_config_key(key: str) -> bool:
+    """该配置字段是否属于敏感信息（接口层必须掩码）。"""
+    return str(key or "").strip() in CONFIG_SENSITIVE_KEYS
+
+
+def mask_secret_settings(setting_dics: dict) -> dict:
+    """把配置级敏感字段替换成掩码（非空才掩码，空值保持空以区分已配置/未配置）。"""
+    masked = dict(setting_dics or {})
+    for key in CONFIG_SENSITIVE_KEYS:
+        if masked.get(key):
+            masked[key] = MASK
+    return masked
 
 
 class ConfigService:
@@ -168,7 +187,13 @@ class ConfigService:
             self.logger.error(f"获取配置 {config_id} 失败: {e}")
             return None
 
-    def get_config_full(self, config_id: str) -> Optional[dict]:
+    def get_config_full(self, config_id: str, *,
+                        reveal_secrets: bool = False) -> Optional[dict]:
+        """配置详情（默认**掩码**敏感字段；``reveal_secrets=True`` 只给进程内/测试用）。
+
+        API 层永不传 ``reveal_secrets=True``：前端要看明文时走
+        ``GET /api/configs/{id}/setting/{key}?reveal=true`` 单键接口。
+        """
         cfg = self.get_config(config_id)
         if not cfg:
             return None
@@ -180,6 +205,8 @@ class ConfigService:
         # 全局键（错误自动截图等已迁移至 setting.ini）：不显示在单配置中，避免前端在配置详情回写
         for key in ("错误自动截图",):
             setting_dics.pop(key, None)
+        if not reveal_secrets:
+            setting_dics = mask_secret_settings(setting_dics)
         return {
             "id": config_id,
             "config_type": cfg.config_type,

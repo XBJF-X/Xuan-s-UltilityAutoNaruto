@@ -369,7 +369,7 @@ frontend/src/
 
 ### 7.7 新增待办（本轮发现，未实施）
 
-1. **敏感设置明文返回（P1，隐私）**：`GET /api/settings/` 返回整段 `[助手设置]`，其中包含 `GithubPAT` 与 `二级密码` 明文（前端 `Settings.vue:164` 已按"敏感项"做密文显示 + 显隐切换，说明 UI 层已识别敏感，但接口层没有）。旧 CORS `*` 下这等于对任意网站公开。建议：`get_all()` 对敏感键返回掩码（如 `已配置/未配置` 或 `***`），显隐切换改走单独的 `GET /api/settings/{section}/{key}?reveal=true`；用户 WIP 里新增的 `_github_pat_configured()` 正是这个方向。
+1. **敏感设置明文返回（P1，隐私，✅ 已修）**：`GET /api/settings/` 返回整段 `[助手设置]`，其中包含 `GithubPAT` 明文（前端 `Settings.vue:164` 已按"敏感项"做密文显示 + 显隐切换，说明 UI 层已识别敏感，但接口层没有）。旧 CORS `*` 下这等于对任意网站公开。建议：`get_all()` 对敏感键返回掩码（如 `已配置/未配置` 或 `***`），显隐切换改走单独的 `GET /api/settings/{section}/{key}?reveal=true`；用户 WIP 里新增的 `_github_pat_configured()` 正是这个方向。
 2. **`adb kill-server` 的副作用（已缓解）**：lifespan 关闭段与 `atexit` 都会执行 `adb kill-server`（issue #4 的清理）。副作用：任何"短命的后端实例"（冒烟/测试/工具）退出时都会杀掉**用户正在运行的实例**所依赖的 adb server —— 本会话实测踩到两次。已加 `XUAN_SKIP_ADB_CLEANUP=1` 环境变量跳过（`backend/main.py::_shutdown_adb_server`），端到端测试在导入前设置该变量（`atexit` 注册的是导入时的原始函数对象，只改模块属性拦不住）；真正的默认行为（issue #4 修复）保持不变。
 3. **`api/utils.py` 仍在事件循环里做文件/JSON 之外的重活**：`/feedback/package` 起线程（OK），但 `_do_apply_update` 的批量 `shutil.copy2`（数千文件）在后台线程里逐文件写 `_UPDATE_STATUS`（有锁）——可接受但应改为 job + 进度事件（阶段 2 未完成项 ③）。
 
@@ -835,6 +835,6 @@ api_endpoints_split、enable_single_write、scan_plan_execute）；`tsc` OK；`v
 
 | 本文件条目 | 统一编号 | 说明 |
 |---|---|---|
-| §7.7-1 敏感设置掩码（`GithubPAT` 明文返回） | **F1** ✅ | 已实施：`core/settings_store.MASK` + `get_all(reveal=False)` + `get_for_api(reveal)` + PUT 拒绝掩码 + 设置页「显示」按钮；配置级 `二级密码` 另列 **F1b** |
+| §7.7-1 敏感设置掩码（`GithubPAT` 明文返回） | **F1** ✅ | 已实施：`core/settings_store.MASK` + `get_all(reveal=False)` + `get_for_api(reveal)` + PUT 拒绝掩码 + 设置页「显示」按钮 |
 | §7.3 待办② `services/scheduler_registry.py` | **F2** | 调度器实例管理从 `api/scheduler.py` 下沉到 services |
 | §7.3 待办①③ `runtime/events.py` 事件总线 / 更新进度事件 | **F3** | 内部工程化，优先级最低 |

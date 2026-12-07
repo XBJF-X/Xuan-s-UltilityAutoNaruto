@@ -39,6 +39,10 @@ SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORE
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
 
+#: 配置级敏感字段的掩码占位串（与后端 `services/config_service.CONFIG_SENSITIVE_KEYS`
+#: 走同一个接口契约；值等于它表示"已配置但不可见"，输入框留空即"不修改"）。
+SENSITIVE_MASK = "********"
+
 
 def _panel(title: str) -> tuple[QFrame, QFormLayout]:
     panel = QFrame()
@@ -189,12 +193,54 @@ class ConfigSettingsPage(QWidget):
 
     def _build_account(self) -> QFrame:
         panel, form = _panel("账号")
-        self.password = QLineEdit(str(self.fields.get("二级密码") or ""))
+        raw = str(self.fields.get("二级密码") or "")
+        # 后端只给掩码（F1b）：输入框保持空白 + 「显示」按钮单独取明文，
+        # 留空保存 = 不修改（否则空串会把已配置的密码抹掉）。
+        self._password_masked = raw == SENSITIVE_MASK
+        self._password_revealed = False
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(px(6))
+        self.password = QLineEdit("" if self._password_masked else raw)
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         fit_content(self.password, px(140))
-        self.password.setPlaceholderText("六位数字，留空表示没有")
-        form.addRow(QLabel("二级密码"), self.password)
+        self.password.setPlaceholderText(
+            "已配置（留空不修改）" if self._password_masked else "六位数字，留空表示没有")
+        row.addWidget(self.password)
+        self.password_reveal_btn = text_button("显示")
+        self.password_reveal_btn.setToolTip("显示当前二级密码（明文只在本机接口返回，不写日志）")
+        self.password_reveal_btn.setVisible(self._password_masked)
+        self.password_reveal_btn.clicked.connect(self._reveal_password)
+        row.addWidget(self.password_reveal_btn)
+        form.addRow(QLabel("二级密码"), holder)
         return panel
+
+    def _reveal_password(self) -> None:
+        """「显示」：单键接口取明文（`?reveal=true`），绝不随详情整表返回。"""
+        if self._http is None:
+            self.hint.setText("未连接后端，无法显示二级密码")
+            return
+        self.hint.setText("正在读取二级密码…")
+        self.password_reveal_btn.setEnabled(False)
+        self._http.get(f"/api/configs/{self.config_id}/setting/二级密码?reveal=true",
+                       timeout=10.0)
+
+    def set_revealed_value(self, key: str, value: str) -> None:
+        """拿到明文后填进输入框并取消密码模式（仅二级密码）。"""
+        if key != "二级密码":
+            return
+        plain = str(value or "")
+        self.password.setEchoMode(QLineEdit.EchoMode.Normal)
+        self.password.setText(plain)
+        self.password.setPlaceholderText("六位数字，留空表示没有")
+        # 拿到的就是当前真实值 → 作为"原值"，不修改就不会提交
+        self._original["二级密码"] = plain
+        self._password_masked = False
+        self._password_revealed = True
+        self.password_reveal_btn.setEnabled(True)
+        self.password_reveal_btn.setVisible(True)
+        self.hint.setText("已显示二级密码当前值" if plain else "该配置当前没有二级密码")
 
     def _build_keymap(self) -> QFrame:
         panel, form = _panel("键位")
@@ -336,6 +382,11 @@ class ConfigSettingsPage(QWidget):
 
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
+        if route.endswith("/setting/二级密码") and isinstance(data, dict) \
+                and "value" in data:
+            # 「显示」按钮的单键响应（含 ?reveal=true 的明文）
+            self.set_revealed_value("二级密码", str(data.get("value") or ""))
+            return
         if route.endswith("/clean-stale-contacts"):
             had = bool((data or {}).get("had_stale"))
             self.hint.setText("已清理残留触点" if had else "未检测到残留触点，已清理一次")
@@ -400,8 +451,11 @@ class ConfigSettingsPage(QWidget):
             out.append(("串口", self.serial.currentText()))
         if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
             out.append(("扫描间隔", self.scan_interval.value()))
-        if self.password.text().strip() != str(self._original.get("二级密码") or ""):
-            out.append(("二级密码", self.password.text().strip()))
+        # 掩码 + 用户没点「显示」也没输入 → 视为不修改（否则空串会抹掉已配置的密码）
+        if not (self._password_masked and not self._password_revealed
+                and not self.password.text().strip()):
+            if self.password.text().strip() != str(self._original.get("二级密码") or ""):
+                out.append(("二级密码", self.password.text().strip()))
         return out
 
     @staticmethod
