@@ -173,6 +173,13 @@ async def lifespan(app: FastAPI):
     # 2-1. 把主事件循环注入调度器 API 层：阻塞型端点（start/stop/precheck…）改由
     #      FastAPI 线程池执行后，后台线程推送状态必须用显式注入的 loop，不能再靠
     #      `asyncio.get_event_loop()`（3.12 下工作线程会抛 RuntimeError 并丢推送）。
+    #      同时注入进程内事件总线（runtime/events.py）：后台任务的协程订阅者
+    #      （进度推送）也投递到同一个 loop。
+    try:
+        from backend.runtime.events import event_bus
+        event_bus.bind_loop(asyncio.get_running_loop())
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("事件总线事件循环注入失败: %s", e)
     scheduler_module = _API_MODULES.get("scheduler")
     bind_loop = getattr(scheduler_module, "bind_main_loop", None)
     if bind_loop is not None:

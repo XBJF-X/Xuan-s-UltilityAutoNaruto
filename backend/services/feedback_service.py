@@ -25,34 +25,30 @@ from pathlib import Path
 
 from backend.runtime.paths import is_within, safe_component
 from backend.utils import get_real_path
+from backend.runtime.events import job_registry
 
 logger = logging.getLogger("FeedbackService")
 
-# 打包进度状态（api 层以 `_FEEDBACK_STATUS` 再导出同一对象）
-FEEDBACK_STATUS: dict = {
-    "running": False,
-    "percent": 0,
-    "current": "",
-    "message": "",
-    "error": "",
-    "output": None,       # 生成的 zip 文件路径
-}
-_FEEDBACK_LOCK = threading.Lock()
+# 打包进度状态：v0.18 起由 `runtime/events.JobRegistry` 统一管理（统一待办 F3）。
+# 状态字典仍以 `FEEDBACK_STATUS` 名字暴露、且是**同一个对象**（api 层
+# `_FEEDBACK_STATUS` 再导出、既有测试直接 `.update()` 都继续有效）；每次 update
+# 会额外发布 `job.feedback` 事件，前端以后可从轮询改成推送。
+_FEEDBACK_JOB = job_registry.job("feedback")
+FEEDBACK_STATUS: dict = _FEEDBACK_JOB.status
+_FEEDBACK_LOCK = _FEEDBACK_JOB.lock
 
 # 日期目录名（YYYY-MM-DD）
 _DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def set_status(**kwargs) -> None:
-    """更新打包进度（原 `_set_feedback_status`）"""
-    with _FEEDBACK_LOCK:
-        FEEDBACK_STATUS.update(kwargs)
+    """更新打包进度（原 `_set_feedback_status`；顺带发布 `job.feedback` 进度事件）。"""
+    _FEEDBACK_JOB.update(**kwargs)
 
 
 def snapshot() -> dict:
     """读取打包进度快照（原 `/feedback/package-status` 的逻辑）"""
-    with _FEEDBACK_LOCK:
-        return dict(FEEDBACK_STATUS)
+    return _FEEDBACK_JOB.snapshot()
 
 
 def _flush_logs() -> None:
@@ -149,10 +145,8 @@ def start_package(config_id: str, date: str, task_names: list[str], save_path: s
         if FEEDBACK_STATUS["running"]:
             logger.info("反馈打包请求被忽略：打包已在执行中")
             return {"ok": False, "message": "打包已在执行中"}
-        FEEDBACK_STATUS.update({
-            "running": True, "percent": 0, "current": "",
-            "message": "", "error": "", "output": None,
-        })
+    # 互斥检查与状态重置放在同一把锁内完成，避免两个并发请求都通过检查
+    _FEEDBACK_JOB.reset(running=True)
     threading.Thread(
         target=run_package,
         args=(config_id, date, task_names, save_path, include_system_log),

@@ -837,4 +837,4 @@ api_endpoints_split、enable_single_write、scan_plan_execute）；`tsc` OK；`v
 |---|---|---|
 | §7.7-1 敏感设置掩码（`GithubPAT` 明文返回） | **F1** ✅ | 已实施：`core/settings_store.MASK` + `get_all(reveal=False)` + `get_for_api(reveal)` + PUT 拒绝掩码 + 设置页「显示」按钮 |
 | §7.3 待办② `services/scheduler_registry.py` | **F2** ✅ | 已实施：实例锁/per-config 互斥/构造去重/销毁/停机编排下沉；api 只保留 `_schedulers` 字典（兼容既有 patch） |
-| §7.3 待办①③ `runtime/events.py` 事件总线 / 更新进度事件 | **F3** | 内部工程化，优先级最低 |
+| §7.3 待办①③ `runtime/events.py` 事件总线 / 更新进度事件 | **F3** ✅ | 已实施：`runtime/events.py`（EventBus + JobRegistry + lifespan 绑定 loop）；feedback 打包迁移为 Job 并发布 `job.feedback` 进度事件（HTTP 轮询契约不变）。注：services→api.ws 反向依赖已由组合根注入回调解决，总线不承担"替代 api.ws" |
