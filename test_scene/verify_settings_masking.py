@@ -211,6 +211,73 @@ class SettingsPageMaskTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class MultiSectionTest(unittest.TestCase):
+    """U2：设置页对 `setting.ini` 的**多个 section** 要能自动分区显示。
+
+    当前 `src/DefaultSetting.ini` 只有 `[助手设置]` 一段，但页面本来就是按接口返回
+    的 section 自动生成表单的：以后后端加一段（比如日志/通知），这里零代码出现。
+    本测试把这个"自动分区"能力锁住，避免哪天重构退化成只认第一段。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_multiple_sections_render_as_separate_panels(self):
+        from PySide6.QtWidgets import QFrame, QLabel
+
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values({
+                "助手设置": {"更新源": "auto", "任务通知": "True"},
+                "日志设置": {"保留天数": "7", "保留张数": "200"},
+            })
+            self.assertEqual(page.title.text(), "全局设置", "多 section 时标题用通用名")
+            self.assertEqual(len(page._rows), 4, "两个 section 的键都要有行")
+            sections = [label.text() for label in page.container.findChildren(QLabel)
+                        if label.property("role") == "section"]
+            self.assertEqual(sections, ["助手设置", "日志设置"])
+            panels = page.container.findChildren(QFrame)
+            self.assertGreaterEqual(len(panels), 2, "每个 section 一个面板")
+            self.assertEqual(page.status.text(), "已载入 4 项设置")
+        finally:
+            page.deleteLater()
+
+    def test_multi_section_save_reports_section(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        emitted = []
+        page.save_requested.connect(emitted.append)
+        try:
+            page.set_values({
+                "助手设置": {"更新源": "auto"},
+                "日志设置": {"保留天数": "7"},
+            })
+            for row in page._rows:
+                if row.key == "保留天数":
+                    row.widget.setText("14")
+            page._on_save()
+            self.assertEqual(emitted, [[{"section": "日志设置", "key": "保留天数",
+                                         "value": "14"}]],
+                             "跨 section 保存要带上各自 section")
+        finally:
+            page.deleteLater()
+
+    def test_single_section_keeps_its_name_as_title(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values({"助手设置": {"更新源": "auto"}})
+            self.assertEqual(page.title.text(), "助手设置")
+        finally:
+            page.deleteLater()
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
 class RevealWiringTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

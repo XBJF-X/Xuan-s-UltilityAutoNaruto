@@ -3,14 +3,43 @@ from datetime import timedelta
 
 from backend.core.legacy.Exceptions import TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
+from backend.core.legacy.Task.power_shot import save_power_screenshot
+
+#: 任务执行参数：分享前是否保存战力截图（默认关闭，见 Todo T3）
+PARAM_SAVE_POWER_SHOT = "保存战力截图"
 
 
 class MeiRiFenXiang(BaseTask):
     source_scene = "个人信息-分享"
     task_max_duration = timedelta(minutes=3)
 
+    def _save_power_shot_if_enabled(self) -> None:
+        """分享跳转前保存当前画面（战力分享页）——参数关闭时零开销。
+
+        任何失败都只记警告、**不阻断分享任务**（截图属附赠产物）。
+        """
+        try:
+            enabled = bool(self.config.get_task_exe_param(
+                self.task_name, PARAM_SAVE_POWER_SHOT, False))
+        except Exception as e:
+            self.logger.debug("读取「%s」参数失败（按关闭处理）: %s",
+                              PARAM_SAVE_POWER_SHOT, e)
+            return
+        if not enabled:
+            return
+        try:
+            frame = self.operationer.screen_cap()
+            username = str(self.config.get_config("用户名", "unknown") or "unknown")
+            path = save_power_screenshot(frame, username)
+            self.logger.info("已保存战力截图：%s", path)
+        except Exception as e:
+            self.logger.warning("保存战力截图失败（不影响分享）: %s", e)
+
     @TransitionOn()
     def _(self):
+        # 分享跳转前先把战力画面存下来（share 预览页此刻还停在游戏内）
+        self._save_power_shot_if_enabled()
+
         # 点击发给好友
         self.operationer.click_and_wait("发给好友", wait_time=2)
 
