@@ -244,6 +244,17 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
     if errors:
         return errors, warnings
 
+    # 端口占用检测（Todo：「雷电和 MuMu 同时运行、同一端口被占」）：
+    # 纯诊断，不拦启动 —— 占用的可能是同家族的另一个实例，具体处置留给用户。
+    try:
+        from backend.services.port_inspector import check_port_conflict
+
+        conflict = check_port_conflict(cfg)
+        if conflict:
+            warnings.append(conflict)
+    except Exception as e:
+        _logger.debug(f"端口占用检测失败（忽略）: {e}")
+
     # 设备在线检查：仅当 adb 能枚举到该串口才算在线（MuMu/雷电 可能不出现，降级为警告）
     try:
         from backend.api.device import get_adb_serials
