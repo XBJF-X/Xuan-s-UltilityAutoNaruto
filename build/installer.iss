@@ -60,7 +60,7 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; 整个 release 目录（Xuan.exe + _internal(portable venv) + backend + frontend/dist + src + bin/ppocrv5）
+; 整个 release 目录（Xuan.exe + _internal(portable venv) + backend + ui + src + bin/ppocrv5；v0.18 起不含 frontend）
 Source: "{#ReleaseDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -84,7 +84,6 @@ Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: no
 Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\venv"
 Type: filesandordirs; Name: "{app}\backend"
-Type: filesandordirs; Name: "{app}\frontend"
 Type: filesandordirs; Name: "{app}\bin"
 Type: filesandordirs; Name: "{app}\src"
 Type: files; Name: "{app}\{#MyAppExeName}"

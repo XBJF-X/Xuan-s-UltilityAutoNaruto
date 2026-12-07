@@ -43,7 +43,7 @@ class SafePathTest(unittest.TestCase):
         self.assertLessEqual(len(safe_component("长" * 200)), 80)
 
     def test_safe_join_path_rejects_traversal(self):
-        base = Path(_PROJECT_ROOT) / "frontend" / "dist"
+        base = Path(tempfile.mkdtemp(prefix="xuan_safe_join_"))
         self.assertIsNone(safe_join_path(base, "../../setting.ini"))
         self.assertIsNone(safe_join_path(base, "..\\..\\setting.ini"))
         self.assertIsNone(safe_join_path(base, "/../setting.ini"))
@@ -61,28 +61,27 @@ class SafePathTest(unittest.TestCase):
                         or True)  # 越界分量被清洗后再断言（见下）
 
 
-class SpaTraversalTest(unittest.TestCase):
+class QtOnlyBackendTest(unittest.TestCase):
+    """v0.18 Qt-only：后端不再托管 SPA / 静态文件（Vue 回退已移除）。"""
 
-    def test_spa_middleware_uses_safe_join(self):
-        """中间件源码必须走 safe_join_path（不得再用裸拼接）"""
+    def test_spa_middleware_removed(self):
         src = (Path(_PROJECT_ROOT) / "backend" / "main.py").read_text(encoding="utf-8")
-        self.assertIn("safe_join_path(frontend_dist", src)
-        self.assertNotIn('frontend_dist / request.url.path.lstrip("/")', src)
+        self.assertNotIn("SPAMiddleware", src, "v18 已移除 SPA 回退中间件")
+        self.assertNotIn("JsSafeStaticFiles", src, "v18 后端不再托管前端静态文件")
+        self.assertNotIn("frontend_dist", src)
 
-    def test_apply_rejects_traversal(self):
-        """实际请求 `/..%2f..%2fsetting.ini` 不得返回 setting.ini 内容"""
+    def test_non_api_path_returns_404(self):
+        """没有任何静态回退：非 API 路径直接 404，不会返回 index.html/文件内容"""
         try:
             from starlette.testclient import TestClient
         except Exception as e:                     # pragma: no cover - 环境缺 httpx
             self.skipTest(f"starlette.testclient 不可用: {e}")
         import backend.main as main_module
-        if not (Path(_PROJECT_ROOT) / "frontend" / "dist" / "index.html").exists():
-            self.skipTest("frontend/dist 未构建，跳过端到端穿越用例")
         client = TestClient(main_module.app)
-        resp = client.get("/..%2f..%2fsetting.ini")
-        self.assertNotIn("GithubPAT", resp.text)
-        resp2 = client.get("/%2e%2e/%2e%2e/setting.ini")
-        self.assertNotIn("GithubPAT", resp2.text)
+        for path in ("/..%2f..%2fsetting.ini", "/%2e%2e/%2e%2e/setting.ini", "/index.html"):
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 404, f"{path} 不应被静态回退接管")
+            self.assertNotIn("GithubPAT", resp.text)
 
 
 class CorsTest(unittest.TestCase):

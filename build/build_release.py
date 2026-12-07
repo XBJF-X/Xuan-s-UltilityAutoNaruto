@@ -2,14 +2,14 @@
 """
 Xuan Release 构建脚本
 
-流程：
-  1. 前端构建   pnpm build -> frontend/dist
+流程（v0.18 起 Qt-only，不再构建/携带 frontend）：
+  1. 可移植运行时 -> build/runtime（.venv-build site-packages + PySide6 瘦身）
   2. 引导器打包 PyInstaller(launcher.spec) -> build/dist/Xuan（exe + _internal）
-  3. 组装安装内容 -> build/release/（venv 内置环境 + backend + frontend/dist + src）
+  3. 组装安装内容 -> build/release/（venv 内置环境 + backend + ui + src）
   4. Inno Setup 安装包  build/installer.iss -> build/out/XuanInstaller_<version>.exe
 
 用法（在项目根执行）：
-  .venv-build\\Scripts\\python.exe build\\build_release.py [all|frontend|launcher|assemble|inno]
+  .venv-build\\Scripts\\python.exe build\\build_release.py [all|launcher|assemble|inno]
 
 注意：long-running，建议以分离后台方式运行并轮询 build/release.log。
 """
@@ -618,14 +618,8 @@ def _check_runtime_pyside() -> None:
     log(f"  PySide6 自检通过：{got}")
 
 
-def step_frontend():
-    log("[1/5] 前端构建 ...")
-    run(["pnpm", "build"], ROOT / "frontend")
-    log("前端构建完成 -> frontend/dist")
-
-
 def step_launcher():
-    log("[2/5] PyInstaller 打包引导器 ...")
+    log("[1/4] PyInstaller 打包引导器 ...")
     if not RUNTIME.exists():
         raise SystemExit("缺少 build/runtime，请先执行 runtime 步骤")
     for d in (BUILD / "dist", BUILD / "work"):
@@ -638,7 +632,7 @@ def step_launcher():
 
 
 def step_assemble():
-    log("[3/5] 组装安装内容 -> build/release ...")
+    log("[2/4] 组装安装内容 -> build/release ...")
     if RELEASE.exists():
         shutil.rmtree(RELEASE, ignore_errors=True)
     RELEASE.mkdir(parents=True, exist_ok=True)
@@ -662,16 +656,12 @@ def step_assemble():
     log("  复制 backend 源码")
 
     # 2-1. Qt UI 源码（热更新）：v0.18 起 launcher 用 `python -m ui.main` 起界面，
-    #      模块 + ui/resources/icons/*.svg 必须随包分发；漏了会静默回退到 Vue 界面。
+    #      模块 + ui/resources/icons/*.svg 必须随包分发。
     shutil.copytree(ROOT / "ui", RELEASE / "ui",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
     log("  复制 ui 源码（Qt 界面）")
 
-    # 3. 前端构建产物（热更新；Vue 回退界面 + 资源页子窗口仍需要）
-    shutil.copytree(ROOT / "frontend" / "dist", RELEASE / "frontend" / "dist")
-    log("  复制 frontend/dist")
-
-    # 4. src 必要文件（热更新）
+    # 3. src 必要文件（热更新）
     dst_src = RELEASE / "src"
     dst_src.mkdir(parents=True, exist_ok=True)
     for name in SRC_FILES:
@@ -728,9 +718,19 @@ def step_assemble():
     (RELEASE / "config").mkdir(exist_ok=True)
     (RELEASE / "log").mkdir(exist_ok=True)
     # 8. 组装产物自检：安装包里必须同时有「Qt UI 源码 + 运行时 PySide6」，
-    #    否则装出来的程序只能靠 Vue 回退界面（M8 的典型漏项）。
+    #    且不能携带 frontend（v0.18 Qt-only，无 Vue 回退）。
+    _check_release_no_frontend()
     _check_release_ui()
     log("组装完成 -> build/release")
+
+
+def _check_release_no_frontend() -> None:
+    """v0.18 收口：安装内容不允许携带 ``frontend/``（Qt 是唯一界面，无 Vue 回退）。"""
+    stale = RELEASE / "frontend"
+    if stale.exists():
+        raise SystemExit(
+            f"组装产物携带了 frontend/：{stale}\n"
+            "v0.18 不再需要 Vue 回退；请检查 build_release.py 是否残留复制前端产物的步骤。")
 
 
 def _check_release_ui() -> None:
@@ -755,7 +755,7 @@ def _check_release_ui() -> None:
     app_dir = RELEASE / "_internal" / "venv" / "Lib" / "site-packages"
     if not (app_dir / "PySide6").is_dir():
         raise SystemExit(
-            "组装产物运行时缺少 PySide6：安装包将只能回退 Vue 界面。\n"
+            "组装产物运行时缺少 PySide6：安装包将没有界面（v0.18 无 Vue 回退）。\n"
             "修复：.venv-build\\Scripts\\pip install PySide6-Essentials==%s shiboken6==%s "
             "后重跑 runtime 步骤。" % (_pinned_pyside_version(), _pinned_pyside_version()))
     env = dict(os.environ)
@@ -838,7 +838,7 @@ def _find_iscc() -> str:
 
 
 def step_inno():
-    log("[4/5] Inno Setup 打包安装程序 ...")
+    log("[3/4] Inno Setup 打包安装程序 ...")
     out_dir = BUILD / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
     iss = BUILD / "installer.iss"
@@ -864,16 +864,14 @@ def step_inno():
 
 
 STEPS = {
-    "all": ["step_runtime", "step_frontend", "step_launcher", "step_assemble", "step_inno"],
+    "all": ["step_runtime", "step_launcher", "step_assemble", "step_inno"],
     "runtime": ["step_runtime"],
-    "frontend": ["step_frontend"],
     "launcher": ["step_launcher"],
     "assemble": ["step_assemble"],
     "inno": ["step_inno"],
 }
 _FNS = {
     "step_runtime": step_runtime,
-    "step_frontend": step_frontend,
     "step_launcher": step_launcher,
     "step_assemble": step_assemble,
     "step_inno": step_inno,
@@ -884,14 +882,12 @@ Xuan Release 构建脚本
 用法:  python build_release.py [steps...]
 steps:
   runtime   构造可移植 Python 运行时 -> build/runtime（PyInstaller datas 来源）
-  frontend  仅构建前端  pnpm build -> frontend/dist（热更新补丁用，不发 Release）
   launcher  PyInstaller 打包引导器 -> build/dist/Xuan（exe + _internal/venv）
   assemble  组装安装内容 -> build/release/
   inno      Inno Setup 打包安装程序 -> build/out/XuanInstaller_<version>.exe
   all       以上全部（默认）
 示例:
-  python build_release.py frontend            # 只构建前端生成 dist
-  python build_release.py runtime launcher assemble inno  # 增量重打（不改前端）
+  python build_release.py runtime launcher assemble inno  # 增量重打
   python build_release.py                     # 完整 Release
 """
 

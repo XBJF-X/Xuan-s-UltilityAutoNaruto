@@ -68,7 +68,7 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 
 :: Inno Setup 6 本机路径（已确认安装）：
 ::   D:\Program Files (x86)\Inno Setup 6\ISCC.exe
-:: 若 ISCC 不在 PATH，可设环境变量 XUAN_ISCC 指向它（脚本会自动探测常见路径）。
+:: 若 ISCC 不在 PATH，可设环境变量 ISCC 指向它（脚本会自动探测常见路径）。
 ```
 
 构建脚本内自带硬自检（失败即中止，不会打出"能用但缺东西"的包）：
@@ -82,7 +82,8 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
    —— `_pth` 必须含 `..\..`（发行根），否则安装包启动即 `ModuleNotFoundError: backend`；
 6. `_verify_qt_runtime`：offscreen 起 `QApplication` + 用 `QtSvg` 渲染图标（防"裁过头"）；
 7. `_check_release_ui`：组装产物里必须有 `ui/main.py`、图标资源、`_internal/venv/PySide6`，
-   并用释放包运行时实际 `import ui.main`。
+   并用释放包运行时实际 `import ui.main`；
+8. `_check_release_no_frontend`：v0.18 Qt-only，组装产物**不允许**携带 `frontend/`。
 
 产物：`build\dist\Xuan\`（引导器）、`build\release\`（安装内容）、
 `build\out\XuanInstaller_<version>.exe`（Inno Setup 安装包）。
@@ -90,7 +91,7 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 ## 4. 构建后验收（本地）
 
 ```bat
-:: 引导器自检：起后端 → 等端口 → 退出（日志会写 UI 模式，Qt 不可用会显式 WARN）
+:: 引导器自检：起后端 → 等端口 → 退出（v0.18 Qt-only，Qt 不可用会直接失败，无 Vue 回退）
 build\release\Xuan.exe --selftest
 type build\release\log\launcher.log
 ```
@@ -114,8 +115,8 @@ type build\release\log\launcher.log
 | release 运行时（隔离模式）`import backend.main, ui.main` | ✅ |
 | release 运行时 `ui.main --demo --offscreen --screenshot` | ✅ 渲染出界面（离屏无字体，方块属正常） |
 | release 运行时起后端 `GET /openapi.json` | ✅ HTTP 200 |
-| `inno` 步骤 | ⏳ Inno Setup 6 已装（`D:\Program Files (x86)\Inno Setup 6\ISCC.exe`）；v18 收口完成后由 AI 预演、用户最终执行发布 |
-| release 体积 | 517MB（未压缩；v0.18.1 无 Qt 安装包 117MB，预计新安装包 ~230MB） |
+| `inno` 步骤 | ⏳ Inno Setup 6 已装（`D:\Program Files (x86)\Inno Setup 6\ISCC.exe`）；U4b 收口后由 AI 预演、用户最终执行发布（R2 暂缓） |
+| release 体积 | 517MB（U4a 时含 frontend/dist；U4b 起不再携带，待重建后重测） |
 
 ## 5. 发布
 

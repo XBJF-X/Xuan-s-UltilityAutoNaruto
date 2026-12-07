@@ -28,12 +28,9 @@ ensure_bundled_adb()
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.base import BaseHTTPMiddleware
 
-from backend.runtime.paths import safe_join_path
 from backend.api.schemas import HealthResponse
 
 # 逐个导入 API 路由模块并容错：任一模块因依赖缺失（如热更新后缺少新版安装包中的依赖）
@@ -384,27 +381,9 @@ def _clean_old_logs():
     if removed:
         logging.getLogger("WebSocket").info(f"已清理 {removed} 个过期日志目录")
 
-class JsSafeStaticFiles(StaticFiles):
-    """StaticFiles 子类：强制 .js/.mjs/.cjs 返回 JavaScript MIME。
-
-    背景：Windows 上 Python mimetypes 依赖注册表（HKCR\\.js 的 Content Type），
-    部分机器将 .js 映射为 text/plain 或缺失，导致 starlette 返回 text/plain；
-    而浏览器对 ES module（<script type="module">）强制要求 JavaScript MIME，
-    否则拒绝执行，表现为页面白屏且不发起任何 JS/API 请求。
-    """
-
-    _JS_SUFFIXES = (".js", ".mjs", ".cjs")
-
-    def file_response(self, full_path, stat_result, scope, status_code=200):
-        response = super().file_response(full_path, stat_result, scope, status_code)
-        path = str(full_path)
-        if status_code == 200 and path.lower().endswith(self._JS_SUFFIXES):
-            response.headers["content-type"] = "application/javascript; charset=utf-8"
-        return response
-
 
 # CORS - 仅放行本地开发服务器（Vite dev server 直连场景）。
-# 生产由同一后端托管 SPA（同源），dev 走 vite proxy（同源），**都不需要 CORS**；
+# v18 起 Qt UI 是唯一界面（后端只提供 API/WS，不再托管 SPA）；
 # 旧实现的 `allow_origins=["*"] + allow_credentials=True` 会被 starlette 回显任意
 # Origin（实测 cors.py: "if allow_all_origins and allow_credentials: allow_explicit_origin"），
 # 等于"任何网站都能调用本地 127.0.0.1:4199 的写接口"（apply-update / 删配置 / 启停调度器 /
@@ -432,33 +411,7 @@ for _mod_name, _prefix, _tag in _API_ROUTERS_SPEC:
     elif _mod is not None:
         logging.getLogger("WebSocket").warning("模块 %s 导入成功但缺少 router，跳过注册", _mod_name)
 
-# 生产环境：托管前端静态文件（使用中间件处理 SPA 回退，不拦截 API）
-frontend_dist = _project_root / "frontend" / "dist"
-if frontend_dist.exists():
-    app.mount("/assets", JsSafeStaticFiles(directory=frontend_dist / "assets"), name="assets")
-
-    class SPAMiddleware(BaseHTTPMiddleware):
-        """SPA 回退中间件 - 仅在无路由匹配时返回 index.html。
-        中间件在所有路由之后执行，因此不会拦截 API 请求。"""
-
-        async def dispatch(self, request: Request, call_next):
-            response = await call_next(request)
-            # 只有 GET/HEAD 请求且不是 API/WebSocket 路径且返回 404 时才回退到 SPA
-            if (request.method in ("GET", "HEAD")
-                    and response.status_code == 404
-                    and not request.url.path.startswith("/api/")
-                    and not request.url.path.startswith("/ws/")):
-                # 路径穿越防护：`request.url.path` 已由 ASGI 层百分号解码，
-                # 旧实现直接 `frontend_dist / path.lstrip("/")` → `/..%2f..%2fsetting.ini`
-                # 可读到 dist 之外（含 GithubPAT 的 setting.ini、config/*.json、
-                # src/database.db）。safe_join_path 越界时返回 None。
-                file_path = safe_join_path(frontend_dist, request.url.path)
-                if file_path is not None and file_path.is_file():
-                    return FileResponse(file_path)
-                return FileResponse(frontend_dist / "index.html")
-            return response
-
-    app.add_middleware(SPAMiddleware)
+# 注：v0.18 起 Qt 是唯一界面，后端不再托管前端静态文件 / SPA 回退中间件
 
 
 @app.get("/api/health", response_model=HealthResponse)

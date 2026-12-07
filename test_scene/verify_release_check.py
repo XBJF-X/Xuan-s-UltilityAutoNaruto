@@ -54,7 +54,6 @@ def _make_project(root: Path) -> Path:
            "[助手设置]\n运行结束自动关闭模拟器 = False\n运行结束自动关闭程序 = False\n")
     _write(root / "src" / "ASDS.ico", "ico")
     _write(root / "src" / "database.db", "db")
-    _write(root / "frontend" / "dist" / "index.html", "<html></html>")
     _write(root / "bin" / "ppocrv5" / "det.onnx", "onnx")
     _write(root / "bin" / "ppocrv5" / "rec.onnx", "onnx")
     _write(root / "bin" / "ppocrv5" / "keys.txt", "abc")
@@ -180,11 +179,20 @@ class BrokenProjectTest(unittest.TestCase):
         results = rc.run_checks(self.root, skip_venv_check=False)
         self.assertIn("build-venv", {item.id for item in results if item.status == rc.FAIL})
 
-    def test_missing_frontend_is_warn_only(self):
-        __import__("shutil").rmtree(self.root / "frontend")
-        results = rc.run_checks(self.root, skip_venv_check=True)
-        check = next(item for item in results if item.id == "frontend-dist")
-        self.assertEqual(check.status, rc.WARN)
+    def test_vue_fallback_in_launcher_detected(self):
+        (self.root / "launcher.py").write_text(
+            "vue_ready = True\n", encoding="utf-8")
+        self.assertIn("no-vue-fallback", self._fails())
+
+    def test_frontend_carry_in_build_script_detected(self):
+        _write(self.root / "build" / "build_release.py",
+               "def step_frontend(): ...\n")
+        self.assertIn("no-frontend-carry", self._fails())
+
+    def test_frontend_entry_in_installer_detected(self):
+        _write(self.root / "build" / "installer.iss",
+               '[UninstallDelete]\nType: filesandordirs; Name: "{app}\\frontend"\n')
+        self.assertIn("installer-no-frontend", self._fails())
 
 
 if __name__ == "__main__":

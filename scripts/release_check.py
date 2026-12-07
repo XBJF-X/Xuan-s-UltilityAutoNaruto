@@ -233,7 +233,7 @@ def check_build_script(root: Path) -> list[Check]:
             checks.append(_ok("launcher-qt-check", "launcher 启动前检查 Qt UI 可用性"))
         else:
             checks.append(_fail("launcher-qt-check",
-                                "launcher.py 缺 check_qt_ui：打包缺 PySide6 时会静默回退 Vue"))
+                                "launcher.py 缺 check_qt_ui：打包缺 PySide6 时会没有界面（v0.18 无 Vue 回退）"))
     return checks
 
 
@@ -256,13 +256,41 @@ def check_ocr_models(root: Path) -> list[Check]:
     return checks
 
 
-def check_frontend(root: Path) -> list[Check]:
-    dist = root / "frontend" / "dist"
-    if dist.is_dir() and any(dist.iterdir()):
-        return [_ok("frontend-dist", "frontend/dist 存在（Vue 回退界面/资源页需要）")]
-    return [_warn("frontend-dist",
-                  "frontend/dist 缺失：Vue 回退界面不可用；若已决定删除 frontend/，"
-                  "需同步去掉 launcher 的 vue 分支与 SPA 中间件")]
+def check_qt_only_no_frontend(root: Path) -> list[Check]:
+    """v0.18 Qt-only 收口检查：无 Vue 回退，安装包/构建脚本不携带 frontend。"""
+    checks: list[Check] = []
+    launcher = root / "launcher.py"
+    if launcher.is_file():
+        text = launcher.read_text(encoding="utf-8", errors="ignore")
+        bad = [marker for marker in ("vue_ready", "回退 Vue 界面", "import webview")
+               if marker in text]
+        if bad:
+            checks.append(_fail("no-vue-fallback",
+                                f"launcher.py 仍含 Vue 回退痕迹（{', '.join(bad)}）："
+                                "v0.18 无 Vue 回退，Qt 不可用应直接报错"))
+        else:
+            checks.append(_ok("no-vue-fallback",
+                              "launcher.py 无 Vue 回退（Qt 不可用时直接失败）"))
+    build_script = root / "build" / "build_release.py"
+    if build_script.is_file():
+        text = build_script.read_text(encoding="utf-8", errors="ignore")
+        if "step_frontend" in text or "frontend/dist" in text:
+            checks.append(_fail("no-frontend-carry",
+                                "build_release.py 仍构建/复制 frontend（v0.18 不再携带）"))
+        else:
+            checks.append(_ok("no-frontend-carry",
+                              "构建脚本不构建/不复制 frontend（Qt-only）"))
+    installer = root / "build" / "installer.iss"
+    if installer.is_file():
+        text = installer.read_text(encoding="utf-8", errors="ignore")
+        # 只查真正的安装/卸载条目（注释里提到 frontend 不算）
+        if "{app}\\frontend" in text or "frontend\\dist" in text:
+            checks.append(_fail("installer-no-frontend",
+                                "installer.iss 仍包含 frontend 安装条目（v0.18 不携带）"))
+        else:
+            checks.append(_ok("installer-no-frontend",
+                              "安装包不含 frontend 条目"))
+    return checks
 
 
 def check_build_env(root: Path, skip: bool = False) -> list[Check]:
@@ -348,7 +376,7 @@ CHECKERS = (
     ("source", check_source_files),
     ("build-script", check_build_script),
     ("ocr", check_ocr_models),
-    ("frontend", check_frontend),
+    ("qt-only", check_qt_only_no_frontend),
     ("docs", check_docs),
     ("git", check_git),
 )

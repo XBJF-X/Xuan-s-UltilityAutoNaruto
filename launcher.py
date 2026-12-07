@@ -5,16 +5,17 @@ Xuan 引导器（Release 打包入口）
   1. 单实例检查，杀死旧进程
   2. 以后台隐藏进程方式启动 Python 后端（uvicorn，自动选择空闲端口）
   3. 等待端口就绪
-  4. 用 pywebview（Windows 走 WebView2）打开桌面窗口加载后端托管的 SPA
-  5. 关闭窗口时结束后端进程
+  4. 以子进程拉起 Qt UI（``python -m ui.main --port N``）——v0.18 起唯一界面
+  5. 关闭窗口时结束 UI 与后端进程
 
 打包说明：
   - PyInstaller onedir 仅打包本文件 + Python 解释器 + 运行时依赖（不打包项目代码）
-  - 项目代码（backend/frontend/src 等）以源码形式放在安装目录，支持热更新
+  - 项目代码（backend/ui/src 等）以源码形式放在安装目录，支持热更新
   - 打包时需将 python.exe 复制进 _internal/，由本引导器用其运行外部后端源码
+  - v0.18 不需要 Vue 回退：安装包不携带 ``frontend/``，也不再依赖 WebView2/pywebview
 
 用法：
-  python launcher.py            # 正常启动（后端 + WebView 窗口）
+  python launcher.py            # 正常启动（后端 + Qt 窗口）
   python launcher.py --selftest # 无窗口自检：启动后端 → 等端口 → 退出（构建验证用）
 """
 import json
@@ -33,45 +34,6 @@ BACKEND_TIMEOUT = 60
 MAX_PORT_ATTEMPTS = 10
 
 LOG = logging.getLogger("Launcher")
-
-# ===== WebView2 内存参数（实测数据见 docs/webview-memory-plan.md）=====
-# 通过 WebView2 官方的 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量注入，不依赖
-# pywebview 的私有 API。本机实测（XUAN SPA，14s 后统计 WebView2 全部进程）：
-#   基线                383MB / 6 进程
-#   本组参数            327MB / 5 进程   → −56MB（−15%）
-# 各项作用：
-#   --in-process-gpu              GPU 进程并入 browser 进程（少 1 个进程，−29MB；
-#                                 代价：GPU 侧崩溃会带走窗口，概率很低）
-#   关 AudioServiceOutOfProcess   少一个音频服务进程（本项目无音频）
-#   关 CalculateNativeWinOcclusion 不做窗口遮挡计算（常驻省 CPU/内存）
-#   关 SpareRendererForSitePerProcess 不预热备用渲染进程（本地单页应用用不到）
-#   --disable-background-networking / --disable-component-update
-#                                 桌面壳不需要后台网络与组件自动更新
-#   --disable-breakpad            我们的崩溃由后端日志覆盖，不额外收集
-#   --js-flags=--max-old-space-size=96  V8 堆上限（当前 bundle 1.3MB，足够；
-#                                 资源管理页上千元素列表已实测无异常）
-WEBVIEW2_MEMORY_ARGS = (
-    "--in-process-gpu "
-    "--disable-features=AudioServiceOutOfProcess,CalculateNativeWinOcclusion,"
-    "SpareRendererForSitePerProcess "
-    "--disable-background-networking --disable-component-update --disable-breakpad "
-    "--js-flags=--max-old-space-size=96"
-)
-
-
-def _apply_webview_memory_flags() -> None:
-    """创建 WebView2 之前注入内存参数（已显式设置时保留用户/调试值）。
-
-    环境变量必须在 WebView2 环境创建（``webview.start()`` 内部的
-    ``EnsureCoreWebView2Async``）之前设置；这里在 ``create_window`` 前调用即满足。
-    """
-    existing = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
-    if existing:
-        LOG.info("已存在 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS，保留不覆盖: %s", existing)
-        return
-    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WEBVIEW2_MEMORY_ARGS
-    LOG.info("WebView2 内存参数已启用: %s", WEBVIEW2_MEMORY_ARGS)
-
 
 def _setup_logging(log_path: str):
     logging.basicConfig(
@@ -306,7 +268,7 @@ def check_qt_ui(py_exe: str, base_dir: str, internal: str) -> tuple[bool, str]:
     """检查 Qt UI 是否可启动：PySide6 + shiboken6 + ``ui.main`` 源码都在。
 
     U4/M8 的验收点：v0.18 起 Qt 是正式界面，安装包漏了 PySide6 或 ``ui/`` 源码
-    时程序会**静默回退**到 Vue 界面（或干脆没界面）。这里在启动前显式检查，
+    时程序**没有界面可退**（v0.18 已移除 Vue 回退）。这里在启动前显式检查，
     失败返回 ``(False, 原因)``，由调用方决定回退还是报错。
     """
     env = dict(os.environ)
@@ -538,7 +500,7 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str):
 def _schedule_autoclose(window, seconds: int):
     """测试/演示用：N 秒后自动关闭窗口（正常使用不传 --autoclose）。
 
-    ``window`` 可以是 pywebview 窗口，也可以是 Qt UI 的 Popen（见 ``_close_ui``）。
+    ``window`` 是 Qt UI 子进程的 ``subprocess.Popen``（见 ``_close_ui``）。
     """
     if seconds and seconds > 0:
         def _closer():
@@ -596,8 +558,7 @@ def stop_adb_server(base_dir: str = ""):
 def _poll_restart_request(window, base_dir: str, pending_restart: dict):
     """后台线程轮询 log/restart_request.json，检测到更新重启请求后关闭 UI。
 
-    ``window`` 可以是 pywebview 的窗口（有 ``destroy()``），也可以是
-    Qt UI 的 ``subprocess.Popen``（有 ``terminate()``）——M4 起 Qt UI 是正式入口。
+    ``window`` 是 Qt UI 的 ``subprocess.Popen``（有 ``terminate()``）。
     """
     req_path = os.path.join(base_dir, "log", "restart_request.json")
     while True:
@@ -617,14 +578,7 @@ def _poll_restart_request(window, base_dir: str, pending_restart: dict):
 
 
 def _close_ui(window) -> None:
-    """关闭 UI：pywebview 窗口用 destroy()，Qt UI 子进程用 terminate()。"""
-    destroy = getattr(window, "destroy", None)
-    if callable(destroy):
-        try:
-            destroy()
-            return
-        except Exception as e:
-            LOG.warning("关闭窗口失败: %s", e)
+    """关闭 UI：v0.18 起只有 Qt UI 子进程（``subprocess.Popen.terminate()``）。"""
     terminate = getattr(window, "terminate", None)
     if callable(terminate):
         try:
@@ -634,23 +588,24 @@ def _close_ui(window) -> None:
             LOG.warning("结束 Qt UI 子进程失败: %s", e)
 
 
-def _ui_mode(base_dir: str) -> str:
-    """UI 后端：``qt``（默认，v0.18 起）/ ``vue``（旧的 pywebview + WebView2）。
+def _ui_mode(base_dir: str = "") -> str:
+    """UI 后端：**v0.18 起固定 ``qt``**（Vue/pywebview 回退已移除）。
 
-    优先级：环境变量 ``XUAN_UI`` > ``setting.ini [助手设置] UI后端`` > ``qt``。
-    留 vue 分支是为了热更新/回滚期间还能用旧界面（见方案 §8）。
+    保留函数是为了兼容历史配置与回归用例：旧的 ``XUAN_UI=vue`` 或
+    ``setting.ini [助手设置] UI后端=vue`` 一律忽略并记录一次警告。
     """
     env = (os.environ.get("XUAN_UI") or "").strip().lower()
-    if env in ("qt", "vue"):
-        return env
+    if env and env != "qt":
+        LOG.warning("忽略 XUAN_UI=%s：v0.18 已移除 Vue 回退，强制使用 Qt", env)
     try:
         import configparser
-        ini = os.path.join(base_dir, "setting.ini")
+        ini = os.path.join(base_dir, "setting.ini") if base_dir else ""
         parser = configparser.ConfigParser()
-        parser.read(ini, encoding="utf-8")
+        if ini:
+            parser.read(ini, encoding="utf-8")
         value = (parser.get("助手设置", "UI后端", fallback="") or "").strip().lower()
-        if value in ("qt", "vue"):
-            return value
+        if value and value != "qt":
+            LOG.warning("忽略 setting.ini UI后端=%s：v0.18 已移除 Vue 回退", value)
     except Exception as e:
         LOG.debug("读取 UI后端 设置失败（按 qt 处理）: %s", e)
     return "qt"
@@ -704,22 +659,13 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         _remove_pid_file(base_dir)
         return _finish(1, "启动失败：Python 环境缺少必要依赖 (uvicorn / fastapi)")
 
-    # UI 后端可用性检查（U4/M8）：Qt 是正式入口，打包漏了 PySide6/ui 源码时不能
-    # 等到子进程起来才发现 —— 这里提前判定，必要时回退 Vue 界面。
+    # UI 可用性检查（U4b）：v0.18 起 Qt 是唯一入口、没有 Vue 回退。打包漏了
+    # PySide6/ui 源码时必须提前失败，而不是让用户看到一个白窗口。
     ui_mode = _ui_mode(base_dir)
-    qt_error = ""
-    if ui_mode == "qt":
-        qt_ok, qt_error = check_qt_ui(py_exe, base_dir, internal)
-        if not qt_ok:
-            # 有 Vue 构建产物才允许回退；否则界面根本起不来，直接失败更诚实
-            vue_ready = os.path.isdir(os.path.join(base_dir, "frontend", "dist"))
-            if vue_ready:
-                LOG.warning("Qt UI 不可用（%s）→ 回退 Vue 界面（frontend/dist）", qt_error)
-                ui_mode = "vue"
-            else:
-                _remove_pid_file(base_dir)
-                return _finish(
-                    1, f"启动失败：Qt UI 不可用（{qt_error}），且没有 Vue 回退界面")
+    qt_ok, qt_error = check_qt_ui(py_exe, base_dir, internal)
+    if not qt_ok:
+        _remove_pid_file(base_dir)
+        return _finish(1, f"启动失败：Qt UI 不可用（{qt_error}）")
     LOG.info("UI 后端: %s", ui_mode)
 
     # 启动后端
@@ -753,49 +699,30 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         _remove_pid_file(base_dir)
         # 自检也可能触发 adb server 启动（如 /serial-list），退出前统一清理
         stop_adb_server()
-        LOG.info("自检完成：后端就绪 + UI 模式=%s%s", ui_mode,
-                 f"（Qt 不可用：{qt_error}）" if qt_error else "")
+        LOG.info("自检完成：后端就绪 + UI 模式=%s", ui_mode)
         return _finish(0, f"自检完成（UI={ui_mode}），正常退出")
 
-    # 正常模式：按 UI 后端启动窗口
-    #   qt  = Qt UI 子进程（v0.18 起的正式入口，内存 ~90MB 且不再依赖 WebView2）
-    #   vue = 旧的 pywebview + WebView2（回滚用，热更新期间还能跑）
+    # 正常模式：启动 Qt UI 子进程（v0.18 起唯一界面）
     pending_restart: dict = {}
     LOG.info("UI 后端: %s", ui_mode)
 
-    ui_handle = None
-    if ui_mode == "qt":
-        # WebView2 参数只影响"资源页子窗口"，Qt 主窗用不到；先设好环境，子进程继承
-        _apply_webview_memory_flags()
-        ui_handle = _start_qt_ui(base_dir, py_exe, internal, used_port)
+    ui_handle = _start_qt_ui(base_dir, py_exe, internal, used_port)
+    if ui_handle is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_file.close()
+        _remove_pid_file(base_dir)
+        return _finish(1, "启动失败：Qt UI 子进程未能启动")
 
-    if ui_handle is not None:
-        _schedule_autoclose(ui_handle, autoclose)
-        threading.Thread(
-            target=_poll_restart_request, args=(ui_handle, base_dir, pending_restart),
-            daemon=True).start()
-        exit_code = ui_handle.wait()
-        LOG.info("Qt UI 已退出 (exit=%s)", exit_code)
-    else:
-        if ui_mode == "qt":
-            LOG.warning("Qt UI 启动失败，回退到 pywebview")
-        _apply_webview_memory_flags()
-        import webview
-
-        window = webview.create_window(
-            "Xuan 火影忍者日常助手",
-            f"http://127.0.0.1:{used_port}",
-            width=1300,
-            height=600,
-            min_size=(900, 500),
-        )
-        _schedule_autoclose(window, autoclose)
-
-        # 后台轮询重启请求（更新完成后程序自动重启，无需用户手动操作）
-        threading.Thread(
-            target=_poll_restart_request, args=(window, base_dir, pending_restart),
-            daemon=True).start()
-        webview.start()
+    _schedule_autoclose(ui_handle, autoclose)
+    threading.Thread(
+        target=_poll_restart_request, args=(ui_handle, base_dir, pending_restart),
+        daemon=True).start()
+    exit_code = ui_handle.wait()
+    LOG.info("Qt UI 已退出 (exit=%s)", exit_code)
 
     # 窗口关闭后清理后端
     proc.terminate()
