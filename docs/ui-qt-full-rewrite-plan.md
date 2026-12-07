@@ -266,7 +266,8 @@
 
 | 步骤 | 内容 | 人日 |
 |---|---|---|
-| S2.1 | 资源管理器（场景树/元素表/属性面板/图片） | 13~19 |
+| S2.1a ✅ | **资源库只读浏览**（已落地）：场景列表+搜索 / 场景底图 / 元素表（类型/匹配/阈值）/ 元素图与属性；顶栏「场景资源」接线（`ui/views/resource_page.py`，`--page resource` 可截图） | 2~3 |
+| S2.1 | 资源管理器（场景树/元素表/属性面板/图片，**可编辑**：改名/换图/增删元素） | 13~19 |
 | S2.2 | 场景编辑器（底图/染色框/框选/OCR 区域/迁移/边管理） | 15~22 |
 | S2.2b | **场景图力导向**（d3-force 移植 + 缩放/拖拽/双击进入，D1=A） | 8~12 |
 | S2.3 | 删除 `frontend/`、`dist`、node 工具链、SPA 中间件、`verify_webview_flags.py`、CI 前端任务 | 4~6 |
@@ -1211,7 +1212,13 @@ v0.17.49 的"先停后建"只解决了"立即生效"的版本，没覆盖"延迟
 
 - **反馈弹窗**（生成反馈包）→ U1 ✅ 已实现（`ui/dialogs/feedback.py`：选项/打包/进度/打开目录）
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）→ U2 ✅ 已用回归确认
-- 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）→ U3
+- 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）→ **U3 🔄 进行中**：
+  * **S2.1a 只读浏览已落地**（`ui/views/resource_page.py`）：场景列表+搜索、场景底图、
+    元素表（类型/匹配/阈值）、元素图与属性（符号/ROI/坐标/OCR 最低分）；
+    顶栏「场景资源」（`HubOutlined`）接线（之前该信号没连、按钮点了没反应），
+    `python -m ui.main --demo --page resource --screenshot` 可出样张；
+  * 只读不写，不会误改数据库；已用真实后端验证（200 场景 / 962 元素 / 首场景 39 元素 / 底图可加载）；
+  * 待做：S2.1 编辑（改名/换图/增删元素）、S2.2 场景编辑器、S2.2b 力导向图。
 - **打包链路（M8）→ U4a ✅ 已修好并本机验证**：
   * `.venv-build` 装好 `PySide6-Essentials==6.12.1` + `shiboken6==6.12.1`（`requirements.txt` 同步去掉旧的 6.9.1/Addons 行）；
   * `build_release.py`：`_check_runtime_pyside` / `_prune_pyside6`（Qt 只留 Core/Gui/Widgets/Network/Svg + 平台/样式/图片/图标插件，省 112MB）/ `_verify_qt_runtime`（offscreen QApplication + SVG 图标）/ `_verify_runtime_source_paths`；

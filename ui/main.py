@@ -32,7 +32,7 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1380x860", help="窗口尺寸 宽x高")
     parser.add_argument("--page", default="home",
-                        choices=("home", "detail", "settings", "config", "task"),
+                        choices=("home", "detail", "settings", "config", "task", "resource"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
@@ -151,6 +151,9 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(delay, window.open_detail_demo)
     elif args.page == "settings":
         QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
+    elif args.page == "resource":
+        # 场景资源只读浏览（M7 S2.1 切片）：演示模式用内置示例数据出图
+        QTimer.singleShot(0 if args.demo else 1500, window.open_resource)
     elif args.page == "task":
         # 进二级页后再点任务树里的某个任务（评审任务参数页）
         def _open_task() -> None:

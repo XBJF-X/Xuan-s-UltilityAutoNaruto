@@ -27,6 +27,7 @@ from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
 from ui.resources.theme import COLORS, px, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
+from ui.views.resource_page import ResourcePage
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
@@ -323,6 +324,11 @@ class MainWindow(QMainWindow):
         self.settings_page.reload_requested.connect(self._load_settings)
         self.settings_page.reveal_requested.connect(self._on_settings_reveal)
 
+        # 场景资源只读浏览（M7 S2.1 第一切片，统一待办 U3）
+        self.resource_page = ResourcePage(http=None)
+        self.resource_page.back.connect(self._back_to_home)
+        self.topbar.graph.connect(self.open_resource)
+
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
         self.detail.start_requested.connect(self._start_scheduler)
@@ -408,6 +414,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(home_page)
         self.stack.addWidget(self.detail)
         self.stack.addWidget(self.settings_page)
+        self.stack.addWidget(self.resource_page)
         self._home = home_page
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
@@ -419,6 +426,8 @@ class MainWindow(QMainWindow):
             self._http = HttpClient(port, self)
             self._http.json_ready.connect(self._on_json)
             self._http.failed.connect(self._on_http_failed)
+            # 场景资源页后建：把同一个 HTTP 客户端注入（它自己订阅 json/bytes/failed）
+            self.resource_page.attach_http(self._http)
             self._thumbs = ThumbnailPoller(self._http, self)
             self._thumbs.thumb_ready.connect(self._on_thumb)
             self._ws = WsClient(port, self)
@@ -600,6 +609,11 @@ class MainWindow(QMainWindow):
         self._sync_video_subs()
 
     # ---- 设置页 ----
+    def open_resource(self) -> None:
+        """顶栏「场景资源」：打开只读资源库浏览页并加载数据（M7 S2.1 切片）。"""
+        self.stack.setCurrentWidget(self.resource_page)
+        self.resource_page.refresh()
+
     def open_settings(self) -> None:
         self.stack.setCurrentWidget(self.settings_page)
         self._load_settings()
