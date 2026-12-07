@@ -62,6 +62,8 @@ class ConfigSettingsPage(QWidget):
 
     back = Signal()
     saved = Signal(str)              # config_id
+    #: 键位配置预检失败（reason）→ 由 app 弹 toast（本页只负责文案）
+    keymap_open_failed = Signal(str)
 
     def __init__(self, config_id: str, data: dict, http=None,
                  parent: QWidget | None = None) -> None:
@@ -123,6 +125,7 @@ class ConfigSettingsPage(QWidget):
         root.addWidget(self.hint)
 
         self._apply_mode_visibility()
+        self._keymap_pending = False
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
 
@@ -281,12 +284,23 @@ class ConfigSettingsPage(QWidget):
                 self.hint.setText(f"已选择串口 {chosen}，记得点保存")
 
     def _open_keymap(self) -> None:
+        """打开键位配置前先预检：串口 / adb 设备（=模拟器是否开着）/ 截图参数。
+
+        用户反馈：键位配置进去才发现截图拿不到。现在预检不过就**不进去**，
+        直接把原因写在本页提示里（预检通过后才创建对话框，由它去截图）。
+        """
         if self._http is None:
             self.hint.setText("未连接后端，无法打开键位配置")
             return
+        self._keymap_pending = True
+        self.hint.setText("正在检查模拟器与截图参数…")
+        self._http.post(f"/api/scheduler/precheck/{self.config_id}", timeout=60.0)
+
+    def _show_keymap_dialog(self) -> None:
         from ui.dialogs.keymap import KeymapDialog
 
-        dialog = KeymapDialog(self.config_id, self.fields.get("键位") or [], self._http, self)
+        dialog = KeymapDialog(self.config_id, self.fields.get("键位") or [],
+                              self._http, self)
         dialog.show()
         dialog.start()
 
@@ -311,6 +325,16 @@ class ConfigSettingsPage(QWidget):
             serials = [str(x) for x in (data or {}).get("serials") or []]
             self._fill_serials(serials)
             self.hint.setText(f"发现 {len(serials)} 个串口")
+        elif "/precheck" in route and getattr(self, "_keymap_pending", False):
+            self._keymap_pending = False
+            errors = [str(x) for x in (data or {}).get("errors") or []]
+            if errors:
+                # 模拟器没开 / 串口没配 / 截图路径不对：不打开对话框，直接说原因
+                self.hint.setText("无法打开键位配置：" + "；".join(errors))
+                self.keymap_open_failed.emit("；".join(errors))
+                return
+            self.hint.setText("预检通过，正在打开键位配置…")
+            self._show_keymap_dialog()
 
     def _on_save(self) -> None:
         if self._http is None:

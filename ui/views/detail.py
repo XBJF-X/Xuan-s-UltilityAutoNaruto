@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
-from ui.widgets.cards import STATE_BADGE, CardData
+from ui.widgets.cards import STATE_BADGE, CardData, badge_for
 from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.switch import LineSwitch
@@ -58,6 +58,8 @@ class DetailPage(QWidget):
     config_changed = Signal(str)
     #: 任务参数页保存：(config_id, task_name, [(参数, 值)])
     task_params_saved = Signal(str, str, list)
+    #: 键位配置预检失败（原因）→ app 弹 toast
+    keymap_failed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -223,7 +225,11 @@ class DetailPage(QWidget):
     def set_card(self, data: CardData) -> None:
         self.card = data
         self.title.setText(data.name)
-        text, tag = STATE_BADGE.get(data.state, STATE_BADGE["idle"])
+        # 与卡片用**同一个**取角标函数：否则会出现"卡片写空闲、二级页写执行中"
+        # （用户反馈第 4 条的状态不一致）
+        text, _fg, _bg = badge_for(data.state, data.current_task)
+        key = "idle_run" if (data.state == "running" and not data.current_task) else data.state
+        _text, tag = STATE_BADGE.get(key, STATE_BADGE["idle"])
         self.status.setText(text)
         set_prop(self.status, "tag", tag)
         running = data.state in ("running", "starting")

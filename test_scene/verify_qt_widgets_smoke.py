@@ -175,7 +175,12 @@ class DetailPageTest(unittest.TestCase):
         try:
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
             self.assertIn("玄不救非", page.title.text())
-            # 第十轮口径：运行中 = "执行中"（没有任务时是"空闲"），不再有"已暂停"
+            # 第十轮口径：运行中但没有正在执行的任务 = "空闲"（不再有"已暂停"）
+            self.assertIn("空闲", page.status.text())
+            # 有当前任务时才是"执行中"，且与卡片角标同一来源
+            running = CardData("Config_1", "玄不救非", "account", "running")
+            running.current_task = "追击晓组织"
+            page.set_card(running)
             self.assertIn("执行中", page.status.text())
             # 启动/暂停已合并成一个按钮：运行中显示"暂停"
             self.assertTrue(page.is_running())
@@ -1169,11 +1174,187 @@ class Round10FeedbackTest(unittest.TestCase):
         self.assertIn("self._http.put(", source)
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round11FeedbackTest(unittest.TestCase):
+    """第十一轮反馈：自动滚动误取消 / 启动门禁 / 卡片列数 / toast 堆叠 / 键位预检。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    # ---- 3) 进二级页自动滚动被误取消 ----
+    def test_bottom_wheel_keeps_autoscroll(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+
+        from ui.widgets.log_view import LogView
+
+        view = LogView(max_rows=50, title="t")
+        try:
+            for i in range(40):
+                view.append("INFO", f"第 {i} 条", 0.0)
+            self.assertTrue(view.follow_btn.isChecked())
+
+            def wheel(delta: int):
+                pos = QPointF(10, 10)
+                event = QWheelEvent(pos, QPointF(view.view.mapToGlobal(QPoint(10, 10))),
+                                    QPoint(0, 0), QPoint(0, delta),
+                                    Qt.MouseButton.NoButton,
+                                    Qt.KeyboardModifier.NoModifier,
+                                    Qt.ScrollPhase.NoScrollPhase, False)
+                view.view.wheelEvent(event)
+
+            wheel(-120)     # 已经在底部还往下滚
+            self.assertTrue(view.follow_btn.isChecked(),
+                            "到底部再往下滚不该取消自动滚动（旧实现会）")
+            wheel(120)      # 往上翻
+            self.assertFalse(view.follow_btn.isChecked(), "主动往上翻才取消")
+            view.reset_follow()
+            self.assertTrue(view.follow_btn.isChecked())
+        finally:
+            view.deleteLater()
+
+    # ---- 6) toast：最多 3 条、不重叠、容器覆盖住气泡 ----
+    def test_toast_stack_no_overlap_and_visible(self):
+        from PySide6.QtTest import QTest
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        window.resize(1000, 700)
+        window.show()
+        try:
+            for i in range(5):
+                window.toast(f"第 {i} 条提示内容", "info", 10000)
+            QTest.qWait(60)
+            mgr = window.toast_mgr
+            self.assertEqual(len(mgr._items), 3, "最多 3 条，最旧的被顶掉")
+            rects = [t.geometry() for t in mgr._items]
+            for rect in rects:
+                self.assertGreaterEqual(rect.left(), 0)
+                self.assertLessEqual(rect.right() + 1, mgr.width(),
+                                     "气泡必须落在容器内，否则被裁掉")
+                self.assertLessEqual(rect.bottom() + 1, mgr.height())
+            for i in range(len(rects)):
+                for j in range(i + 1, len(rects)):
+                    self.assertFalse(rects[i].intersects(rects[j]), "气泡不能重叠")
+            self.assertLessEqual(mgr.x() + mgr.width(), window.width())
+            self.assertLessEqual(mgr.y() + mgr.height(), window.height())
+            self.assertLessEqual(rects[0].height(), 44, "单行提示不该太臃肿")
+        finally:
+            window.deleteLater()
+
+    # ---- 5) 卡片列数：最小宽度下也要能放 3 张 ----
+    def test_columns_follow_viewport_width(self):
+        from PySide6.QtTest import QTest
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        window.show()
+        try:
+            columns = []
+            for width in (1000, 1120, 1380):
+                window.resize(width, 760)
+                QTest.qWait(80)
+                size = window.home.gridSize()
+                columns.append(window.home.viewport().width() // size.width())
+            self.assertGreaterEqual(columns[0], 3,
+                                    f"最小宽度下只能放 {columns[0]} 张（滚动条挤掉了第三张）")
+            self.assertGreaterEqual(columns[1], 3)
+            self.assertGreaterEqual(columns[2], 4)
+        finally:
+            window.deleteLater()
+
+    # ---- 2) 启动门禁：模拟器/火影/一键启动排他 ----
+    def test_launch_gate_blocks_actions(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+
+            window._launch_phase[card.id] = "running"
+            for action in ("start", "emu_start", "game_start", "launch_chain"):
+                enabled, reason = window._card_action_gate(card, action)
+                self.assertFalse(enabled, action)
+                self.assertIn("一键启动", reason)
+            window._launch_phase[card.id] = "done"
+            self.assertTrue(window._card_action_gate(card, "start")[0])
+
+            window._runtime_state[card.id] = {"emulator": False, "game": False}
+            enabled, reason = window._card_action_gate(card, "start")
+            self.assertFalse(enabled)
+            self.assertIn("模拟器", reason)
+
+            window._runtime_state[card.id] = {"emulator": True, "game": False}
+            enabled, reason = window._card_action_gate(card, "start")
+            self.assertFalse(enabled)
+            self.assertIn("火影", reason)
+
+            window._runtime_state[card.id] = {"emulator": True, "game": True}
+            self.assertTrue(window._card_action_gate(card, "start")[0])
+        finally:
+            window.deleteLater()
+
+    def test_runtime_state_blocks_start_request(self):
+        from ui.app import MainWindow
+
+        class _FakeHttp:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, path, payload=None, timeout=None):
+                self.calls.append(("POST", path))
+
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path))
+
+        window = MainWindow(demo=True)
+        try:
+            window._http = _FakeHttp()
+            card = window._all_cards[0]
+            window._pending_run_action[card.id] = "start"
+            window._apply_runtime_state(card.id, {"emulator": False, "game": False})
+            self.assertEqual([c for c in window._http.calls if "scheduler/start" in c[1]], [],
+                             "模拟器没开时不该请求启动调度器")
+            self.assertGreaterEqual(len(window.toast_mgr._items), 1)
+
+            window._http.calls.clear()
+            window._pending_run_action[card.id] = "start"
+            window._apply_runtime_state(card.id, {"emulator": True, "game": True})
+            self.assertTrue(any("scheduler/start" in c[1] for c in window._http.calls),
+                            "条件满足时要真的启动")
+        finally:
+            window.deleteLater()
+
+    # ---- 1) 键位配置：预检不过不打开对话框 ----
+    def test_keymap_precheck_failure_does_not_open(self):
+        from ui.views.config_page import ConfigSettingsPage
+
+        page = ConfigSettingsPage("Config_1", {"setting_dics": {}}, None)
+        opened = []
+        try:
+            page._show_keymap_dialog = lambda: opened.append(1)   # type: ignore[assignment]
+            page._keymap_pending = True
+            page._on_json("/api/scheduler/precheck/Config_1",
+                          {"errors": ["模拟器未连接（adb 里没有 emulator-5560）"]})
+            self.assertEqual(opened, [], "预检失败不能打开键位配置")
+            self.assertIn("模拟器未连接", page.hint.text())
+
+            page._keymap_pending = True
+            page._on_json("/api/scheduler/precheck/Config_1", {"errors": []})
+            self.assertEqual(opened, [1], "预检通过才打开")
+        finally:
+            page.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
                  SettingsPageTest, Round8LayoutTest, Round9FeedbackTest,
-                 Round10FeedbackTest, ProtocolParseTest):
+                 Round10FeedbackTest, Round11FeedbackTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

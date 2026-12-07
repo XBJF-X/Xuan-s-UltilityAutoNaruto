@@ -1001,7 +1001,33 @@ backend/api/preview.py 后台线程 30Hz 打拍 ─┘
 无灰度封面、旧帧丢弃、推帧时忽略 HTTP 旧图、说明整行铺开且高度足够、toast 不被裁切、
 顶栏截图弹提示、调试开关不回读配置）。全量 **84 脚本**通过。
 
-### 11.27 尚未做
+### 11.27 十一轮反馈：启动门禁、停止收敛、滚动/toast/列数（2026-12-07）
+
+**A. 逐条根因**
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 键位配置进去才发现拿不到截图 | 配置页直接创建对话框，预检在**对话框内**才跑 | 配置页先 `POST /scheduler/precheck`：有错误就不打开对话框（提示写在本页 + toast）；对话框补「重新获取画面」重试按钮 |
+| 2 | 启动调度器前不检查模拟器/火影；一键启动进行中还能点别的启动 | 右键菜单无条件放行；`_on_launch_status` 在 `done` 上**每次轮询响应都重发** `/scheduler/start`（日志里那串"设置 控制模式"就是它） | 新增 `GET /device/{id}/runtime-state`（adb devices + `pidof com.KiHan`）；`_card_action_gate()` 给菜单置灰并附原因；启动前查状态，不满足就 toast 指路；`LAUNCH_ACTIONS` 互斥；`done/error` 只在**状态跃迁**时处理一次 |
+| 3 | 一进二级页自动滚动就没了 | `_LogListView.wheelEvent` **只要收到滚轮就** `user_scrolled`：鼠标扫过日志区、或已在底部还往下滚，都会取消 | 只有"滚动条数值变小"（真的往上翻）才发信号；拖滚动条时"拖离底部才取消、拖回底部恢复" |
+| 4 | 停止卡在"停止中"，卡片空闲但二级页执行中 | ①卡片用 `badge_for()`（运行+无任务=空闲），二级页用 `STATE_BADGE[state]`（=执行中）→ 两套口径；②停止线程若卡在 adb/设备释放，生命周期永不收敛 | 二级页改用**同一个** `badge_for()`；后端加 `_stop_watchdog()`（30s 未完成强制收敛成 `stop_error`）；UI 兜底轮询超时（120s）后本地强制退出瞬态 |
+| 5 | 最小宽度只能放 2 张卡片 | `_update_grid` 用 `viewport().width()`：算 3 列时滚动条还没出现，真实可用宽度少 12px，最后一列被压到滚动条下 | 列数按 `viewport - 滚动条宽 - 4px` 计算；`rangeChanged` 时重算（带"尺寸未变就不设"防死循环） |
+| 6 | 截图没提示、toast 重叠且臃肿 | toast 容器 `setFixedSize(layout.sizeHint())` 得到 **1×1**，气泡被父控件裁掉；`adjustSize` 在宽度未定前算高度也算少 | ①`Toast` 先定宽再 `heightForWidth`，气泡背景自绘；②`ToastManager` 手工从下往上排并让容器**覆盖全部气泡**（1×1 是"看不见"的真因）；③最多 3 条、超出顶掉最旧；④内边距/字号收紧（单行 35px 高） |
+
+**B. 其它**
+
+* `_on_launch_status` 的 `done` 分支现在会顺手 `_begin_lifecycle("start")`，让"一键启动→起调度器"这段也有阶段文案；
+* `stopping` 的 UI 文案与卡片角标共用一份状态映射，杜绝"卡片说空闲、页面说执行中"。
+
+**C. 回归**
+
+`verify_qt_widgets_smoke.py` 新增 `Round11FeedbackTest`（6 项：底部滚轮不取消/上翻才取消、
+toast 最多 3 条且不重叠不越界、1000px 下 ≥3 列、启动门禁（一键启动中/模拟器未开/火影未开）、
+状态不满足时不发启动请求、键位预检失败不打开对话框）；
+`verify_scheduler_async_lifecycle.py` 新增停止看门狗用例（13 项）。
+全量 **84 脚本**通过。
+
+### 11.28 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

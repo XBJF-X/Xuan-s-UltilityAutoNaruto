@@ -152,6 +152,11 @@ class KeymapDialog(QDialog):
 
         footer = QHBoxLayout()
         footer.addStretch(1)
+        # 截图失败（模拟器没开/没进训练场）时给一次重试，不用关窗口重进
+        self.retry_btn = text_button("重新获取画面", "RefreshOutlined")
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(self.start)
+        footer.addWidget(self.retry_btn)
         cancel = text_button("关闭")
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
@@ -170,6 +175,9 @@ class KeymapDialog(QDialog):
     # ---------------------------------------------------------------- 流程
     def start(self) -> None:
         """先预检，再取截图（由调用方 show 之后调用）。"""
+        if self._http is None:
+            return
+        self.retry_btn.setVisible(False)
         self.hint.setText("正在检查串口/截图参数…")
         self._http.post(f"/api/scheduler/precheck/{self.config_id}", timeout=60.0)
 
@@ -211,6 +219,7 @@ class KeymapDialog(QDialog):
         # → 用户看到的是"解码没报错，但画面一整片空白"。
         self.scroll.setWidget(board)
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.retry_btn.setVisible(False)
         self.hint.setText(
             f"拖动 1~{KEY_COUNT} 号键位到训练场对应按钮上，然后点「保存键位」"
             f"（参考坐标 {REF_W}×{REF_H}）")
@@ -223,6 +232,7 @@ class KeymapDialog(QDialog):
 
     def _refuse(self, reason: str) -> None:
         self.save_btn.setEnabled(False)
+        self.retry_btn.setVisible(True)
         self.hint.setText(
             f"无法打开键位配置：{reason}\n"
             "请先启动模拟器、进入游戏，并打开到**训练场的键位编辑页**后再试。")

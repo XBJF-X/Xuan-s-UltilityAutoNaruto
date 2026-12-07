@@ -859,7 +859,26 @@ class SchedulerService:
                 target=self._run_stop, args=(reason,),
                 name=f"stop-{id(self)}", daemon=True)
             self._stop_thread.start()
+            # 看门狗：停止流程里有 adb/连点/设备释放等不可控阻塞，
+            # 万一卡住不能让界面永远停在"停止中"（用户反馈第 4 条）。
+            threading.Thread(target=self._stop_watchdog, daemon=True,
+                             name=f"stop-watch-{id(self)}").start()
         return StartOutcome(ok=True, code="accepted", detail="已开始停止")
+
+    def _stop_watchdog(self, timeout: float = 30.0) -> None:
+        """停止超时兜底：把生命周期收敛成"失败"，界面才能退出"停止中"。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            thread = self._stop_thread
+            if thread is None or not thread.is_alive():
+                return                      # 正常收尾，什么都不用做
+            time.sleep(0.5)
+        thread = self._stop_thread
+        if thread is not None and thread.is_alive():
+            self.logger.error("停止调度器超过 %.0fs 仍未完成，强制收敛状态", timeout)
+            self.running = False
+            self._finish_lifecycle(
+                "stop", error=f"停止超时（>{timeout:.0f}s），请查看日志或重启程序")
 
     def _run_stop(self, reason: str) -> None:
         try:

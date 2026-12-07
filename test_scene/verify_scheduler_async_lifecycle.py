@@ -204,6 +204,25 @@ class AsyncStopTest(unittest.TestCase):
         gate.set()
         thread.join(3)
 
+    def test_watchdog_converges_stuck_stop(self):
+        """停止卡住时看门狗要收敛状态，不能让界面永远停在"停止中"。"""
+        svc, store = _fake_service()
+        svc.running = True
+        gate = threading.Event()
+        svc._set_phase("stop", "stop:begin", "正在停止调度器…")
+        stuck = threading.Thread(target=gate.wait, args=(3,), daemon=True)
+        stuck.start()
+        svc._stop_thread = stuck
+        try:
+            svc._stop_watchdog(timeout=0.3)
+            status = store.state.get_status()
+            self.assertFalse(status["stopping"], "看门狗必须把 stopping 收敛掉")
+            self.assertIn("超时", status["stop_error"])
+            self.assertFalse(svc.running)
+        finally:
+            gate.set()
+            stuck.join(3)
+
 
 class RouteContractTest(unittest.TestCase):
 

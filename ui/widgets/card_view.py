@@ -92,6 +92,9 @@ class CardView(QListView):
 
     card_clicked = Signal(str)
     card_action = Signal(str, str)
+    #: 卡片之间的最小/最大间距（按视口宽度自适应，见 `_update_grid`）
+    MIN_GAP = px(8)
+    MAX_GAP = px(24)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -101,19 +104,67 @@ class CardView(QListView):
         self.setWrapping(True)
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setMovement(QListView.Movement.Static)
-        # 自己定网格尺寸（含间距），否则 IconMode 会把 spacing 算两次，1300 宽只能放 3 列
+        # 自己定网格尺寸（含间距），否则 IconMode 会把 spacing 算两次
         self.setSpacing(0)
-        self.setGridSize(QSize(CARD_W + px(14), CARD_H + px(14)))
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QListView.Shape.NoFrame)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.viewport().setContentsMargins(0, 0, 0, 0)
         self.setMouseTracking(True)          # 悬停描边需要
         self.setItemDelegate(CardDelegate(self))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
         self.clicked.connect(self._on_clicked)
+        self._action_gate = None        # (card, action) -> (enabled, reason)
+        self.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
+        self._update_grid()
+
+    def set_action_gate(self, gate) -> None:
+        """由主窗口注入右键菜单门禁（启动前检查模拟器/火影状态）。"""
+        self._action_gate = gate
+
+    # ---- 网格自适应 ----
+    def _update_grid(self) -> None:
+        """按**可用宽度**算列间距。
+
+        用户反馈：滚动条占掉一块宽度后，最小宽度下只能放 2 张卡。这里不用固定间距，
+        而是"能放几列就放几列，剩余宽度平均分配成间距"，卡片尺寸本身不变。
+
+        注意：必须**预留滚动条宽度**。只看 `viewport().width()` 会自激——算完 3 列后
+        滚动条出现、viewport 变窄，实际只排得下 2 列（正是用户看到的现象）。
+        """
+        # 用"视口宽 - 滚动条宽"做可用宽度：只看 viewport 会在滚动条首次出现时算错
+        # （960 算 3 列，实际只有 948），最后一列被压到滚动条下面，看起来就像"只能放 2 张"。
+        bar_w = self.verticalScrollBar().sizeHint().width()
+        avail = self.viewport().width()
+        if avail <= 0:
+            avail = self.width() - bar_w - self.frameWidth() * 2
+        if avail <= 0:
+            self.setGridSize(QSize(CARD_W + self.MIN_GAP, CARD_H + self.MIN_GAP))
+            return
+        # 再留 4px 余量：整好整除时 Qt 会把最后一列换行
+        avail = max(1, avail - bar_w - 4)
+        columns = max(1, avail // (CARD_W + self.MIN_GAP))
+        gap = int((avail - columns * CARD_W) / columns)
+        gap = max(self.MIN_GAP, min(self.MAX_GAP, gap))
+        size = QSize(CARD_W + gap, CARD_H + gap)
+        if size != self.gridSize():          # 避免 rangeChanged → 再算 → 死循环
+            self.setGridSize(size)
+
+    def _on_scroll_range_changed(self, _min: int, _max: int) -> None:
+        """滚动条出现/消失会改变可视宽度：重新算一次，否则最后一列会被压到滚动条下。"""
+        self._update_grid()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_grid()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_grid()
 
     # ---- 对外 ----
     def set_cards(self, cards: list[CardData]) -> None:
@@ -151,6 +202,17 @@ class CardView(QListView):
             action = menu.addAction(
                 icons.icon(icon_name or "", COLORS["text_secondary"], 16), text)
             action.triggered.connect(lambda _=False, k=key: self.card_action.emit(card.id, k))
+            # 门禁：一键启动进行中/条件未满足时置灰，并把原因挂在 tooltip 上
+            enabled, reason = True, ""
+            if callable(self._action_gate):
+                try:
+                    enabled, reason = self._action_gate(card, key)
+                except Exception:               # 门禁实现出错不能连菜单都打不开
+                    enabled, reason = True, ""
+            if not enabled:
+                action.setEnabled(False)
+                if reason:
+                    action.setToolTip(reason)
         menu.exec(self.viewport().mapToGlobal(pos))
 
 

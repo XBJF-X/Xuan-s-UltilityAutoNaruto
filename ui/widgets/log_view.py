@@ -251,19 +251,22 @@ class _LogListView(QListView):
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         bar = self.verticalScrollBar()
+        before = bar.value()
         angle = event.angleDelta().y()
         pixel = event.pixelDelta().y()
         if angle:
-            bar.setValue(bar.value() - int(round(angle / 120.0 * ROW_H * 3)))
-            self.user_scrolled.emit()
-            event.accept()
+            bar.setValue(before - int(round(angle / 120.0 * ROW_H * 3)))
+        elif pixel:
+            bar.setValue(before - pixel)
+        else:
+            super().wheelEvent(event)
             return
-        if pixel:
-            bar.setValue(bar.value() - pixel)
+        event.accept()
+        # 只有**真的往上翻了**才算"用户想看历史"。
+        # 旧实现只要滚轮事件就发 user_scrolled：鼠标扫过日志区、或已经在底部还往下滚，
+        # 都会把"自动滚动"关掉（用户反馈：一进二级页自动滚动就没了）。
+        if bar.value() < before:
             self.user_scrolled.emit()
-            event.accept()
-            return
-        super().wheelEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
@@ -378,10 +381,10 @@ class LogView(QWidget):
         self.view.setWordWrap(False)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._show_menu)
-        # 只有"用户滚动"才取消自动滚动（程序追加日志导致的 valueChanged 不算）
+        # 只有"用户主动往上翻"才取消自动滚动（程序追加日志导致的 valueChanged 不算）
         self.view.user_scrolled.connect(self._on_user_scrolled)
-        self.view.verticalScrollBar().sliderMoved.connect(
-            lambda _value: self._on_user_scrolled())
+        # 拖滚动条：只有拖离底部才取消（拖到底部反而应该恢复）
+        self.view.verticalScrollBar().sliderMoved.connect(self._on_slider_moved)
 
         self.empty = QLabel("暂无日志")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -459,8 +462,18 @@ class LogView(QWidget):
             self._scroll_to_bottom()
 
     def _on_user_scrolled(self) -> None:
-        """用户主动滚动 → 取消自动滚动（程序滚动不会走到这里）。"""
+        """用户主动**往上翻** → 取消自动滚动（程序滚动不会走到这里）。"""
         if self.follow_btn.isChecked():
+            self.follow_btn.setChecked(False)
+
+    def _on_slider_moved(self, value: int) -> None:
+        """拖动滚动条：拖离底部才取消；拖回底部则恢复跟随。"""
+        bar = self.view.verticalScrollBar()
+        at_bottom = value >= bar.maximum() - 2
+        if at_bottom:
+            if not self.follow_btn.isChecked():
+                self.follow_btn.setChecked(True)
+        elif self.follow_btn.isChecked():
             self.follow_btn.setChecked(False)
 
     def selected_text(self) -> str:

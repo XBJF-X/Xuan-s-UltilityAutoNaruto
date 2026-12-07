@@ -1,19 +1,24 @@
 # -*- coding: utf-8 -*-
-"""右下角轻提示（Toast）：不拦截鼠标、3 秒自动消失、支持排队。
+"""右下角轻提示（Toast）：不拦截鼠标、3 秒自动消失、最多 3 条。
 
-用户要求：「截图成功/失败应该有提示，但是不能做成弹窗，让用户还要再点一下」。
-所以这里用浮层而不是 QMessageBox：
+用户要求：
+* 截图/开关等动作要有提示，但**不能弹窗**（不想再点一下）；
+* 频繁开关时不能重叠 —— 最多 3 条，最旧的被顶掉；
+* 高度别太臃肿。
 
-* 不夺取焦点、不拦鼠标（``WA_TransparentForMouseEvents``）；
-* 最多同时显示 3 条，超出时最旧的立刻消失；
-* 颜色语义与主题一致：success 绿 / error 红 / info 蓝。
+实现要点（上一版踩过的坑都写在这里）：
+1. **标签高度按宽度算**：先定宽再 `heightForWidth`，否则换行行数算少、底部被裁；
+2. **容器必须覆盖所有气泡**：子控件会被父控件裁切，容器只有 1×1 时气泡自然"消失"；
+3. 不用 QVBoxLayout 定几何：layout 的 sizeHint 在动态 addWidget 后未必立即有效，
+   这里手工从下往上排（最新的贴角落），几何完全可控；
+4. 气泡背景自己画（`QWidget` 默认不绘制 stylesheet 背景，除非开 StyledBackground）。
 """
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QFontMetrics
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QRectF, QTimer, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QLabel, QWidget
 
 from ui.resources.theme import COLORS, px
 
@@ -24,91 +29,112 @@ LEVEL_STYLE = {
     "info": (COLORS["primary"], COLORS["primary_bg"], COLORS["primary"]),
 }
 MAX_TOASTS = 3
+MAX_LINES = 6
+
+
+def _clamp_text(text: str) -> str:
+    """超长提示按行截断（超过 MAX_LINES 行加省略号），避免糊满半个屏幕。"""
+    lines = str(text).splitlines() or [str(text)]
+    if len(lines) <= MAX_LINES:
+        return str(text)
+    return "\n".join(lines[:MAX_LINES - 1] + ["…"])
 
 
 class Toast(QWidget):
-    """单条提示。"""
+    """单条提示（自绘气泡 + 内部文字标签）。"""
 
-    MAX_WIDTH = px(420)
-    MAX_LINES = 6
+    MAX_WIDTH = px(360)
+    PAD_H = px(10)
+    PAD_V = px(6)
 
     def __init__(self, text: str, level: str, parent: QWidget) -> None:
         super().__init__(parent)
         fg, bg, border = LEVEL_STYLE.get(level, LEVEL_STYLE["info"])
+        self._fg, self._bg, self._border = fg, bg, border
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        label = QLabel(_clamp_text(text), self)
-        label.setWordWrap(True)
-        # 先把宽度定下来，再让布局算高度。
-        # 旧实现只设 maximumWidth 就 adjustSize()：此时宽度未定，换行行数算少了，
-        # 标签比容器高 → 被父控件裁掉（用户看到的"提示显示不全"）。
-        metrics = QFontMetrics(label.font())
-        text_w = min(metrics.horizontalAdvance(label.text()), self.MAX_WIDTH - px(24))
-        label.setFixedWidth(max(px(120), text_w + px(24)))
-        label.setStyleSheet(
-            f"QLabel {{ color: {fg}; background: {bg};"
-            f" border: 1px solid {border}; border-radius: {px(6)}px;"
-            f" padding: {px(6)}px {px(12)}px; }}")
-        layout.addWidget(label)
-        label.adjustSize()
-        self.setFixedSize(label.sizeHint().expandedTo(label.size()))
+        self.text = _clamp_text(text)
 
+        self.label = QLabel(self.text, self)
+        self.label.setWordWrap(True)
+        self.label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.label.setStyleSheet(f"QLabel {{ color: {fg}; background: transparent; }}")
 
-def _clamp_text(text: str) -> str:
-    """过长的提示按行截断（超过 MAX_LINES 行加省略号），避免糊满半个屏幕。"""
-    lines = str(text).splitlines() or [str(text)]
-    if len(lines) <= Toast.MAX_LINES:
-        return str(text)
-    return "\n".join(lines[:Toast.MAX_LINES - 1] + ["…"])
+        # 1) 先算宽度：最长单行宽 + 左右内边距，超过 MAX_WIDTH 就换行
+        metrics = QFontMetrics(self.label.font())
+        longest = max((metrics.horizontalAdvance(line)
+                       for line in self.text.splitlines() or [""]), default=0)
+        label_w = max(px(80), min(longest, self.MAX_WIDTH - self.PAD_H * 2))
+
+        # 2) 用这个宽度算**真实**高度（换行后的行数），再加内边距
+        text_h = self.label.heightForWidth(label_w)
+        if text_h <= 0:
+            text_h = metrics.height()
+        self.setFixedSize(label_w + self.PAD_H * 2, text_h + self.PAD_V * 2)
+        self.label.setGeometry(self.PAD_H, self.PAD_V, label_w, text_h)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(self._border), 1))
+        painter.setBrush(QColor(self._bg))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
+                                px(6), px(6))
+        painter.end()
 
 
 class ToastManager(QWidget):
-    """挂在主窗口右下角的提示容器。"""
+    """挂在主窗口右下角的提示容器（自身透明、不拦鼠标）。"""
 
-    MARGIN = px(18)
+    MARGIN = px(16)
+    SPACING = px(6)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(px(6))
         self._items: list[Toast] = []
-        self.raise_()
 
     def show_message(self, text: str, level: str = "info", timeout: int = 3000) -> None:
         if not text:
             return
         toast = Toast(text, level, self)
         self._items.append(toast)
-        self._layout.addWidget(toast)
+        # 最多 3 条：超出时把**最旧**的顶掉（用户要求）
         while len(self._items) > MAX_TOASTS:
-            self._drop(self._items[0])
+            self._drop(self._items[0], relayout=False)
         self._relayout()
         QTimer.singleShot(timeout, lambda t=toast: self._drop(t))
 
-    def _drop(self, toast: Toast) -> None:
+    def _drop(self, toast: Toast, relayout: bool = True) -> None:
         if toast not in self._items:
             return
         self._items.remove(toast)
-        self._layout.removeWidget(toast)
         toast.setParent(None)
         toast.deleteLater()
-        self._relayout()
+        if relayout:
+            self._relayout()
 
     def _relayout(self) -> None:
+        """手工从下往上排：最新的贴右下角，旧的往上堆。"""
         parent = self.parentWidget()
         if parent is None:
             return
-        # 按内容定尺寸（fixed 的 toast 不会被压缩，高度才是真实需要的）
-        hint = self._layout.sizeHint()
-        self.setFixedSize(max(1, hint.width()), max(1, hint.height()))
-        x = min(max(self.MARGIN, parent.width() - self.width() - self.MARGIN),
-                max(0, parent.width() - self.width()))
-        y = min(max(self.MARGIN, parent.height() - self.height() - self.MARGIN),
-                max(0, parent.height() - self.height()))
-        self.move(max(0, x), max(0, y))
+        if not self._items:
+            self.resize(1, 1)
+            return
+        total_h = (sum(t.height() for t in self._items)
+                   + self.SPACING * (len(self._items) - 1))
+        total_w = max(t.width() for t in self._items)
+        x = max(self.MARGIN, parent.width() - self.MARGIN - total_w)
+        y = max(self.MARGIN, parent.height() - self.MARGIN - total_h)
+        # 容器必须覆盖所有气泡：否则子控件被父控件裁掉（上一版"提示看不见"的原因）
+        self.setGeometry(x, y, total_w, total_h)
+        cursor = total_h
+        for toast in reversed(self._items):     # 最新的在最下面
+            cursor -= toast.height()
+            toast.move(0, cursor)
+            toast.show()
+            cursor -= self.SPACING
+        self.show()
         self.raise_()
 
 

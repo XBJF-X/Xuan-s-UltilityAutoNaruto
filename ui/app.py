@@ -50,6 +50,9 @@ ACTION_LABEL = {
     "open_log": "打开日志目录",
 }
 
+#: 一键启动链路里的动作：彼此互斥（"一键启动"已经包含开模拟器/开火影/启动调度器）
+LAUNCH_ACTIONS = {"start", "run_once", "emu_start", "game_start", "launch_chain"}
+
 
 # ------------------------------------------------------------------ 基础控件
 class GradientLabel(QLabel):
@@ -280,6 +283,10 @@ class MainWindow(QMainWindow):
         self._pending_setting_key: str = ""
         #: 截图请求来源：{config_id: 是否全局动作}
         self._pending_shots: dict[str, bool] = {}
+        #: 最近一次查到的运行状态 {config_id: {emulator, game, serial, detail}}
+        self._runtime_state: dict[str, dict] = {}
+        #: 等待门禁结果再执行的启动动作 {config_id: action}
+        self._pending_run_action: dict[str, str] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
         self._startup_shown = False
@@ -318,6 +325,8 @@ class MainWindow(QMainWindow):
         self.detail.config_requested.connect(self._open_config_page)
         self.detail.field_changed.connect(self._on_detail_field_changed)
         self.detail.config_changed.connect(self._on_config_changed)
+        self.detail.keymap_failed.connect(
+            lambda reason: self.toast(f"键位配置：{reason}", "error", 6000))
         self.detail.task_params_saved.connect(self._on_task_params_saved)
         self.detail.feedback_requested.connect(self._open_log_dir)
         self.detail.task_config_requested.connect(self._on_task_config_requested)
@@ -348,6 +357,7 @@ class MainWindow(QMainWindow):
         body_layout.addWidget(self.status)
 
         self.home = CardView()
+        self.home.set_action_gate(self._card_action_gate)
         self.home.setModel(CardModel([], self.home))
         self.home.card_clicked.connect(self._on_card_clicked)
         self.home.card_action.connect(self._on_card_action)
@@ -462,8 +472,14 @@ class MainWindow(QMainWindow):
             self._http.get(f"/api/utils/open-log-dir?config_id={card_id}")
             self._status(f"{card_id}：正在打开日志目录…")
             return
+        # 一键启动已经包含了「开模拟器 → 开火影 → 启动调度器」，
+        # 进行中就不允许再执行其中任何一步（用户第 2 条）。
+        if action in LAUNCH_ACTIONS and self._launch_busy(card_id):
+            self.toast("一键启动正在进行中，请等它跑完", "info")
+            return
         if action in ("start", "run_once"):
-            self._start_scheduler(card_id)
+            # 启动调度器前先确认模拟器与火影都在运行，否则直接给出该点哪个
+            self._gate_then_run(card_id, action)
             return
         if action == "pause":
             self._stop_scheduler(card_id)
@@ -484,6 +500,51 @@ class MainWindow(QMainWindow):
         if action == "launch_chain":
             self._launch_phase.pop(card_id, None)   # 新一轮：清掉上一轮的终态
             self._launch_poll(card_id, 0)
+
+    # ---- 启动门禁（模拟器 / 火影 / 一键启动排他）----
+    def _launch_busy(self, config_id: str) -> bool:
+        """一键启动是否还在跑（进行中就禁止再点其它启动）。"""
+        phase = str(self._launch_phase.get(config_id) or "")
+        if phase in ("", "done", "failed"):
+            return False
+        return True
+
+    def _card_action_gate(self, card, action: str) -> tuple[bool, str]:
+        """右键菜单门禁：返回 (是否可点, 置灰原因)。"""
+        if action in LAUNCH_ACTIONS and self._launch_busy(card.id):
+            return False, "一键启动进行中，请等它跑完"
+        if action in ("start", "run_once"):
+            state = self._runtime_state.get(card.id) or {}
+            if state:
+                if not state.get("emulator", True):
+                    return False, "模拟器未启动：请先「启动模拟器」或「一键启动」"
+                if not state.get("game", True):
+                    return False, "火影忍者未启动：请先「启动火影」或「一键启动」"
+        return True, ""
+
+    def _gate_then_run(self, config_id: str, action: str) -> None:
+        """查一次运行状态，条件满足才真正启动调度器。"""
+        if self._http is None:
+            return
+        self._pending_run_action[config_id] = action
+        self._http.get(f"/api/device/{config_id}/runtime-state", timeout=20.0)
+
+    def _apply_runtime_state(self, config_id: str, data: dict) -> None:
+        """记录状态 → 决定"放行启动"还是"告诉用户该先点什么"。"""
+        self._runtime_state[config_id] = dict(data or {})
+        action = self._pending_run_action.pop(config_id, "")
+        if not action:
+            return                               # 只是刷新状态（菜单门禁用）
+        state = self._runtime_state[config_id]
+        if not state.get("emulator"):
+            self.toast("模拟器未启动：请先「启动模拟器」或直接「一键启动」", "error", 6000)
+            self._status(f"{config_id}：模拟器未启动，已取消启动调度器")
+            return
+        if not state.get("game"):
+            self.toast("火影忍者未启动：请先「启动火影」或直接「一键启动」", "error", 6000)
+            self._status(f"{config_id}：火影未启动，已取消启动调度器")
+            return
+        self._start_scheduler(config_id)
 
     def open_detail(self, card_id: str) -> None:
         """进入二级页：演示模式灌假数据，真实模式用最近的 snapshot。"""
@@ -638,7 +699,14 @@ class MainWindow(QMainWindow):
         attempts = self._lifecycle_polls[config_id]
         if attempts >= 60:          # ≈120s
             self._lifecycle_polls.pop(config_id, None)
-            self._status(f"{config_id}：启动/停止等待超时，请查看日志面板")
+            # 本地也强制收敛：不能让界面永远停在"启动中/停止中"
+            card = next((c for c in self._all_cards if c.id == config_id), None)
+            if card is not None and card.state in ("starting", "stopping"):
+                card.state = "idle"
+                self.home.update_card(card)
+                if self._detail_cid == config_id:
+                    self.detail.set_card(card)
+            self._status(f"{config_id}：启动/停止等待超时，已停止等待（请查看日志）")
             return
         self._lifecycle_polls[config_id] = attempts + 1
         self._http.get(f"/api/scheduler/status/{config_id}")
@@ -689,6 +757,10 @@ class MainWindow(QMainWindow):
             return
         if path.startswith("/api/utils/log-history"):
             self._on_log_history(data, to_main="__global__" in path)
+            return
+        if path.split("?")[0].endswith("/runtime-state"):
+            cid = self._config_id_from(path)
+            self._apply_runtime_state(cid, data if isinstance(data, dict) else {})
             return
         if path.split("?")[0].endswith("/save-screenshot"):
             cid = self._config_id_from(path)
@@ -1067,6 +1139,10 @@ class MainWindow(QMainWindow):
         if phase != previous:
             self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
         self._launch_phase[config_id] = phase
+        # 终态只处理**一次**：轮询是 800ms 一次，之前在飞的响应会各触发一遍，
+        # 于是 done 之后反复 POST /scheduler/start（日志里那串"设置 控制模式"就是它）。
+        if phase in ("done", "error") and previous == phase:
+            return
         if phase == "done":
             self.detail.set_connection(True)
             snap = self._snapshots.get(config_id) or {}
@@ -1076,8 +1152,10 @@ class MainWindow(QMainWindow):
                 # 一键启动的最后一步：起调度器（前端编排，后端保持单一职责）
                 self._http.post(f"/api/scheduler/start/{config_id}")
                 self._status(f"{config_id}：一键启动完成，已请求启动调度器")
+                self._begin_lifecycle(config_id, "start", "正在启动调度器…")
         elif phase == "error":
             self._status(f"{config_id}：一键启动失败 —— {message}")
+            self.toast(f"一键启动失败：{message}", "error", 6000)
 
     # ---- 配置增删改 ----
     def _card_name(self, config_id: str) -> str:

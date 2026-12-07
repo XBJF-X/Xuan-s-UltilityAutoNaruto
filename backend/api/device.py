@@ -270,6 +270,60 @@ def check_environment(config_id: str):
     return result
 
 
+@router.get("/{config_id}/runtime-state")
+def get_runtime_state(config_id: str):
+    """模拟器/游戏当前是否已经在跑（卡片右键菜单的门禁用）。
+
+    * ``emulator``：配置里的串口出现在 ``adb devices`` 列表里；
+    * ``game``：``adb shell pidof com.tencent.KiHan`` 有输出（返回非空 pid）。
+
+    同步路由：里面有两次 adb 子进程调用，不能跑在事件循环线程上。
+    任何一步失败都只影响该字段（不会 500），前端据此决定是否允许"启动调度器"。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    serial = _config_serial(cfg)
+    from backend.runtime.adb_env import build_adb_command
+
+    def _adb(*args) -> tuple[bool, str]:
+        cmd = build_adb_command(*args)
+        if not cmd:
+            return False, "adb 不可用"
+        if serial:
+            cmd = [cmd[0], "-s", serial, *cmd[1:]]
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=8,
+                                  encoding="utf-8", errors="ignore")
+        except subprocess.TimeoutExpired:
+            return False, "adb 无响应"
+        except Exception as e:                       # adb 缺失/权限问题等
+            return False, f"adb 调用失败: {e}"
+        return done.returncode == 0, (done.stdout or "")
+
+    emulator = False
+    game = False
+    detail = ""
+    if serial:
+        ok, serials = _adb("devices")
+        if ok:
+            lines = [line.strip() for line in serials.splitlines()[1:] if line.strip()]
+            online = {line.split()[0] for line in lines
+                      if len(line.split()) >= 2 and line.split()[1] == "device"}
+            emulator = serial in online
+            if not emulator:
+                detail = f"模拟器未就绪（adb 里没有 {serial}）"
+        else:
+            detail = "adb 未就绪"
+    else:
+        detail = "未配置串口"
+
+    if emulator:
+        ok, out = _adb("shell", "pidof", "com.tencent.KiHan")
+        game = bool(ok and str(out).strip())
+    return {"emulator": emulator, "game": game, "serial": serial, "detail": detail}
+
+
 @router.get("/{config_id}/serial-list", response_model=SerialListResponse)
 def get_serial_list(config_id: str):
     """获取已连接的 ADB 设备串口列表（同步路由：adb 子进程调用）"""
