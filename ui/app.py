@@ -333,7 +333,7 @@ class MainWindow(QMainWindow):
         self.detail.keymap_failed.connect(
             lambda reason: self.toast(f"键位配置：{reason}", "error", 6000))
         self.detail.task_params_saved.connect(self._on_task_params_saved)
-        self.detail.feedback_requested.connect(self._open_log_dir)
+        self.detail.feedback_requested.connect(self._open_feedback_dialog)
         self.detail.task_config_requested.connect(self._on_task_config_requested)
         self.detail.execute_task.connect(self._on_execute_task)
         self.detail.toggle_task.connect(self._on_toggle_task)
@@ -1372,6 +1372,19 @@ class MainWindow(QMainWindow):
         self._http.put("/api/settings/",
                        {"section": "助手设置", "key": "启动提示", "value": "False"})
         self._status("已关闭启动提示（设置 → 启动提示）")
+
+    def _open_feedback_dialog(self, config_id: str = "") -> None:
+        """生成反馈包（统一待办 U1）：没后端/没配置时退回"打开日志目录"。"""
+        config_id = config_id or self._detail_cid
+        if self._http is None or not config_id:
+            self._open_log_dir(config_id)
+            return
+        from ui.dialogs.feedback import FeedbackDialog
+
+        data = next((c for c in self._all_cards if c.id == config_id), None)
+        username = data.name if data is not None else ""
+        dialog = FeedbackDialog(self._http, config_id, username, self)
+        dialog.exec()
 
     def _open_log_dir(self, config_id: str = "") -> None:
         if self._http is None:
