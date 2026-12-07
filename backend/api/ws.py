@@ -45,6 +45,9 @@ LOG_BATCH_MAX = 200
 # 单次发送超时：超过即判定慢客户端并断开（旧实现串行 await 且无超时，
 # 一个卡住的客户端会阻塞整轮广播）
 SEND_TIMEOUT = 2.0
+# 实时画面上限（fps）：20 是"再高也没有意义"的天花板，也防止客户端要 60fps 把
+# 模拟器截图接口打满（每帧都是一次 screen_cap + JPEG 编码）
+MAX_VIDEO_FPS = 20
 
 # 连接模式
 PROTOCOL_LEGACY = 0
@@ -104,6 +107,8 @@ class ConnState:
     seq: int = 0
     # 空集合 = 订阅全部（兼容旧前端：它们从不发送 subscribe）
     config_ids: set = field(default_factory=set)
+    #: 实时画面订阅：{config_id: fps}（v0.18：卡片/二级页按 10~15fps 推帧）
+    video: dict = field(default_factory=dict)
 
     def next_seq(self) -> int:
         self.seq += 1
@@ -224,6 +229,39 @@ class ConnectionManager:
         """同一次事件按连接能力分别发 legacy 帧与 v1 信封（双写兼容）"""
         await self.broadcast(legacy_message, config_id=config_id)
         await self.broadcast_envelope(v1_type, payload, config_id=config_id)
+
+    # ---- 实时画面（v0.18：卡片墙 10fps / 二级页 15fps）----
+
+    def set_video(self, websocket: WebSocket, config_id: str, fps: int) -> None:
+        """客户端订阅/退订某个配置的实时画面（fps<=0 表示退订）。"""
+        state = self._connections.get(websocket)
+        if state is None:
+            return
+        if not config_id:
+            return
+        if fps > 0:
+            state.video[config_id] = int(fps)
+        else:
+            state.video.pop(config_id, None)
+
+    def video_targets(self) -> dict:
+        """所有连接里"被订阅的配置 → 目标 fps"（多连接取最大值）。"""
+        targets: dict[str, int] = {}
+        for state in list(self._connections.values()):
+            for config_id, fps in list(state.video.items()):
+                targets[config_id] = max(targets.get(config_id, 0), int(fps))
+        return targets
+
+    async def broadcast_video(self, config_id: str, payload: dict) -> None:
+        """只发给**订阅了该配置**的连接（画面帧不经 config_ids 过滤，避免漏发）。"""
+        dead = []
+        for websocket, state in list(self._connections.items()):
+            if config_id not in state.video:
+                continue
+            if not await self._send(websocket, {"type": "video.frame", **payload}):
+                dead.append(websocket)
+        for conn in dead:
+            self.disconnect(conn)
 
     # ---- 既有语义的四个广播入口（现在都是双写） ----
 
@@ -454,6 +492,18 @@ async def _handle_client_message(websocket: WebSocket, data: str) -> None:
         manager.set_protocol(websocket, protocol, config_ids)
         # 协商完成后再发一次 hello，便于客户端确认服务端能力
         await manager.send_hello(websocket)
+        return
+    if message.get("type") in ("video.subscribe", "video.unsubscribe"):
+        # 实时画面订阅：只登记，真正抓帧由 preview_stream 的后台线程负责
+        config_id = str(message.get("config_id") or "")
+        if message["type"] == "video.subscribe":
+            try:
+                fps = int(message.get("fps") or 0)
+            except (TypeError, ValueError):
+                fps = 0
+            manager.set_video(websocket, config_id, max(0, min(fps, MAX_VIDEO_FPS)))
+        else:
+            manager.set_video(websocket, config_id, 0)
         return
     logger.debug("忽略未知客户端消息类型: %s", message.get("type"))
 

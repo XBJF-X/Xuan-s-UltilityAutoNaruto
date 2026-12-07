@@ -152,6 +152,13 @@ async def lifespan(app: FastAPI):
     else:
         logging.getLogger("WebSocket").warning("ws 模块导入失败，跳过 WebSocket 日志推送")
 
+    # 2-1. v0.18：实时画面推送线程（WS 订阅才抓帧；无人订阅时空转 5Hz，零开销）
+    try:
+        from backend.api.preview import preview_stream
+        preview_stream.start()
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("实时画面推送启动失败: %s", e)
+
     # 2-0. adb server 预热（后台线程，不阻塞启动）：程序退出时会 adb kill-server
     #      （issue #4），下次首次访问 adb 要付 3~5.5s 冷启动；若等到用户点「启动调度器」
     #      才开始拉起，预检的 5s 预算常常不够 → 假报"串口未在 adb 设备列表中发现"。
@@ -180,6 +187,13 @@ async def lifespan(app: FastAPI):
     yield  # 应用运行期间
 
     # ---- 关闭逻辑 ----
+    # 先停实时画面推送（它在抓 device.screen_cap，必须先于调度器停止，否则会和
+    # 释放设备的动作抢同一个连接）
+    try:
+        from backend.api.preview import preview_stream
+        preview_stream.stop()
+    except Exception as e:
+        logging.getLogger("WebSocket").warning("实时画面推送停止失败: %s", e)
     # 先停调度器（停任务 → 等连点/任务线程收尾 → 释放设备并清残留触点），
     # 再释放数据库引擎；否则任务线程会被硬杀在连点批次中途，设备端 evdev MT slot
     # 停在按下态（表现为"之后点一下屏幕就同时触发所有预设坐标"）。
