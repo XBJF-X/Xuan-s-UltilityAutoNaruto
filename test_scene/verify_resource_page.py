@@ -105,6 +105,18 @@ class _FakeHttp:
     def get(self, path, timeout=None):
         self.calls.append(("GET", path))
 
+    def post(self, path, payload=None, timeout=None):
+        self.calls.append(("POST", path, payload))
+
+    def put(self, path, payload=None, timeout=None):
+        self.calls.append(("PUT", path, payload))
+
+    def delete(self, path, timeout=None):
+        self.calls.append(("DELETE", path))
+
+    def post_file(self, path, file_path, field="file", timeout=None):
+        self.calls.append(("POST_FILE", path, file_path))
+
     def get_bytes(self, path, timeout=None):
         self.calls.append(("BYTES", path))
 
@@ -180,10 +192,10 @@ class ResourcePageTest(unittest.TestCase):
         page, http = self._loaded()
         page.element_table.selectRow(1)          # 体力数值（OCR 区域）
         self.assertTrue(any("elements/el-a2/image" in call[1] for call in http.calls))
-        self.assertEqual(page._prop_values["名称"].text(), "体力数值")
+        self.assertEqual(page.name_edit.text(), "体力数值")
         self.assertEqual(page._prop_values["类型"].text(), "OCR区域")
-        self.assertEqual(page._prop_values["OCR最低分"].text(), "0.6")
-        self.assertIn("0.860", page._prop_values["坐标"].text())
+        self.assertAlmostEqual(page.ocr_spin.value(), 0.6, places=3)
+        self.assertAlmostEqual(page.ratio_x_spin.value(), 0.86, places=3)
         http.emit_bytes("/api/resource/elements/el-a2/image", _png_bytes())
         self.assertFalse(page.element_image.pixmap().isNull())
 
@@ -249,6 +261,251 @@ class ResourcePageTest(unittest.TestCase):
 
         page, _ = self._loaded()
         self.assertEqual(page.scene_list.item(0).data(SCENE_ID_ROLE), "scene-a")
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class ResourceEditTest(unittest.TestCase):
+    """S2.1b：场景/元素写操作（改名/改参数/换图/删除）的请求接线。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _loaded(self):
+        from ui.views.resource_page import ResourcePage
+
+        http = _FakeHttp()
+        page = ResourcePage(http)
+        self.addCleanup(page.deleteLater)
+        page.refresh()
+        http.emit_json("/api/resource/full", PAYLOAD)
+        return page, http
+
+    def _writes(self, http, method):
+        return [call for call in http.calls if call[0] == method]
+
+    # ---- 场景 ----
+    def test_add_scene(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QInputDialog.getText",
+                   return_value=("新场景", True)):
+            page._on_add_scene()
+        posts = self._writes(http, "POST")
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0][1].endswith("/api/resource/scenes"))
+        self.assertEqual(posts[0][2], {"name": "新场景"})
+
+    def test_add_scene_cancel_does_nothing(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QInputDialog.getText",
+                   return_value=("", False)):
+            page._on_add_scene()
+        self.assertEqual(self._writes(http, "POST"), [])
+
+    def test_rename_scene(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QInputDialog.getText",
+                   return_value=("新名字", True)):
+            page._on_rename_scene()
+        puts = self._writes(http, "PUT")
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][1], "/api/resource/scenes/scene-a")
+        self.assertEqual(puts[0][2], {"name": "新名字"})
+
+    def test_delete_scene_requires_confirm(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QMessageBox.question",
+                   return_value=__import__("PySide6.QtWidgets",
+                                           fromlist=["QMessageBox"]).QMessageBox.StandardButton.No):
+            page._on_delete_scene()
+        self.assertEqual(self._writes(http, "DELETE"), [], "取消确认不能删")
+
+    def test_delete_scene_confirmed(self):
+        from unittest.mock import patch
+
+        from PySide6.QtWidgets import QMessageBox
+
+        page, http = self._loaded()
+        with patch("ui.views.resource_page.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.Yes):
+            page._on_delete_scene()
+        deletes = self._writes(http, "DELETE")
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0][1], "/api/resource/scenes/scene-a")
+
+    # ---- 元素 ----
+    def test_save_element_sends_editor_values(self):
+        page, http = self._loaded()
+        page.element_table.selectRow(0)
+        page.name_edit.setText("返回按钮")
+        page.threshold_spin.setValue(0.91)
+        page.ratio_x_spin.setValue(0.123)
+        page.roi_w_spin.setValue(800)
+        page._on_save_element()
+        puts = self._writes(http, "PUT")
+        self.assertEqual(len(puts), 1)
+        path, payload = puts[0][1], puts[0][2]
+        self.assertEqual(path, "/api/resource/elements/el-a1")
+        self.assertEqual(payload["name"], "返回按钮")
+        self.assertAlmostEqual(payload["threshold"], 0.91, places=3)
+        self.assertAlmostEqual(payload["ratio_x"], 0.123, places=3)
+        self.assertEqual(payload["roi_width"], 800)
+        self.assertIsInstance(payload["symbol"], bool)
+
+    def test_save_element_rejects_empty_name(self):
+        page, http = self._loaded()
+        page.element_table.selectRow(0)
+        page.name_edit.setText("   ")
+        page._on_save_element()
+        self.assertEqual(self._writes(http, "PUT"), [])
+        self.assertIn("不能为空", page.hint.text())
+
+    def test_save_element_without_selection_hints(self):
+        page, http = self._loaded()
+        page._on_save_element()
+        self.assertEqual(self._writes(http, "PUT"), [])
+        self.assertIn("先选中", page.hint.text())
+
+    def test_replace_image_uploads_file(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        page.element_table.selectRow(0)
+        with patch("ui.views.resource_page.QFileDialog.getOpenFileName",
+                   return_value=("D:/tmp/element.png", "PNG")):
+            page._on_replace_image()
+        uploads = self._writes(http, "POST_FILE")
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(uploads[0][1], "/api/resource/elements/el-a1/image")
+        self.assertEqual(uploads[0][2], "D:/tmp/element.png")
+
+    def test_replace_image_cancel_does_nothing(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        page.element_table.selectRow(0)
+        with patch("ui.views.resource_page.QFileDialog.getOpenFileName",
+                   return_value=("", "")):
+            page._on_replace_image()
+        self.assertEqual(self._writes(http, "POST_FILE"), [])
+
+    def test_delete_element_confirmed(self):
+        from unittest.mock import patch
+
+        from PySide6.QtWidgets import QMessageBox
+
+        page, http = self._loaded()
+        page.element_table.selectRow(1)
+        with patch("ui.views.resource_page.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.Yes):
+            page._on_delete_element()
+        deletes = self._writes(http, "DELETE")
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0][1], "/api/resource/elements/el-a2")
+
+    # ---- 写回执 ----
+    def test_write_receipt_refreshes_and_keeps_selection(self):
+        page, http = self._loaded()
+        page.element_table.selectRow(1)
+        http.calls.clear()
+        http.emit_json("/api/resource/scenes/scene-a", {"ok": True})
+        self.assertIn("场景已更新", page.hint.text())
+        self.assertTrue(any(call[0] == "GET" and call[1].endswith("/resource/full")
+                            for call in http.calls), "写成功后要重新拉全量")
+
+    def test_element_write_failure_shows_hint(self):
+        page, http = self._loaded()
+        page.element_table.selectRow(0)
+        http.emit_json("/api/resource/elements/el-a1",
+                       {"detail": "同名元素已存在"})
+        self.assertIn("失败", page.hint.text())
+
+    def test_demo_mode_writes_are_blocked(self):
+        from ui.views.resource_page import ResourcePage
+
+        page = ResourcePage(None)
+        self.addCleanup(page.deleteLater)
+        page.refresh()
+        page._on_add_scene()
+        page._on_save_element()
+        self.assertIn("演示模式", page.hint.text())
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class MultipartUploadTest(unittest.TestCase):
+    """`HttpClient.post_file`：multipart 字段名与文件内容必须对（换图接口契约）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def test_post_file_sends_multipart(self):
+        import http.server
+        import tempfile
+        import threading
+        from pathlib import Path
+
+        from PySide6.QtCore import QEventLoop, QTimer
+
+        captured = {}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):                       # noqa: N802 - stdlib 接口
+                length = int(self.headers.get("Content-Length") or 0)
+                captured["body"] = self.rfile.read(length)
+                captured["content_type"] = self.headers.get("Content-Type", "")
+                captured["path"] = self.path
+                payload = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        tmp = Path(tempfile.mkdtemp(prefix="xuan_upload_")) / "shot.png"
+        tmp.write_bytes(_png_bytes())
+
+        from ui.api.client import HttpClient
+
+        client = HttpClient(port=port)
+        loop = QEventLoop()
+        results = []
+        client.json_ready.connect(lambda path, data: (results.append((path, data)),
+                                                     loop.quit()))
+        client.failed.connect(lambda path, msg: (results.append((path, msg)), loop.quit()))
+        client.post_file("/api/resource/elements/el-1/image", str(tmp))
+        QTimer.singleShot(8000, loop.quit)
+        loop.exec()
+
+        body = captured.get("body") or b""
+        self.assertIn(b'multipart/form-data', captured.get("content_type", "")
+                      .encode())
+        self.assertIn(b'name="file"', body, "字段名必须是 file（后端 UploadFile）")
+        self.assertIn(tmp.name.encode(), body, "文件名要带进 multipart")
+        self.assertIn(tmp.read_bytes(), body, "文件内容要原样上传")
+        self.assertTrue(results, "上传后必须有回执信号")
+        self.assertEqual(captured.get("path"), "/api/resource/elements/el-1/image")
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")

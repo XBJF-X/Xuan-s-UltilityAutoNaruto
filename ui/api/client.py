@@ -150,6 +150,35 @@ class HttpClient(QObject):
     def delete(self, path: str, timeout: float = 15.0) -> None:
         self._request("DELETE", path, None, timeout)
 
+    def post_file(self, path: str, file_path: str, *, field: str = "file",
+                  timeout: float = 60.0) -> None:
+        """multipart 上传单个文件（资源库换图用），成功后按 JSON 回调。
+
+        表情/图片接口（`POST /api/resource/elements/{id}/image`）收的是
+        ``UploadFile``（multipart 字段名 ``file``），普通 ``_request`` 只发 JSON。
+        """
+        import requests
+
+        url = base_url(self._port) + path
+
+        def call():
+            name = file_path.replace("\\", "/").rsplit("/", 1)[-1] or "upload.bin"
+            with open(file_path, "rb") as handle:
+                files = {field: (name, handle, "application/octet-stream")}
+                resp = requests.post(url, files=files, timeout=timeout)
+            resp.raise_for_status()
+            if not resp.content:
+                return {}
+            return resp.json()
+
+        def ok(data):
+            self.json_ready.emit(path, data)
+
+        def err(exc):
+            self.failed.emit(path, str(exc))
+
+        self._pool.start(_HttpJob(call, ok, err))
+
     def get_bytes(self, path: str, timeout: float = 4.0) -> None:
         """取原始字节（缩略图 JPEG）：不走 json 解析。"""
         import requests
