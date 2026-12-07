@@ -893,7 +893,60 @@ UI ──POST /start|stop──▶ async 路由：快速校验（404/版本拦�
 （生命周期字段）、`verify_qt_widgets_smoke.py`（+`Round8LayoutTest` 7 项）、
 `verify_launcher_ui_mode.py`（+幂等/force-restart 3 项）。全量 **81 脚本**通过。
 
-### 11.25 尚未做
+### 11.25 九轮反馈：6 个 bug + 卡片"正在执行" + 15fps 实时画面（2026-12-07）
+
+**A. 六个 bug（都有明确根因，不是"再试一次"）**
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 1 | 键位配置"截图解码失败（base64 非法）" | `GET /device/{id}/screenshot` 返回 **data URL**（`data:image/png;base64,...`），整串 `b64decode` 必炸 | 新增 `ui/api/image.py::decode_base64_image/to_pixmap`：剥 `data:` 前缀、去空白、补 padding |
+| 2 | 截图已保存的提示跑到主界面、日志也进主程序面板 | ①提示是窗口级 `toast`，不分页面；②后端用模块 logger `DeviceAPI`，`extract_config_id` 取不到 id → 归到主日志 | ①新增 `_notify_config()`：只在**该配置的二级界面**开着时弹 toast，主界面只更新状态栏；②`save_screenshot` 改用 `cfg.logger`（→ `ConfigService.Config_x` 频道） |
+| 3 | 模拟器已启动时点一键启动，报"调度器正在启动或已在运行中" | `start_async()` **先置 `running=True`**，而后台线程调用的 `start_with_outcome()` 入口第一句就是 `if self.running: return already_running` → 每次启动都自我否决 | `start_async` 不再预置 `running`（防重复靠 `_start_thread` 存活）；`_run_start` 遇到 `already_running` 视为"别人已启动成功"，不报失败 |
+| 6 | 启动提示"正在检查版本…"很吵 | 版本检查阶段被当成用户可见的阶段文案 | 改成 `start:prepare`「正在准备启动…」，紧接着就是「正在连接模拟器（MiniTouch）…」 |
+| 7 | 设置页 GithubPAT / MuMu / 雷电路径显示不全 | 表单 `FieldsStayAtSizeHint` + QLineEdit 默认 sizeHint ≈200px | `_widen()`：长字段 `setMinimumWidth(px(460))`（实测渲染 575px） |
+| 8 | 任务参数改完保存、再点回去又变回原值 | `tasks[任务]["执行参数"][参数]` 是 **`{"当前值": …}` 字典**，页面当成标量：INT `int(dict)` 抛错→一律 0；BOOL `str(dict)`→永远关；COMBOX 找不到索引→永远第一项 | `TaskParamsPage._pick_current()` 统一拆 `当前值`（兼容扁平旧数据） |
+
+> 第 3 条经真机日志确认：`Config_1` 在 14:26/14:28/14:29 反复出现「正在检查版本…」且**没有**后续阶段
+> ——正是"受理 → 线程立刻判定已在运行 → 假失败 → `running` 复位 → 再点又受理"的循环。
+
+**B. 卡片显示"正在执行 xxx"（替代运行时的"下次执行"）**
+
+* `CardData.current_task`；快照里 `status == 0` 的任务名即当前任务；
+* 运行中第二行显示「正在执行 追击晓组织」（主题蓝），非运行态仍显示「下次 05:01」；
+* 文本走 `elidedText`，长任务名不会溢出版心。
+
+**C. 15fps 实时画面（WS 推帧，取代 1fps HTTP 轮询）**
+
+```
+UI ──video.subscribe{config_id,fps}──▶ WS ──登记到 ConnState.video
+                                          │
+backend/api/preview.py 后台线程 30Hz 打拍 ─┘
+   └─ 只对**运行中**的配置 screen_cap() → JPEG(卡片 320 / 二级页 640) → video.frame
+```
+
+* 为什么不用 HTTP：每帧一次请求要过 ASGI + 线程池 + single-flight 闸门，且
+  `frame_cache.min_interval=0.7s` 天生到不了 15fps；
+* **只推运行中的配置**：此时 device 已存在，`screen_cap()` 是 LD/MuMu DLL 的内存拷贝
+  （2~6ms），不需要新建任何连接；未运行仍走原 1fps 缩略图；
+* fps 策略：二级页 15fps（更清晰 640 宽）、卡片墙 10fps；窗口不可见/最小化时**不订阅**；
+* 订阅挂在连接上，断线自动失效；重连后 `WsClient` 自动补发；
+* 每配置一把**非阻塞**取帧锁：上一帧没取完就跳过（绝不排队堆积）；
+* 连续 6 次取帧失败自动退订（不会无限刷日志）；
+* 跨线程广播必须 `asyncio.run_coroutine_threadsafe` —— 用 `call_soon_threadsafe` 会造出
+  没人 await 的协程，帧被静默丢弃（回归测试专门钉住这条）；
+* 已经在推帧的卡片会从 HTTP 轮询集合里剔除，同一帧不会抓两遍。
+
+**D. 回归**
+
+新增 `verify_preview_stream.py`（9 项：编码宽度 / 订阅与上限 / 只推订阅者 /
+运行中才抓帧 / 失败退订 / **0.7s @15fps 真的出 3~16 帧**）；
+`verify_keymap_screenshot.py` +data URL 用例；
+`verify_qt_widgets_smoke.py` +`Round9FeedbackTest`（6 项：参数拆 `当前值`、卡片当前任务、
+订阅随页面变化、画面帧换封面、配置级 toast、设置页长字段宽度）。
+分层规则要求"services 不得 import api"，推帧模块因此落在 `backend/api/preview.py`。
+全量 **82 脚本**通过。
+
+### 11.26 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）
