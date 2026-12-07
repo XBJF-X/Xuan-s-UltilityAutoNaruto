@@ -60,11 +60,15 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 ## 3. 构建
 
 ```bat
-:: 全流程（runtime → frontend → launcher → assemble → inno）
+:: 全流程（runtime → launcher → assemble → inno；v18 起不再构建/携带 frontend）
 .venv-build\Scripts\python.exe build\build_release.py all
 
 :: 或分步
 .venv-build\Scripts\python.exe build\build_release.py runtime launcher assemble inno
+
+:: Inno Setup 6 本机路径（已确认安装）：
+::   D:\Program Files (x86)\Inno Setup 6\ISCC.exe
+:: 若 ISCC 不在 PATH，可设环境变量 XUAN_ISCC 指向它（脚本会自动探测常见路径）。
 ```
 
 构建脚本内自带硬自检（失败即中止，不会打出"能用但缺东西"的包）：
@@ -110,7 +114,7 @@ type build\release\log\launcher.log
 | release 运行时（隔离模式）`import backend.main, ui.main` | ✅ |
 | release 运行时 `ui.main --demo --offscreen --screenshot` | ✅ 渲染出界面（离屏无字体，方块属正常） |
 | release 运行时起后端 `GET /openapi.json` | ✅ HTTP 200 |
-| `inno` 步骤 | ⛔ 本机未安装 Inno Setup 6，未跑（需用户/发布机构建机） |
+| `inno` 步骤 | ⏳ Inno Setup 6 已装（`D:\Program Files (x86)\Inno Setup 6\ISCC.exe`）；v18 收口完成后由 AI 预演、用户最终执行发布 |
 | release 体积 | 517MB（未压缩；v0.18.1 无 Qt 安装包 117MB，预计新安装包 ~230MB） |
 
 ## 5. 发布
@@ -125,6 +129,6 @@ type build\release\log\launcher.log
 
 | 项 | 说明 |
 |---|---|
-| 删除 `frontend/` | Qt 已全面接管界面；删除前需去掉 `launcher.py` 的 vue 分支与后端 SPA 中间件，并把本检查单第 3 步 `frontend` 步骤去掉 |
+| `frontend/` 处置 | **2026-12-08 用户约定**：v18 不需要 Vue 回退 → 安装包**不携带** `frontend/`，仓库**停止跟踪**该目录（本地保留作 M7 parity 参照）；同时去掉 `launcher.py` 的 vue 回退与后端 SPA 中间件。删除本地目录需用户最后确认（见 v18 计划 Q3） |
 | `v0.18.2` 版本号 | 当前 `_version.py = 0.18.1`，dev 已领先 80+ 提交；打安装包前先 `commitizen bump --increment patch` |
 | 安装包体积 | Qt 运行时约 +110MB（已瘦身 ~112MB），预期安装包 ~240MB；如需再降可评估 `PySide6` 二次裁剪（风险高，需真机回归） |
