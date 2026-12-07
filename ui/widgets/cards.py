@@ -66,9 +66,8 @@ _TAG_COLORS = {
 }
 
 #: 右键菜单（账号配置模式）
+# 用户第十二轮：删掉「打开详情」——单击卡片本身就进二级页，菜单里再放一份是冗余。
 ACCOUNT_ACTIONS = [
-    ("detail", "打开详情", "OpenInNewOutlined"),
-    (None, None, None),
     ("start", "启动调度器", "PlayArrowOutlined"),
     ("pause", "暂停调度器", "PauseOutlined"),
     (None, None, None),
@@ -85,7 +84,6 @@ ACCOUNT_ACTIONS = [
 
 #: 右键菜单（任务预设模式）
 PRESET_ACTIONS = [
-    ("detail", "打开详情", "OpenInNewOutlined"),
     ("run_once", "执行一次", "PlayArrowOutlined"),
     (None, None, None),
     ("copy", "复制预设", "ContentCopyOutlined"),

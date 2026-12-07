@@ -25,8 +25,8 @@ import re
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea,
-    QVBoxLayout, QWidget,
+    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QProgressBar, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
@@ -210,6 +210,13 @@ class ConfigSettingsPage(QWidget):
         self.keymap_btn.clicked.connect(self._open_keymap)
         row_layout.addWidget(self.keymap_btn)
         form.addRow(QLabel("键位"), row)
+        # 取图期间的不确定态进度条（用户要求"有感知"）：只在忙时显示
+        self.keymap_busy = QProgressBar()
+        self.keymap_busy.setRange(0, 0)          # 0/0 = 不确定态滚动
+        self.keymap_busy.setTextVisible(False)
+        self.keymap_busy.setFixedHeight(px(4))
+        self.keymap_busy.setVisible(False)
+        form.addRow(self.keymap_busy)
         form.addRow(hint_label("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）"))
         return panel
 
@@ -284,23 +291,34 @@ class ConfigSettingsPage(QWidget):
                 self.hint.setText(f"已选择串口 {chosen}，记得点保存")
 
     def _open_keymap(self) -> None:
-        """打开键位配置前先预检：串口 / adb 设备（=模拟器是否开着）/ 截图参数。
+        """打开键位配置：**先真的截一张图**，截到才进窗口。
 
-        用户反馈：键位配置进去才发现截图拿不到。现在预检不过就**不进去**，
-        直接把原因写在本页提示里（预检通过后才创建对话框，由它去截图）。
+        用户反馈（第十二轮）：模拟器关掉了，点进去仍然"预检通过"并开始取截图。
+        原因是 `/scheduler/precheck` 为了 adb 冷启动容错，把"设备列表为空/查不到串口"
+        降级成**警告**，而这里只看 errors —— "预检通过"并不代表能截图。
+
+        现在改用截图接口作**唯一门禁**（截不到就返回 500 + 具体原因），
+        并且整个过程都有可见进度（按钮置灰 + 进度条 + 提示文字），不静默等待。
         """
         if self._http is None:
             self.hint.setText("未连接后端，无法打开键位配置")
             return
         self._keymap_pending = True
-        self.hint.setText("正在检查模拟器与截图参数…")
-        self._http.post(f"/api/scheduler/precheck/{self.config_id}", timeout=60.0)
+        self._set_keymap_busy(True, "正在检查模拟器并获取画面…（约 3~10 秒）")
+        self._http.get(f"/api/device/{self.config_id}/screenshot", timeout=60.0)
 
-    def _show_keymap_dialog(self) -> None:
+    def _set_keymap_busy(self, busy: bool, text: str = "") -> None:
+        """键位获取期间的可见进度（进度条 + 按钮状态 + 提示文字）。"""
+        self.keymap_busy.setVisible(busy)
+        self.keymap_btn.setEnabled(not busy)
+        if text:
+            self.hint.setText(text)
+
+    def _show_keymap_dialog(self, prefetched: dict | None = None) -> None:
         from ui.dialogs.keymap import KeymapDialog
 
         dialog = KeymapDialog(self.config_id, self.fields.get("键位") or [],
-                              self._http, self)
+                              self._http, self, prefetched=prefetched)
         dialog.show()
         dialog.start()
 
@@ -329,12 +347,23 @@ class ConfigSettingsPage(QWidget):
             self._keymap_pending = False
             errors = [str(x) for x in (data or {}).get("errors") or []]
             if errors:
-                # 模拟器没开 / 串口没配 / 截图路径不对：不打开对话框，直接说原因
-                self.hint.setText("无法打开键位配置：" + "；".join(errors))
+                # 保留分支仅为兼容：新流程不再用 precheck 当门禁（见 _open_keymap）
+                self._set_keymap_busy(False, "无法打开键位配置：" + "；".join(errors))
                 self.keymap_open_failed.emit("；".join(errors))
                 return
-            self.hint.setText("预检通过，正在打开键位配置…")
+            self._set_keymap_busy(False, "预检通过，正在打开键位配置…")
             self._show_keymap_dialog()
+        elif route.endswith("/screenshot") and getattr(self, "_keymap_pending", False):
+            # 截图门禁：拿到了图才进窗口（并把这张图直接给对话框，不再截第二次）
+            self._keymap_pending = False
+            image = (data or {}).get("image") or ""
+            if not image:
+                reason = str((data or {}).get("detail") or "截图返回空数据")
+                self._set_keymap_busy(False, f"无法打开键位配置：{reason}")
+                self.keymap_open_failed.emit(reason)
+                return
+            self._set_keymap_busy(False, "画面已获取，正在打开键位配置…")
+            self._show_keymap_dialog(prefetched=data)
 
     def _on_save(self) -> None:
         if self._http is None:

@@ -118,7 +118,8 @@ class KeymapDialog(QDialog):
     saved = Signal(list)
 
     def __init__(self, config_id: str, keymap: list, http=None,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None,
+                 prefetched: dict | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("键位配置")
         self.resize(px(900), px(600))
@@ -127,6 +128,8 @@ class KeymapDialog(QDialog):
         self._keymap = keymap if isinstance(keymap, list) else []
         self._board: _Board | None = None
         self._precheck_ok = False
+        #: 调用方已经截好的图（配置页用截图做门禁，拿到图才打开本对话框）
+        self._prefetched = prefetched if isinstance(prefetched, dict) else None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(14), px(12), px(14), px(12))
@@ -174,7 +177,14 @@ class KeymapDialog(QDialog):
 
     # ---------------------------------------------------------------- 流程
     def start(self) -> None:
-        """先预检，再取截图（由调用方 show 之后调用）。"""
+        """有预取图就直接用；否则预检 → 取截图（由调用方 show 之后调用）。"""
+        if self._prefetched is not None:
+            # 配置页已经用截图做过门禁：这里不再重复截图（省 3~10 秒，也避免
+            # 两次截图之间模拟器状态变化导致"门禁过了但对话框又失败"）
+            data, self._prefetched = self._prefetched, None
+            self._precheck_ok = True
+            self._on_screenshot(data)
+            return
         if self._http is None:
             return
         self.retry_btn.setVisible(False)

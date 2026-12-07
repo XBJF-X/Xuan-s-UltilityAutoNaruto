@@ -38,6 +38,8 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 import cv2
 import numpy as np
 
+from backend.core.control_health import control_health
+
 if TYPE_CHECKING:
     from backend.core.legacy.Config import Config
     from backend.core.legacy.Device import Device
@@ -70,6 +72,7 @@ class FreezeLevel(IntEnum):
     PICTURE_FROZEN = 2    # 画面停滞（探针无响应）→ 重启游戏
     GAME_FROZEN = 3       # 重启游戏后仍无响应 → 启停模拟器
     EMULATOR_FROZEN = 4   # 截图持续失败 / 模拟器重启后仍无响应 → 通知用户
+    CONTROL_LOST = 5      # 输入通道不可用（minitouch 挂了）→ 停任务 → 等重连 → 停调度器
 
 
 def _level_name(level) -> str:
@@ -309,6 +312,13 @@ class TimeoutWatchdog:
     def is_suspended(self) -> bool:
         return time.monotonic() < self._suspended_until
 
+    def _control_serial(self) -> str:
+        """当前设备串口（健康总线按串口分桶；取不到时用默认桶）。"""
+        try:
+            return str(getattr(self.device, "serial", "") or "")
+        except Exception:
+            return ""
+
     def suspend_remaining(self) -> float:
         return max(0.0, self._suspended_until - time.monotonic())
 
@@ -403,7 +413,7 @@ class TimeoutWatchdog:
                 time.sleep(0.2)
 
     def _check_once(self):
-        """单轮检测：截图 → 帧差 → 无法识别 / 画面停滞 / 截图失败。"""
+        """单轮检测：输入通道 → 截图 → 帧差 → 无法识别 / 画面停滞 / 截图失败。"""
         now = time.monotonic()
         with self._lock:
             if self._current_task is None or self._awaiting_recovery:
@@ -414,6 +424,24 @@ class TimeoutWatchdog:
         if suspended:
             self._try_autoresume(now, suspend_until)
             return
+
+        # ---- 0. 输入通道（minitouch）不可用：点不动就等于跑不了 ----
+        # 以前这里没人管：`MiniTouch.click()` 在未就绪时直接 return，任务会一直
+        # "点"但屏幕上什么都不发生。现在由健康总线（每次点击/重建上报）驱动。
+        # 按串口分桶：多配置并行时，A 的 minitouch 挂了不能把 B 也判成失效。
+        control = control_health.snapshot(self._control_serial())
+        if not control.ok:
+            # 注意不能用 `x or 5`：配置成 0 表示"不宽限"，`0 or 5` 会把它变回 5。
+            raw_grace = self._cfg("超时检测-控制失效宽限秒", 5)
+            try:
+                grace = max(0.0, float(raw_grace))
+            except (TypeError, ValueError):
+                grace = 5.0
+            failed_for = control.failed_for(now)
+            if failed_for >= grace:
+                self._raise(FreezeLevel.CONTROL_LOST,
+                            f"输入通道失效 {failed_for:.0f}s：{control.reason or 'minitouch 不可用'}")
+                return
 
         # ---- 1. 截图（连续失败 → 模拟器卡死）----
         frame = self._capture_frame()

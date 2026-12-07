@@ -446,7 +446,7 @@ class MainWindow(QMainWindow):
         self.open_detail(card_id)
 
     def _on_card_action(self, card_id: str, action: str) -> None:
-        if action == "detail":
+        if action == "detail":      # 菜单已移除该项（v0.18 第十二轮）；保留兜底
             self.open_detail(card_id)
             return
         if self._http is None:

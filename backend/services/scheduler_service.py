@@ -149,6 +149,21 @@ START_CODE_INIT_FAILED = "init_failed"
 START_CODE_DEVICE_NOT_READY = "device_not_ready"
 START_CODE_ENV_FAILED = "env_failed"
 START_CODE_PRESET_EMPTY = "preset_empty"
+#: 火影没到"可操作画面"（登录页/加载页/黑屏），不启动（用户第十二轮：门禁不重启火影）
+START_CODE_GAME_NOT_READY = "game_not_ready"
+
+# ---- 启动就绪门禁（用户第十二轮）----
+#: 等"可操作画面"的总预算（秒）：一键启动刚拉起游戏时，登录/加载通常 20~40s
+GAME_READY_TIMEOUT = 90.0
+#: 轮询间隔（秒）
+GAME_READY_INTERVAL = 1.5
+#: 同一已知场景连续多少帧才算稳定（防过渡动画/偶发误判）
+GAME_READY_CONFIRM = 2
+#: 登录页场景名与前缀（识别器返回 "登录界面-开始游戏" / "登录界面-xxx"）
+GAME_LOGIN_SCENE = "登录界面-开始游戏"
+GAME_LOGIN_SCENE_PREFIX = "登录界面"
+#: 一次门禁里最多自动点几次「开始游戏」（防止点不动时无限点）
+GAME_LOGIN_CLICK_LIMIT = 3
 
 
 @dataclass
@@ -1034,6 +1049,19 @@ class SchedulerService:
             mode="once" if self.run_once else "persistent")
         self._push_snapshot()
 
+        # 启动就绪门禁（用户第十二轮）：设备连上了 ≠ 游戏能操作。
+        # 「一键启动」刚把火影拉起来时，画面通常还停在加载页/登录页，此时起任务
+        # 会撞出"等待画面稳定超时"，甚至让 minitouch 在游戏加载期被反复终止。
+        # 这里先等"可识别且非登录页"的画面（登录页会自动点掉「开始游戏」），
+        # 超预算就**不启动**（一键启动本来就在重启游戏，这里再重启只会打转）。
+        ready_ok, ready_msg = self._ensure_game_ready()
+        if not ready_ok:
+            self.logger.error("启动就绪门禁未通过：%s", ready_msg)
+            self.running = False
+            self._release_device()
+            return StartOutcome(ok=False, code=START_CODE_GAME_NOT_READY,
+                                detail=ready_msg)
+
         # 启动超时监视器（后台检测线程）
         if self.watchdog:
             self.watchdog.start()
@@ -1043,9 +1071,104 @@ class SchedulerService:
         return StartOutcome(ok=True, code=START_CODE_STARTED)
 
     # ----------------------------------------------------------------
-    # 设备初始化（含就绪等待与有界重试）
+    # 启动就绪门禁（等"可操作画面"，不重启火影）
     # ----------------------------------------------------------------
 
+    def _read_scene_name(self) -> str:
+        """截一帧识别场景名（识别器与看门狗同一套）；失败返回空串。"""
+        try:
+            frame = self.device.screen_cap()
+        except Exception as e:
+            self.logger.debug("就绪门禁截图失败: %s", e)
+            return ""
+        if frame is None:
+            return ""
+        try:
+            scene = self.operationer.recognizer.scene(frame, False)
+        except Exception as e:
+            self.logger.debug("就绪门禁识别失败: %s", e)
+            return ""
+        name = getattr(scene, "name", None)
+        if isinstance(name, str) and name:
+            return name
+        return scene if isinstance(scene, str) else ""
+
+    def _click_login_start(self) -> bool:
+        """登录页点「开始游戏」；找不到元素返回 False（不猜坐标）。"""
+        try:
+            element = self.operationer.get_element("开始游戏", GAME_LOGIN_SCENE)
+        except Exception as e:
+            self.logger.debug("获取「开始游戏」元素失败: %s", e)
+            return False
+        if element is None:
+            self.logger.warning("登录页未找到「开始游戏」元素，先继续等待画面变化")
+            return False
+        try:
+            with self.operationer.ignoring_stop():
+                self.operationer.click_and_wait(element, wait_time=0)
+            return True
+        except Exception as e:
+            self.logger.warning("点击「开始游戏」失败: %s", e)
+            return False
+
+    def _ensure_game_ready(self) -> tuple[bool, str]:
+        """起任务前确认火影已到"可操作画面"。
+
+        判据（与看门狗同一套识别，避免两套口径）：
+
+        * 识别到**已知场景**、且**不是登录页**、且连续 ``GAME_READY_CONFIRM`` 帧相同 → 就绪；
+        * 识别到登录页 → 自动点「开始游戏」（用户第十二轮确认要自动点），继续等；
+        * 其余（未知场景/截图失败）→ 继续等；
+        * 总预算 ``GAME_READY_TIMEOUT`` 用尽 → 失败（**不重启火影**）。
+
+        Returns:
+            (是否就绪, 失败原因)
+        """
+        from backend.services.watchdog_service import is_known_scene
+
+        timeout = float(self.config.get_config("启动就绪等待秒", GAME_READY_TIMEOUT)
+                        or GAME_READY_TIMEOUT)
+        deadline = time.monotonic() + max(5.0, timeout)
+        self._set_phase("start", "start:game",
+                        "等待火影进入可识别画面…（登录页会自动点开始游戏）")
+        last_name = ""
+        confirm = 0
+        clicked = 0
+        announced = False
+        while time.monotonic() < deadline:
+            if not self.running:          # 等待期间被要求停止（用户点了停止）
+                return False, "启动已被取消"
+            name = self._read_scene_name()
+            if name and name.startswith(GAME_LOGIN_SCENE_PREFIX):
+                confirm = 0
+                if clicked < GAME_LOGIN_CLICK_LIMIT:
+                    clicked += 1
+                    self.logger.info("检测到登录页（%s），点击「开始游戏」(%d/%d)",
+                                     name, clicked, GAME_LOGIN_CLICK_LIMIT)
+                    self._click_login_start()
+                time.sleep(GAME_READY_INTERVAL)
+                continue
+            if name and is_known_scene(name):
+                confirm = confirm + 1 if name == last_name else 1
+                last_name = name
+                if confirm >= GAME_READY_CONFIRM:
+                    self.logger.info("火影画面已就绪：%s（连续 %d 帧）", name, confirm)
+                    return True, ""
+            else:
+                confirm = 0
+                last_name = name
+                if not announced:
+                    announced = True
+                    self.logger.info("等待火影进入可识别画面（当前：%s）",
+                                     name or "无法识别/截图失败")
+            time.sleep(GAME_READY_INTERVAL)
+        return False, (f"火影未进入可识别画面（等待 {int(timeout)}s，"
+                       f"画面：{last_name or '无法识别'}）："
+                       f"请确认已登录并停在主场景后重试")
+
+    # ----------------------------------------------------------------
+    # 设备初始化（含就绪等待与有界重试）
+    # ----------------------------------------------------------------
     def _init_device_with_retry(self):
         """初始化设备；未就绪时在有界预算内重试。
 

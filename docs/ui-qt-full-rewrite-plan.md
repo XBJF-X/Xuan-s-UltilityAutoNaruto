@@ -1027,7 +1027,71 @@ toast 最多 3 条且不重叠不越界、1000px 下 ≥3 列、启动门禁（�
 `verify_scheduler_async_lifecycle.py` 新增停止看门狗用例（13 项）。
 全量 **84 脚本**通过。
 
-### 11.28 尚未做
+### 11.28 十二轮反馈：输入通道纳入 watchdog、启动就绪门禁、键位截图门禁（2026-12-07）
+
+**A. 用户提出的设计问题：minitouch 挂了，任务还在空转**
+
+`MiniTouch.click()` 在"控制实例未就绪"时**直接 return**，连接断开（10053）也只是重建——
+**没有任何人告诉调度器"点击器已经不能工作"**。用户要求把这件事纳入超时监视器，
+让 watchdog 成为"调度器还能不能推进"的唯一判断者。
+
+评估结论：**合理**，但必须做成一条**独立事故通道**，不能塞进 L1→L2→L3 画面升级链。
+理由：watchdog 的定位就是"还能不能推进"；`attach_task/suspend/on_freeze/recovery_in_progress`
+全部可复用，且能避免在几十个 `BaseTask` 子类里各自判断。
+
+| 边界 | 处理 |
+|---|---|
+| watchdog 是画面驱动（自己截图），输入通道是事件驱动 | core 层加**健康总线**：MiniTouch 每次点击/重建写时间戳，watchdog 每轮读快照；不碰 `_recognize` 路径 |
+| 空闲时不该打扰 | 复用 `_check_once` 的 `_current_task is None` 早退 |
+| 不能用点 X / 重启游戏修输入通道 | `FreezeLevel.CONTROL_LOST` 独立分支：只等 minitouch 自愈，**不点屏幕、不重启游戏/模拟器** |
+| 计划内重启会短暂断连 | 遵守 `is_suspended()` |
+| 多配置并行 | 健康总线**按串口分桶**（A 挂了不影响 B） |
+
+**B. 实现**
+
+| 组件 | 内容 |
+|---|---|
+| `backend/core/control_health.py`（新） | `ControlHealthBus`：`report_ok/report_fail/report_rebuild/reset/snapshot(serial)`，存 ok/reason/since/streak/rebuilds |
+| `MiniTouch` | ①`click/tap_command_batch/swipe` 的"未就绪/10053/异常"全部上报；②`_reconnect()` 成功/失败上报；③`release()` 复位；④**重连退避** 3/6/12/24→30s（以前没有冷却：游戏加载期每点一次就 kill 一次设备端 minitouch，形成"点一次重连一次"风暴）；⑤重建后用 `core.send("c\n")` 做**存活校验**（握手通过不等于活着）；⑥连续 4 次打一条 ERROR、8 次放弃 |
+| `watchdog_service` | `FreezeLevel.CONTROL_LOST=5`；`_check_once` 在截图前先查健康总线，失效超过 `超时检测-控制失效宽限秒`（默认 5s）→ `_raise(CONTROL_LOST)` |
+| `RecoveryController` | `_recover_control()`：等总线转 ok（≤30s）→ 恢复；超时 → `_fail()`（记录 + 桌面通知 + 快照 + `request_stop`） |
+| `Device` | 新增 `self.serial`（健康总线分桶键） |
+
+**C. 一键启动 → 立刻起调度器**
+
+日志证据：`18:34:17` 起调度（`18:34:21` 画面还是「未知场景」），`18:35:08` 才到「登录界面-开始游戏」
+并当场点击 → `18:35:18` 等待画面稳定超时 → `18:35:21` 起 minitouch 10053 风暴。
+**根因**：设备一就绪就起任务，完全不看游戏是否到了能操作的画面。
+
+`_ensure_game_ready()`（在 `watchdog.start()` **之前**执行）：
+* 1.5s 节拍取帧识别（与看门狗同一套 `recognizer.scene`）；
+* `登录界面*` → **自动点**「开始游戏」（≤3 次，防点不动时无限点）；
+* 已知场景 + 连续 2 帧相同 + 非登录页 → 就绪；
+* 预算 90s（配置项 `启动就绪等待秒`）用尽 → `game_not_ready` 失败 + 释放设备
+  —— **不重启火影**（用户明确：一键启动本来就在重启它，再重启只会打转）。
+
+**D. 键位配置：截图成功才进 + 过程可见**
+
+`/scheduler/precheck` 为 adb 冷启动容错把"设备列表为空/查不到串口"降级成**警告**，
+而配置页只看 `errors` → 模拟器关了也"预检通过"。结论：**预检通过 ≠ 能截图**。
+
+* 配置页门禁改为 `GET /device/{id}/screenshot`（截不到 500 + 原因），成功才创建对话框；
+* 拿到的图通过 `KeymapDialog(prefetched=...)` **直接使用**，不再截第二次；
+* 过程可见：按钮置灰 + 4px 不确定态进度条 + 提示「正在检查模拟器并获取画面…（约 3~10 秒）」；
+* 失败：进度条收尾、按钮恢复、提示写原因并 toast。
+
+**E. 菜单**
+
+`ACCOUNT_ACTIONS`/`PRESET_ACTIONS` 删掉「打开详情」（点卡片本身就进二级页）。
+
+**F. 回归**
+
+新增 `verify_control_health_watchdog.py`（18 项：总线状态/串口隔离、watchdog 宽限与守卫、
+恢复分支自愈与超时停调度器、退避与存活校验）、`verify_game_ready_gate.py`（8 项）；
+`verify_qt_widgets_smoke.py` 新增 `Round12FeedbackTest`（4 项）。
+全量 **86 脚本**通过。
+
+### 11.29 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

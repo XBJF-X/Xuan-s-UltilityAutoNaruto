@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from backend.core.control_health import control_health
 from backend.core.legacy.Exceptions import STOP_REASON_FROZEN, STOP_REASON_STUCK
 from backend.services.watchdog_service import FreezeLevel, _level_name
 
@@ -24,6 +25,8 @@ from backend.services.watchdog_service import FreezeLevel, _level_name
 GAME_FRONT_TIMEOUT = 120.0
 # 重启游戏/模拟器后等"可识别场景"的上限
 T_RECOVER = 180.0
+# 输入通道失效后等 minitouch 自愈的预算（它有 3/6/12→30s 退避重建）
+CONTROL_RECOVER_TIMEOUT = 30.0
 # 等模拟器进程退出/设备就绪
 EMU_STOP_TIMEOUT = 60.0
 DEVICE_READY_TIMEOUT = 120.0
@@ -132,6 +135,11 @@ class RecoveryController:
 
     def _recover(self, event) -> bool:
         level = event.level
+        # 输入通道失效：与画面无关，**不点屏幕、不重启游戏/模拟器**。
+        # 点都点不了的时候，L1 的"点 X"与 L2/L3 的重启只会让情况更糟。
+        if level == FreezeLevel.CONTROL_LOST:
+            return self._recover_control(event)
+
         if level == FreezeLevel.UNRECOGNIZED:
             recovered, any_response = self._escape_sequence()
             if recovered:
@@ -166,6 +174,45 @@ class RecoveryController:
                     f"判断为 XUAN 自身问题，请收集日志反馈")
         return (f"自动恢复失败（级别 {_level_name(level)}）："
                 f"{getattr(event, 'detail', '') or '未知原因'}")
+
+    # ---------------- 输入通道失效（CONTROL_LOST） ----------------
+
+    def _recover_control(self, event) -> bool:
+        """输入通道失效：先停任务（handle 已做），再等 minitouch 自愈；仍不行就停调度器。
+
+        与画面恢复链的区别（很关键）：
+        * **不点屏幕**（`_escape_sequence` 需要点击，而点击正是坏掉的能力）；
+        * **不重启游戏/模拟器**（那是画面恢复的手段，对输入通道无效且代价大）；
+        * minitouch 自己有 3/6/12→30s 退避重建，这里只是"等它"；
+        * 超过预算仍不可用 → 记 ERROR + 停调度器（不能点就等于跑不了）。
+        """
+        self.logger.warning("[恢复] 输入通道失效 → 已停止执行中的任务，等待 minitouch 自愈")
+        deadline = time.monotonic() + CONTROL_RECOVER_TIMEOUT
+        while time.monotonic() < deadline:
+            snap = control_health.snapshot()
+            if snap.ok:
+                self.logger.info("[恢复] 输入通道已恢复（重建 %d 次），任务将在下一轮扫描继续",
+                                 snap.rebuilds)
+                return True
+            if self._shutdown_pending():
+                return False
+            time.sleep(1.0)
+
+        snap = control_health.snapshot()
+        detail = (f"输入通道不可用（{snap.reason or 'minitouch 重建失败'}，"
+                  f"已等待 {CONTROL_RECOVER_TIMEOUT:.0f}s），已停止调度器。"
+                  f"请检查模拟器/ADB 后重试")
+        # `_fail()` 内已有"记录失败条 → 桌面通知 → 推送快照 → request_stop（停调度器）"，
+        # 与其它级别的终局一致，这里不再另起线程重复停一次。
+        self._fail(detail)
+        return False
+
+    def _shutdown_pending(self) -> bool:
+        """调度器已经在停/已停 → 恢复流程没必要继续等。"""
+        try:
+            return not bool(getattr(self.service, "running", False))
+        except Exception:
+            return False
 
     # ---------------- L1 脱困 ----------------
 

@@ -1350,11 +1350,108 @@ class Round11FeedbackTest(unittest.TestCase):
             page.deleteLater()
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round12FeedbackTest(unittest.TestCase):
+    """第十二轮：菜单删「打开详情」+ 键位改成"截图成功才进"且过程可见。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_menu_has_no_open_detail(self):
+        from ui.widgets.cards import ACCOUNT_ACTIONS, PRESET_ACTIONS
+
+        for actions, label in ((ACCOUNT_ACTIONS, "账号"), (PRESET_ACTIONS, "预设")):
+            keys = [a[0] for a in actions if a[0]]
+            self.assertNotIn("detail", keys, f"{label}模式右键菜单不该再有「打开详情」")
+            self.assertNotIn("打开详情", [a[1] for a in actions if a[1]])
+
+    def test_card_click_still_opens_detail(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            window._on_card_clicked(card.id)
+            self.assertEqual(window._detail_cid, card.id, "点卡片仍要能进二级页")
+        finally:
+            window.deleteLater()
+
+    def test_keymap_needs_successful_screenshot(self):
+        """截图失败 → 不打开对话框、进度收尾、原因可见；成功 → 用预取图直接打开。"""
+        from ui.views.config_page import ConfigSettingsPage
+
+        from PySide6.QtCore import QObject, Signal
+
+        class _FakeHttp(QObject):
+            json_ready = Signal(str, object)
+            failed = Signal(str, str)
+
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path))
+
+            def post(self, path, payload=None, timeout=None):
+                self.calls.append(("POST", path))
+
+        page = ConfigSettingsPage("Config_1", {"setting_dics": {}}, _FakeHttp())
+        opened = []
+        fragments = []
+        try:
+            page._show_keymap_dialog = lambda prefetched=None: opened.append(prefetched)
+            page.keymap_open_failed.connect(fragments.append)
+
+            # 1) 截图失败 → 不打开
+            page._open_keymap()
+            self.assertTrue(page.keymap_busy.isVisibleTo(page),
+                            "取图期间必须显示进度（用户要求有感知）")
+            self.assertFalse(page.keymap_btn.isEnabled(), "取图期间按钮置灰，避免重复点击")
+            self.assertIn("获取画面", page.hint.text())
+            self.assertTrue(any("screenshot" in c[1] for c in page._http.calls))
+            self.assertFalse(any("precheck" in c[1] for c in page._http.calls),
+                             "门禁不再走 precheck（它就是假通过的来源）")
+
+            page._on_json("/api/device/Config_1/screenshot",
+                          {"detail": "截图失败，请检查模拟器连接"})
+            self.assertEqual(opened, [], "截不到图不能进窗口")
+            self.assertFalse(page.keymap_busy.isVisibleTo(page), "失败后进度条要收尾")
+            self.assertTrue(page.keymap_btn.isEnabled())
+            self.assertIn("截图失败", page.hint.text())
+            self.assertTrue(fragments and "截图失败" in fragments[0], fragments)
+
+            # 2) 截图成功 → 打开且把图直接给对话框
+            page._open_keymap()
+            page._on_json("/api/device/Config_1/screenshot",
+                          {"image": "data:image/png;base64,AAAA"})
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(opened[0], {"image": "data:image/png;base64,AAAA"},
+                             "门禁拿到的图应直接给对话框，不再截第二次")
+            self.assertFalse(page.keymap_busy.isVisibleTo(page))
+        finally:
+            page.deleteLater()
+
+    def test_keymap_dialog_uses_prefetched_image(self):
+        from ui.dialogs.keymap import KeymapDialog
+
+        dialog = KeymapDialog("Config_1", [], None,
+                              prefetched={"image": "data:image/png;base64,AAAA"})
+        try:
+            dialog.start()          # 不应发任何请求（http=None 也不该崩）
+            self.assertIsNone(dialog._prefetched, "预取图用一次就清掉")
+        finally:
+            dialog.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
                  SettingsPageTest, Round8LayoutTest, Round9FeedbackTest,
-                 Round10FeedbackTest, Round11FeedbackTest, ProtocolParseTest):
+                 Round10FeedbackTest, Round11FeedbackTest, Round12FeedbackTest,
+                 ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

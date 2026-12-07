@@ -14,6 +14,11 @@ class Device:
         self.package_name = "com.tencent.KiHan"
         # 帧中枢的键（同一配置的识别线程与推送线程共用一条"最新帧"）
         self.config_id = str(getattr(config, "config_id", "") or "")
+        # 串口：输入通道健康总线按它分桶（多配置并行时互不干扰）
+        try:
+            self.serial = str(config.get_config("串口", "") or "").strip().replace("：", ":")
+        except Exception:
+            self.serial = ""
         # 两个子管理器都**先置 None**：任何一边构造抛异常时，device_ready / screen_cap
         # 必须能安全判空。旧实现只 `self.logger.error(e)`，属性根本没被赋值 →
         # `device.device_ready` 属性访问抛 AttributeError → /scheduler/start 变 500，

@@ -15,6 +15,7 @@ from adbutils import adb
 from minidevice import MiniTouch as MiniTouchCore
 from minidevice.utils.command_builder_utils import CommandBuilder
 
+from backend.core.control_health import control_health
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Control import Control, InvalidResolution
 from backend.core.legacy.Control import touch_residue
@@ -43,6 +44,16 @@ _INIT_RETRY_INTERVAL = 1.5
 # 消失，evdev 的 MT slot 就会永久停在按下态（随后任何一次点击都会同时触发这些
 # 坐标，只能重启模拟器）——v0.17.46 修复。
 _RELEASE_LIFT_SETTLE = 0.15
+
+# 重连退避（v0.18，用户第十二轮反馈）：连续失败时 3/6/12/24 → 上限 30s。
+# 以前没有冷却：游戏加载期间 minitouch 被反复终止，每点一次就 kill 一次设备端进程，
+# 现场日志是"每 4 秒一轮重连"，且每轮都发一次抬起命令（发不出去）。
+_RECONNECT_COOLDOWN_BASE = 3.0
+_RECONNECT_COOLDOWN_MAX = 30.0
+#: 连续失败多少次打一条 ERROR（之后降频，不再刷屏）
+_RECONNECT_ESCALATE_AFTER = 4
+#: 连续失败多少次彻底放弃（置 released，交给监视器停任务）
+_RECONNECT_GIVE_UP_AFTER = 8
 
 
 class ArchType(Enum):
@@ -78,6 +89,10 @@ class MiniTouch(Control):
         self._mt_core = None
         self._core_lock = threading.RLock()
         self._shutdown_requested = threading.Event()
+        # 重连退避（用户第十二轮反馈）：以前没有冷却，点一次 10053 就 kill 设备端
+        # minitouch 重建一次，游戏加载期会形成"每 4 秒一轮"的风暴。
+        self._reconnect_streak = 0
+        self._last_reconnect_at = 0.0
         try:
             self.serial = serial or config.get_config("串口")
             self.serial = self.serial.replace("：", ":")
@@ -329,6 +344,16 @@ class MiniTouch(Control):
         with self._core_lock:
             if self._released or self._shutdown_requested.is_set():
                 return False
+            now = time.monotonic()
+            # 退避：3 / 6 / 12 / 24 → 上限 30s。游戏加载期 minitouch 会被反复终止，
+            # 没有冷却就会"点一次 kill 一次设备端进程"，形成重连风暴。
+            cooldown = min(_RECONNECT_COOLDOWN_MAX,
+                           _RECONNECT_COOLDOWN_BASE * (2 ** max(0, self._reconnect_streak - 1)))
+            if self._reconnect_streak and now - self._last_reconnect_at < cooldown:
+                remain = cooldown - (now - self._last_reconnect_at)
+                self.logger.debug("重连冷却中（剩 %.1fs，连续失败 %d 次），跳过本次重建",
+                                  remain, self._reconnect_streak)
+                return False
             try:
                 self.logger.info("MiniTouch 连接异常，尝试重建控制实例...")
                 old_core = self._mt_core
@@ -348,6 +373,9 @@ class MiniTouch(Control):
                 if self._shutdown_requested.is_set():
                     self._release_new_core_after_shutdown()
                     return False
+                if not self._verify_core_alive():
+                    # 握手通过不等于活着：新进程可能几秒内又被打死。
+                    raise RuntimeError("重建后存活校验失败（新连接立即断开）")
                 if not old_lifted:
                     # 旧连接已断（命令发不出去）→ 设备端可能残留按下中的触点。
                     # 裸 evdev 清理要跑 getevent/dumpsys（秒级），放在重连热路径上
@@ -360,12 +388,55 @@ class MiniTouch(Control):
                         self.logger.warning(
                             "重建前旧连接已断开，触点抬起失败：设备端可能残留按下中的触点，"
                             "将在连点启动/结束、调度器启停等任务边界清理（不在连点中途阻塞）")
+                self._reconnect_streak = 0
+                self._last_reconnect_at = 0.0
+                control_health.report_rebuild(True, serial=self.serial)
                 self.logger.info("MiniTouch 重建成功")
                 return True
             except Exception as e:
-                self._released = True
-                self.logger.error(f"MiniTouch 重建失败: {e}")
+                self._reconnect_streak += 1
+                self._last_reconnect_at = time.monotonic()
+                control_health.report_rebuild(False, str(e), serial=self.serial)
+                if self._reconnect_streak == _RECONNECT_ESCALATE_AFTER:
+                    # 只打一条：之后靠冷却降频，避免刷屏
+                    self.logger.error(
+                        "MiniTouch 已连续 %d 次重建失败（当前冷却 %.0fs）。"
+                        "疑似游戏加载/安全组件反复终止 minitouch；已降频重试，"
+                        "执行中的任务会被监视器判定为「输入通道失效」并停止。",
+                        self._reconnect_streak,
+                        min(_RECONNECT_COOLDOWN_MAX,
+                            _RECONNECT_COOLDOWN_BASE * (2 ** (self._reconnect_streak - 1))))
+                else:
+                    self.logger.warning("MiniTouch 重建失败（第 %d 次）: %s",
+                                        self._reconnect_streak, e)
+                # 只有连续失败到上限才彻底放弃实例；此前保持 ready=False 让调用方快失败，
+                # 冷却结束后还能再试（否则一次偶发失败就把连点器永久打死）。
+                if self._reconnect_streak >= _RECONNECT_GIVE_UP_AFTER:
+                    self._released = True
+                    self.logger.error("MiniTouch 连续 %d 次重建失败，停止重试",
+                                      self._reconnect_streak)
                 return False
+
+    def _mark_ok(self, source: str) -> None:
+        """一次操作成功：健康上报 + 清空重建退避（说明通道又好了）。"""
+        control_health.report_ok(source, serial=self.serial)
+        if self._reconnect_streak:
+            self.logger.info("输入通道恢复正常（此前连续重建失败 %d 次）",
+                             self._reconnect_streak)
+            self._reconnect_streak = 0
+            self._last_reconnect_at = 0.0
+
+    def _verify_core_alive(self) -> bool:
+        """重建后的存活校验：发一条 commit（``c``，无副作用），能发出去才算活。"""
+        core = self._mt_core
+        if core is None:
+            return False
+        try:
+            core.send("c\n")
+            return True
+        except Exception as e:
+            self.logger.warning("重建后存活校验失败（新连接不可用）: %s", e)
+            return False
 
     def _release_new_core_after_shutdown(self) -> None:
         """重建过程中收到退出请求：停掉刚建好的核心并置为已释放。"""
@@ -407,19 +478,24 @@ class MiniTouch(Control):
         :return: True=已投递；False=未就绪/连接已断开（调用方按需重建）
         """
         if not self.ready:
+            control_health.report_fail("控制实例未就绪（连点批次被丢弃）", "batch", serial=self.serial)
             return False
         with self._core_lock:
             core = self._mt_core
             if core is None:
+                control_health.report_fail("控制实例为空（连点批次被丢弃）", "batch", serial=self.serial)
                 return False
             try:
                 core.send(command)
+                self._mark_ok("batch")
                 return True
             except Exception as e:
                 if self._is_disconnect_error(e):
                     self.logger.warning(f"批量连点投递失败（连接断开），尝试重建: {e}")
+                    control_health.report_fail("连接已断开（10053）", "batch", serial=self.serial)
                     self._reconnect()
                     return False
+                control_health.report_fail(f"批量投递异常: {e}", "batch", serial=self.serial)
                 raise
 
     def convert_point(self, x, y):
@@ -480,6 +556,11 @@ class MiniTouch(Control):
                 self.serial, logger=self.logger,
                 reason="释放控制实例时补清理挂起的残留触点")
         self.logger.info("MiniTouch 已完全释放")
+        # 释放后"没人在用控制通道"：把健康状态清零，否则上一轮的失效状态
+        # 会被下一轮启动的监视器立刻判成 CONTROL_LOST。
+        control_health.reset(self.serial)
+        self._reconnect_streak = 0
+        self._last_reconnect_at = 0.0
 
     def up_all_contacts(self) -> bool:
         """抬起全部触点；失败时用裸 evdev 兜底清理。
@@ -504,17 +585,24 @@ class MiniTouch(Control):
         :param duration: 点击时长(ms)，minidevice默认100
         """
         if not self.ready:
+            # 以前这里直接 return：任务会一直"点"，屏幕上什么都不发生，
+            # 也没有任何人知道。现在上报健康总线，监视器据此停任务。
+            control_health.report_fail("控制实例未就绪（已断开或正在重建）", "click", serial=self.serial)
             return
         with self._core_lock:
             core = self._mt_core
             if core is None:
+                control_health.report_fail("控制实例为空", "click", serial=self.serial)
                 return
             try:
                 core.click(x, y, duration)
+                self._mark_ok("click")
             except Exception as e:
                 if self._is_disconnect_error(e):
+                    control_health.report_fail("连接已断开（10053）", "click", serial=self.serial)
                     self._reconnect()
                     return
+                control_health.report_fail(f"点击异常: {e}", "click", serial=self.serial)
                 raise
 
     def swipe(self,
@@ -528,10 +616,12 @@ class MiniTouch(Control):
         :param duration: 滑动总时长（秒！！！） 传1=1秒，传2=2秒
         """
         if not self.ready:
+            control_health.report_fail("控制实例未就绪（滑动被丢弃）", "swipe", serial=self.serial)
             return
         with self._core_lock:
             core = self._mt_core
             if core is None:
+                control_health.report_fail("控制实例为空（滑动被丢弃）", "swipe", serial=self.serial)
                 return
             points = []
             total_ms = 0
