@@ -284,6 +284,18 @@ def get_runtime_state(config_id: str):
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     serial = _config_serial(cfg)
+    # MuMu 端口被占会自动 +1：adbd 里查不到配置端口时，若 +1 在线就按 +1 判断，
+    # 否则门禁会一直说"模拟器未启动"（T5 的连带修复）。
+    try:
+        from backend.core.legacy.Control.adb_bootstrap import (
+            adb_device_states, resolve_serial,
+        )
+
+        resolved, _note = resolve_serial(serial, adb_device_states(), logger=logger)
+        if resolved:
+            serial = resolved
+    except Exception as e:
+        logger.debug("运行状态查询的串口自增修正跳过: %s", e)
     from backend.runtime.adb_env import build_adb_command
 
     def _adb(*args) -> tuple[bool, str]:

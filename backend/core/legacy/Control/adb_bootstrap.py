@@ -45,6 +45,65 @@ def normalize_serial(serial) -> str:
     return str(serial or "").strip().replace("：", ":")
 
 
+#: MuMu 多开实例的 adb 端口：被占用时会自动 +1，所以配置里填的偶数端口
+#: 实际可能是奇数（Todo：「用户填写的端口号如果为偶数且连接失败，自动+1尝试」）。
+_LOOPBACK_PORT_RE = re.compile(r"^(127\.0\.0\.1|localhost|::1):(\d{2,5})$")
+
+
+def serial_candidates(serial) -> list[str]:
+    """给出该串口的"可能实际值"候选（第一个永远是原值）。
+
+    只有**本机回环 + 偶数端口**才追加 ``port+1``：MuMu 的端口被占会自动自增，
+    用户配置里留着的还是旧端口，于是表现为"连接失败"。
+    """
+    serial = normalize_serial(serial)
+    if not serial:
+        return []
+    out = [serial]
+    match = _LOOPBACK_PORT_RE.match(serial)
+    if match:
+        host, port_text = match.group(1), match.group(2)
+        port = int(port_text)
+        if port % 2 == 0:
+            out.append(f"{host}:{port + 1}")
+    return out
+
+
+def resolve_serial(serial, states: dict | None = None,
+                   logger=None) -> tuple[str, str]:
+    """把"配置里的串口"解析成"当前实际在线的串口"。
+
+    :param serial: 配置里的串口
+    :param states: 当前 adb ``{serial: state}``；None 表示自己去查（查询失败视为空）
+    :param logger: 可选 logger
+    :return: ``(实际串口, 说明)`` —— 说明非空时表示**发生了自动修正**，调用方应记日志
+
+    行为：
+    1. 原串口在线 → 原样返回；
+    2. 本机偶数端口 + ``port+1`` 在线 → 返回 ``port+1``（MuMu 端口自增）；
+    3. 都不在线 → 原样返回（由调用方走"等待就绪/报错"的既有路径）。
+    """
+    serial = normalize_serial(serial)
+    if not serial:
+        return serial, ""
+    log = logger or logging.getLogger(__name__)
+    if states is None:
+        try:
+            states = adb_device_states()
+        except Exception as e:
+            log.debug(f"查询 adb 设备列表失败（串口自增修正跳过）: {e}")
+            states = {}
+    if states.get(serial) == "device":
+        return serial, ""
+    for candidate in serial_candidates(serial)[1:]:
+        if states.get(candidate) == "device":
+            note = (f"串口 {serial} 不在线，检测到 {candidate} 在线"
+                    f"（MuMu 端口被占会自动 +1）→ 本次改用 {candidate}")
+            log.warning(note)
+            return candidate, note
+    return serial, ""
+
+
 def adb_device_states() -> dict:
     """返回 ``{serial: state}``（含 offline/unauthorized）。
 

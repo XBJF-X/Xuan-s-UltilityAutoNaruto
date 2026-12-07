@@ -262,7 +262,16 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         if serial not in serials:
             msg = f"串口 {serial} 未在 adb 设备列表中发现（当前已连接：{', '.join(serials) or '无'}）"
             mode = cfg.get_config("截图模式", 2)
-            if not serials:
+            # MuMu 端口被占会自动 +1：配置里的偶数端口不在线、而 +1 在线时，
+            # 启动阶段会自动改用 +1（Todo：「偶数端口自动+1尝试」）。
+            from backend.core.legacy.Control.adb_bootstrap import serial_candidates
+
+            shifted = next((c for c in serial_candidates(serial)[1:] if c in serials), "")
+            if shifted:
+                warnings.append(
+                    f"{msg}；检测到 {shifted} 在线（MuMu 端口被占会自动 +1），"
+                    f"启动时会自动改用 {shifted}。建议把「助手设置-串口」改成它")
+            elif not serials:
                 # adb 冷启动尚未扫到任何设备：**瞬态**，实测 3~5.5s 自愈。
                 # 不能在这里拦截启动，否则就是"第一次点启动必失败、过一会再点就好"。
                 # 交给 start() 的设备就绪等待（有界重试）处理。

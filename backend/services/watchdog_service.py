@@ -313,7 +313,19 @@ class TimeoutWatchdog:
         return time.monotonic() < self._suspended_until
 
     def _control_serial(self) -> str:
-        """当前设备串口（健康总线按串口分桶；取不到时用默认桶）。"""
+        """当前控制通道的串口（健康总线按串口分桶）。
+
+        优先取**控制实例自己的 serial**：MuMu 端口被占自动 +1 时，实际串口与
+        配置里的不同（`MiniTouch.serial` 会改成实际值），用配置值会查错桶。
+        """
+        try:
+            manager = getattr(self.device, "control_manager", None)
+            control = manager.get_current_control() if manager is not None else None
+            serial = str(getattr(control, "serial", "") or "")
+            if serial:
+                return serial
+        except Exception:
+            pass
         try:
             return str(getattr(self.device, "serial", "") or "")
         except Exception:

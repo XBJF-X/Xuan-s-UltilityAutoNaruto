@@ -120,6 +120,9 @@ class MiniTouch(Control):
         for attempt in range(1, _INIT_ATTEMPTS + 1):
             wait_timeout = _INIT_WAIT_TIMEOUTS[
                 min(attempt - 1, len(_INIT_WAIT_TIMEOUTS) - 1)]
+            # MuMu 端口被占会自动 +1：配置里留着的偶数端口连不上、而 +1 在线时自动改用
+            # （Todo：[预约启动]/串口 里那条"偶数端口自动+1尝试"）。
+            self._resolve_serial_if_needed()
             ensure_adb_device(self.serial, self.logger, timeout=wait_timeout)
             step = "检查/清理设备端 minitouch 路径"
             try:
@@ -171,6 +174,26 @@ class MiniTouch(Control):
         if last_error is not None:
             raise last_error
         raise RuntimeError("MiniTouch 初始化失败：重试流程未产生异常，请检查 adb 与模拟器状态")
+
+    def _resolve_serial_if_needed(self) -> None:
+        """MuMu 端口自增自动修正：配置的偶数端口不在线、而 +1 在线就改用 +1。
+
+        只在初始化阶段做（每次尝试前一次），失败/无变化时静默保持原值。
+        """
+        try:
+            from backend.core.legacy.Control.adb_bootstrap import resolve_serial
+
+            resolved, note = resolve_serial(self.serial, logger=self.logger)
+        except Exception as e:
+            self.logger.debug("串口自增修正跳过: %s", e)
+            return
+        if resolved and resolved != self.serial:
+            self.logger.warning(
+                "配置串口 %s 不在线，已自动改用 %s（MuMu 端口被占会自动+1；"
+                "建议把「助手设置-串口」改成它，免得每次启动都探测）",
+                self.serial, resolved)
+            self.serial = resolved
+        _ = note
 
     @staticmethod
     def _shell_text(device, command: str) -> str:
