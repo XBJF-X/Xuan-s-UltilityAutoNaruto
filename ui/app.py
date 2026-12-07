@@ -89,6 +89,7 @@ class TopBar(QFrame):
     graph = Signal()
     update = Signal()
     settings = Signal()
+    screenshot = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -121,6 +122,7 @@ class TopBar(QFrame):
         for name, tip, signal in (
             ("RefreshOutlined", "刷新", self.refresh),
             ("HubOutlined", "场景资源", self.graph),
+            ("CameraOutlined", "截图当前配置", self.screenshot),
             ("SystemUpdateOutlined", "检查更新", self.update),
             ("SettingsOutlined", "设置", self.settings),
         ):
@@ -272,6 +274,12 @@ class MainWindow(QMainWindow):
         self._notified_error: dict[str, str] = {}
         #: 启动/停止期间的兜底轮询计数
         self._lifecycle_polls: dict[str, int] = {}
+        #: 每个配置已应用的画面帧序号（丢弃更旧的帧，避免"闪回一帧"）
+        self._frame_seq: dict[str, int] = {}
+        #: 正在写盘的设置键（失败回滚用）
+        self._pending_setting_key: str = ""
+        #: 截图请求来源：{config_id: 是否全局动作}
+        self._pending_shots: dict[str, bool] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
         self._startup_shown = False
@@ -293,6 +301,7 @@ class MainWindow(QMainWindow):
         self.topbar.refresh.connect(self._refresh_all)
         self.topbar.settings.connect(self.open_settings)
         self.topbar.update.connect(self._open_update_dialog)
+        self.topbar.screenshot.connect(self._screenshot_current)
 
         # 设置页（与首页/详情页同一个 QStackedWidget）
         self.settings_page = SettingsPage()
@@ -356,7 +365,10 @@ class MainWindow(QMainWindow):
         self.split.setChildrenCollapsible(False)
         self.split.addWidget(self.home)
         self.split.addWidget(log_panel)
-        self.split.setSizes([px(640), px(190)])
+        # 主程序日志默认给足高度（用户反馈：原来 190px 太低，看不到几行）
+        log_panel.setMinimumHeight(px(150))
+        self.split.setSizes([px(560), px(270)])
+        self.split.setStretchFactor(0, 1)
         body_layout.addWidget(self.split, 1)
 
         # 控件样张只在 --sample 时挂出来，专门用于评审按钮/表格的观感。
@@ -487,7 +499,7 @@ class MainWindow(QMainWindow):
         else:
             snap = self._snapshots.get(card_id) or {}
             if snap.get("tasks"):
-                self.detail.load_tasks(self._tasks_from_snapshot(snap))
+                self.detail.load_tasks(self._tasks_from_snapshot(snap, card_id))
             else:
                 self.detail.load_tasks(self._tasks_from_config(
                     {"tasks": self._config_tasks.get(card_id) or {}}))
@@ -579,16 +591,18 @@ class MainWindow(QMainWindow):
         self._status("已刷新")
 
     def _screenshot_current(self) -> None:
+        """顶栏 / 快捷键入口：截图在当前配置或第一张卡片上，属于**全局动作**。"""
         cid = self._detail_cid or (self._all_cards[0].id if self._all_cards else "")
         if not cid:
             self._status("没有可截图的配置")
             return
-        self._save_screenshot(cid)
+        self._save_screenshot(cid, announce_global=True)
 
-    def _save_screenshot(self, config_id: str) -> None:
+    def _save_screenshot(self, config_id: str, announce_global: bool = False) -> None:
         if self._http is None:
             self._status("演示模式：不截图")
             return
+        self._pending_shots[config_id] = bool(announce_global)
         self._http.post(f"/api/device/{config_id}/save-screenshot", timeout=30.0)
         self._status(f"{config_id}：正在截图…")
     # ---- 调度器 ----
@@ -650,6 +664,8 @@ class MainWindow(QMainWindow):
 
     def _on_http_failed(self, path: str, err: str) -> None:
         route = path.split("?")[0]
+        if self._on_setting_failed(route, err):
+            return
         if ("/scheduler/start" in route or "/scheduler/stop" in route) and "409" in err:
             # 后端语义：已在启动/运行中（或正在停止中）——不是错误，别吓用户
             self._status(f"{route.rsplit('/', 2)[-2]}：已在启动/运行中，请稍候")
@@ -678,12 +694,23 @@ class MainWindow(QMainWindow):
             cid = self._config_id_from(path)
             ok = bool((data or {}).get("ok"))
             file_path = str((data or {}).get("path") or "")
+            # 请求来源决定提示范围：顶栏/快捷键发起的（全局动作）一定弹 toast；
+            # 二级页 📷 只在对应配置的页面开着时弹，别飘到主界面。
+            announce_global = self._pending_shots.pop(cid, False)
             if ok:
                 name = file_path.replace("\\", "/").rsplit("/", 1)[-1] if file_path else "已保存"
-                # 截图是**配置级**动作：只在对应的二级界面开着时提示，别飘到主界面
-                self._notify_config(cid, f"截图已保存：{name}", "success")
+                text = f"截图已保存：{name}"
+                if announce_global:
+                    self.toast(text, "success")
+                    self._status(text)
+                else:
+                    self._notify_config(cid, text, "success")
             else:
-                self._notify_config(cid, "截图失败：后端未返回 ok", "error", 5000)
+                text = "截图失败：后端未返回 ok"
+                if announce_global:
+                    self.toast(text, "error", 5000)
+                else:
+                    self._notify_config(cid, text, "error", 5000)
             return
         if path.startswith("/api/utils/open-log-dir"):
             self._status("已打开日志目录")
@@ -789,6 +816,10 @@ class MainWindow(QMainWindow):
                 enabled = sum(1 for r in rows if r.enabled)
                 card.progress = f"{enabled}/{total}" if total else ""
                 self.home.update_card(card)
+        elif self._detail_cid == config_id:
+            # 已经有快照：配置到位后要用"快照 + 配置分组"重建一次，
+            # 否则任务树会停在"任务(39)"那个塌掉的分组上
+            self.detail.load_tasks(self._tasks_from_snapshot(snap, config_id))
 
     @staticmethod
     def _next_run(tasks: list) -> str:
@@ -802,18 +833,33 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _next_execute(tasks: list) -> str:
-        """任务队列用：**完整日期时间**（原前端就是 ``下次执行：YYYY-MM-DD HH:MM:SS``）。"""
+        """任务队列用：``MM-DD HH:MM``。
+
+        队列列宽只有 292px，``YYYY-MM-DD HH:MM:SS`` 必然被省略成 "…"（截图里就是这样），
+        年份对"下次什么时候跑"没有信息量，所以去掉年份与秒。
+        """
         values = sorted(str(t.get("next_execute") or "") for t in tasks
                         if t.get("next_execute"))
-        return values[0] if values else ""
+        if not values:
+            return ""
+        raw = values[0]                       # "2026-12-06 05:01:00"
+        return raw[5:16] if len(raw) >= 16 else raw
 
-    def _tasks_from_snapshot(self, snap: dict) -> list:
+    def _tasks_from_snapshot(self, snap: dict, config_id: str = "") -> list:
+        """快照 → 任务队列行。
+
+        **分组必须从配置里取**：``TaskStateStore.sync_task_state()`` 只写
+        status/priority/base_priority/activated/next_execute，**没有 group**。
+        旧实现用 ``task.get("group") or "任务"``，于是快照一到所有任务都掉进"任务"，
+        任务树塌成单个节点「任务(39)」（用户反馈第 4 条）。
+        """
         from ui.widgets.task_list import TaskRow
 
         tasks = snap.get("tasks") or []
         failed = {a.get("task_name") for a in (snap.get("alerts") or [])
                   if a.get("scope") == "task"}
         status_map = {0: "running", 1: "ready", 2: "waiting"}
+        cfg_tasks = self._config_tasks.get(config_id) or {}
         rows: list[TaskRow] = []
         for task in tasks:
             name = str(task.get("name") or "")
@@ -823,9 +869,14 @@ class MainWindow(QMainWindow):
             enabled = bool(task.get("activated", True))
             if not enabled:
                 status = "disabled"
+            # 分组优先级：配置里的「类型」→ 快照自带的 group → 兜底"任务"
+            cfg_type = (cfg_tasks.get(name) or {}).get("类型")
+            group = (self.TASK_GROUP.get(cfg_type)
+                     or str(task.get("group") or "")
+                     or "任务")
             rows.append(TaskRow(
                 name=name,
-                group=str(task.get("group") or "任务"),
+                group=group,
                 priority=int(task.get("base_priority") if task.get("base_priority") is not None
                              else task.get("priority") or 0),
                 status=status,
@@ -865,7 +916,8 @@ class MainWindow(QMainWindow):
         elif start_error or failed:
             card.state = "error"
         elif cid in self._was_running:
-            card.state = "paused"
+            # 用户口径：暂停 = 未运行 = "未启动"，不再单独一个"已暂停"灰态
+            card.state = "idle"
         else:
             card.state = "idle"
 
@@ -898,7 +950,7 @@ class MainWindow(QMainWindow):
         if self._detail_cid == cid:
             self.detail.set_card(card)
             if tasks:
-                self.detail.load_tasks(self._tasks_from_snapshot(snap))
+                self.detail.load_tasks(self._tasks_from_snapshot(snap, cid))
         self._refresh_thumbs()
         self._sync_video_subs()      # 运行/停止会改变该订阅哪些配置的画面
 
@@ -949,19 +1001,37 @@ class MainWindow(QMainWindow):
         if self._ws is None:
             return
         self._ws.sync_video(self._video_wanted())
+        # 订阅一变就重算轮询集合：已在推帧的卡片立刻停掉 HTTP 轮询，
+        # 否则在飞的旧响应会把新帧覆盖回去（表现为"画面闪回一帧"）
+        self._refresh_thumbs()
 
-    def _on_video_frame(self, config_id: str, data: bytes) -> None:
-        """收到实时画面帧：直接换卡片封面（delegate 自绘，重绘代价很小）。"""
-        card = next((c for c in self._all_cards if c.id == config_id), None)
-        if card is None or not data:
+    def _on_video_frame(self, config_id: str, data: bytes, seq: int = 0) -> None:
+        """收到实时画面帧：直接换卡片封面（delegate 自绘，重绘代价很小）。
+
+        ``seq`` 单调：比已应用过的更旧的帧直接丢弃——WS 推帧与 HTTP 缩略图
+        交错到达时，旧帧会把新帧盖掉，用户看到的就是"闪回一帧又继续"。
+        """
+        if not data:
             return
+        if seq:
+            last = self._frame_seq.get(config_id, 0)
+            if seq <= last:
+                return
+            self._frame_seq[config_id] = seq
         pixmap = QPixmap()
         if not pixmap.loadFromData(data, "JPEG"):
             return
-        card.cover = pixmap
-        self.home.update_card(card)
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None:
+            card.cover = pixmap
+            self.home.update_card(card)
+        if self._detail_cid == config_id:
+            self.detail.set_preview(pixmap)
 
     def _on_thumb(self, config_id: str, data: bytes) -> None:
+        if self._ws is not None and config_id in self._ws.video_subs:
+            # 该配置已在推实时画面：迟到的 HTTP 旧帧必须丢掉（闪回的另一个来源）
+            return
         card = next((c for c in self._all_cards if c.id == config_id), None)
         if card is None:
             return
@@ -1114,16 +1184,37 @@ class MainWindow(QMainWindow):
 
         值随信号一起到达（`field_changed(str, object)`），不再事后从 detail 里捞，
         否则连拨两个开关时会串线（写完 A 的键、写 A 的值给 B）。
+
+        **不再回读整份配置**：`GET /configs/{id}` 是 1~2MB 的 JSON，跟着每次拨开关
+        跑一遍会让"点了半天才有反应"（用户反馈）。这里本地改缓存，失败时再回滚。
         """
         if self._http is None or not self._detail_cid:
             return
+        cid = self._detail_cid
         payload = 1 if value else 0
-        self._http.put(f"/api/configs/{self._detail_cid}/setting",
-                       {"key": key, "value": payload})
-        # 回读配置：以磁盘为准同步开关（失败也能自动纠正界面）
-        self._http.get(f"/api/configs/{self._detail_cid}")
-        self._status(f"{self._detail_cid}：{key} 已{'开启' if payload else '关闭'}")
+        fields = (self._config_detail.get(cid) or {}).get("setting_dics")
+        if isinstance(fields, dict):
+            fields[key] = payload
+        self._pending_setting_key = key
+        self._http.put(f"/api/configs/{cid}/setting", {"key": key, "value": payload})
+        self._status(f"{cid}：{key} 已{'开启' if payload else '关闭'}")
         self.toast(f"{key} 已{'开启' if payload else '关闭'}", "success")
+
+    def _on_setting_failed(self, path: str, err: str) -> bool:
+        """设置写盘失败 → 回滚界面上的开关（返回 True 表示已处理）。"""
+        if not path.split("?")[0].endswith("/setting"):
+            return False
+        key = self._pending_setting_key
+        if key and self._detail_cid:
+            fields = (self._config_detail.get(self._detail_cid) or {}).get("setting_dics")
+            if isinstance(fields, dict):
+                # 回滚成"反向值"（界面刚被用户拨过一次）
+                fields[key] = 1 - int(fields.get(key) or 0)
+                self.detail.set_toggles(
+                    str(fields.get("调试模式")).strip().lower() in ("1", "true"),
+                    str(fields.get("保存截图")).strip().lower() in ("1", "true"))
+        self.toast(f"{key or '设置'} 保存失败：{err}", "error", 6000)
+        return True
 
     def _on_config_changed(self, config_id: str) -> None:
         """配置页保存成功 → 回读配置，让任务树/卡片同步。"""

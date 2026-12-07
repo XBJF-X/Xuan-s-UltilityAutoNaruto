@@ -1,5 +1,6 @@
 import logging
 
+from backend.core.frame_hub import frame_hub
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Control.ControlManager import ControlManager
 from backend.core.legacy.Screen.ScreenManager import ScreenManager
@@ -11,6 +12,8 @@ class Device:
     def __init__(self, config: Config, parent_logger=None):
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
         self.package_name = "com.tencent.KiHan"
+        # 帧中枢的键（同一配置的识别线程与推送线程共用一条"最新帧"）
+        self.config_id = str(getattr(config, "config_id", "") or "")
         # 两个子管理器都**先置 None**：任何一边构造抛异常时，device_ready / screen_cap
         # 必须能安全判空。旧实现只 `self.logger.error(e)`，属性根本没被赋值 →
         # `device.device_ready` 属性访问抛 AttributeError → /scheduler/start 变 500，
@@ -73,12 +76,25 @@ class Device:
 
         return x, y
 
-    def screen_cap(self):
+    def screen_cap(self, allow_reuse: bool = True):
+        """截一帧当前画面。
+
+        ``allow_reuse=True`` 时先看帧中枢：**30ms 内**已经有别的线程截过图就直接复用
+        （识别与实时画面推送共用同一次截图，既省一次截图开销，也避免两条流时序错开
+        导致的"画面闪回一帧"）。实时画面要"一定是新的"时可传 ``allow_reuse=False``。
+        """
         if self.screen_manager is None:
             # 截图实例构造失败（如截图模式配置非法）：返回 None 让上层按"截图为空"处理，
             # 而不是抛 AttributeError 把 /scheduler/start 变成 500
             return None
+        config_id = self.config_id
+        if allow_reuse and config_id:
+            hit = frame_hub.take(config_id)
+            if hit is not None:
+                return hit.frame
         frame = self.screen_manager.screencap()
+        if frame is not None and config_id:
+            frame_hub.publish(config_id, frame)
         sink = self.frame_sink
         if sink is not None and frame is not None:
             try:

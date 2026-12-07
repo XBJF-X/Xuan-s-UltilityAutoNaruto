@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QPushButton, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem,
@@ -33,6 +33,7 @@ from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.switch import LineSwitch
 from ui.widgets.task_list import TaskList, TaskModel, TaskRow, demo_tasks
+from ui.widgets.video_panel import VideoPanel
 
 
 class DetailPage(QWidget):
@@ -160,12 +161,16 @@ class DetailPage(QWidget):
         left.setFixedWidth(px(202))
         columns_layout.addWidget(left)
 
-        # 中：任务队列（运行态，固定宽度、无滚动条）
+        # 中：实时画面（上，16:9 固定宽）+ 任务队列（下）
         center = QFrame()
         center.setObjectName("Panel")
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(px(10), px(8), px(10), px(10))
         center_layout.setSpacing(px(6))
+
+        self.preview = VideoPanel("未启动")
+        center_layout.addWidget(self.preview, 0, Qt.AlignmentFlag.AlignHCenter)
+
         center_head = QHBoxLayout()
         center_title = QLabel("任务队列")
         center_title.setProperty("role", "panel_title")
@@ -184,6 +189,8 @@ class DetailPage(QWidget):
         center_layout.addWidget(self.task_list, 1)
         center.setFixedWidth(px(292))
         columns_layout.addWidget(center)
+        # 画面宽度 = 列宽 - 左右内边距（10+10），高度由 16:9 决定
+        self.preview.set_width(px(292) - px(20))
 
         # 右：实时日志（标题与过滤项同一行；右上角挂"调试模式/保存截图"开关）
         right = QFrame()
@@ -225,6 +232,18 @@ class DetailPage(QWidget):
         self.btn_toggle.setEnabled(data.state not in ("starting", "stopping"))
         # 进入卡片默认恢复"自动滚动"（用户反馈：日志面板默认应该自动滚动）
         self.logs.reset_follow()
+        self.set_preview_state(data.state)
+
+    # ---- 实时画面（队列上方那个 16:9 面板）----
+    def set_preview(self, pixmap: QPixmap) -> None:
+        self.preview.set_frame(pixmap)
+
+    def set_preview_state(self, state: str) -> None:
+        """没画面时给一句人话，别让面板空着。"""
+        text, _tag = STATE_BADGE.get(state, STATE_BADGE["idle"])
+        self.preview.set_placeholder(text if state != "running" else "等待画面…")
+        if state not in ("running", "starting"):
+            self.preview.clear_frame()
 
     def _apply_toggle(self, running: bool) -> None:
         """一个按钮两种形态：绿播放 = 启动；红暂停 = 停止。"""

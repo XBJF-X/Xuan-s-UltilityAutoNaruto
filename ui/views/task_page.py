@@ -20,8 +20,9 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import (content_form, fit_combo, fit_content, icon_button,
-                              text_button)
+from ui.widgets.common import (
+    add_hint_row, content_form, fit_combo, fit_content, icon_button, text_button,
+)
 from ui.widgets.spin import NoWheelSpinBox
 from ui.widgets.switch import LineSwitch
 
@@ -120,12 +121,8 @@ class TaskParamsPage(QWidget):
             label = QLabel(name)
             label.setToolTip(str(spec.get("描述") or ""))
             form.addRow(label, cell)
-            desc = str(spec.get("描述") or "").strip()
-            if desc:
-                hint = QLabel(desc)
-                hint.setProperty("role", "tertiary")
-                hint.setWordWrap(True)
-                form.addRow(QLabel(""), hint)
+            # 说明整行横跨两列：否则窄列 + heightForWidth 会让文本只显示两行半
+            add_hint_row(form, str(spec.get("描述") or "").strip())
             self._rows.append(_Row(name, kind, widget, original))
 
         if not self._rows:

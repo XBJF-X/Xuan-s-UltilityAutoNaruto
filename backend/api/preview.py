@@ -75,6 +75,8 @@ class PreviewStream:
         self._capture_locks: dict[str, threading.Lock] = {}
         self._failures: dict[str, int] = {}
         self._last_sent: dict[str, float] = {}
+        #: 每个配置"已经推出去的帧序号"，用于单调保护（绝不推更旧的帧）
+        self._last_seq: dict[str, int] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         #: 统计（运维/测试用）
@@ -101,20 +103,32 @@ class PreviewStream:
     # ---------------- 取帧 ----------------
     @staticmethod
     def _capture(config_id: str):
-        """从**正在运行的调度器**取一帧；没有就返回 None（不新建连接）。"""
+        """取一帧：优先用帧中枢里**刚截过**的那一帧（识别线程刚截完就是同一帧），
+        否则自己截一次（``allow_reuse=False``：推送必须是新画面，不复用旧帧）。
+
+        返回 ``(frame, seq)``；拿不到返回 ``(None, 0)``。
+        """
         try:
             from backend.api.scheduler import _schedulers
+            from backend.core.frame_hub import frame_hub
 
             sched = _schedulers.get(config_id)
             if sched is None or not getattr(sched, "running", False):
-                return None
+                return None, 0
             device = getattr(sched, "device", None)
             if device is None:
-                return None
-            return device.screen_cap()
+                return None, 0
+            # 1) 帧中枢兜底：30ms 内别人刚截过 → 直接用，seq 也一致
+            hit = frame_hub.take(config_id)
+            if hit is not None:
+                return hit.frame, hit.seq
+            # 2) 自己截（必须新帧，否则画面会停在同一个 seq 上）
+            frame = device.screen_cap(allow_reuse=False)
+            entry = frame_hub.latest(config_id, max_age=0.5)
+            return frame, (entry.seq if entry is not None else 0)
         except Exception as e:
             logger.debug("实时画面取帧失败(%s): %s", config_id, e)
-            return None
+            return None, 0
 
     def _lock_for(self, config_id: str) -> threading.Lock:
         with self._lock:
@@ -143,7 +157,7 @@ class PreviewStream:
                     self.frames_skipped += 1        # 上一帧还没取完，跳过
                     continue
                 try:
-                    frame = self._capture(config_id)
+                    frame, seq = self._capture(config_id)
                 finally:
                     lock.release()
                 if frame is None:
@@ -153,14 +167,21 @@ class PreviewStream:
                         self._give_up(config_id, manager, "取不到画面（模拟器未连接？）")
                     continue
                 self._failures[config_id] = 0
+                # 单调保护：绝不把比已发过的更旧的帧推出去（否则 UI 会"闪回一帧"）
+                if seq and seq <= self._last_seq.get(config_id, 0):
+                    self.frames_skipped += 1
+                    continue
                 width = DETAIL_WIDTH if fps >= 15 else CARD_WIDTH
                 data = _jpeg(frame, width)
                 if data is None:
                     continue
                 self._last_sent[config_id] = time.time()
+                if seq:
+                    self._last_seq[config_id] = seq
                 payload = {
                     "config_id": config_id,
                     "fps": fps,
+                    "seq": seq,
                     "ts": int(self._last_sent[config_id] * 1000),
                     "data": base64.b64encode(data).decode("ascii"),
                 }
@@ -183,6 +204,7 @@ class PreviewStream:
         logger.info("实时画面停止（%s）：%s", config_id, reason)
         self._failures.pop(config_id, None)
         self._last_sent.pop(config_id, None)
+        self._last_seq.pop(config_id, None)
         for state in list(getattr(manager, "_connections", {}).values()):
             state.video.pop(config_id, None)
 

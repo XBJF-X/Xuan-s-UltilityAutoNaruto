@@ -30,8 +30,9 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import (content_form, fit_combo, fit_content, icon_button,
-                              text_button)
+from ui.widgets.common import (
+    content_form, fit_combo, fit_content, hint_label, icon_button, text_button,
+)
 from ui.widgets.spin import NoWheelSpinBox
 
 SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
@@ -146,9 +147,9 @@ class ConfigSettingsPage(QWidget):
         control = QLabel("MiniTouch（唯一可用）")
         form.addRow(QLabel("控制模式"), control)
 
-        self.serial_hint = QLabel("点「串口列表」可以查看当前 adb 设备，并重启 ADB")
-        self.serial_hint.setProperty("role", "tertiary")
-        form.addRow(QLabel(""), self.serial_hint)
+        # 说明文本整行横跨两列（窄列里换行会被裁掉）
+        self.serial_hint = hint_label("点「串口列表」可以查看当前 adb 设备，并重启 ADB")
+        form.addRow(self.serial_hint)
         return panel
 
     def _build_screenshot(self) -> QFrame:
@@ -172,9 +173,9 @@ class ConfigSettingsPage(QWidget):
         self.mumu_row_label = QLabel("MuMu 实例索引")
         form.addRow(self.mumu_row_label, self.mumu_index)
 
-        self.mode_hint = QLabel("")
+        self.mode_hint = hint_label("")
         self.mode_hint.setProperty("role", "tertiary")
-        form.addRow(QLabel(""), self.mode_hint)
+        form.addRow(self.mode_hint)
         return panel
 
     def _build_runtime(self) -> QFrame:
@@ -206,10 +207,7 @@ class ConfigSettingsPage(QWidget):
         self.keymap_btn.clicked.connect(self._open_keymap)
         row_layout.addWidget(self.keymap_btn)
         form.addRow(QLabel("键位"), row)
-        hint = QLabel("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）")
-        hint.setProperty("role", "tertiary")
-        hint.setWordWrap(True)
-        form.addRow(QLabel(""), hint)
+        form.addRow(hint_label("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）"))
         return panel
 
     def _build_diagnostics(self) -> QFrame:
@@ -223,10 +221,7 @@ class ConfigSettingsPage(QWidget):
         row_layout.addWidget(self.clean_btn)
         row_layout.addStretch(1)
         form.addRow(QLabel("触摸"), row)
-        hint = QLabel("连点过程中设备端进程被杀会导致触点一直按着，用这个清一下")
-        hint.setProperty("role", "tertiary")
-        hint.setWordWrap(True)
-        form.addRow(QLabel(""), hint)
+        form.addRow(hint_label("连点过程中设备端进程被杀会导致触点一直按着，用这个清一下"))
         return panel
 
     @staticmethod

@@ -175,7 +175,8 @@ class DetailPageTest(unittest.TestCase):
         try:
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
             self.assertIn("玄不救非", page.title.text())
-            self.assertIn("运行中", page.status.text())
+            # 第十轮口径：运行中 = "执行中"（没有任务时是"空闲"），不再有"已暂停"
+            self.assertIn("执行中", page.status.text())
             # 启动/暂停已合并成一个按钮：运行中显示"暂停"
             self.assertTrue(page.is_running())
             self.assertIn("暂停", page.btn_toggle.toolTip())
@@ -361,8 +362,8 @@ class M3WiringTest(unittest.TestCase):
             self.assertEqual(status["每日分享"], "running")
             self.assertEqual(status["金币招财"], "failed", "有 alert 的任务标失败")
             self.assertEqual(status["每周胜场"], "disabled", "未激活即禁用")
-            self.assertEqual(rows[0].next_run, "2026-12-07 05:01:00",
-                             "任务队列要带完整日期（原前端语义）")
+            self.assertEqual(rows[0].next_run, "12-07 05:01",
+                             "任务队列列宽有限：只显示 MM-DD HH:MM（年份没有信息量）")
         finally:
             win.close()
             win.deleteLater()
@@ -944,10 +945,235 @@ class Round9FeedbackTest(unittest.TestCase):
             page.deleteLater()
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round10FeedbackTest(unittest.TestCase):
+    """第十轮反馈：画面闪回 / 任务树分组 / 三态角标 / 说明截断 / toast 裁切 / 截图提示。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    # ---- #4 任务树分组 ----
+    def test_tree_groups_come_from_config_type(self):
+        """快照里没有 group 字段时，分组必须来自配置的「类型」。"""
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            cid = window._all_cards[0].id
+            # 配置里：每日分享=0(每日)、赛季胜场=1(每周)、叛逆来袭=4(活动)
+            window._config_tasks[cid] = {
+                "每日分享": {"类型": 0, "是否启用": True},
+                "赛季胜场": {"类型": 1, "是否启用": True},
+                "叛逆来袭": {"类型": 4, "是否启用": True},
+            }
+            snap = {"config_id": cid, "running": True, "tasks": [
+                {"name": "每日分享", "status": 2, "activated": True},
+                {"name": "赛季胜场", "status": 2, "activated": True},
+                {"name": "叛逆来袭", "status": 2, "activated": True},
+            ]}
+            rows = window._tasks_from_snapshot(snap, cid)
+            groups = sorted({row.group for row in rows})
+            self.assertEqual(groups, sorted(["每日", "每周", "活动"]))
+            self.assertNotIn("任务", groups, "分组塌成'任务'就是用户看到「任务(39)」的原因")
+            by_name = {row.name: row.group for row in rows}
+            self.assertEqual(by_name["每日分享"], "每日")
+            self.assertEqual(by_name["赛季胜场"], "每周")
+            self.assertEqual(by_name["叛逆来袭"], "活动")
+        finally:
+            window.deleteLater()
+
+    # ---- #5 三态角标 + 卡片布局 ----
+    def test_three_state_badges(self):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QColor, QPainter, QPixmap
+
+        from ui.widgets.cards import STATE_BADGE, badge_for, draw_card, make_demo_cards
+
+        self.assertNotIn("paused", STATE_BADGE, "第十轮起没有'已暂停'这一态")
+        self.assertEqual(badge_for("idle")[0], "未启动")
+        self.assertEqual(badge_for("running", "追击晓组织")[0], "执行中")
+        self.assertEqual(badge_for("running", "")[0], "空闲")
+
+        pix = QPixmap(320, 260)
+        pix.fill(QColor("#ffffff"))
+        painter = QPainter(pix)
+        for card in make_demo_cards():
+            draw_card(painter, QRect(0, 0, pix.width(), pix.height()), card)
+        painter.end()
+        self.assertFalse(pix.isNull())
+
+    def test_paused_card_has_no_grey_gradient(self):
+        """暂停后应回"一个字 + 渐变"，不是纯灰。"""
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor
+
+        from ui.widgets.cards import _default_cover_gradient
+
+        grad, fg = _default_cover_gradient(QRectF(0, 0, 300, 169), "idle")
+        stops = grad.stops()
+        self.assertGreaterEqual(len(stops), 2)
+        grey = QColor("#bfbfbf")          # 旧的"已暂停"纯灰
+        self.assertNotEqual(stops[0][1].name(), grey.name(),
+                            "未启动/暂停的封面应该是浅色渐变，不是纯灰")
+        self.assertNotEqual(stops[1][1].name(), QColor("#8c8c8c").name())
+
+    # ---- #1 画面闪回 ----
+    def test_stale_video_frame_is_dropped(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QPixmap
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            src = QPixmap(160, 90)
+            src.fill(QColor("#112233"))
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            src.save(buf, "JPEG")
+            data = bytes(buf.data())
+            buf.close()
+
+            window._on_video_frame(card.id, data, 5)
+            first = card.cover
+            window._on_video_frame(card.id, data, 4)      # 旧帧
+            self.assertIs(card.cover, first, "更旧的帧必须被丢弃（否则就是'闪回一帧'）")
+            window._on_video_frame(card.id, data, 6)
+            self.assertIsNot(card.cover, first, "更新的帧要应用")
+        finally:
+            window.deleteLater()
+
+    def test_http_thumb_ignored_while_streaming(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QPixmap
+
+        from ui.app import MainWindow
+
+        class _WsStub:
+            """demo 模式没有真 WS：只需要暴露 video_subs。"""
+
+            def __init__(self, subs):
+                self.video_subs = subs
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            window._ws = _WsStub({card.id: 10})       # 该配置正在 WS 推帧
+            src = QPixmap(80, 45)
+            src.fill(QColor("#ff0000"))
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            src.save(buf, "JPEG")
+            window._on_thumb(card.id, bytes(buf.data()))
+            buf.close()
+            self.assertIsNone(card.cover, "已在推帧的卡片必须忽略迟到的 HTTP 旧图")
+        finally:
+            window.deleteLater()
+
+    # ---- #3 说明不截断 ----
+    def test_hint_row_spans_full_width(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLabel
+
+        from ui.views.task_page import TaskParamsPage
+
+        long_text = "每周几执行：可多选，周一/周二/周三/周四/周五/周六/周日，" \
+                    "建议只勾选有时间的日子，避免体力溢出后被浪费掉。"
+        page = TaskParamsPage("Config_1", "每周胜场", {
+            "每周几": {"类型": "INT", "当前值": 1, "描述": long_text},
+        }, {})
+        try:
+            hints = [w for w in page.findChildren(QLabel)
+                     if isinstance(w.text(), str) and w.text().startswith("每周几执行")]
+            self.assertEqual(len(hints), 1)
+            hint = hints[0]
+            self.assertTrue(hint.wordWrap())
+            # 说明单独占一行 → 宽度应接近整页可用宽度（不是窄窄的字段列）
+            page.resize(900, 600)
+            page.show()
+            QTest.qWait(50)
+            self.assertGreater(hint.width(), page.width() * 0.5,
+                               "说明文本必须整行铺开，否则行高算不出、会只显示两行半")
+            self.assertGreaterEqual(hint.height(), hint.heightForWidth(hint.width()) - 2,
+                                    "高度不足就会被裁掉（用户看到的两行半）")
+        finally:
+            page.deleteLater()
+
+    # ---- #9/#10 toast ----
+    def test_toast_is_not_clipped(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QLabel
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        window.resize(900, 600)
+        window.show()
+        try:
+            long_text = "Config_1：这是一条很长的提示，用来验证换行之后高度是否足够，" \
+                        "以前只会显示两行半，剩下的被父控件裁掉了。"
+            window.toast(long_text, "info", 10000)
+            QTest.qWait(50)
+            manager = window.toast_mgr
+            toast = manager._items[0]
+            label = toast.findChild(QLabel)
+            self.assertGreaterEqual(toast.height(), label.sizeHint().height(),
+                                    "toast 高度不能小于标签需要的高度")
+            self.assertLessEqual(toast.width(), manager.MAX_WIDTH if hasattr(manager, "MAX_WIDTH")
+                                 else 600)
+            # 不能越出主窗口
+            right = manager.x() + manager.width()
+            bottom = manager.y() + manager.height()
+            self.assertLessEqual(right, window.width() + 1)
+            self.assertLessEqual(bottom, window.height() + 1)
+        finally:
+            window.deleteLater()
+
+    def test_screenshot_from_toolbar_toasts_even_on_home(self):
+        from PySide6.QtWidgets import QLabel
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            window._detail_cid = ""                    # 在主界面
+            window._pending_shots["Config_1"] = True
+            window._on_json("/api/device/Config_1/save-screenshot",
+                            {"ok": True, "path": "x/y/20261207_170020.png"})
+            self.assertEqual(len(window.toast_mgr._items), 1,
+                             "顶栏截图是全局动作，主界面也要弹提示（用户第 10 条）")
+            self.assertIn("截图已保存", window.toast_mgr._items[0].findChild(QLabel).text())
+
+            # 二级页 📷：只在对应页面弹
+            window._detail_cid = "Config_2"
+            before = len(window.toast_mgr._items)
+            window._pending_shots["Config_1"] = False
+            window._on_json("/api/device/Config_1/save-screenshot",
+                            {"ok": True, "path": "x/y/a.png"})
+            self.assertEqual(len(window.toast_mgr._items), before, "别的配置不弹")
+        finally:
+            window.deleteLater()
+
+    def test_debug_toggle_does_not_refetch_config(self):
+        """拨开关不该再拉整份配置（那是"反应慢"的原因）。"""
+        import inspect
+
+        from ui.app import MainWindow
+
+        source = inspect.getsource(MainWindow._on_detail_field_changed)
+        self.assertNotIn("self._http.get(", source,
+                         "切换调试模式/保存截图时不得回读整份配置")
+        self.assertIn("self._http.put(", source)
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
-                 SettingsPageTest, Round8LayoutTest, Round9FeedbackTest, ProtocolParseTest):
+                 SettingsPageTest, Round8LayoutTest, Round9FeedbackTest,
+                 Round10FeedbackTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

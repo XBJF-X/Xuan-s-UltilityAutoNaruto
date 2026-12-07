@@ -946,7 +946,62 @@ backend/api/preview.py 后台线程 30Hz 打拍 ─┘
 分层规则要求"services 不得 import api"，推帧模块因此落在 `backend/api/preview.py`。
 全量 **82 脚本**通过。
 
-### 11.26 尚未做
+### 11.26 十轮反馈：画面一致性、卡片/二级页重排、6 个 UI 缺陷（2026-12-07）
+
+**A. 画面"闪回一帧"的两个真因**
+
+1. **两条取帧流时序错开**：识别线程与推送线程各调一次 `screen_cap()`，先到的推送帧
+   可能比后到的识别帧旧；
+2. **UI 侧混流**：卡片既收 WS 推帧（15fps）又收 HTTP 缩略图（1fps）。`_refresh_thumbs()`
+   只是"以后不再请求"，**已在飞行中的响应**返回后 `_on_thumb` 无条件覆盖 `card.cover`
+   → 旧帧盖新帧。
+
+修法（按用户方案）：
+* 新增 `backend/core/frame_hub.py`（core 层，`api/` 与 `core.legacy/` 都能用）：
+  `publish()` 写最新帧并自增 `seq`，`take()` 在 **30ms** 内复用同一次截图；
+* `Device.screen_cap()` 先 `take()`，命中直接返回；未命中才截图并 `publish()`。
+  推送侧要"一定是新画面"时传 `allow_reuse=False`；
+* `preview.py`：先查 hub，没有再截；payload 带 `seq`，**per-config 单调保护**——
+  `seq <= last_sent_seq` 直接丢；
+* UI：`video_frame(config_id, data, seq)` 带序号，`_frame_seq` 丢弃旧帧；
+  `_on_thumb` 在"该配置正在推帧"时直接返回；订阅变化立刻重算轮询集合。
+
+**B. 二级页实时画面（队列上方）**
+
+* 新增 `ui/widgets/video_panel.py::VideoPanel`：**固定宽 + 16:9**（高 = 宽×9/16），
+  等比居中不裁切，无帧时显示占位文案；
+* 中间列结构改为 `[画面 272×153] → [任务队列 标题+计数] → [TaskList]`，
+  宽度仍是原来的 292。
+
+**C. 六个 UI 缺陷的根因**
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 3 | 任务参数/配置设置的说明只显示两行半 | `form.addRow(QLabel(""), hint)` 把换行文本塞进**窄字段列**，Qt 的 `heightForWidth` 不参与行高计算 | 新增 `hint_label()/add_hint_row()`：说明**单独占一整行**（横跨两列），宽度够了行高才对 |
+| 4 | 任务树只剩「任务(39)」 | `TaskStateStore.sync_task_state()` 只写 status/priority/activated/next_execute，**没有 group**；UI 用 `task.get("group") or "任务"` → 全塌进"任务" | 分组优先取配置里的「类型」→ 快照 group → "任务"；且配置到位后用"快照+配置分组"重建一次 |
+| 5 | 暂停后一片纯灰、还显示下次执行时间 | `_default_cover_gradient(paused)` 是 `#bfbfbf→#8c8c8c`；"一个字+渐变"只在 `idle` 分支画 | 删除 `paused` 态（暂停=未运行=未启动），无画面时**一律**画"首字+渐变"；卡片按新布局重排 |
+| 6 | 键位配置画面一片空白（不报错） | `canvas.setParent(None)` 会顺手把 canvas 从布局摘掉，随后 `layout().replaceWidget()` **落空** → board 从未被 `show()` | 画布放进 `QScrollArea`，由 `setWidget()` 负责显示；画布按视口等比缩放到 ≤1100px，整张截图可见 |
+| 9 | 调开关反应慢、提示被裁切 | ①每次 PUT 后额外 `GET /configs/{id}`（1~2MB）；②toast 只设 `maximumWidth` 就 `adjustSize()`，宽度未定时换行行数算少 → 高度不足被父控件裁掉 | ①去掉回读，本地改缓存，失败才回滚；②先定标签宽度再算高度，`ToastManager` 用 `layout.sizeHint()` 定尺寸并夹紧在窗口内 |
+| 10 | 截图只有日志没有提示 | 响应走 `_notify_config()`，只在对应二级页弹；叠加 #9 的裁切 | 请求时记录来源 `_pending_shots[cid]`；**顶栏截图是全局动作，一律弹 toast**；二级页 📷 仍只在本页弹；顶栏新增相机按钮（`_screenshot_current` 此前是死代码） |
+
+**D. 其它**
+
+* 主程序日志默认高度 `190px → 270px`（`log_panel` 最小 150px）；
+* 任务队列的"下次执行"从 `YYYY-MM-DD HH:MM:SS` 缩短为 `MM-DD HH:MM`——292px 列宽下
+  完整日期必然被省略成 "…"，而年份对该列表没有信息量；
+* 卡片三态：`执行中`（黄，有当前任务）/`空闲`（绿，运行中但没任务）/`未启动`（红）；
+  瞬态 `启动中`/`停止中` 与 `错误` 保留（启动要 10~30s，全显示未启动会让人以为没点上）。
+
+**E. 回归**
+
+新增 `verify_frame_hub.py`（9 项：30ms 窗口、seq 单调、跨配置隔离、
+`screen_cap` 不重复截图、`allow_reuse=False` 必截）、`verify_video_panel.py`（4 项：
+16:9、占位/换帧、二级页位置、状态切换）；
+`verify_qt_widgets_smoke.py` +`Round10FeedbackTest`（10 项：分组来自配置类型、三态角标、
+无灰度封面、旧帧丢弃、推帧时忽略 HTTP 旧图、说明整行铺开且高度足够、toast 不被裁切、
+顶栏截图弹提示、调试开关不回读配置）。全量 **84 脚本**通过。
+
+### 11.27 尚未做
 
 - **反馈弹窗**（生成反馈包）：目前启动引导里用「打开日志目录」替代
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）

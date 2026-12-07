@@ -116,12 +116,12 @@ class CaptureGuardTest(unittest.TestCase):
         from backend.api import scheduler as sched_api
 
         stream = PreviewStream()
-        self.assertIsNone(stream._capture("Config_none"))
+        self.assertEqual(stream._capture("Config_none"), (None, 0))
         sched_api._schedulers["Config_x"] = type(
             "Fake", (), {"running": False, "device": None})()
         try:
-            self.assertIsNone(stream._capture("Config_x"),
-                              "调度器没运行就不该抓帧（否则每次都要新建 Device）")
+            self.assertEqual(stream._capture("Config_x"), (None, 0),
+                             "调度器没运行就不该抓帧（否则每次都要新建 Device）")
         finally:
             sched_api._schedulers.pop("Config_x", None)
 
@@ -172,7 +172,9 @@ class RateTest(unittest.TestCase):
             "FakeSched", (), {
                 "running": True,
                 "device": type("FakeDev", (), {
-                    "screen_cap": staticmethod(lambda: _frame(640, 360))})(),
+                    # 推送侧会调 screen_cap(allow_reuse=False) 要求新帧
+                    "screen_cap": staticmethod(
+                        lambda allow_reuse=True: _frame(640, 360))})(),
             })()
 
         async def scenario():

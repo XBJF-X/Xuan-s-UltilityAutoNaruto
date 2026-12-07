@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QFormLayout, QPushButton, QSizePolicy, QWidget
+from PySide6.QtWidgets import (
+    QFormLayout, QLabel, QPushButton, QSizePolicy, QWidget,
+)
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
@@ -17,6 +19,28 @@ def set_prop(widget: QWidget, name: str, value: str) -> None:
     style.unpolish(widget)
     style.polish(widget)
     widget.update()
+
+
+def hint_label(text: str) -> QLabel:
+    """字段说明文本（可换行、高度自适应）。
+
+    **必须单独占一整行**：放在 ``QFormLayout`` 的字段列里时，列宽很窄而
+    ``heightForWidth`` 不参与行高计算，结果就是"只画得出两行半"（用户反馈的
+    任务参数说明截断）。单控件行会横跨两列，宽度够了行高才正确。
+    """
+    label = QLabel(text)
+    label.setProperty("role", "tertiary")
+    label.setWordWrap(True)
+    label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+    label.setMinimumHeight(0)
+    return label
+
+
+def add_hint_row(form: QFormLayout, text: str) -> None:
+    """在表单末尾追加一行"只有说明文本"的整行（横跨标签列与字段列）。"""
+    if not str(text or "").strip():
+        return
+    form.addRow(hint_label(str(text)))
 
 
 def fit_content(widget: QWidget, min_w: int | None = None) -> QWidget:

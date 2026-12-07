@@ -288,7 +288,7 @@ class WsClient(QObject):
 
     frame = Signal(dict)          # 原始帧
     parsed = Signal(dict)         # normalize_frame 的结果
-    video_frame = Signal(str, bytes)   # config_id, JPEG 字节（实时画面）
+    video_frame = Signal(str, bytes, int)   # config_id, JPEG 字节, seq（用于丢弃旧帧）
     connected = Signal(bool)
     notice = Signal(str)
 
@@ -386,4 +386,8 @@ class WsClient(QObject):
             return
         if not data:
             return
-        self.video_frame.emit(config_id, data)
+        try:
+            seq = int(raw.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        self.video_frame.emit(config_id, data, seq)

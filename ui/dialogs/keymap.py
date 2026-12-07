@@ -14,7 +14,8 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
+    QWidget,
 )
 
 from ui.api.image import to_pixmap as decode_image
@@ -61,12 +62,22 @@ class _KeyButton(QPushButton):
 
 
 class _Board(QWidget):
-    """截图画布：背景图 + 10 个键位钮。"""
+    """截图画布：背景图 + 10 个键位钮。
+
+    画布按**视口等比缩放**（不是 1:1 贴 1600×900），这样截图完整可见；
+    键位坐标换算一直是用"画布尺寸 ↔ 1600×900"的比例算的，缩放后依然正确。
+    """
+
+    MAX_W = px(1100)
 
     def __init__(self, pixmap: QPixmap, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._pixmap = pixmap
-        self.setFixedSize(pixmap.size())
+        width = min(self.MAX_W, max(px(400), pixmap.width()))
+        scaled = pixmap.scaled(width, int(width * 9 / 16),
+                               Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+        self._pixmap = scaled
+        self.setFixedSize(scaled.size())
         self.keys = [_KeyButton(i, self) for i in range(KEY_COUNT)]
 
     def paintEvent(self, _event) -> None:  # noqa: N802
@@ -129,10 +140,15 @@ class KeymapDialog(QDialog):
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
 
-        self.canvas = QLabel("")
-        self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.canvas.setMinimumSize(px(320), px(200))
-        root.addWidget(self.canvas, 1)
+        # 画布放在无边框滚动区里：1600×900 的截图不会被对话框尺寸裁掉
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("KeymapScroll")
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setMinimumSize(px(320), px(200))
+        self.scroll.setStyleSheet("QScrollArea { background: #f4f5f7; }")
+        root.addWidget(self.scroll, 1)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -187,12 +203,14 @@ class KeymapDialog(QDialog):
             self._refuse("截图尺寸异常")
             return
         board = _Board(pixmap, self)
-        self._board = board
         board.apply_keymap(self._keymap)
-        self.canvas.setParent(None)
-        self.layout().replaceWidget(self.canvas, board)
-        self.canvas.deleteLater()
-        self.canvas = board
+        self._board = board
+        # 关键：必须 setWidget 进滚动区，由它负责 show()。
+        # 旧实现是 `canvas.setParent(None)` + `layout().replaceWidget(...)`：
+        # 前者会顺手把 canvas 从布局里摘掉，后者因此落空，board 永远不显示
+        # → 用户看到的是"解码没报错，但画面一整片空白"。
+        self.scroll.setWidget(board)
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint.setText(
             f"拖动 1~{KEY_COUNT} 号键位到训练场对应按钮上，然后点「保存键位」"
             f"（参考坐标 {REF_W}×{REF_H}）")

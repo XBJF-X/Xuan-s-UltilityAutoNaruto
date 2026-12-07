@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ui.resources.theme import COLORS, px
@@ -28,25 +29,44 @@ MAX_TOASTS = 3
 class Toast(QWidget):
     """单条提示。"""
 
+    MAX_WIDTH = px(420)
+    MAX_LINES = 6
+
     def __init__(self, text: str, level: str, parent: QWidget) -> None:
         super().__init__(parent)
         fg, bg, border = LEVEL_STYLE.get(level, LEVEL_STYLE["info"])
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        label = QLabel(text, self)
+        label = QLabel(_clamp_text(text), self)
         label.setWordWrap(True)
-        label.setMaximumWidth(px(420))
+        # 先把宽度定下来，再让布局算高度。
+        # 旧实现只设 maximumWidth 就 adjustSize()：此时宽度未定，换行行数算少了，
+        # 标签比容器高 → 被父控件裁掉（用户看到的"提示显示不全"）。
+        metrics = QFontMetrics(label.font())
+        text_w = min(metrics.horizontalAdvance(label.text()), self.MAX_WIDTH - px(24))
+        label.setFixedWidth(max(px(120), text_w + px(24)))
         label.setStyleSheet(
             f"QLabel {{ color: {fg}; background: {bg};"
             f" border: 1px solid {border}; border-radius: {px(6)}px;"
             f" padding: {px(6)}px {px(12)}px; }}")
         layout.addWidget(label)
-        self.adjustSize()
+        label.adjustSize()
+        self.setFixedSize(label.sizeHint().expandedTo(label.size()))
+
+
+def _clamp_text(text: str) -> str:
+    """过长的提示按行截断（超过 MAX_LINES 行加省略号），避免糊满半个屏幕。"""
+    lines = str(text).splitlines() or [str(text)]
+    if len(lines) <= Toast.MAX_LINES:
+        return str(text)
+    return "\n".join(lines[:Toast.MAX_LINES - 1] + ["…"])
 
 
 class ToastManager(QWidget):
     """挂在主窗口右下角的提示容器。"""
+
+    MARGIN = px(18)
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -81,9 +101,14 @@ class ToastManager(QWidget):
         parent = self.parentWidget()
         if parent is None:
             return
-        self.adjustSize()
-        self.move(max(0, parent.width() - self.width() - px(18)),
-                  max(0, parent.height() - self.height() - px(18)))
+        # 按内容定尺寸（fixed 的 toast 不会被压缩，高度才是真实需要的）
+        hint = self._layout.sizeHint()
+        self.setFixedSize(max(1, hint.width()), max(1, hint.height()))
+        x = min(max(self.MARGIN, parent.width() - self.width() - self.MARGIN),
+                max(0, parent.width() - self.width()))
+        y = min(max(self.MARGIN, parent.height() - self.height() - self.MARGIN),
+                max(0, parent.height() - self.height()))
+        self.move(max(0, x), max(0, y))
         self.raise_()
 
 

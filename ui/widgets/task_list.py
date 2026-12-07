@@ -104,7 +104,7 @@ class TaskRow:
     group: str = "每日"
     priority: int = 0
     status: str = "waiting"      # running / ready / waiting / failed / disabled
-    next_run: str = "—"          # "2026-12-06 05:01:00" 或 "—"
+    next_run: str = "—"          # "12-06 05:01" 或 "—"
     enabled: bool = True
 
 
@@ -307,13 +307,13 @@ class TaskList(QListView):
 def demo_tasks() -> list[TaskRow]:
     """演示数据（真实数据来自 ``scheduler.snapshot``）。"""
     return [
-        TaskRow("每日分享", "每日", 1, "running", "2026-12-06 05:01:00"),
-        TaskRow("金币招财", "每日", 2, "ready", "2026-12-06 05:01:00"),
-        TaskRow("任务集会所", "每日", 3, "waiting", "2026-12-06 07:30:00"),
-        TaskRow("秘境探险", "每日", 4, "waiting", "2026-12-06 05:01:00"),
-        TaskRow("叛忍来袭", "活动", 5, "waiting", "2026-12-09 21:00:00"),
+        TaskRow("每日分享", "每日", 1, "running", "12-06 05:01"),
+        TaskRow("金币招财", "每日", 2, "ready", "12-06 05:01"),
+        TaskRow("任务集会所", "每日", 3, "waiting", "12-06 07:30"),
+        TaskRow("秘境探险", "每日", 4, "waiting", "12-06 05:01"),
+        TaskRow("叛忍来袭", "活动", 5, "waiting", "12-09 21:00"),
         TaskRow("要塞争夺战", "活动", 6, "failed", "—"),
-        TaskRow("天地战场", "活动", 7, "waiting", "2026-12-09 21:00:00"),
+        TaskRow("天地战场", "活动", 7, "waiting", "12-09 21:00"),
         TaskRow("每周胜场", "每周", 8, "disabled", "—", enabled=False),
-        TaskRow("赛季胜场", "每周", 9, "waiting", "2026-12-07 05:01:00"),
+        TaskRow("赛季胜场", "每周", 9, "waiting", "12-07 05:01"),
     ]
