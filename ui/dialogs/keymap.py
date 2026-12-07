@@ -11,14 +11,13 @@
 
 from __future__ import annotations
 
-import base64
-
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
+from ui.api.image import to_pixmap as decode_image
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import text_button
 
@@ -179,13 +178,9 @@ class KeymapDialog(QDialog):
         if not encoded:
             self._refuse("截图接口未返回图像")
             return
-        try:
-            payload = base64.b64decode(encoded)
-        except (ValueError, TypeError):
-            self._refuse("截图解码失败（base64 非法）")
-            return
-        pixmap = QPixmap()
-        if not pixmap.loadFromData(payload):
+        # 后端给的是 data URL（`data:image/png;base64,...`），不能整串 b64decode
+        pixmap = decode_image(encoded)
+        if pixmap is None:
             self._refuse("截图解码失败")
             return
         if pixmap.isNull() or pixmap.width() < 100:

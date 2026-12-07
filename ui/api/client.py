@@ -213,6 +213,23 @@ class _WsWorker(QThread):
             except RuntimeError:
                 pass  # 事件循环已关闭：worker 自己会退出
 
+    def send_json(self, message: dict) -> None:
+        """从 GUI 线程往 WS 发一条消息（投递到 worker 的事件循环）。"""
+        loop, ws = self._loop, self._ws
+        if loop is None or ws is None:
+            return
+
+        async def _send():
+            try:
+                await ws.send(json.dumps(message, ensure_ascii=False))
+            except Exception as e:      # 连接刚断：忽略，订阅会在重连后重发
+                self.notice.emit(f"WS 发送失败：{e}")
+
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_send()))
+        except RuntimeError:
+            return
+
     def run(self) -> None:  # noqa: D102
         try:
             asyncio.run(self._main())
@@ -267,10 +284,11 @@ async def _safe_close(ws) -> None:
 
 
 class WsClient(QObject):
-    """WS 客户端门面：连接状态 + 归一化后的帧。"""
+    """WS 客户端门面：连接状态 + 归一化后的帧 + 实时画面。"""
 
     frame = Signal(dict)          # 原始帧
     parsed = Signal(dict)         # normalize_frame 的结果
+    video_frame = Signal(str, bytes)   # config_id, JPEG 字节（实时画面）
     connected = Signal(bool)
     notice = Signal(str)
 
@@ -279,10 +297,17 @@ class WsClient(QObject):
         self._port = port
         self._worker: _WsWorker | None = None
         self._connected = False
+        #: 期望的实时画面订阅 {config_id: fps}（重连后自动补发）
+        self._video_subs: dict[str, int] = {}
 
     @property
     def is_connected(self) -> bool:
         return self._connected
+
+    @property
+    def video_subs(self) -> dict:
+        """当前的实时画面订阅（副本，供 UI 判断哪些卡片不用再轮询）。"""
+        return dict(self._video_subs)
 
     def start(self) -> None:
         if self._worker is not None:
@@ -295,8 +320,42 @@ class WsClient(QObject):
         worker.start()
         self._worker = worker
 
+    # ---- 实时画面订阅 ----
+    def request_video(self, config_id: str, fps: int) -> None:
+        """订阅/调整某个配置的实时画面（fps<=0 表示退订）。"""
+        if not config_id:
+            return
+        fps = int(fps)
+        if fps <= 0:
+            if self._video_subs.pop(config_id, None) is None:
+                return
+            self._send_video("video.unsubscribe", config_id, 0)
+            return
+        if self._video_subs.get(config_id) == fps:
+            return
+        self._video_subs[config_id] = fps
+        self._send_video("video.subscribe", config_id, fps)
+
+    def sync_video(self, wanted: dict) -> None:
+        """把订阅集合同步成 ``wanted``（多退少补），供"页面切换"时一次性对齐。"""
+        for config_id in list(self._video_subs):
+            if config_id not in wanted:
+                self.request_video(config_id, 0)
+        for config_id, fps in (wanted or {}).items():
+            self.request_video(config_id, int(fps))
+
+    def _send_video(self, kind: str, config_id: str, fps: int) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        worker.send_json({"type": kind, "config_id": config_id, "fps": int(fps)})
+
     def _on_state(self, ok: bool) -> None:
         self._connected = ok
+        if ok and self._video_subs:
+            # 重连后服务端订阅已清空，补发一次
+            for config_id, fps in list(self._video_subs.items()):
+                self._send_video("video.subscribe", config_id, fps)
         self.connected.emit(ok)
 
     def stop(self) -> None:
@@ -308,4 +367,23 @@ class WsClient(QObject):
             self.notice.emit("WS 线程未在 3s 内退出")
 
     def _on_frame(self, raw: dict) -> None:
+        if str(raw.get("type") or "") == "video.frame":
+            self._on_video(raw)
+            return
         self.parsed.emit(normalize_frame(raw))
+
+    def _on_video(self, raw: dict) -> None:
+        """实时画面帧：base64 → 字节，交给 UI 线程做 QPixmap。"""
+        import base64
+
+        config_id = str(raw.get("config_id") or "")
+        text = str(raw.get("data") or "")
+        if not config_id or not text:
+            return
+        try:
+            data = base64.b64decode(text)
+        except (ValueError, TypeError):
+            return
+        if not data:
+            return
+        self.video_frame.emit(config_id, data)

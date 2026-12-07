@@ -110,7 +110,7 @@ class TaskParamsPage(QWidget):
             if not isinstance(spec, dict):
                 continue
             kind = str(spec.get("类型") or "INT").upper()
-            original = current.get(name, spec.get("当前值"))
+            original = self._pick_current(current, name, spec)
             widget = self._make_widget(kind, spec, original)
             cell = QWidget()
             cell_layout = QHBoxLayout(cell)
@@ -143,6 +143,23 @@ class TaskParamsPage(QWidget):
         root.addWidget(self.hint)
 
     # ---------------------------------------------------------------- 控件
+    @staticmethod
+    def _pick_current(current: dict, name: str, spec: dict):
+        """取用户配置里的「当前值」。
+
+        ``GET /configs/{id}`` 的 ``tasks[任务]["执行参数"][参数]`` 是
+        **``{"类型":..., "当前值": 6, "描述":...}`` 这样的字典**（与 default-tasks
+        的 schema 同构），不是标量。旧实现直接 ``current.get(name)`` 拿到整个 dict，
+        于是：INT 走 ``int(dict)`` 抛错 → 一律显示 0；BOOL 把 dict 转字符串 → 永远关；
+        COMBOX 找不到索引 → 永远第一项。表现出来就是"改完再点回去又变回原来的"。
+        """
+        entry = current.get(name)
+        if isinstance(entry, dict):
+            entry = entry.get("当前值")
+        if entry is None:
+            entry = spec.get("当前值")
+        return entry
+
     def _make_widget(self, kind: str, spec: dict, value) -> QWidget:
         if kind == "BOOL":
             switch = LineSwitch()

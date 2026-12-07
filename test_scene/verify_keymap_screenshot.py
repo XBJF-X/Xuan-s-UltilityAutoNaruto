@@ -57,6 +57,19 @@ class KeymapScreenshotTest(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_decodes_data_url_png(self):
+        """真机契约：接口返回 data URL（``data:image/png;base64,...``），不是裸 base64。
+
+        整串 b64decode 会报"base64 非法"——用户第 1 条反馈就卡在这里。
+        """
+        dialog = self._dialog()
+        try:
+            dialog._on_screenshot({"image": "data:image/png;base64," + _png_base64()})
+            self.assertIsNotNone(dialog._board, "data URL 也要能解码")
+            self.assertTrue(dialog.save_btn.isEnabled())
+        finally:
+            dialog.deleteLater()
+
     def test_invalid_base64_is_refused(self):
         dialog = self._dialog()
         try:

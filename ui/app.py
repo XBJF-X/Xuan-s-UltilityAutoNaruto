@@ -396,6 +396,7 @@ class MainWindow(QMainWindow):
             self._ws.connected.connect(self._on_connected)
             self._ws.notice.connect(self._status)
             self._ws.parsed.connect(self._on_parsed)
+            self._ws.video_frame.connect(self._on_video_frame)
             self._ws.start()
             self._status(f"正在连接 127.0.0.1:{port} …")
             QTimer.singleShot(0, self._load_configs)
@@ -497,6 +498,7 @@ class MainWindow(QMainWindow):
                 # 历史日志：重开窗口/重连后也能看到之前的日志（最多 200 条）
                 self._http.get(f"/api/utils/log-history?config_id={card_id}&limit=200")
         self.stack.setCurrentWidget(self.detail)
+        self._sync_video_subs()
 
     def open_detail_demo(self, index: int = 0) -> None:
         """给 ``--page detail`` 用：直接打开第 N 张卡片的详情（只用于截图/评审）。"""
@@ -512,6 +514,7 @@ class MainWindow(QMainWindow):
     def _back_to_home(self) -> None:
         self._detail_cid = ""
         self.stack.setCurrentWidget(self._home)
+        self._sync_video_subs()
 
     # ---- 设置页 ----
     def open_settings(self) -> None:
@@ -588,7 +591,6 @@ class MainWindow(QMainWindow):
             return
         self._http.post(f"/api/device/{config_id}/save-screenshot", timeout=30.0)
         self._status(f"{config_id}：正在截图…")
-
     # ---- 调度器 ----
     def _start_scheduler(self, config_id: str) -> None:
         if self._http is None:
@@ -643,6 +645,8 @@ class MainWindow(QMainWindow):
             self._http.get("/api/configs/default-tasks")
             # 主程序日志的历史（config_id 用 __global__）
             self._http.get("/api/utils/log-history?config_id=__global__&limit=200")
+            # 重连后服务端订阅已清空：按当前页面重新订阅实时画面
+            self._sync_video_subs()
 
     def _on_http_failed(self, path: str, err: str) -> None:
         route = path.split("?")[0]
@@ -651,8 +655,7 @@ class MainWindow(QMainWindow):
             self._status(f"{route.rsplit('/', 2)[-2]}：已在启动/运行中，请稍候")
             return
         if route.endswith("/save-screenshot"):
-            self.toast(f"截图失败：{err}", "error", 5000)
-            self._status(f"截图失败：{err}")
+            self._notify_config(self._config_id_from(route), f"截图失败：{err}", "error", 5000)
             return
         self._status(f"{path} 失败：{err}")
 
@@ -672,14 +675,15 @@ class MainWindow(QMainWindow):
             self._on_log_history(data, to_main="__global__" in path)
             return
         if path.split("?")[0].endswith("/save-screenshot"):
+            cid = self._config_id_from(path)
             ok = bool((data or {}).get("ok"))
             file_path = str((data or {}).get("path") or "")
             if ok:
                 name = file_path.replace("\\", "/").rsplit("/", 1)[-1] if file_path else "已保存"
-                self.toast(f"截图已保存：{name}", "success")
-                self._status(f"截图已保存：{file_path or name}")
+                # 截图是**配置级**动作：只在对应的二级界面开着时提示，别飘到主界面
+                self._notify_config(cid, f"截图已保存：{name}", "success")
             else:
-                self.toast("截图失败：后端未返回 ok", "error", 5000)
+                self._notify_config(cid, "截图失败：后端未返回 ok", "error", 5000)
             return
         if path.startswith("/api/utils/open-log-dir"):
             self._status("已打开日志目录")
@@ -884,12 +888,19 @@ class MainWindow(QMainWindow):
             # （调度器没启动时 status 快照里没有 tasks，不能把列表清空）
             card.progress = f"{len(enabled)}/{len(tasks)}"
             card.next_run = self._next_run(enabled)
+            # 运行中显示"正在执行 xxx"（用户反馈：运行时的"下次执行"没有参考价值）
+            running_task = next((str(t.get("name") or "") for t in tasks
+                                 if t.get("status") == 0), "")
+            card.current_task = running_task if running else ""
+        elif not running:
+            card.current_task = ""
         self.home.update_card(card)
         if self._detail_cid == cid:
             self.detail.set_card(card)
             if tasks:
                 self.detail.load_tasks(self._tasks_from_snapshot(snap))
         self._refresh_thumbs()
+        self._sync_video_subs()      # 运行/停止会改变该订阅哪些配置的画面
 
     def _notify_lifecycle(self, cid: str, start_error: str, stop_error: str) -> None:
         """启动/停止失败只提示一次（同一个错误不重复弹）。"""
@@ -906,8 +917,49 @@ class MainWindow(QMainWindow):
     def _refresh_thumbs(self) -> None:
         if self._thumbs is None:
             return
+        # 已经在走 WS 实时画面的卡片不再走 HTTP 轮询（避免同一帧抓两遍）
+        streaming = set(self._ws.video_subs) if self._ws is not None else set()
         self._thumbs.set_ids([c.id for c in self._all_cards
-                              if c.state in ("running", "starting")])
+                              if c.state in ("running", "starting")
+                              and c.id not in streaming])
+
+    # ---- 实时画面（WS 推帧，10~15fps）----
+    def _video_wanted(self) -> dict:
+        """当前应该订阅的配置与 fps。
+
+        二级页：只看一个配置 → 15fps（更清晰、更大）；
+        卡片墙：所有运行中的卡片 → 10fps（够顺滑，又不会把截图接口打满）。
+        窗口不可见/最小化时不订阅（用户看不见的画面没必要抓）。
+        """
+        if not self.isVisible() or self.isMinimized():
+            return {}
+        if self._detail_cid:
+            card = next((c for c in self._all_cards if c.id == self._detail_cid), None)
+            if card is not None and card.state in ("running", "starting"):
+                return {self._detail_cid: 15}
+            return {}
+        wanted = {}
+        for card in self._all_cards:
+            if card.state in ("running", "starting"):
+                wanted[card.id] = 10
+        return wanted
+
+    def _sync_video_subs(self) -> None:
+        """把订阅集合对齐到当前页面（切页/状态变化/窗口显示时调用）。"""
+        if self._ws is None:
+            return
+        self._ws.sync_video(self._video_wanted())
+
+    def _on_video_frame(self, config_id: str, data: bytes) -> None:
+        """收到实时画面帧：直接换卡片封面（delegate 自绘，重绘代价很小）。"""
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is None or not data:
+            return
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(data, "JPEG"):
+            return
+        card.cover = pixmap
+        self.home.update_card(card)
 
     def _on_thumb(self, config_id: str, data: bytes) -> None:
         card = next((c for c in self._all_cards if c.id == config_id), None)
@@ -1197,6 +1249,26 @@ class MainWindow(QMainWindow):
         if manager is not None:
             manager.show_message(text, level, timeout)
 
+    @staticmethod
+    def _config_id_from(path: str) -> str:
+        """从 `/api/device/Config_1/save-screenshot` 里取配置 id（没有则空串）。"""
+        parts = path.split("?")[0].strip("/").split("/")
+        for part in parts:
+            if part.startswith("Config_"):
+                return part
+        return ""
+
+    def _notify_config(self, config_id: str, text: str, level: str = "info",
+                       timeout: int = 3000) -> None:
+        """配置级提示：只在**该配置的二级界面**正开着时才弹 toast。
+
+        用户反馈："截图已保存跑到主界面通知栏了，截图是配置级别的，应该在二级界面里"。
+        所以主界面（卡片墙）不做浮层提示，只更新状态栏。
+        """
+        self._status(f"{config_id}：{text}" if config_id else text)
+        if config_id and self._detail_cid == config_id:
+            self.toast(text, level, timeout)
+
     # ---- 焦点/可见性：卡片缩略图的刷新节流（D2 决策）----
     def focusInEvent(self, event) -> None:  # noqa: N802
         if getattr(self, "_thumbs", None) is not None:
@@ -1209,9 +1281,11 @@ class MainWindow(QMainWindow):
         super().focusOutEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
-        if (event.type() == QEvent.Type.WindowStateChange
-                and getattr(self, "_thumbs", None) is not None):
-            self._thumbs.set_enabled(not self.isMinimized())
+        if event.type() == QEvent.Type.WindowStateChange:
+            if getattr(self, "_thumbs", None) is not None:
+                self._thumbs.set_enabled(not self.isMinimized())
+            # 最小化时没人看画面 → 退订，省掉抓帧/编码
+            self._sync_video_subs()
         super().changeEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802

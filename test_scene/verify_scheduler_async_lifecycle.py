@@ -94,11 +94,22 @@ class AsyncStartTest(unittest.TestCase):
     def test_accepts_immediately_and_converges(self):
         svc, store = _fake_service()
         gate = threading.Event()
-        svc.start_with_outcome = lambda: (gate.wait(3), StartOutcome(ok=True))[1]
+        seen = {}
+
+        def _start():
+            # 关键回归：进入 start_with_outcome 时 running 必须是 False。
+            # 旧实现 start_async 先置 running=True，于是 start_with_outcome 入口的
+            # `if self.running: return already_running` 立刻命中 → 每次启动都假失败
+            # （用户反馈"模拟器已启动时点一键启动直接报已在运行中"）。
+            seen["running_at_entry"] = svc.running
+            gate.wait(3)
+            svc.running = True
+            return StartOutcome(ok=True)
+
+        svc.start_with_outcome = _start
 
         outcome = svc.start_async()
         self.assertTrue(outcome.ok, "首次受理应成功")
-        self.assertTrue(svc.running)
         status = store.state.get_status()
         self.assertTrue(status["starting"], "受理后应处于 starting")
         self.assertTrue(store.pushes >= 1, "受理时应推过一次快照")
@@ -107,6 +118,8 @@ class AsyncStartTest(unittest.TestCase):
         gate.set()
         thread.join(3)
         self.assertFalse(thread.is_alive())
+        self.assertFalse(seen["running_at_entry"],
+                         "start_async 不得预先置 running（会让启动流程自己撞 already_running）")
         status = store.state.get_status()
         self.assertFalse(status["starting"], "线程结束后必须收敛，不能一直显示启动中")
 

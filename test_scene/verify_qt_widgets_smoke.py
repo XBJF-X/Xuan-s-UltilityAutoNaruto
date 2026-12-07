@@ -786,10 +786,168 @@ class Round8LayoutTest(unittest.TestCase):
             window.deleteLater()
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
+class Round9FeedbackTest(unittest.TestCase):
+    """第九轮反馈：任务参数不生效 / 卡片显示正在执行 / 15fps 订阅 / 配置级 toast。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_task_page_unwraps_nested_current_value(self):
+        """`tasks[任务]["执行参数"][参数]` 是 {"当前值": ...} 字典，不是标量。
+
+        旧实现直接把它当标量：INT 转 int(dict) 抛错 → 一律显示 0，于是"改完再点回去
+        又变回原来的"（用户第 8 条）。
+        """
+        from ui.views.task_page import TaskParamsPage
+
+        schema = {
+            "购买体力次数": {"类型": "INT", "当前值": 3, "最小值": 0, "最大值": 99},
+            "购买后消耗体力": {"类型": "BOOL", "当前值": False},
+            "购买方式": {"类型": "COMBOX", "当前值": 1, "枚举列表": ["金币", "钻石"]},
+        }
+        current = {
+            "购买体力次数": {"类型": "INT", "当前值": 6},
+            "购买后消耗体力": {"类型": "BOOL", "当前值": True},
+            "购买方式": {"类型": "COMBOX", "当前值": 1},
+        }
+        page = TaskParamsPage("Config_1", "购买体力", schema, current)
+        try:
+            rows = {row.name: row for row in page._rows}
+            self.assertEqual(rows["购买体力次数"].original, 6)
+            self.assertEqual(rows["购买体力次数"].value(), 6)
+            self.assertTrue(rows["购买后消耗体力"].original)
+            self.assertTrue(rows["购买后消耗体力"].value())
+            self.assertEqual(rows["购买方式"].value(), 1)
+            self.assertEqual(page.changes(), [], "刚打开不该有改动")
+
+            rows["购买体力次数"].widget.setValue(9)
+            self.assertEqual(page.changes(), [("购买体力次数", 9)])
+        finally:
+            page.deleteLater()
+
+    def test_card_shows_running_task(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QPainter, QPixmap
+
+        from ui.app import MainWindow
+        from ui.widgets.cards import draw_card
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            window._snapshots[card.id] = {}
+            window._apply_snapshot({
+                "config_id": card.id, "running": True, "starting": False,
+                "stopping": False,
+                "tasks": [
+                    {"name": "追击晓组织", "status": 0, "activated": True},
+                    {"name": "排行榜点赞", "status": 1, "activated": True},
+                ]})
+            self.assertEqual(card.current_task, "追击晓组织")
+
+            pix = QPixmap(260, 200)
+            pix.fill(QColor("#ffffff"))
+            painter = QPainter(pix)
+            draw_card(painter, QRectF(0, 0, 260, 200), card)
+            painter.end()
+
+            window._apply_snapshot({"config_id": card.id, "running": False,
+                                    "starting": False, "stopping": False})
+            self.assertEqual(card.current_task, "", "停止后不能再显示正在执行")
+        finally:
+            window.deleteLater()
+
+    def test_video_subscriptions_follow_page(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        window.show()          # 不可见时不该订阅（_video_wanted 会返回空）
+        try:
+            first, second = window._all_cards[0], window._all_cards[1]
+            first.state = "running"
+            second.state = "running"
+            window.stack.setCurrentWidget(window._home)
+            home_map = window._video_wanted()
+            self.assertEqual(home_map.get(first.id), 10, "卡片墙 10fps")
+            self.assertEqual(home_map.get(second.id), 10)
+
+            window.open_detail(first.id)
+            detail_map = window._video_wanted()
+            self.assertEqual(detail_map, {first.id: 15}, "二级页只订当前配置且 15fps")
+
+            first.state = "idle"
+            self.assertEqual(window._video_wanted(), {}, "没运行就不订阅")
+        finally:
+            window.deleteLater()
+
+    def test_video_frame_updates_cover(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QColor, QPixmap
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            source = QPixmap(160, 90)
+            source.fill(QColor("#123456"))
+            buffer = QBuffer()
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            source.save(buffer, "JPEG")
+            window._on_video_frame(card.id, bytes(buffer.data()))
+            buffer.close()
+            self.assertIsNotNone(card.cover, "收到画面帧应更新封面 pixmap")
+            self.assertFalse(card.cover.isNull())
+            window._on_video_frame("Config_nobody", b"not-a-jpeg")   # 不应崩
+        finally:
+            window.deleteLater()
+
+    def test_config_toast_only_on_detail_page(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            window._detail_cid = ""
+            window._notify_config("Config_1", "截图已保存：a.png", "success")
+            self.assertEqual(len(window.toast_mgr._items), 0,
+                             "主界面不该弹配置级提示")
+            window._detail_cid = "Config_1"
+            window._notify_config("Config_1", "截图已保存：a.png", "success")
+            self.assertEqual(len(window.toast_mgr._items), 1)
+            window._detail_cid = "Config_2"
+            window._notify_config("Config_1", "又一张", "success")
+            self.assertEqual(len(window.toast_mgr._items), 1, "别的配置不弹")
+        finally:
+            window.deleteLater()
+
+    def test_settings_long_fields_are_wide(self):
+        from ui.views.settings import SettingsPage
+
+        page = SettingsPage()
+        try:
+            page.set_values({"助手设置": {
+                "GithubPAT": "ghp_" + "x" * 40,
+                "MuMu安装路径": "D:/Program Files/Netease/MuMuPlayer-12.0",
+                "雷电安装路径": "D:/Program Files (x86)/leidian/LDPlayer9",
+            }})
+            widths = {}
+            for row in page._rows:
+                widget = getattr(row.widget, "_edit", None) or row.widget
+                widths[row.key] = widget.minimumWidth()
+            for key in ("GithubPAT", "MuMu安装路径", "雷电安装路径"):
+                self.assertGreaterEqual(widths.get(key, 0), 400,
+                                        f"{key} 太窄，长内容显示不全（用户第 7 条）")
+        finally:
+            page.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
-                 SettingsPageTest, Round8LayoutTest, ProtocolParseTest):
+                 SettingsPageTest, Round8LayoutTest, Round9FeedbackTest, ProtocolParseTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

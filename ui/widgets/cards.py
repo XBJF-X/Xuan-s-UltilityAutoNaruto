@@ -91,6 +91,7 @@ class CardData:
     next_run: str = ""              # "05:01"
     cover: QPixmap | None = None    # 实时缩略图；None 时画默认封面
     subtitle: str = ""              # 额外一行（如"12 个任务"）
+    current_task: str = ""          # 正在执行的任务名（运行中优先显示它）
     tags: list[str] = field(default_factory=list)
 
 
@@ -233,20 +234,28 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                      int(Qt.AlignmentFlag.AlignCenter), badge_text)
     y += px(22)
 
-    # 第二行：下次执行（任务数已移到名字同行右侧，不再单独占一行）
+    # 第二行：运行中显示"正在执行 xxx"（用户反馈：运行时的"下次执行"没用），
+    # 其它状态显示下次执行（任务数已移到名字同行右侧，不再单独占一行）
     info_font = QFont(painter.font())
     info_font.setPixelSize(px(14))
     painter.setFont(info_font)
-    painter.setPen(QPen(QColor(COLORS["text_secondary"])))
     parts = []
-    if data.next_run:
-        parts.append(f"下次 {data.next_run}")
-    if not parts and data.subtitle:
-        parts.append(data.subtitle)
+    if data.current_task:
+        painter.setPen(QPen(QColor(COLORS["primary"])))
+        parts.append(f"正在执行 {data.current_task}")
+    else:
+        painter.setPen(QPen(QColor(COLORS["text_secondary"])))
+        if data.next_run:
+            parts.append(f"下次 {data.next_run}")
+        if not parts and data.subtitle:
+            parts.append(data.subtitle)
     if parts:
+        text = " · ".join(parts)
+        metrics = QFontMetrics(info_font)
+        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
         painter.drawText(QRect(left, y, width, px(18)),
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                         " · ".join(parts))
+                         text)
     painter.restore()
 
 
@@ -256,8 +265,10 @@ def card_center() -> QPointF:
 
 def make_demo_cards() -> list[CardData]:
     """主题样张 / 离线演示用的假数据。"""
+    running = CardData("Config_1", "玄不救非", "account", "running", "6/14", "05:01")
+    running.current_task = "追击晓组织"      # 运行中显示正在执行的任务（不再是"下次执行"）
     return [
-        CardData("Config_1", "玄不救非", "account", "running", "6/14", "05:01"),
+        running,
         CardData("Config_2", "雷电2号", "account", "idle", "", ""),
         CardData("Config_3", "小号A", "account", "paused", "3/14", "05:01"),
         CardData("Config_4", "小号B", "account", "error", "", ""),

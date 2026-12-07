@@ -22,7 +22,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
+    QWidget,
 )
 
 from ui.resources import icons
@@ -63,6 +64,14 @@ def _is_bool(value: str) -> bool:
 
 def _is_int(value: str) -> bool:
     return str(value).strip().isdigit()
+
+
+def _widen(edit: QLineEdit) -> QLineEdit:
+    """长字段（路径 / PAT）给足宽度：表单是 ``FieldsStayAtSizeHint``，
+    不给最小宽的话 QLineEdit 只会拿到 ~200px，长路径只显示开头几个字符。"""
+    edit.setMinimumWidth(px(460))
+    edit.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+    return edit
 
 
 class _Row:
@@ -212,9 +221,11 @@ class SettingsPage(QWidget):
             holder = QWidget()
             row = QHBoxLayout(holder)
             row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(6)
+            row.setSpacing(px(6))
             edit = QLineEdit(text)
             edit.setPlaceholderText("未配置")
+            # 路径很长（雷电/MuMu 安装目录），必须给足宽度，否则只看到半个盘符
+            _widen(edit)
             if hint:
                 edit.setToolTip(hint)
             browse = text_button("浏览…")
@@ -228,6 +239,8 @@ class SettingsPage(QWidget):
             edit = QLineEdit(text)
             edit.setEchoMode(QLineEdit.EchoMode.Password)
             edit.setPlaceholderText("留空表示不使用")
+            # GitHub PAT 有 40+ 位，窄了根本看不出填的是哪个 token
+            _widen(edit)
             if hint:
                 edit.setToolTip(hint)
             return edit, "text"
@@ -252,6 +265,7 @@ class SettingsPage(QWidget):
             return fit_content(spin, px(90)), "int"
 
         edit = QLineEdit(text)
+        _widen(edit)
         if hint:
             edit.setToolTip(hint)
         return edit, "text"

@@ -150,6 +150,9 @@ def save_screenshot(config_id: str):
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
+    # 日志要落在**该配置的频道**（cfg.logger → SchedulerService_Config_x），
+    # 否则用模块 logger(`DeviceAPI`) 会跑到主程序日志面板去（用户反馈）。
+    cfg_logger = getattr(cfg, "logger", None) or logger
 
     try:
         frame = _capture_frame(config_id, cfg)
@@ -174,12 +177,13 @@ def save_screenshot(config_id: str):
         if not ok:
             raise HTTPException(status_code=500, detail="截图编码失败")
         buf.tofile(filepath)
-        logger.info(f"保存截图为 {filepath}")
+        cfg_logger.info(f"保存截图为 {filepath}")
         return {"ok": True, "path": filepath}
-    except HTTPException:
+    except HTTPException as e:
+        cfg_logger.warning(f"截图未保存：{e.detail}")
         raise
     except Exception as e:
-        logger.exception("截图保存失败")
+        cfg_logger.exception("截图保存失败")
         raise HTTPException(status_code=500, detail=f"截图保存失败: {e}")
 
 

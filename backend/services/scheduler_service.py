@@ -813,8 +813,12 @@ class SchedulerService:
                 return StartOutcome(
                     ok=False, code=START_CODE_ALREADY_RUNNING,
                     detail="调度器已在运行中，无需重复启动")
-            self.running = True
-            self._set_phase("start", "start:version", "正在检查版本…")
+            # 注意：**不要**在这里提前置 running=True。`start_with_outcome()` 的入口
+            # 就是 `if self.running: return already_running`（它自己负责置位），预先置位
+            # 会让后台线程立刻判定"已在运行中"→ 每次启动都假失败（用户反馈的第 3 条：
+            # 模拟器已启动时点一键启动，直接报"调度器正在启动或已在运行中"）。
+            # 防重复靠 `_start_thread` 存活判断，不靠 running。
+            self._set_phase("start", "start:prepare", "正在准备启动…")
             self._start_thread = threading.Thread(
                 target=self._run_start, name=f"start-{id(self)}", daemon=True)
             self._start_thread.start()
@@ -825,6 +829,9 @@ class SchedulerService:
         try:
             outcome = self.start_with_outcome()
             if outcome.ok:
+                self._finish_lifecycle("start")
+            elif outcome.code == START_CODE_ALREADY_RUNNING:
+                # 竞争落败（另一个入口已启动成功）：不算失败，保持 running 不动
                 self._finish_lifecycle("start")
             else:
                 # 兜底：任何失败分支都不能让 running 保持 True（否则前端永远"启动中"）
