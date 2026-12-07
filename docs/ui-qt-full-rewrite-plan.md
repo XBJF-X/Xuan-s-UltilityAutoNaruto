@@ -1206,14 +1206,21 @@ v0.17.49 的"先停后建"只解决了"立即生效"的版本，没覆盖"延迟
 ### 11.32 尚未做（待办状态以 `docs/v18开发计划.md` §13.2 为准）
 
 > 2026-12-07 收敛：本文件只保留设计细节，**统一待办清单**见 `docs/v18开发计划.md` §13.2。
-> 仍开着的：**U1** 反馈弹窗、**U2** 设置页其余 section（待确认）、**U3** M7 资源子系统、
-> **U4** M8 打包收尾；`--screenshot` 已可绕过单实例锁（自动化出图）。
+> 仍开着的：**U3** M7 资源子系统、**U4b** M8 收尾（打正式安装包 + 删 `frontend/`，需用户决策）；
+> `--screenshot` 已可绕过单实例锁（自动化出图）。
 
 - **反馈弹窗**（生成反馈包）→ U1 ✅ 已实现（`ui/dialogs/feedback.py`：选项/打包/进度/打开目录）
-- 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）→ U2
+- 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）→ U2 ✅ 已用回归确认
 - 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）→ U3
-- 打包收尾（M8）：`.venv-build` 装 PySide6、裁剪、launcher 自检、删 `frontend/` → U4
-- Todo 里 B5~B7：自动关闭模拟器+程序（T1）、预约启动（T2）、CPU/内存监控日志（System.log 已覆盖大半）
+- **打包链路（M8）→ U4a ✅ 已修好并本机验证**：
+  * `.venv-build` 装好 `PySide6-Essentials==6.12.1` + `shiboken6==6.12.1`（`requirements.txt` 同步去掉旧的 6.9.1/Addons 行）；
+  * `build_release.py`：`_check_runtime_pyside` / `_prune_pyside6`（Qt 只留 Core/Gui/Widgets/Network/Svg + 平台/样式/图片/图标插件，省 112MB）/ `_verify_qt_runtime`（offscreen QApplication + SVG 图标）/ `_verify_runtime_source_paths`；
+  * **关键修复**：`python312._pth` 增加 `..\..` —— 隔离解释器不认 `PYTHONPATH`/cwd，没有这行安装包会 `ModuleNotFoundError: backend`；
+  * assemble 复制 `ui/` 源码 + `_check_release_ui`（release 内真实 `import ui.main`）；
+  * 新增 `scripts/release_check.py`（36+ 项静态自检）与 `docs/release-checklist.md`。
+  * 本机实测（2026-12-08）：runtime → launcher → assemble 全链 PASS；release 运行时 `import backend.main, ui.main` OK、`ui.main --demo` 能渲染界面、打包后端 `GET /openapi.json` 200。
+- **U4b 剩余（需用户决定）**：打正式安装包（本机未装 Inno Setup）+ 删 `frontend/`、vue 回退、SPA 中间件
+- Todo 里 B5~B7：自动关闭模拟器+程序（T1 ✅）、预约启动（T2 ✅）、CPU/内存监控日志（System.log 已覆盖大半）
 
 ## 附录 A：设计 token（实测，来自现有前端源码统计）
 

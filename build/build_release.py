@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -106,14 +107,24 @@ def step_runtime():
             shutil.copy2(src, RUNTIME / dll)
 
     # 6. embeddable 风格 _pth：相对 exe 目录解析，彻底摆脱注册表/环境变量/构建机路径
+    #    注意最后一行 `..\..`：`_pth` 里的解释器是**隔离模式**，既不加 cwd 也不认
+    #    PYTHONPATH；而 launcher 用 `-m uvicorn backend.main:app` / `-m ui.main`
+    #    跑的是**发行根目录**下的源码。运行时在 release/_internal/venv/，
+    #    往上两级正好是发行根目录（单独构建时 build/runtime 往上两级是项目根）。
+    #    没有这一行，装出来的程序会 ModuleNotFoundError: backend（M8 实测踩到）。
     (RUNTIME / "python312._pth").write_text(
-        "Lib\nLib/site-packages\nDLLs\nimport site\n", encoding="utf-8")
+        "Lib\nLib/site-packages\nDLLs\n..\\..\nimport site\n", encoding="utf-8")
     # 7. v0.18 起 System.log 依赖 psutil：运行时缺库时直接让构建失败，
     #    避免把「装完就 ImportError」的包发出去（热更新不携带依赖）
     _check_runtime_psutil()
-    # 8. 运行时瘦身：删掉运行期确定用不到的文件（构建工具 / stdlib 测试套件 /
-    #    OpenCV 视频编解码与 Haar 数据 / pywin32 IDE），并做导入自检兜底。
+    # 7-1. Qt UI 是 v0.18 起的正式入口：运行时必须带 PySide6 + shiboken6，
+    #     否则安装包只有 Vue 回退界面（M8 的核心缺口，历史上就漏在这里）
+    _check_runtime_pyside()
+    # 8. 运行时瘦身：删掉运行期确定用不到的文件（构建工具 / Qt 未用模块 /
+    #    stdlib 测试套件 / OpenCV 视频编解码与 Haar 数据 / pywin32 IDE），
+    #    并做导入自检兜底。
     _prune_runtime()
+    _prune_pyside6()
     _verify_runtime()
     log("  可移植运行时完成 -> build/runtime")
 
@@ -186,7 +197,63 @@ RUNTIME_SMOKE_IMPORTS = (
     "adbutils", "uiautomator2", "minidevice", "pyminitouch", "psutil",
     "requests", "pydantic", "shapely", "pyclipper", "lxml.etree", "loguru",
     "tzdata", "comtypes", "win32gui", "win32ui", "win32com", "webview",
+    # Qt UI（v0.18 正式入口）：只 import UI 真正用到的模块
+    # （ui/ 里出现的是 QtCore/QtGui/QtWidgets/QtNetwork/QtSvg）
+    "shiboken6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
+    "PySide6.QtNetwork", "PySide6.QtSvg",
 )
+
+#: PySide6 里运行期确定用不到的重目录（相对 runtime/Lib/site-packages/PySide6）
+#: Qt UI 只用了 Core/Gui/Widgets/Network/Svg 五个模块，QML/Quick/Labs/Designer/
+#: 翻译/文档/类型存根全部与 UI 无关；删除后由 `_verify_qt_runtime`（offscreen
+#: 起 QApplication + 渲染 SVG 图标）兜底验证。
+PYSIDE6_PRUNE_DIRS = (
+    ("qml", "Qt Quick/QML 运行时（UI 是 QWidgets，不用 QML）"),
+    ("translations", "Qt 自带翻译（界面文案全在源码里）"),
+    ("doc", "Qt 文档"),
+    ("include", "Qt C++ 头文件"),
+    ("scripts", "Qt 工具脚本"),
+    ("support", "Qt 支持文件"),
+    ("typesystems", "Qt 类型存根（仅 IDE/工具用）"),
+    ("metatypes", "Qt 元类型签名（仅信号签名工具用）"),
+)
+#: PySide6 根目录下可删的 Qt6*.dll / 模块 .pyd（UI 不用到的 Qt 模块）
+PYSIDE6_PRUNE_MODULES = (
+    "Qt6Qml", "Qt6QmlCompiler", "Qt6QmlCore", "Qt6QmlDesignSupport",
+    "Qt6QmlLocalStorage", "Qt6QmlMeta", "Qt6QmlModels", "Qt6QmlNetwork",
+    "Qt6QmlWorkerScript", "Qt6QmlXmlListModel",
+    "Qt6Quick", "Qt6QuickControls2", "Qt6QuickControls2Basic",
+    "Qt6QuickControls2BasicStyleImpl", "Qt6QuickControls2FluentWinUI3",
+    "Qt6QuickControls2FluentWinUI3StyleImpl", "Qt6QuickControls2Fusion",
+    "Qt6QuickControls2FusionStyleImpl", "Qt6QuickControls2Imagine",
+    "Qt6QuickControls2ImagineStyleImpl", "Qt6QuickControls2Impl",
+    "Qt6QuickControls2Material", "Qt6QuickControls2MaterialStyleImpl",
+    "Qt6QuickControls2Native", "Qt6QuickControls2Universal",
+    "Qt6QuickControls2UniversalStyleImpl", "Qt6QuickControls2Windows",
+    "Qt6QuickControls2WindowsStyleImpl", "Qt6QuickDialogs2",
+    "Qt6QuickDialogs2QuickImpl", "Qt6QuickDialogs2Utils", "Qt6QuickEffects",
+    "Qt6QuickLayouts", "Qt6QuickNativeStyle", "Qt6QuickParticles",
+    "Qt6QuickShapes", "Qt6QuickShapesDesignHelpers", "Qt6QuickTemplates2",
+    "Qt6QuickTest", "Qt6QuickTimeline", "Qt6QuickTimelineBlendTrees",
+    "Qt6QuickVectorImage", "Qt6QuickVectorImageGenerator",
+    "Qt6QuickVectorImageHelpers", "Qt6QuickWidgets",
+    "Qt6LabsAnimation", "Qt6LabsFolderListModel", "Qt6LabsPlatform",
+    "Qt6LabsQmlModels", "Qt6LabsSettings", "Qt6LabsSharedImage",
+    "Qt6LabsStyleKit", "Qt6LabsStyleKitImpl", "Qt6LabsSynchronizer",
+    "Qt6LabsWavefrontMesh", "Qt6Lottie", "Qt6LottieVectorImageGenerator",
+    "Qt6LottieVectorImageHelpers",
+    "Qt6Designer", "Qt6DesignerComponents", "Qt6Help", "Qt6Test",
+    "Qt6Concurrent", "Qt6DBus", "Qt6OpenGL", "Qt6OpenGLWidgets",
+    "Qt6PrintSupport", "Qt6Sql", "Qt6UiTools", "Qt6Xml", "Qt6SvgWidgets",
+    # Python 绑定层（与上面 Qt DLL 一一对应，删 DLL 不删 .pyd 会让 import 崩）
+    "QtQml", "QtQuick", "QtQuickControls2", "QtQuickTest", "QtQuickWidgets",
+    "QtDesigner", "QtHelp", "QtTest", "QtConcurrent", "QtDBus", "QtOpenGL",
+    "QtOpenGLWidgets", "QtPrintSupport", "QtSql", "QtUiTools", "QtXml",
+    "QtSvgWidgets",
+)
+#: PySide6/plugins 下保留的插件目录（平台/样式/图片/图标引擎是 UI 必需的）
+PYSIDE6_KEEP_PLUGIN_DIRS = ("platforms", "styles", "imageformats",
+                            "iconengines", "platformthemes")
 
 
 def _path_size(path: Path) -> int:
@@ -251,6 +318,93 @@ def _prune_runtime() -> None:
         log("  瘦身完成：没有可删除项（清单里的目标都不存在，可能是已瘦身过的运行时）")
 
 
+def _prune_pyside6() -> None:
+    """Qt 运行时瘦身：删掉 UI 用不到的 Qt 模块/插件/翻译（安装包体积）。
+
+    保留：QtCore / QtGui / QtWidgets / QtNetwork / QtSvg（ui/ 只 import 这五个）
+    + platforms/styles/imageformats/iconengines 插件。
+    删完由 `_verify_qt_runtime()` 兜底（offscreen 起 QApplication + 渲染 SVG 图标）；
+    若自检失败，把对应项从 `PYSIDE6_PRUNE_DIRS / PYSIDE6_PRUNE_MODULES` 挪出来即可。
+    """
+    pyside = RUNTIME / "Lib" / "site-packages" / "PySide6"
+    if not pyside.is_dir():
+        log("  跳过 Qt 瘦身：运行时里没有 PySide6（自检阶段会报错）")
+        return
+    log("  Qt 瘦身 ...")
+    freed = 0
+
+    def _size_of(path: Path) -> int:
+        return _path_size(path)
+
+    def _drop(path: Path, reason: str = "") -> None:
+        nonlocal freed
+        size = _size_of(path)
+        rel = path.relative_to(RUNTIME).as_posix()
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as e:
+            log(f"  WARN Qt 瘦身跳过 {rel}: {e}")
+            return
+        freed += size
+        log(f"    - {rel}  {size / 1048576:.1f} MB" + (f"（{reason}）" if reason else ""))
+
+    for name, reason in PYSIDE6_PRUNE_DIRS:
+        target = pyside / name
+        if target.exists():
+            _drop(target, reason)
+
+    for name in PYSIDE6_PRUNE_MODULES:
+        for suffix in (".dll", ".pyd"):
+            target = pyside / f"{name}{suffix}"
+            if target.exists():
+                _drop(target)
+
+    plugins = pyside / "plugins"
+    if plugins.is_dir():
+        for item in sorted(plugins.iterdir()):
+            if item.is_dir() and item.name not in PYSIDE6_KEEP_PLUGIN_DIRS:
+                _drop(item, "Qt 插件（UI 用不到）")
+
+    # Qt 的调试符号/源码包（pip 包偶尔带）
+    for pattern in ("*.pdb", "*.so.debug"):
+        for target in sorted(pyside.glob(pattern)):
+            _drop(target)
+
+    log(f"  Qt 瘦身完成：释放 {freed / 1048576:.1f} MB")
+
+
+def _verify_runtime_source_paths() -> None:
+    """验证 `_pth` 的 `..\\..` 生效：隔离模式下也能 import 发行根目录的 backend/ui。
+
+    打包后的后端与 Qt UI 都是以 ``-m`` 方式跑**发行根目录**里的源码；
+    而 `_pth` 让解释器进入隔离模式（不认 PYTHONPATH、不加 cwd），必须靠
+    `..\\..`（runtime/_internal/venv → 发行根）把源码目录放进 sys.path。
+    """
+    py = RUNTIME / "python.exe"
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)       # 显式验证不依赖环境变量
+    neutral = Path(tempfile.gettempdir())
+    result = subprocess.run(
+        [str(py), "-B", "-c",
+         "import backend.main, backend.services.config_service, ui.main\n"
+         "print('SRC_IMPORT_OK')"],
+        cwd=str(neutral), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="ignore",
+    )
+    out = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0 or "SRC_IMPORT_OK" not in out:
+        raise SystemExit(
+            "运行时源码路径自检失败：隔离解释器 import backend/ui 失败。\n"
+            f"stdout: {(result.stdout or '')[:800]}\n"
+            f"stderr: {(result.stderr or '')[:1500]}\n"
+            "检查 build/build_release.py 写 python312._pth 时是否包含 `..\\..`"
+            "（指向发行根目录）。")
+    log("  源码路径自检通过（_pth 的 ..\\.. 能 import backend / ui）")
+
+
 def _verify_runtime() -> None:
     """瘦身后的导入自检：运行时必须仍能导入全部后端依赖 + 查到 DML 提供器。"""
     py = RUNTIME / "python.exe"
@@ -290,6 +444,68 @@ def _verify_runtime() -> None:
             "\n检查 onnxruntime-directml 是否完整（含 capi/DirectML.dll）。")
     log("  导入自检通过：" + ", ".join(RUNTIME_SMOKE_IMPORTS[:6]) + " 等 "
         f"{len(RUNTIME_SMOKE_IMPORTS)} 个模块 + DirectML 提供器")
+    _verify_runtime_source_paths()
+    _verify_qt_runtime()
+
+
+_QPA_OFFSCREEN_CHECK = r"""
+import os, sys
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QByteArray, QSize
+from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QApplication, QLabel
+app = QApplication(sys.argv)
+svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">'
+       b'<rect width="16" height="16" fill="#4a9eff"/></svg>')
+renderer = QSvgRenderer(QByteArray(svg))
+if not renderer.isValid():
+    raise SystemExit("SVG 渲染器不可用（QtSvg 被裁掉或插件缺失）")
+pixmap = QPixmap(QSize(16, 16))
+pixmap.fill(0)
+painter = QPainter(pixmap)
+try:
+    renderer.render(painter)
+finally:
+    painter.end()
+if pixmap.isNull():
+    raise SystemExit("SVG 渲染到 QPixmap 失败")
+icon = QIcon(pixmap)
+if icon.isNull():
+    raise SystemExit("QIcon 构造失败")
+label = QLabel("xuan")
+label.resize(40, 20)
+print("QT_SMOKE_OK")
+"""
+
+
+def _verify_qt_runtime() -> None:
+    """Qt 运行时自检：offscreen 起 QApplication + 用 QtSvg 渲染图标。
+
+    这一步覆盖"砍过头"的典型故障：platforms 插件缺失（QApplication 直接崩）、
+    imageformats/iconengines 被删（图标渲染不出来）、QtSvg 被误删。
+    """
+    py = RUNTIME / "python.exe"
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.pop("PYTHONPATH", None)      # 用运行时自带的 site-packages，别混入构建机环境
+    try:
+        result = subprocess.run(
+            [str(py), "-B", "-c", _QPA_OFFSCREEN_CHECK], cwd=str(ROOT), env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+        )
+    except OSError as e:
+        raise SystemExit(f"Qt 运行时自检失败：无法执行 {py}：{e}") from e
+    out = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0 or "QT_SMOKE_OK" not in out:
+        raise SystemExit(
+            "Qt 运行时自检失败（瘦身删过头 / 缺插件）：\n"
+            f"stdout: {(result.stdout or '')[:1200]}\n"
+            f"stderr: {(result.stderr or '')[:2000]}\n"
+            "修复：把对应项从 build/build_release.py 的 "
+            "PYSIDE6_PRUNE_DIRS / PYSIDE6_PRUNE_MODULES 挪出，或检查 "
+            "PySide6/plugins/platforms/qwindows.dll 是否存在。")
+    log("  Qt 自检通过（offscreen QApplication + SVG 图标渲染）")
 
 
 def _ocr_models_size_text(model_dir: Path) -> str:
@@ -363,6 +579,45 @@ def _check_runtime_psutil() -> None:
     log(f"  psutil 自检通过：{got}")
 
 
+def _pinned_pyside_version() -> str:
+    """从 requirements.txt 读取 PySide6-Essentials 的固定版本（构建自检用）。"""
+    text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    match = re.search(r"(?m)^PySide6-Essentials==(\S+)$", text)
+    return match.group(1) if match else ""
+
+
+def _check_runtime_pyside() -> None:
+    """自检：可移植运行时必须带 PySide6 + shiboken6（v0.18 Qt UI 的正式入口）。
+
+    历史上 `.venv-build` 从没装过 PySide6，安装包一直是"没有 Qt"的（靠 Vue 回退），
+    M8 的核心缺口就在这里 —— 这里直接让构建失败，并给出修复命令。
+    """
+    pinned = _pinned_pyside_version()
+    if not pinned:
+        raise SystemExit(
+            "requirements.txt 缺少 `PySide6-Essentials==<版本>`：v0.18 起 Qt 是正式 UI")
+    py = RUNTIME / "python.exe"
+    if not py.exists():
+        raise SystemExit(f"可移植运行时缺少解释器：{py}")
+    script = ("import PySide6, shiboken6\n"
+              "from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork, QtSvg\n"
+              "print(PySide6.__version__, shiboken6.__version__)\n")
+    result = subprocess.run(
+        [str(py), "-B", "-c", script], cwd=str(ROOT), capture_output=True,
+        text=True, encoding="utf-8", errors="ignore",
+    )
+    got = (result.stdout or "").strip()
+    if result.returncode != 0 or not got.startswith(pinned):
+        raise SystemExit(
+            "可移植运行时 PySide6 自检失败：期望 %s，实际 %s。\n"
+            "修复（构建机）：.venv-build\\Scripts\\pip install PySide6-Essentials==%s shiboken6==%s\n"
+            "stdout: %s\nstderr: %s"
+            % (pinned, got or "未安装", pinned, pinned,
+               (result.stdout or "").strip()[:500],
+               (result.stderr or "").strip()[:1500]))
+    log(f"  PySide6 自检通过：{got}")
+
+
 def step_frontend():
     log("[1/5] 前端构建 ...")
     run(["pnpm", "build"], ROOT / "frontend")
@@ -406,7 +661,13 @@ def step_assemble():
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
     log("  复制 backend 源码")
 
-    # 3. 前端构建产物（热更新）
+    # 2-1. Qt UI 源码（热更新）：v0.18 起 launcher 用 `python -m ui.main` 起界面，
+    #      模块 + ui/resources/icons/*.svg 必须随包分发；漏了会静默回退到 Vue 界面。
+    shutil.copytree(ROOT / "ui", RELEASE / "ui",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+    log("  复制 ui 源码（Qt 界面）")
+
+    # 3. 前端构建产物（热更新；Vue 回退界面 + 资源页子窗口仍需要）
     shutil.copytree(ROOT / "frontend" / "dist", RELEASE / "frontend" / "dist")
     log("  复制 frontend/dist")
 
@@ -466,7 +727,53 @@ def step_assemble():
     # 7. 用户数据目录（首次为空，运行后生成）
     (RELEASE / "config").mkdir(exist_ok=True)
     (RELEASE / "log").mkdir(exist_ok=True)
+    # 8. 组装产物自检：安装包里必须同时有「Qt UI 源码 + 运行时 PySide6」，
+    #    否则装出来的程序只能靠 Vue 回退界面（M8 的典型漏项）。
+    _check_release_ui()
     log("组装完成 -> build/release")
+
+
+def _check_release_ui() -> None:
+    """组装产物自检：Qt UI 可用的最后一道闸（漏了就是"装完没界面"）。
+
+    * 源码：``release/ui/main.py`` + ``ui/resources/icons`` 必须在；
+    * 运行时：``_internal/venv/Lib/site-packages/PySide6`` 必须在；
+    * 用 release 里的运行时 python 实际 import 一次 ``ui.main``（PYTHONPATH=release）。
+    """
+    if not (RELEASE / "ui" / "main.py").is_file():
+        raise SystemExit(
+            "组装产物缺少 Qt UI 源码：release/ui/main.py 不存在。\n"
+            "修复：build_release.py 的 step_assemble 必须包含『复制 ui 源码』（M8）。")
+    icons = RELEASE / "ui" / "resources" / "icons"
+    if not icons.is_dir() or not any(icons.glob("*.svg")):
+        raise SystemExit(
+            f"组装产物缺少 Qt 图标资源：{icons} 为空。\n"
+            "修复：确认 ui/resources/icons/*.svg 在版本库里（被 .gitignore 误删过）。")
+    runtime_py = RELEASE / "_internal" / "venv" / "python.exe"
+    if not runtime_py.is_file():
+        raise SystemExit(f"组装产物缺少内置运行时：{runtime_py}")
+    app_dir = RELEASE / "_internal" / "venv" / "Lib" / "site-packages"
+    if not (app_dir / "PySide6").is_dir():
+        raise SystemExit(
+            "组装产物运行时缺少 PySide6：安装包将只能回退 Vue 界面。\n"
+            "修复：.venv-build\\Scripts\\pip install PySide6-Essentials==%s shiboken6==%s "
+            "后重跑 runtime 步骤。" % (_pinned_pyside_version(), _pinned_pyside_version()))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(RELEASE)
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run(
+        [str(runtime_py), "-X", "utf8", "-B", "-c",
+         "import ui.main, PySide6; print('RELEASE_UI_OK', PySide6.__version__)"],
+        cwd=str(RELEASE), env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="ignore",
+    )
+    out = (result.stdout or "") + (result.stderr or "")
+    if result.returncode != 0 or "RELEASE_UI_OK" not in out:
+        raise SystemExit(
+            "组装产物 Qt UI 自检失败（release 里 import ui.main 不通过）：\n"
+            f"stdout: {(result.stdout or '')[:1200]}\n"
+            f"stderr: {(result.stderr or '')[:2000]}")
+    log("  Qt UI 组装自检通过（ui 源码 + PySide6 + release 内 import ui.main）")
 
 
 def _read_version() -> str:

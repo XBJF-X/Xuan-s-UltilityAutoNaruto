@@ -39,6 +39,8 @@ scripts/*
 # 分支工作流任务脚本（开发工具，由 .vscode/tasks.json 调用）
 !scripts/git_push_dev.py
 !scripts/git_merge_dev_into_v17.py
+# 发版前自检脚本（发版必跑，见 docs/release-checklist.md）
+!scripts/release_check.py
 # 安装包体积 / OCR 模型分析工具（发版与换模型时复现用，见 docs/installer-size-analysis.md）
 !scripts/analyze_installer_size.py
 !scripts/ocr_model_bench.py

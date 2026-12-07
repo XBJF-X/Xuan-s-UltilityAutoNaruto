@@ -32,9 +32,7 @@ PyMsgBox==1.0.9
 pyperclip==1.9.0
 PyRect==0.2.0
 PyScreeze==1.0.1
-PySide6==6.9.1
-PySide6_Addons==6.9.1
-PySide6_Essentials==6.9.1
+PySide6-Essentials==6.12.1
 pytweening==1.2.0
 pywin32==311
 pywin32-ctypes==0.2.3
@@ -43,7 +41,7 @@ questionary==2.1.0
 requests==2.32.4
 retry2==0.9.5
 setuptools==80.9.0
-shiboken6==6.9.1
+shiboken6==6.12.1
 termcolor==3.1.0
 tomlkit==0.13.3
 tzdata==2025.2

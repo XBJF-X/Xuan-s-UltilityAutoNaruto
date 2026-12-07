@@ -1,0 +1,130 @@
+# v0.18 发布检查单（Release Checklist）
+
+> 适用范围：v0.18.x 安装包 / 热更新发布。
+> 自动检查：`.venv\Scripts\python.exe scripts\release_check.py`（`--strict` 用于发版前最终确认）。
+> **红线：AI 助手不执行任何 `git push` / 远端 tag；推送与 Release 上传只能由用户完成。**
+
+---
+
+## 0. 一键自检（发版前必须全 PASS）
+
+```bat
+:: 人读
+.venv\Scripts\python.exe scripts\release_check.py --strict
+
+:: 机器读（CI / 记录用）
+.venv\Scripts\python.exe scripts\release_check.py --json
+```
+
+覆盖：版本号（`_version.py` / `MIN_RELEASE_TAG`）、依赖 pin（PySide6-Essentials、
+psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、文档、git 状态与 tag、
+构建环境（`.venv-build` 内的 PySide6 / PyInstaller）。
+
+---
+
+## 1. 账目与分支
+
+| 项 | 要求 |
+|---|---|
+| `_version.py` | 与本次发布的版本一致（`commitizen bump --increment patch` 生成） |
+| `MIN_RELEASE_TAG` | 不低于当前安装包资源要求；改代码依赖新资源时同步提升 |
+| 分支 | 从 `dev` 发布；`v18` 分支只做安装包/热更新释放 |
+| 工作区 | `git status` 干净；提交信息走 `git commit -F <file>` |
+| tag | 本地 `git tag vX.Y.Z`；**推送由用户执行**（`git push origin vX.Y.Z`） |
+
+## 2. 构建环境（`.venv-build`）
+
+首次/换机：
+
+```bat
+:: 1) 用主 .venv 创建构建环境（Python 3.12）
+.venv\Scripts\python.exe -m venv .venv-build
+
+:: 2) 装运行期依赖（以 backend/requirements.txt 为准）
+.venv-build\Scripts\pip install -r backend\requirements.txt
+
+:: 3) 装 Qt（正式 UI，别装 PySide6 全家桶；Essentials 就够）
+.venv-build\Scripts\pip install PySide6-Essentials==6.12.1 shiboken6==6.12.1
+
+:: 4) 装打包工具
+.venv-build\Scripts\pip install pyinstaller
+
+:: 5) 自检（必须全 PASS）
+.venv\Scripts\python.exe scripts\release_check.py
+```
+
+> `requirements.txt`（根目录）是**开发全量**清单；`backend/requirements.txt` 是
+> **随包运行期**清单。PySide6 只在发版运行时才需要，但必须装在 `.venv-build`
+> （安装包运行时是整份拷贝它的 site-packages）。
+
+## 3. 构建
+
+```bat
+:: 全流程（runtime → frontend → launcher → assemble → inno）
+.venv-build\Scripts\python.exe build\build_release.py all
+
+:: 或分步
+.venv-build\Scripts\python.exe build\build_release.py runtime launcher assemble inno
+```
+
+构建脚本内自带硬自检（失败即中止，不会打出"能用但缺东西"的包）：
+
+1. `_check_runtime_psutil`：运行时 psutil 版本 = `backend/requirements.txt`；
+2. `_check_runtime_pyside`：运行时 PySide6/shiboken6 可导入且版本 = `requirements.txt`；
+3. `_prune_runtime` + `_prune_pyside6`：瘦身（Qt 只留 Core/Gui/Widgets/Network/Svg +
+   平台/样式/图片/图标插件，实测 Qt 从 207MB → 95MB）；
+4. `_verify_runtime`：35 个运行期模块导入 + DirectML 提供器；
+5. `_verify_runtime_source_paths`：**隔离解释器**（`python312._pth`）能 `import backend / ui`
+   —— `_pth` 必须含 `..\..`（发行根），否则安装包启动即 `ModuleNotFoundError: backend`；
+6. `_verify_qt_runtime`：offscreen 起 `QApplication` + 用 `QtSvg` 渲染图标（防"裁过头"）；
+7. `_check_release_ui`：组装产物里必须有 `ui/main.py`、图标资源、`_internal/venv/PySide6`，
+   并用释放包运行时实际 `import ui.main`。
+
+产物：`build\dist\Xuan\`（引导器）、`build\release\`（安装内容）、
+`build\out\XuanInstaller_<version>.exe`（Inno Setup 安装包）。
+
+## 4. 构建后验收（本地）
+
+```bat
+:: 引导器自检：起后端 → 等端口 → 退出（日志会写 UI 模式，Qt 不可用会显式 WARN）
+build\release\Xuan.exe --selftest
+type build\release\log\launcher.log
+```
+
+再手动跑一次 `build\release\Xuan.exe`：
+
+- [ ] 主界面是 **Qt 界面**（不是 WebView2/Vue；标题栏与旧版不同、内存约 90MB）
+- [ ] `launcher.log` 中 `UI 后端: qt` 且无 `Qt UI 自检失败`
+- [ ] 卡片墙、二级页、设置页、任务参数页可打开
+- [ ] 截图/控制正常（串口、模拟器类型与截图模式匹配）
+- [ ] 退出后 `adb`/后端无残留进程
+
+### 4.1 本机验证记录（2026-12-08，本仓库）
+
+| 项 | 结果 |
+|---|---|
+| `.venv-build` 装 PySide6 6.12.1 + shiboken6 6.12.1 | ✅ 可导入 |
+| `build_release.py runtime` | ✅ psutil/PySide6/源码路径/Qt 四项自检全过；Qt 瘦身 112MB |
+| `build_release.py launcher` | ✅ PyInstaller 产出 `build/dist/Xuan` |
+| `build_release.py assemble` | ✅ `_check_release_ui` 通过（release 内 `import ui.main` OK） |
+| release 运行时（隔离模式）`import backend.main, ui.main` | ✅ |
+| release 运行时 `ui.main --demo --offscreen --screenshot` | ✅ 渲染出界面（离屏无字体，方块属正常） |
+| release 运行时起后端 `GET /openapi.json` | ✅ HTTP 200 |
+| `inno` 步骤 | ⛔ 本机未安装 Inno Setup 6，未跑（需用户/发布机构建机） |
+| release 体积 | 517MB（未压缩；v0.18.1 无 Qt 安装包 117MB，预计新安装包 ~230MB） |
+
+## 5. 发布
+
+1. 用户执行：`git push origin dev` / `v18` / `git push origin vX.Y.Z`；
+2. GitHub Release 上传 `XuanInstaller_<version>.exe`，写更新说明（引用
+   `docs/v18开发计划.md` 的本轮完成清单）；
+3. 热更新通道：`update/manifest` 指向新版本（发布动作同属用户，脚本不自动上传）；
+4. 发版后把 `docs/v18开发计划.md` §13.2 里 R1/R2 改 ✅ 并记录版本号。
+
+## 6. 已知可选项（需产品决策）
+
+| 项 | 说明 |
+|---|---|
+| 删除 `frontend/` | Qt 已全面接管界面；删除前需去掉 `launcher.py` 的 vue 分支与后端 SPA 中间件，并把本检查单第 3 步 `frontend` 步骤去掉 |
+| `v0.18.2` 版本号 | 当前 `_version.py = 0.18.1`，dev 已领先 80+ 提交；打安装包前先 `commitizen bump --increment patch` |
+| 安装包体积 | Qt 运行时约 +110MB（已瘦身 ~112MB），预期安装包 ~240MB；如需再降可评估 `PySide6` 二次裁剪（风险高，需真机回归） |

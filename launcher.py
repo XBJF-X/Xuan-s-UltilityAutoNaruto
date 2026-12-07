@@ -302,6 +302,42 @@ def check_dependencies(py_exe: str, base_dir: str, internal: str) -> bool:
         return False
 
 
+def check_qt_ui(py_exe: str, base_dir: str, internal: str) -> tuple[bool, str]:
+    """检查 Qt UI 是否可启动：PySide6 + shiboken6 + ``ui.main`` 源码都在。
+
+    U4/M8 的验收点：v0.18 起 Qt 是正式界面，安装包漏了 PySide6 或 ``ui/`` 源码
+    时程序会**静默回退**到 Vue 界面（或干脆没界面）。这里在启动前显式检查，
+    失败返回 ``(False, 原因)``，由调用方决定回退还是报错。
+    """
+    env = dict(os.environ)
+    paths = [base_dir]
+    if internal and os.path.isdir(internal):
+        paths.append(internal)
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    env["QT_QPA_PLATFORM"] = "offscreen"      # 只验证导入，不真的开窗
+    check_cmd = [
+        py_exe, "-X", "utf8", "-B", "-c",
+        "import PySide6, shiboken6, ui.main\n"
+        "from PySide6 import QtWidgets, QtSvg, QtNetwork\n"
+        "print('QT_OK', PySide6.__version__)",
+    ]
+    try:
+        result = subprocess.run(
+            check_cmd, env=env, capture_output=True, text=True, timeout=30,
+            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+        )
+        if result.returncode == 0 and "QT_OK" in (result.stdout or ""):
+            LOG.info("Qt UI 自检通过 (%s)", (result.stdout or "").strip())
+            return True, ""
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        reason = detail[-1] if detail else f"返回码={result.returncode}"
+        LOG.warning("Qt UI 自检失败：%s", reason)
+        return False, reason
+    except Exception as e:
+        LOG.warning("Qt UI 自检异常: %s", e)
+        return False, str(e)
+
+
 def kill_process(pid: int):
     """强制终止指定 PID 的进程树（Windows 用 /T 连带子进程，避免 uvicorn 残留）。"""
     try:
@@ -668,6 +704,24 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         _remove_pid_file(base_dir)
         return _finish(1, "启动失败：Python 环境缺少必要依赖 (uvicorn / fastapi)")
 
+    # UI 后端可用性检查（U4/M8）：Qt 是正式入口，打包漏了 PySide6/ui 源码时不能
+    # 等到子进程起来才发现 —— 这里提前判定，必要时回退 Vue 界面。
+    ui_mode = _ui_mode(base_dir)
+    qt_error = ""
+    if ui_mode == "qt":
+        qt_ok, qt_error = check_qt_ui(py_exe, base_dir, internal)
+        if not qt_ok:
+            # 有 Vue 构建产物才允许回退；否则界面根本起不来，直接失败更诚实
+            vue_ready = os.path.isdir(os.path.join(base_dir, "frontend", "dist"))
+            if vue_ready:
+                LOG.warning("Qt UI 不可用（%s）→ 回退 Vue 界面（frontend/dist）", qt_error)
+                ui_mode = "vue"
+            else:
+                _remove_pid_file(base_dir)
+                return _finish(
+                    1, f"启动失败：Qt UI 不可用（{qt_error}），且没有 Vue 回退界面")
+    LOG.info("UI 后端: %s", ui_mode)
+
     # 启动后端
     proc, log_file, used_port = start_backend(base_dir, py_exe, internal, log_dir)
     if proc is None:
@@ -699,14 +753,14 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         _remove_pid_file(base_dir)
         # 自检也可能触发 adb server 启动（如 /serial-list），退出前统一清理
         stop_adb_server()
-        LOG.info("自检完成")
-        return _finish(0, "自检完成，正常退出")
+        LOG.info("自检完成：后端就绪 + UI 模式=%s%s", ui_mode,
+                 f"（Qt 不可用：{qt_error}）" if qt_error else "")
+        return _finish(0, f"自检完成（UI={ui_mode}），正常退出")
 
     # 正常模式：按 UI 后端启动窗口
     #   qt  = Qt UI 子进程（v0.18 起的正式入口，内存 ~90MB 且不再依赖 WebView2）
     #   vue = 旧的 pywebview + WebView2（回滚用，热更新期间还能跑）
     pending_restart: dict = {}
-    ui_mode = _ui_mode(base_dir)
     LOG.info("UI 后端: %s", ui_mode)
 
     ui_handle = None

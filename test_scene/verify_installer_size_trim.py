@@ -283,10 +283,25 @@ class BuildWiringTest(unittest.TestCase):
         self.assertLess(calls.index("_check_runtime_psutil"), calls.index("_prune_runtime"))
         self.assertLess(calls.index("_prune_runtime"), calls.index("_verify_runtime"))
 
+    def _func_source(self, func_name: str) -> str:
+        """函数体源码（用于检查自检子进程是否带 -B）。"""
+        tree = ast.parse(self.src)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                lines = self.src.splitlines()
+                return "\n".join(lines[node.lineno - 1:node.end_lineno or node.lineno])
+        self.fail(f"build_release.py 缺少函数 {func_name}")
+
     def test_self_checks_run_without_writing_pyc(self):
-        """两个自检子进程都要带 -B，否则自检本身会把 .pyc 写回运行时。"""
-        self.assertEqual(self.src.count('"-B"'), 2,
-                         "psutil 自检与导入自检都必须用 python -B 运行")
+        """自检子进程都要带 -B，否则自检本身会把 .pyc 写回运行时。"""
+        self.assertGreaterEqual(
+            self.src.count('"-B"'), 2,
+            "psutil 自检与导入自检都必须用 python -B 运行")
+        for func_name in ("_check_runtime_psutil", "_check_runtime_pyside",
+                          "_verify_runtime", "_verify_runtime_source_paths",
+                          "_verify_qt_runtime", "_check_release_ui"):
+            self.assertIn('"-B"', self._func_source(func_name),
+                          f"{func_name} 的自检子进程缺少 -B（会把 .pyc 写回运行时）")
 
     def test_smoke_imports_cover_all_backend_heavy_deps(self):
         smoke = set(self.mod.RUNTIME_SMOKE_IMPORTS)
