@@ -1267,12 +1267,27 @@ class MainWindow(QMainWindow):
 
         **不再回读整份配置**：`GET /configs/{id}` 是 1~2MB 的 JSON，跟着每次拨开关
         跑一遍会让"点了半天才有反应"（用户反馈）。这里本地改缓存，失败时再回滚。
+
+        开「调试模式」前要过一次**风险确认**（默认取消，见 `docs/v18-日志优化计划.md` §3.2）。
         """
         if self._http is None or not self._detail_cid:
             return
         cid = self._detail_cid
         payload = 1 if value else 0
         fields = (self._config_detail.get(cid) or {}).get("setting_dics")
+        if key == "调试模式" and payload:
+            from ui.dialogs import confirm as confirm_dialog
+
+            if not confirm_dialog.confirm_debug_mode(self):
+                # 用户取消：把开关拨回去，别写盘
+                if isinstance(fields, dict):
+                    fields[key] = 0
+                self.detail.set_toggles(
+                    False,
+                    str((fields or {}).get("保存截图")).strip().lower() in ("1", "true"),
+                )
+                self._status(f"{cid}：已取消开启调试模式")
+                return
         if isinstance(fields, dict):
             fields[key] = payload
         self._pending_setting_key = key
