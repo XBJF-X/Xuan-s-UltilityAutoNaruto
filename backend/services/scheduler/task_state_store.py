@@ -105,6 +105,12 @@ class TaskStateStore:
         """
         snapshot = self.state.get_snapshot()
         snapshot["alerts"] = self._alerts()
+        # 运行结束自动关闭程序：非空表示"请前端退出"（Todo B5）
+        try:
+            snapshot["exit_requested"] = str(
+                getattr(self.service, "exit_requested", "") or "")
+        except Exception:
+            snapshot["exit_requested"] = ""
         callback = getattr(self.service, "on_snapshot", None)
         if callback:
             callback(snapshot)

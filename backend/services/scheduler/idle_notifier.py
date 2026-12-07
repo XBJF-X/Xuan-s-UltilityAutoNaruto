@@ -60,15 +60,19 @@ class IdleNotifier:
         self.logger.info(f"发送桌面通知：{title} | {message}")
         notify_async(title, message, logger=self.logger)
 
-    def notify_preset_finished(self) -> None:
-        """临时预设模式：预设任务全部执行完毕后通知用户。"""
+    def notify_preset_finished(self) -> bool:
+        """临时预设模式：预设任务全部执行完毕后通知用户。
+
+        :return: True=本次确实发出了通知（调用方据此执行"运行结束动作"）
+        """
         username = self.config.get_config("用户名", "未知用户")
         self.service._notify_user(
             "玄的日常助手 · 预设执行完毕",
             f"{username}：预设任务已全部执行完毕"
             f"（共 {self.service._preset_total} 个任务），调度器已自动停止")
+        return True
 
-    def notify_account_idle(self, now: datetime) -> None:
+    def notify_account_idle(self, now: datetime) -> bool:
         """账号配置模式：执行告一段落时通知用户。
 
         判定（与需求一致）：执行队列与就绪队列均为空，且最早的等待队列项
@@ -86,20 +90,20 @@ class IdleNotifier:
         """
         service = self.service
         if service.run_once:
-            return
+            return False
         if service._pending_activate_tasks:
             # 待激活任务尚未处理：不能判定为空闲（否则通知刚发出任务就补位）
             self.idle_notified = False
-            return
+            return False
         if (service.task_queue.get_tasks_by_status(0)
                 or service.task_queue.get_tasks_by_status(1)):
             # 有任务在执行/待执行 → 重新武装通知
             self.idle_notified = False
-            return
+            return False
         if service._completed_count == 0:
-            return
+            return False
         if self.idle_notified:
-            return
+            return False
 
         upcoming = []
         for task in service.task_queue.get_tasks_by_status(2):
@@ -116,13 +120,13 @@ class IdleNotifier:
                 "玄的日常助手 · 任务告一段落",
                 f"{username}：所有任务已执行完毕，当前没有待执行的任务"
                 "（1 小时内无排期），助手已进入空闲状态")
-            return
+            return True
 
         earliest = min(upcoming, key=lambda t: t.next_execute_time)
         if earliest.next_execute_time <= now + IDLE_NOTIFY_THRESHOLD:
             # 1 小时内有任务要跑，不算告一段落
             self.idle_notified = False
-            return
+            return False
         self.idle_notified = True
         hours = (earliest.next_execute_time - now).total_seconds() / 3600
         self.service._notify_user(
@@ -131,3 +135,4 @@ class IdleNotifier:
             f"「{earliest.task_name}」将于 "
             f"{earliest.next_execute_time.strftime('%m-%d %H:%M')} 执行"
             f"（约 {hours:.1f} 小时后）")
+        return True

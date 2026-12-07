@@ -294,6 +294,8 @@ class MainWindow(QMainWindow):
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
         self._startup_shown = False
+        #: 运行结束自动退出程序：只处理一次（reason 缓存，防重复弹窗/重复退出）
+        self._exit_requested_reason = ""
         #: 截图超限提醒队列（事件型，一次一条地弹）
         self._limit_queue: list = []
         self._limit_shown: set[str] = set()
@@ -986,6 +988,8 @@ class MainWindow(QMainWindow):
         card = next((c for c in self._all_cards if c.id == cid), None)
         if card is None:
             return
+        # 运行结束自动关闭程序（Todo B5）：后端把原因写进快照，前端负责真正退出
+        self._maybe_exit_requested(cid, str(snap.get("exit_requested") or ""))
         tasks = snap.get("tasks") or []
         failed = {a.get("task_name") for a in (snap.get("alerts") or [])
                   if a.get("scope") == "task"}
@@ -1547,6 +1551,29 @@ class MainWindow(QMainWindow):
             # 最小化时没人看画面 → 退订，省掉抓帧/编码
             self._sync_video_subs()
         super().changeEvent(event)
+
+    def _maybe_exit_requested(self, config_id: str, reason: str) -> None:
+        """运行结束自动关闭程序（Todo B5）：后端请求退出 → 提示后关窗。
+
+        只处理**第一次**：``exit_requested`` 会随每份快照重复下发，
+        不缓存就会连弹好几次提示、反复调 quit。
+        """
+        if not reason or self._exit_requested_reason == reason:
+            return
+        self._exit_requested_reason = reason
+        self._status(f"{config_id}：运行结束，程序即将退出（{reason}）")
+        self.toast(f"运行结束，程序将在 3 秒后退出（{reason}）", "info", 6000)
+        # 给用户 3 秒看提示/截图留证，也让日志与设备释放走完
+        QTimer.singleShot(3000, self._quit_after_run_finished)
+
+    def _quit_after_run_finished(self) -> None:
+        """真正退出：关闭主窗 → launcher 收尾（终止后端、清理 adb）。"""
+        from PySide6.QtWidgets import QApplication
+
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._ws is not None:

@@ -22,6 +22,7 @@ from backend.services.scheduler.device_runtime import DeviceRuntime
 # 阶段 4.2：临时预设运行器
 from backend.services.scheduler.preset_runner import PresetRunner
 # 阶段 4.3：桌面通知（空闲/预设完成）
+from backend.services.scheduler.finish_actions import FinishActions
 from backend.services.scheduler.idle_notifier import IdleNotifier
 # 阶段 4.4a：激活管理（临时启用登记/恢复、启用切换、手动执行窗口预检）
 from backend.services.scheduler.activation_manager import ActivationManager
@@ -274,6 +275,8 @@ class SchedulerService:
         # 框架级错误请求停止：由任务/救援线程置位，扫描线程消费后真正 stop()
         # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
         self._framework_stop_reason = ""
+        # 运行结束自动关闭程序：置为非空后随快照发给前端，前端据此退出
+        self._exit_requested = ""
         # v0.18：卡死恢复进行中（扫描循环暂停启动新任务，避免和救援动作抢设备）
         self._recovery_in_progress = False
 
@@ -671,6 +674,11 @@ class SchedulerService:
         return self._collaborator("_idle_notifier_instance", IdleNotifier)
 
     @property
+    def finish_actions(self) -> FinishActions:
+        """运行结束后的可选动作：自动关模拟器 / 自动退出程序（Todo B5）"""
+        return self._collaborator("_finish_actions_instance", FinishActions)
+
+    @property
     def activation_manager(self) -> ActivationManager:
         """激活管理：临时启用登记/恢复、启用切换、手动执行窗口预检（阶段 4.4a）"""
         return self._collaborator("_activation_manager_instance", ActivationManager)
@@ -926,6 +934,7 @@ class SchedulerService:
             # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
             self.task_failure_store.reset()
             self._framework_stop_reason = ""
+            self._exit_requested = ""
 
         # 依赖库版本拦截（兜底：API 层 start_scheduler 已拦截，这里防止绕过 API 直接调用，
         # 保证任何入口都不会在依赖库版本不满足时启动调度器）
@@ -1634,12 +1643,30 @@ class SchedulerService:
         return self.idle_notifier.send(title, message)
 
     def _notify_preset_finished(self) -> None:
-        """临时预设模式：预设任务全部执行完毕后通知用户——实现见 IdleNotifier"""
-        return self.idle_notifier.notify_preset_finished()
+        """临时预设模式：预设任务全部执行完毕后通知用户——实现见 IdleNotifier
+
+        通知之后执行"运行结束动作"（自动关模拟器/退出程序，Todo B5）：
+        **放在这里而不是 notifier 里**，这样用户关掉「任务通知」也照样会执行。
+        """
+        notified = self.idle_notifier.notify_preset_finished()
+        if notified:
+            try:
+                self.finish_actions.after_run_finished("预设任务全部执行完毕")
+            except Exception as e:
+                self.logger.warning(f"运行结束自动动作失败（预设）: {e}")
 
     def _notify_account_idle(self, now: datetime) -> None:
-        """账号配置模式：执行告一段落时通知用户——实现见 IdleNotifier"""
-        return self.idle_notifier.notify_account_idle(now)
+        """账号配置模式：执行告一段落时通知用户——实现见 IdleNotifier
+
+        只有"这一次真的判定为告一段落"（notifier 返回 True）才执行运行结束动作，
+        避免每次扫描都重复触发。
+        """
+        notified = self.idle_notifier.notify_account_idle(now)
+        if notified:
+            try:
+                self.finish_actions.after_run_finished("任务告一段落")
+            except Exception as e:
+                self.logger.warning(f"运行结束自动动作失败（空闲）: {e}")
 
     @property
     def _idle_notified(self) -> bool:
@@ -1775,6 +1802,28 @@ class SchedulerService:
             reason = getattr(self, "_framework_stop_reason", "")
             self._framework_stop_reason = ""
         return reason
+
+    # ----------------------------------------------------------------
+    # 运行结束自动退出程序（Todo B5）：前端轮询/推送看到后自己关窗
+    # ----------------------------------------------------------------
+
+    @property
+    def exit_requested(self) -> str:
+        """非空的退出原因：前端据此弹出提示并退出程序。"""
+        with self._lock:
+            return getattr(self, "_exit_requested", "")
+
+    def request_exit(self, reason: str) -> None:
+        """请求退出**整个程序**（不是停调度器）：写标记 + 推快照。
+
+        真正退出由 Qt 界面执行（关闭窗口 → launcher 收尾终止后端、清理 adb），
+        后端不直接 ``os._exit``：那样会留下未 flush 的日志与未释放的设备连接。
+        """
+        with self._lock:
+            self._exit_requested = str(reason or "运行结束")
+        self.logger.warning("已请求退出程序：%s", reason)
+        self._push_snapshot()
+
 
     def dismiss_task_failure(self, key: str) -> dict:
         """用户点条幅「关闭」：移除单条并推送快照。"""
