@@ -344,6 +344,55 @@ class MiniTouchBackoffTest(unittest.TestCase):
         self.assertFalse(mt._reconnect(), "新连接立即断开时不能报成功")
         self.assertFalse(any("重建成功" in t for t in mt.logger.texts()))
 
+    def test_reconnect_does_not_kill_device_process(self):
+        """重建只能关本地 socket：额外 pkill 会晚几秒落地，把新进程一起打死。
+
+        现场（2026-12-07 20:09）：每次重建后第一下能点、4~8 秒后再点就 10053，
+        无限循环。根因就是 `_reconnect` 里那次多余的 `core.stop()`。
+        """
+        mt = self._minitouch()
+        stopped = []
+
+        class _Core:
+            client = None
+
+            def send(self, _cmd):
+                return b""
+
+        mt._mt_core = _Core()
+        mt._stop_core = lambda core, context="": stopped.append(context)
+        mt._lift_contacts_on = lambda core: True
+        mt._build_core = lambda: setattr(mt, "_mt_core", _Core())
+        mt._verify_core_alive = lambda: True
+        mt._check_single_minitouch = lambda: 1
+        old_settle = __import__(
+            "backend.core.legacy.Control.MiniTouch", fromlist=["_REBUILD_SETTLE_CHECK"]
+        )._REBUILD_SETTLE_CHECK
+        try:
+            import backend.core.legacy.Control.MiniTouch as mt_mod
+            mt_mod._REBUILD_SETTLE_CHECK = 0.01
+            self.assertTrue(mt._reconnect())
+        finally:
+            mt_mod._REBUILD_SETTLE_CHECK = old_settle
+        self.assertEqual(stopped, [], "重建路径不允许再 kill 设备端进程")
+        self.assertTrue(control_health.snapshot("emulator-5560").rebuilds >= 1)
+
+    def test_detach_keeps_device_process(self):
+        """detach()（连点器定期刷新用）同样只关 socket，不杀设备端进程。"""
+        mt = self._minitouch()
+        stopped = []
+
+        class _Core:
+            client = None
+
+        mt._mt_core = _Core()
+        mt._stop_core = lambda core, context="": stopped.append(context)
+        mt._lift_contacts_on = lambda core: True
+        mt.detach()
+        self.assertEqual(stopped, [], "detach 不能 kill 设备端 minitouch")
+        self.assertFalse(mt.ready)
+        self.assertTrue(any("已解绑" in t for t in mt.logger.texts()))
+
     def test_escalates_once_and_gives_up(self):
         mt = self._minitouch()
         mt._build_core = lambda: (_ for _ in ()).throw(RuntimeError("dead"))

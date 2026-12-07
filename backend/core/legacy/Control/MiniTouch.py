@@ -54,6 +54,8 @@ _RECONNECT_COOLDOWN_MAX = 30.0
 _RECONNECT_ESCALATE_AFTER = 4
 #: 连续失败多少次彻底放弃（置 released，交给监视器停任务）
 _RECONNECT_GIVE_UP_AFTER = 8
+#: 重建后隔多久再校验一次（抓"迟到 kill"：握手成功但几百毫秒~几秒后再断）
+_REBUILD_SETTLE_CHECK = 1.2
 
 
 class ArchType(Enum):
@@ -340,6 +342,28 @@ class MiniTouch(Control):
         except Exception as e:
             self.logger.warning(f"停止 MiniTouch 服务失败{f'（{context}）' if context else ''}: {e}")
 
+    def _detach_core(self, core) -> None:
+        """**只**关闭本地 socket，不动设备端进程（重建/刷新用）。
+
+        为什么不 `stop()`：`stop()` 会 `pkill minitouch`，而紧接着新建的
+        `MiniTouchCore.__init__` 自己也会 kill+start。我们这条 kill 在 adb 忙时
+        会晚几秒落地，把刚建好的新进程一起打死 —— 现场"重建后第一下能点、
+        几秒后再点断线"的根因（2026-12-07，十三轮）。
+        """
+        if core is None:
+            return
+        if self._mt_core is core:
+            self._mt_core = None
+        client = getattr(core, "client", None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception as e:
+                self.logger.debug(f"关闭旧 socket 失败（忽略）: {e}")
+        # 设备端进程留给新核心的 `__init__` 处理（kill → start 是连续调用，顺序可靠）
+        control_health.report_fail("控制实例已解绑（准备重建）", "detach",
+                                   serial=self.serial)
+
     def _reconnect(self):
         with self._core_lock:
             if self._released or self._shutdown_requested.is_set():
@@ -357,18 +381,24 @@ class MiniTouch(Control):
             try:
                 self.logger.info("MiniTouch 连接异常，尝试重建控制实例...")
                 old_core = self._mt_core
-                # 顺序铁律（v0.17.49 修正）：抬起 → 等设备端执行完 → **停旧核心** →
+                # 顺序铁律（v0.17.49 修正）：抬起 → 等设备端执行完 → **解绑旧核心** →
                 # 再建新核心。minidevice 的设备端只有一个 minitouch 进程，而
                 # `MiniTouchCore.__init__`（新建）与 `MiniTouchCore.stop`（旧实现里
                 # 在新核心之后调用）都会 `pidof minitouch` 把它 kill 掉——先建后停
                 # 会把**刚启动的新进程**一起杀掉，新 socket 随即变成死连接：
                 # 下一次点击 `sendall` 缓冲成功、再下一次抛 WinError 10053，于是
                 # 「点一次重连一次」（现场日志每 6~7 秒一轮重连 + 残留清理）。
+                #
+                # 2026-12-07 现场修正（十三轮）：这里**不能**再额外 kill 一次设备端进程。
+                # `MiniTouchCore.__init__` 自己的 `kill → start` 是紧接着的一串 adb 调用，
+                # 立即生效；而我们先发的那条 `pkill minitouch` 在 adb 忙（截图/推送/连点）
+                # 时会晚几秒才落地，正好打断刚建好的新进程 —— 现场表现就是"重建后第一下
+                # 能点、4~8 秒后再点就 10053"，无限循环。现在只关闭本地 socket。
                 old_lifted = self._lift_contacts_on(old_core)
                 if old_lifted and old_core is not None:
                     # 让设备端把抬起命令处理完，否则随后 kill 进程会吞掉未处理的命令
                     time.sleep(_RELEASE_LIFT_SETTLE)
-                self._stop_core(old_core, context="重连")
+                self._detach_core(old_core)
                 self._build_core()
                 if self._shutdown_requested.is_set():
                     self._release_new_core_after_shutdown()
@@ -376,6 +406,14 @@ class MiniTouch(Control):
                 if not self._verify_core_alive():
                     # 握手通过不等于活着：新进程可能几秒内又被打死。
                     raise RuntimeError("重建后存活校验失败（新连接立即断开）")
+                # 延迟二次校验：现场出现过"重建成功 → 4~8 秒后新进程被（迟到的）kill
+                # 打断"的情况。这里等一小会儿再发一次 commit，把"假成功"挡在门外，
+                # 让退避逻辑按真实失败处理，而不是等下一次点击才发现。
+                time.sleep(_REBUILD_SETTLE_CHECK)
+                self._check_single_minitouch()
+                if not self._verify_core_alive():
+                    raise RuntimeError("重建后连接在 %.1fs 内再次断开（疑似被其它实例顶掉）"
+                                       % _REBUILD_SETTLE_CHECK)
                 if not old_lifted:
                     # 旧连接已断（命令发不出去）→ 设备端可能残留按下中的触点。
                     # 裸 evdev 清理要跑 getevent/dumpsys（秒级），放在重连热路径上
@@ -437,6 +475,25 @@ class MiniTouch(Control):
         except Exception as e:
             self.logger.warning("重建后存活校验失败（新连接不可用）: %s", e)
             return False
+
+    def _check_single_minitouch(self) -> int:
+        """确认设备端只有**一个** minitouch 进程，返回存活个数（-1=查不到）。
+
+        为什么重要：每多一个实例就多一条 ``adb forward``，新实例的 forward 会顶掉旧
+        实例的同一个本地端口，旧客户端随即收到 WinError 10053 —— 现场"点两下断一次、
+        重建后好两下又断"的另一种成因就是设备端残留了多份进程。
+        """
+        try:
+            out = self.adb.shell("pidof minitouch") or ""
+        except Exception as e:
+            self.logger.debug("查询设备端 minitouch 进程失败: %s", e)
+            return -1
+        pids = [p for p in str(out).split() if p.strip().isdigit()]
+        if len(pids) > 1:
+            self.logger.warning(
+                "设备端同时存在 %d 个 minitouch 进程（%s）：旧实例会顶掉端口转发，"
+                "只保留最后启动的那个", len(pids), " ".join(pids))
+        return len(pids)
 
     def _release_new_core_after_shutdown(self) -> None:
         """重建过程中收到退出请求：停掉刚建好的核心并置为已释放。"""
@@ -526,6 +583,32 @@ class MiniTouch(Control):
 
     def check_resolution(self):  # type: ignore[override]
         return int(self.screen_size[0] * 9) == int(self.screen_size[1] * 16)
+
+    def detach(self) -> None:
+        """解绑当前控制实例，**不杀设备端 minitouch**（供"重建前/定期刷新"使用）。
+
+        与 ``release()`` 的区别：``release()`` 是"这一轮结束了"，要 kill 设备端进程并
+        清理残留触点；``detach()`` 只是"我马上要建一个新的"，设备端进程交给新核心的
+        ``__init__``（kill → start 连续执行，顺序可靠）。多 kill 一次反而会把新进程
+        打断（见 ``_detach_core`` 的说明）。
+        """
+        with self._core_lock:
+            if self._released:
+                return
+            self._released = True
+            core = self._mt_core
+            lifted = self._lift_contacts_on(core)
+            if lifted and core is not None:
+                time.sleep(_RELEASE_LIFT_SETTLE)
+            self._detach_core(core)
+        if not lifted:
+            if touch_residue.mark_pending_cleanup(
+                    self.serial, logger=self.logger,
+                    reason="解绑控制实例时抬起失败"):
+                self.logger.warning(
+                    "解绑控制实例前触点抬起失败：设备端可能残留按下中的触点，"
+                    "将在任务边界清理")
+        self.logger.info("MiniTouch 已解绑（设备端进程交给新实例接管）")
 
     def release(self):
         """释放控制实例：抬起全部触点 → 关闭 socket → 终止设备端 minitouch。

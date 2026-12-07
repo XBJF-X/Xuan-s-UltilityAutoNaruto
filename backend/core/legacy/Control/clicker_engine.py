@@ -434,10 +434,17 @@ class ClickEngine:
                 self.logger.warning(f"刷新前抬起触点失败: {e}")
         else:
             lifted = False
+        # 用 detach 而不是 release：release 会 pkill 设备端 minitouch，而紧接着新建的
+        # 实例自己也会 kill+start；我们那条 kill 在 adb 忙时会晚几秒落地，把新进程打死
+        # （现场"重建后第一下能点、几秒后再点断线"的根因）。没有 detach 的旧实现才退回 release。
+        detach = getattr(control, "detach", None)
         try:
-            control.release()
+            if callable(detach):
+                detach()
+            else:
+                control.release()
         except Exception as e:
-            self.logger.warning(f"释放旧 MiniTouch 实例失败: {e}")
+            self.logger.warning(f"解绑旧 MiniTouch 实例失败: {e}")
 
         new_control = manager.create_control_instance()
         if new_control is None:
