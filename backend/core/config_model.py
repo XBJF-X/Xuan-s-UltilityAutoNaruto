@@ -149,17 +149,32 @@ class Config:
         self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
         self.save_config_to_file()
 
-    def set_task_exe_param(self, task_name: str, key: str, value: Any):
+    def set_task_exe_param(self, task_name: str, key: str, value: Any) -> bool:
+        """写入任务执行参数，返回是否成功（旧实现失败时静默 return → API 假成功）。
+
+        2026-12-08 用户反馈"任务参数改完返回又变回 0"：可能是该参数是后来新增到
+        DefaultConfig、而用户配置 JSON 里还没有这一项。旧实现 key 不存在就静默
+        丢弃，API 却返回 ok=True，界面回读后自然又变回默认 0。这里缺失时从
+        DefaultConfig 补一份完整 schema 再写入，并返回真实结果。
+        """
         if task_name not in self.tasks:
             self.logger.warning(f"不存在[{task_name}]的执行参数信息")
-            return
+            return False
         task = self.tasks[task_name]
-        if key not in task["执行参数"]:
-            self.logger.warning(f"[{task_name}]不存在执行参数 {key}")
-            return
-        task["执行参数"][key]["当前值"] = value
+        params = task.setdefault("执行参数", {})
+        if key not in params:
+            default_spec = (self._load_default_config()
+                            .get("任务", {}).get(task_name, {})
+                            .get("执行参数", {}).get(key))
+            if not isinstance(default_spec, dict):
+                self.logger.warning(f"[{task_name}]不存在执行参数 {key}")
+                return False
+            params[key] = copy.deepcopy(default_spec)
+            self.logger.info(f"[{task_name}] 补齐配置中缺失的执行参数 {key}")
+        params[key]["当前值"] = value
         self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
         self.save_config_to_file()
+        return True
 
     def set_task_exe_prog(self, task_name: str, key: str, value: Any):
         if task_name not in self.tasks:

@@ -345,8 +345,10 @@ class MiniTouch(Control):
             return True
         except Exception as e:
             if self._is_disconnect_error(e):
-                self.logger.warning(
-                    f"抬起触点失败（连接已断开），设备端可能残留按下中的触点: {e}")
+                # 连接已断属于停止/重连时的预期瞬态，用 INFO 留痕即可；
+                # 真正的残留会由释放后的裸 evdev 清理兜底（用户 2026-12-08 反馈噪音）。
+                self.logger.info(
+                    f"抬起触点时连接已断开（将走兜底清理），设备端可能残留按下中的触点: {e}")
             else:
                 self.logger.warning(f"抬起触点失败，设备端可能残留按下中的触点: {e}")
             return False
@@ -363,7 +365,15 @@ class MiniTouch(Control):
         try:
             core.stop()
         except Exception as e:
-            self.logger.warning(f"停止 MiniTouch 服务失败{f'（{context}）' if context else ''}: {e}")
+            if self._is_device_missing_error(e):
+                # 设备刚断连/未被 adb 扫到：不是"释放逻辑坏了"，只是当前无法下发终止命令；
+                # 下次控制实例初始化会 kill+start，无需吓用户的 WARNING。
+                self.logger.info(
+                    "停止 MiniTouch 服务跳过（设备暂不在 adb 列表：%s）%s",
+                    e, f"（{context}）" if context else "")
+            else:
+                self.logger.warning(
+                    f"停止 MiniTouch 服务失败{f'（{context}）' if context else ''}: {e}")
 
     def _detach_core(self, core) -> None:
         """**只**关闭本地 socket，不动设备端进程（重建/刷新用）。
@@ -651,7 +661,14 @@ class MiniTouch(Control):
             if core is not None:
                 if lifted:
                     time.sleep(_RELEASE_LIFT_SETTLE)
-                self._stop_core(core, context="释放")
+                    self._stop_core(core, context="释放")
+                elif self._wait_adb_device():
+                    # socket 已断但 adb 设备恢复：仍要终止设备端进程
+                    self._stop_core(core, context="释放")
+                else:
+                    self.logger.info(
+                        "释放控制实例：设备暂不在 adb 列表，跳过设备端进程终止；"
+                        "下次启动 MiniTouch 时会重建")
         if not lifted:
             # 抬起没成功：触点可能仍按在设备上（此后点击会同时触发多个坐标）
             self._cleanup_stale_contacts("释放控制实例时抬起失败")

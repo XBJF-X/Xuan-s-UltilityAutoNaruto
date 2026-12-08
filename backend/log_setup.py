@@ -6,8 +6,9 @@
   2. log/<用户名>/<日期>/Xuan.log — 每个 config 的日志，最大 100MB
 
 传播规则:
-  - SchedulerService_Config_* → 写入 Main.log + config 专属文件
-  - 其他（WebSocket, API 等）→ 仅写入 Main.log
+  - SchedulerService_Config_* / Config_* → **仅**写 config 专属文件（propagate=False），
+    不再混入 Main.log；配置级操作全部归该配置日志
+  - 其他（WebSocket, API, 全局设置等）→ 仅写入 Main.log
   - 前端 LogPanel 通过 WebSocketLogHandler 接收（已按 config_id 隔离）
 """
 import logging

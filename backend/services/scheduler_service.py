@@ -1533,10 +1533,16 @@ class SchedulerService:
             return {"ok": False, "reason": f"任务 {task_name} 不存在",
                     "window_state": None, "schedule": None}
         if self.task_failure_store.is_failed(task_name):
-            # v0.18：错误关闭只在本次运行内生效；前端列表已隐藏，这里防 API 直调
-            return {"ok": False,
-                    "reason": "任务本次运行内已关闭（需在任务配置里重新启用）",
-                    "window_state": None, "schedule": None}
+            if source != SOURCE_MANUAL:
+                # 自动激活/预设执行不允许绕过"本次运行已关闭"
+                return {"ok": False,
+                        "reason": "任务本次运行内已关闭（需在任务配置里重新启用）",
+                        "window_state": None, "schedule": None}
+            # 用户排查后手动执行：这是显式的"重试"意图，先清掉本次运行的失败关闭标记，
+            # 否则即使任务开关是开的也会被永久挡住，直到重启调度器（用户 2026-12-08 反馈）。
+            self.task_failure_store.clear(task_name)
+            self.logger.info(
+                "手动执行已清除任务[%s]本次运行内的失败状态，重新尝试执行", task_name)
         if source == SOURCE_MANUAL and not ignore_window:
             rejected = self._reject_manual_execute_outside_window(task)
             if rejected is not None:

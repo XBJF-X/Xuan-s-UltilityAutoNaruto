@@ -253,8 +253,34 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "") -> bool:
     try:
         output = _adb_shell(serial, "getevent -pl")
     except Exception as e:
-        log.warning(f"残留触点清理失败：读取输入设备列表出错（{e}）")
-        return False
+        # 停止调度器时模拟器刚断连，adb 列表会短暂缺少 emulator-xxxx；
+        # 先给 adb 一个短窗口恢复再重试，仍不行则挂起清理等下一个任务边界，
+        # 不再直接向用户报 WARNING（2026-12-08 现场反馈的资源释放噪音）。
+        if "not found" in str(e) or "device" in str(e):
+            recovered = False
+            try:
+                from backend.core.legacy.Control.adb_bootstrap import ensure_adb_device
+                recovered = bool(ensure_adb_device(
+                    serial, logger=log, timeout=3.0,
+                    allow_rescan=False, allow_rescan_when_empty=True))
+            except Exception as wait_error:
+                log.debug("残留触点清理等待 adb 恢复失败: %s", wait_error)
+            if recovered:
+                try:
+                    output = _adb_shell(serial, "getevent -pl")
+                except Exception as retry_error:
+                    log.info("残留触点清理暂缓：设备重新上线但读取输入设备仍失败（%s），"
+                             "将在下次任务边界重试", retry_error)
+                    mark_pending_cleanup(serial, logger=log, reason="清理时设备暂不可用")
+                    return False
+            else:
+                log.info("残留触点清理暂缓：adb 暂未发现设备 %s，"
+                         "将在下次任务边界重试", serial)
+                mark_pending_cleanup(serial, logger=log, reason="清理时 adb 未发现设备")
+                return False
+        else:
+            log.warning(f"残留触点清理失败：读取输入设备列表出错（{e}）")
+            return False
 
     devices = parse_touch_devices(output)
     if not devices:

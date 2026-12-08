@@ -632,7 +632,8 @@ def launch_chain_status(config_id: str):
 # ============================================================
 class ScheduleStartRequest(BaseModel):
     time: str = ""                 # "HH:MM"
-    day: str = "auto"              # auto / today / tomorrow
+    day: str = "auto"              # auto / today / tomorrow（旧字段，兼容既有调用）
+    mode: str = ""                 # once / daily；新界面只发这个（空则按 day 的旧语义）
     start_scheduler: bool = False  # 启动火影后是否顺带启动调度器
 
 
@@ -663,20 +664,30 @@ start_schedule.configure(_scheduled_fire)
 @router.post("/{config_id}/schedule-start")
 def schedule_start(config_id: str, req: ScheduleStartRequest):
     """登记一条预约启动（内存态；程序退出即失效）。"""
-    from backend.services.start_schedule import resolve_at
+    from backend.services.start_schedule import MODE_DAILY, MODE_ONCE, resolve_at
 
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     try:
-        at = resolve_at(start_schedule.now(), req.time, req.day)
+        mode = str(req.mode or "").strip().lower()
+        if mode not in (MODE_ONCE, MODE_DAILY):
+            mode = MODE_ONCE
+            # 旧调用没有 mode：保留 day=today/tomorrow 的既有测试/接口语义
+            day = req.day
+        else:
+            # 新界面只有"一次 / 每天"：首次时间统一取下一个未来时刻
+            day = "auto"
+        at = resolve_at(start_schedule.now(), req.time, day)
         entry = start_schedule.add(config_id, at,
-                                   start_scheduler=bool(req.start_scheduler))
+                                   start_scheduler=bool(req.start_scheduler),
+                                   mode=mode)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"ok": True, "entry": {
         "id": entry["id"], "config_id": entry["config_id"],
         "at": entry["at"].strftime("%Y-%m-%d %H:%M"),
+        "mode": entry.get("mode", MODE_ONCE),
         "start_scheduler": entry["start_scheduler"],
     }}
 

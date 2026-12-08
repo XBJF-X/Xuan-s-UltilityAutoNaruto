@@ -28,8 +28,8 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from backend.services.start_schedule import (  # noqa: E402
-    DAY_AUTO, DAY_TODAY, DAY_TOMORROW, MAX_ENTRIES, StartSchedule, parse_time,
-    resolve_at,
+    DAY_AUTO, DAY_TODAY, DAY_TOMORROW, MAX_ENTRIES, MODE_DAILY, MODE_ONCE,
+    StartSchedule, parse_time, resolve_at,
 )
 
 try:
@@ -169,6 +169,55 @@ class ScheduleServiceTest(unittest.TestCase):
         self.assertTrue(fired, "后台线程到点要真的触发")
 
 
+class DailyScheduleTest(unittest.TestCase):
+    """用户 2026-12-08：预约启动支持"一次 / 每天定时"两种模式。"""
+
+    def _make(self, fire=None):
+        clock = {"now": datetime(2026, 12, 7, 10, 0)}
+        schedule = StartSchedule(fire=fire, now_fn=lambda: clock["now"],
+                                 check_interval=0.01)
+        return schedule, clock
+
+    def test_once_is_default_and_removed_after_fire(self):
+        fired = []
+        schedule, clock = self._make(fired.append)
+        schedule.add("Config_1", datetime(2026, 12, 7, 10, 5), mode=MODE_ONCE)
+        clock["now"] = datetime(2026, 12, 7, 10, 6)
+        schedule.check_due()
+        self.assertEqual(len(fired), 1)
+        self.assertEqual(schedule.list(), [], "一次模式触发后删除")
+        schedule.stop()
+
+    def test_daily_reschedules_next_day(self):
+        fired = []
+        schedule, clock = self._make(fired.append)
+        schedule.add("Config_1", datetime(2026, 12, 7, 10, 5), mode=MODE_DAILY)
+        clock["now"] = datetime(2026, 12, 7, 10, 6)
+        due = schedule.check_due()
+        self.assertEqual(len(due), 1)
+        self.assertEqual(len(fired), 1)
+        entries = schedule.list()
+        self.assertEqual(len(entries), 1, "每天模式触发后仍保留")
+        self.assertEqual(entries[0]["at"], datetime(2026, 12, 8, 10, 5))
+        self.assertEqual(entries[0]["mode"], MODE_DAILY)
+
+        clock["now"] = datetime(2026, 12, 8, 10, 6)
+        schedule.check_due()
+        self.assertEqual(len(fired), 2, "第二天同一时刻再次触发")
+        self.assertEqual(schedule.list()[0]["at"], datetime(2026, 12, 9, 10, 5))
+        schedule.stop()
+
+    def test_daily_catches_up_after_long_sleep(self):
+        fired = []
+        schedule, clock = self._make(fired.append)
+        schedule.add("Config_1", datetime(2026, 12, 7, 10, 5), mode=MODE_DAILY)
+        clock["now"] = datetime(2026, 12, 10, 12, 0)
+        schedule.check_due()
+        self.assertEqual(len(fired), 1, "睡眠跨多天也只补触发一次")
+        self.assertEqual(schedule.list()[0]["at"], datetime(2026, 12, 11, 10, 5))
+        schedule.stop()
+
+
 class ScheduleApiTest(unittest.TestCase):
     """API 层：登记 / 列表 / 取消。"""
 
@@ -207,6 +256,18 @@ class ScheduleApiTest(unittest.TestCase):
         self.assertEqual(result["entry"]["at"], "2026-12-07 11:30")
         self.assertTrue(result["entry"]["start_scheduler"])
         self.assertEqual(len(self.schedule.list()), 1)
+
+    def test_post_mode_daily(self):
+        from unittest.mock import patch
+
+        api = self._api()
+        with patch.object(api.config_service, "get_config", return_value=object()):
+            result = api.schedule_start("Config_1",
+                                        api.ScheduleStartRequest(time="11:30",
+                                                                 mode="daily"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["entry"]["mode"], "daily")
+        self.assertEqual(self.schedule.list()[0]["mode"], "daily")
 
     def test_post_missing_config_404(self):
         from fastapi import HTTPException
@@ -301,18 +362,29 @@ class ScheduleDialogTest(unittest.TestCase):
         self.assertGreaterEqual(delta, 240, "默认应是稍后一点，而不是整点")
         self.assertLessEqual(delta, 400)
 
-    def test_submit_payload(self):
+    def test_submit_payload_modes(self):
         dialog, http = self._dialog()
-        dialog.day_box.setCurrentIndex(2)          # 明天
+        self.assertEqual(dialog.mode_box.count(), 2, "只提供一次/每天两种")
+        dialog.mode_box.setCurrentIndex(1)          # 每天
         dialog.start_scheduler.setChecked(True)
         dialog._on_submit()
         posts = [call for call in http.calls if call[0] == "POST"]
         self.assertEqual(len(posts), 1)
         _m, path, payload = posts[0]
         self.assertTrue(path.endswith("/schedule-start"))
-        self.assertEqual(payload["day"], "tomorrow")
+        self.assertEqual(payload["mode"], "daily")
         self.assertTrue(payload["start_scheduler"])
         self.assertRegex(payload["time"], r"^\d{2}:\d{2}$")
+
+    def test_daily_items_render_mode_and_countdown(self):
+        dialog, _ = self._dialog()
+        dialog._on_json("/api/device/schedule-start", {"ok": True, "items": [
+            {"id": 8, "config_id": "Config_1", "at": "2026-12-08 10:05",
+             "in_seconds": 86400, "mode": "daily"},
+        ]})
+        text = dialog.list_widget.item(0).text()
+        self.assertIn("每天", text)
+        self.assertIn("10:05", text)
 
     def test_apply_items_renders_and_ids_kept(self):
         dialog, _ = self._dialog()

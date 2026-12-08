@@ -71,6 +71,38 @@ class ConfigLoadSafetyTest(unittest.TestCase):
         json.loads(self.path.read_text(encoding="utf-8"))
 
 
+class TaskParamPersistenceTest(unittest.TestCase):
+    """任务参数保存：配置里缺该参数时要补 schema 并真的写盘。
+
+    用户 2026-12-08 反馈"提前多少秒进入界面改成 10，返回又变回 0"：旧实现
+    `set_task_exe_param` 对缺失 key 静默 return，而 API 固定返回 True，界面回读后
+    自然又显示默认 0。这里钉住补齐 + 返回真实 bool + 文件落盘。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "Config_9.json"
+        valid = {"配置文件版本": "V3", "用户名": "测试用户", "任务": {}}
+        self.path.write_text(json.dumps(valid, ensure_ascii=False), encoding="utf-8")
+        self.cfg = Config(parent_logger=_logger(), config_path=self.path)
+
+    def test_missing_task_param_is_added_from_default_schema(self):
+        task = self.cfg.tasks["天地战场"]
+        task["执行参数"].pop("提前多少秒进入界面", None)
+        ok = self.cfg.set_task_exe_param("天地战场", "提前多少秒进入界面", 10)
+        self.assertTrue(ok)
+        self.assertEqual(self.cfg.get_task_exe_param("天地战场", "提前多少秒进入界面"), 10)
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["任务"]["天地战场"]["执行参数"]["提前多少秒进入界面"]["当前值"], 10,
+            "必须真正写进配置文件，否则界面回读又会回到默认 0")
+
+    def test_unknown_task_or_param_returns_false(self):
+        self.assertFalse(self.cfg.set_task_exe_param("不存在任务", "参数", 1))
+        self.assertFalse(self.cfg.set_task_exe_param("天地战场", "不存在参数", 1))
+
+
 class WsLogHandlerReentryTest(unittest.TestCase):
     """emit 内的异常不能通过 logging 再次进入 emit（会无限递归）。"""
 

@@ -132,8 +132,10 @@ def read_log_history(config_id: str = "", limit: int = 500,
         for fp in main_files[:6]:
             text = read_tail(str(fp), limit)
             entries.extend(parse_log_lines(text, default_config_id=""))
-        # 只保留无归属（程序本身）的日志
-        entries = [e for e in entries if not e["config_id"]]
+        # 只保留无归属（程序本身）的日志；正文带 Config_N： 的旧配置日志也不能算主程序日志
+        entries = [e for e in entries
+                   if not e["config_id"]
+                   and not re.match(r"^Config_\d+[：:]", str(e.get("message") or ""))]
         entries = _filter_by_level(entries, level)
         entries.sort(key=lambda e: e["ts"])
         return {"ok": True, "config_id": "__global__", "entries": entries[-limit:]}

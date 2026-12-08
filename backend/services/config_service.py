@@ -240,8 +240,7 @@ class ConfigService:
         cfg = self.get_config(config_id)
         if not cfg:
             return False
-        cfg.set_task_exe_param(task_name, key, value)
-        return True
+        return bool(cfg.set_task_exe_param(task_name, key, value))
 
     def create_config(self, username: str, config_type: str = "持久") -> Optional[str]:
         existing = []

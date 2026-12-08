@@ -16,6 +16,9 @@
   - ``auto``：今天的 HH:MM 还没到 → 今天；已过 → 明天（用户"随手点一下"的常见预期）
   - ``today``：今天该时刻（已过则**立即**触发，便于测试/补启动）
   - ``tomorrow``：明天该时刻
+* 重复模式（2026-12-08 用户要求）：
+  - ``once``：只预约启动一次（到点触发后删除）；
+  - ``daily``：每天该时刻启动；每次触发后自动把条目顺延到次日同时刻，直到用户取消。
 """
 from __future__ import annotations
 
@@ -35,6 +38,11 @@ DAY_AUTO = "auto"
 DAY_TODAY = "today"
 DAY_TOMORROW = "tomorrow"
 _DAYS = {DAY_AUTO, DAY_TODAY, DAY_TOMORROW}
+
+#: 预约重复模式（用户 2026-12-08 要求：一次 / 每天定时）
+MODE_ONCE = "once"
+MODE_DAILY = "daily"
+_MODES = {MODE_ONCE, MODE_DAILY}
 
 
 def parse_time(text: str) -> tuple[int, int]:
@@ -86,11 +94,16 @@ class StartSchedule:
 
     # ---------------------------------------------------------------- 增删查
     def add(self, config_id: str, at: datetime,
-            *, start_scheduler: bool = False) -> dict:
-        """登记一条预约；返回条目 dict（含 id）。"""
+            *, start_scheduler: bool = False, mode: str = MODE_ONCE) -> dict:
+        """登记一条预约；返回条目 dict（含 id）。
+
+        ``mode``：``once``（默认，触发一次后删除）/ ``daily``（每天该时刻触发，
+        触发后自动顺延到次日）。
+        """
         config_id = str(config_id or "").strip()
         if not config_id:
             raise ValueError("缺少配置 id")
+        mode = mode if mode in _MODES else MODE_ONCE
         with self._lock:
             if len(self._entries) >= MAX_ENTRIES:
                 raise ValueError(f"预约数量已达上限（{MAX_ENTRIES}），请先取消不用的")
@@ -99,13 +112,15 @@ class StartSchedule:
                 "config_id": config_id,
                 "at": at.replace(second=0, microsecond=0),
                 "start_scheduler": bool(start_scheduler),
+                "mode": mode,
                 "created_at": self.now(),
             }
             self._entries[entry["id"]] = entry
             self._next_id += 1
         self.ensure_worker()
-        self.logger.info("已登记预约启动：%s @ %s（同时启动调度器=%s）",
+        self.logger.info("已登记预约启动：%s @ %s（%s，同时启动调度器=%s）",
                          config_id, entry["at"].strftime("%Y-%m-%d %H:%M"),
+                         "每天" if mode == MODE_DAILY else "仅一次",
                          entry["start_scheduler"])
         return dict(entry)
 
@@ -136,6 +151,7 @@ class StartSchedule:
             item = dict(entry)
             item["at"] = entry["at"].strftime("%Y-%m-%d %H:%M")
             item["created_at"] = entry["created_at"].strftime("%Y-%m-%d %H:%M:%S")
+            item["mode"] = entry.get("mode", MODE_ONCE)
             item["in_seconds"] = max(0, int((entry["at"] - self.now()).total_seconds()))
             result.append(item)
         return result
@@ -144,10 +160,20 @@ class StartSchedule:
     def check_due(self) -> list[dict]:
         """取出所有已到点的预约（并移除），逐个交给 fire。返回已触发的条目。"""
         now = self.now()
+        due: list[dict] = []
         with self._lock:
-            due = [e for e in self._entries.values() if e["at"] <= now]
-            for entry in due:
-                self._entries.pop(entry["id"], None)
+            for entry in list(self._entries.values()):
+                if entry["at"] > now:
+                    continue
+                due.append(dict(entry))       # 保留本次触发时刻（daily 随后会被顺延）
+                if entry.get("mode") == MODE_DAILY:
+                    # 每天定时：触发后顺延到下一个未来日期（电脑睡眠跨过多天也只补一次）
+                    next_at = entry["at"] + timedelta(days=1)
+                    while next_at <= now:
+                        next_at += timedelta(days=1)
+                    entry["at"] = next_at
+                else:
+                    self._entries.pop(entry["id"], None)
         for entry in sorted(due, key=lambda e: e["at"]):
             self.logger.info("预约启动到点：%s（%s）", entry["config_id"],
                              entry["at"].strftime("%H:%M"))
@@ -194,5 +220,6 @@ start_schedule = StartSchedule()
 
 __all__ = [
     "CHECK_INTERVAL", "DAY_AUTO", "DAY_TODAY", "DAY_TOMORROW", "MAX_ENTRIES",
+    "MODE_ONCE", "MODE_DAILY",
     "StartSchedule", "parse_time", "resolve_at", "start_schedule",
 ]

@@ -310,6 +310,44 @@ class ActivationGuardTest(unittest.TestCase):
         self.assertFalse(store.is_failed("A"), "用户重新启用应清掉条幅")
 
 
+class ManualExecuteClearsFailureTest(unittest.TestCase):
+    """用户 2026-12-08：任务失败排查后，本次运行内手动执行应清除失败关闭状态。"""
+
+    def _service(self, store):
+        from backend.services.scheduler_service import SOURCE_ACTIVATION, SOURCE_MANUAL
+
+        task = SimpleNamespace(task_name="购买体力", is_activated=True,
+                               force_execute_now=False)
+        task.schedule_execute_now = lambda: (True, datetime.now())
+        svc = SchedulerService.__new__(SchedulerService)
+        svc.logger = _logger("verify.manual_execute")
+        svc.task_queue = SimpleNamespace(get_task=lambda name: task)
+        # task_failure_store 是只读 property（惰性 _collaborator），这里直接塞实例
+        svc._task_failure_store_instance = store
+        svc._reject_manual_execute_outside_window = lambda task: None
+        svc._ensure_task_runnable = lambda name: None
+        svc._sync_task_state = lambda task: None
+        svc._push_snapshot = lambda: None
+        return svc, task, SOURCE_MANUAL, SOURCE_ACTIVATION
+
+    def test_manual_execute_clears_task_failure_and_runs(self):
+        store = TaskFailureStore(SimpleNamespace(logger=_logger()))
+        store.record_task("购买体力", "data", "元素缺失", "x")
+        svc, task, manual, _activation = self._service(store)
+        result = svc.execute_task_now("购买体力", source=manual)
+        self.assertTrue(result["ok"], "手动执行必须重新尝试，而不是被失败标记挡住")
+        self.assertFalse(store.is_failed("购买体力"), "手动执行应清除本次运行的失败状态")
+        self.assertTrue(task.force_execute_now, "应设置立即执行标记")
+
+    def test_automatic_activation_still_respects_closed_task(self):
+        store = TaskFailureStore(SimpleNamespace(logger=_logger()))
+        store.record_task("购买体力", "data", "元素缺失", "x")
+        svc, _task, _manual, activation = self._service(store)
+        result = svc.execute_task_now("购买体力", source=activation)
+        self.assertFalse(result["ok"], "自动激活不能绕过本次运行的失败关闭")
+        self.assertTrue(store.is_failed("购买体力"))
+
+
 class SnapshotAlertsTest(unittest.TestCase):
     def test_push_snapshot_contains_alerts(self):
         store = TaskFailureStore(SimpleNamespace(logger=_logger()))
