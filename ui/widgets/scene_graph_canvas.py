@@ -25,8 +25,12 @@ MAX_SCALE = 3.0
 ZOOM_FACTOR = 1.15
 NODE_RADIUS = 2.0
 ARROW_SIZE = 12.0
-#: 文字高度在屏幕上小于该值时不画名称（一屏 200 节点时避免糊成一片），悬停看名称
-LABEL_MIN_SCREEN_H = 9.0
+#: 节点名称字体在世界坐标下的像素大小（绘制时 font.setPixelSize(14)）
+LABEL_FONT_WORLD_PX = 14.0
+#: 名称屏幕高度小于该值时不画（原先 9 会让 ~0.4 倍时出现 6px 糊字）
+LABEL_MIN_SCREEN_PX = 10.0
+#: 初始视图放大倍数：不再要求一屏全图，首屏比 fit 放大 1.8 倍，可拖拽平移查看全图
+INITIAL_ZOOM_FACTOR = 1.8
 
 NODE_COLORS = {
     "normal": "#4682B4",
@@ -122,7 +126,11 @@ class SceneGraphCanvas(QWidget):
         """
         current = self.focus_id() if focus is None else str(focus or "")
         if not current:
-            return 55 if self.view_scale < 0.5 else 120
+            if self.view_scale < 0.5:
+                return 55
+            if self.view_scale < 1.0:
+                return 85          # 首屏放大到 ~0.5 时边稍微可见，但不至于糊成一团
+            return 120
         incident = (str(edge.get("source_scene_id", "")) == current
                     or str(edge.get("target_scene_id", "")) == current)
         return 230 if incident else 30
@@ -165,16 +173,19 @@ class SceneGraphCanvas(QWidget):
         return QPointF((sx - self.view_tx) / self.view_scale,
                        (sy - self.view_ty) / self.view_scale)
 
-    def fit_view(self) -> None:
+    def fit_view(self, zoom_factor: float = INITIAL_ZOOM_FACTOR) -> None:
+        """初始视图：按内容 fit 后再放大 ``zoom_factor`` 倍（上限 1.2）。
+
+        2026-12-08 用户确认不再要求"一屏全图"：首屏适当放大，节点/间距更大，
+        超出视口的节点通过拖拽平移查看；滚轮仍可继续缩放。
+        """
         visible = [node for scene_id, node in self._nodes.items()
                    if self.is_visible(scene_id)]
         if not visible:
             return
         width, height = max(1, self.width()), max(1, self.height())
-        min_x = min(float(node["x"]) - self.node_display_width(node) / 2
-                    for node in visible)
-        max_x = max(float(node["x"]) + self.node_display_width(node) / 2
-                    for node in visible)
+        min_x = min(float(node["x"]) - float(node["width"]) / 2 for node in visible)
+        max_x = max(float(node["x"]) + float(node["width"]) / 2 for node in visible)
         min_y = min(float(node["y"]) - node["height"] / 2 for node in visible)
         max_y = max(float(node["y"]) + node["height"] / 2 for node in visible)
         span_x = max(max_x - min_x + 60, 1.0)
@@ -182,7 +193,8 @@ class SceneGraphCanvas(QWidget):
         scale = min(width / span_x, height / span_y, 1.2)
         if not math.isfinite(scale) or scale <= 0:
             scale = 1.0
-        self.view_scale = scale
+        # 初始放大：大图首屏不再强行塞满视口；小图仍受 1.2 上限约束
+        self.view_scale = min(1.2, scale * max(1.0, float(zoom_factor)))
         self.view_tx = (width - (max_x + min_x) * scale) / 2.0
         self.view_ty = (height - (max_y + min_y) * scale) / 2.0
         self.update()
@@ -197,9 +209,9 @@ class SceneGraphCanvas(QWidget):
         self.update()
 
     def labels_visible(self, scale: float | None = None) -> bool:
-        """当前缩放下是否值得画节点名称（屏幕高度 < 9px 时只画色块）。"""
+        """当前缩放下是否值得画节点名称（字体屏幕高度 <10px 时只画色块）。"""
         value = self.view_scale if scale is None else float(scale)
-        return value * 22.0 >= LABEL_MIN_SCREEN_H
+        return value * LABEL_FONT_WORLD_PX >= LABEL_MIN_SCREEN_PX
 
     def arrow_polygon(self, start: tuple[float, float],
                       end: tuple[float, float]) -> QPolygonF:
@@ -485,4 +497,4 @@ def _intersect_rect(node: dict, cx1: float, cy1: float,
 
 __all__ = ["SceneGraphCanvas", "NODE_COLORS", "EDGE_COLORS",
            "MIN_SCALE", "MAX_SCALE", "ZOOM_FACTOR", "ARROW_SIZE",
-           "LABEL_MIN_SCREEN_H"]
+           "LABEL_FONT_WORLD_PX", "LABEL_MIN_SCREEN_PX", "INITIAL_ZOOM_FACTOR"]

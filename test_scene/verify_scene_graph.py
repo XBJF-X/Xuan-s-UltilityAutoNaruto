@@ -355,6 +355,38 @@ class SceneGraphCanvasTest(unittest.TestCase):
         canvas.leaveEvent(QEvent(QEvent.Type.Leave))
         self.assertEqual(canvas.hovered_id(), "")
 
+    def test_initial_view_is_zoomed_in(self):
+        """用户确认不再要求一屏全图：首屏要比内容 fit 放大，超出部分靠平移看。"""
+        from ui.widgets.scene_graph_canvas import INITIAL_ZOOM_FACTOR, SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "主场景", "x": -600.0, "y": 0.0,
+                  "width": 120.0, "height": 22.0, "edges": []},
+            "b": {"id": "b", "name": "任务集会所", "x": 600.0, "y": 0.0,
+                  "width": 120.0, "height": 22.0, "edges": []},
+        }
+        canvas.set_data(nodes, [])
+        span_x = 1200 + 120 + 60
+        span_y = 22 + 60
+        base = min(900 / span_x, 600 / span_y, 1.2)
+        expected = min(1.2, base * INITIAL_ZOOM_FACTOR)
+        self.assertAlmostEqual(canvas.view_scale, expected, places=3)
+        self.assertGreater(canvas.view_scale, base,
+                           "首屏必须比 fit 放大，不再把整图硬塞进一屏")
+
+    def test_labels_hidden_until_font_readable(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.view_scale = 0.4
+        self.assertFalse(canvas.labels_visible(),
+                         "0.4 倍时字体只有 ~5.6px，不能画糊字")
+        canvas.view_scale = 0.75
+        self.assertTrue(canvas.labels_visible())
+
     def test_hit_test(self):
         canvas = self._canvas()
         sx, sy = self._screen_of(canvas, "a")
