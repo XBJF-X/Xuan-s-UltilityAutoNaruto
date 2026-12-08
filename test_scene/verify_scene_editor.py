@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtCore import QObject, QPointF, Signal
     from PySide6.QtGui import QColor, QImage, QPixmap
 
     import PySide6.QtWidgets  # noqa: F401
@@ -500,14 +500,88 @@ class SceneEditorLoadTest(unittest.TestCase):
             page._on_pick_base_image()
         self.assertEqual(len(_writes(http, "POST_FILE")), 1)
 
-    # ---- S2.2b 占位 ----
-    def test_pick_buttons_disabled_until_s22b(self):
+    # ---- 画布点选（S2.2b）----
+    def test_roi_mode_enter_and_selection(self):
+        page, _ = self._loaded()
+        page.canvas.resize(800, 400)
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
+        page.roi_pick_btn.click()
+        self.assertEqual(page.canvas.mode(), "roi")
+        self.assertFalse(page.mode_hint.isHidden())
+        self.assertIn("框选 ROI", page.mode_hint.text())
+        page.canvas.begin_selection(100, 100)
+        page.canvas.update_selection(300, 250)
+        page.canvas.finish_selection(300, 250)
+        self.assertEqual(page.canvas.mode(), None)
+        self.assertIn("已框选 ROI", page.hint.text())
+        payload = page.element_payload() if hasattr(page, "element_payload") else None
+        self.assertIsNotNone(payload)
+        element = page._elements[0]
+        self.assertGreater(element["roi_width"], 0)
+        self.assertIn(str(element["roi_x"]), page.roi_label.text())
+
+    def test_roi_mode_toggle_off(self):
         page, _ = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
-        self.assertFalse(page.roi_pick_btn.isEnabled())
-        self.assertFalse(page.ratio_pick_btn.isEnabled())
+        page.roi_pick_btn.click()
+        self.assertEqual(page.canvas.mode(), "roi")
+        page.roi_pick_btn.click()
+        self.assertEqual(page.canvas.mode(), None)
+        self.assertTrue(page.mode_hint.isHidden())
+
+    def test_coordinate_mode_picks(self):
+        page, _ = self._loaded()
+        page.canvas.resize(800, 400)
+        # ELEMENTS[3] 是坐标元素
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(3))
-        self.assertFalse(page.coord_pick_btn.isEnabled())
+        page.coord_pick_btn.click()
+        self.assertEqual(page.canvas.mode(), "coordinate")
+        page.canvas.begin_selection(400, 200)
+        self.assertEqual(page.canvas.mode(), None)
+        element = page._elements[3]
+        self.assertIn(str(element["coordinate_x"]), page.coord_label.text())
+        self.assertIn("已拾取坐标", page.hint.text())
+
+    def test_switching_element_cancels_mode(self):
+        page, _ = self._loaded()
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
+        page.roi_pick_btn.click()
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(1))
+        self.assertEqual(page.canvas.mode(), None)
+        self.assertTrue(page.mode_hint.isHidden())
+
+    def test_ratio_pick_requests_image_and_saves(self):
+        from unittest.mock import patch
+
+        page, http = self._loaded()
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
+        page.ratio_pick_btn.click()
+        self.assertTrue(any(call[0] == "BYTES"
+                            and call[1].endswith("/elements/el-1/image")
+                            for call in http.calls))
+        fake_dialog = type("_R", (), {
+            "exec": lambda self: __import__("PySide6.QtWidgets",
+                                            fromlist=["QDialog"]).QDialog.DialogCode.Accepted,
+            "ratio": lambda self: (0.12, 0.34),
+        })
+        with patch("ui.dialogs.ratio_dialog.RatioDialog",
+                   lambda *args, **kwargs: fake_dialog()):
+            http.emit_bytes("/api/resource/elements/el-1/image", _png_bytes())
+        puts = _writes(http, "PUT")
+        self.assertTrue(puts, "Ratio 确定后应立即保存")
+        payload = puts[-1][2]
+        self.assertAlmostEqual(payload["ratio_x"], 0.12, places=3)
+        self.assertAlmostEqual(payload["ratio_y"], 0.34, places=3)
+
+    def test_ratio_pick_demo_blocked(self):
+        from ui.views.scene_editor import SceneEditorPage
+
+        page = SceneEditorPage(None)
+        self.addCleanup(page.deleteLater)
+        page.open_scene()
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
+        page.ratio_pick_btn.click()
+        self.assertIn("演示模式", page.hint.text())
 
     def test_demo_mode_loads_sample(self):
         from ui.views.scene_editor import SceneEditorPage
@@ -529,6 +603,130 @@ class SceneEditorLoadTest(unittest.TestCase):
         page._on_add_element()
         page._on_upload_base_file("D:/x.png")
         self.assertIn("演示模式", page.hint.text())
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class RatioDialogTest(unittest.TestCase):
+    """Ratio 点选弹窗：点选换算、越界允许、确定前禁用。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _dialog(self):
+        from PySide6.QtGui import QPixmap
+
+        from ui.dialogs.ratio_dialog import RatioDialog
+
+        pixmap = QPixmap()
+        pixmap.loadFromData(_png_bytes(200, 100))
+        dialog = RatioDialog(pixmap, (0.5, 0.5))
+        self.addCleanup(dialog.deleteLater)
+        dialog.area.resize(600, 420)
+        dialog.area.set_pixmap(pixmap)
+        return dialog
+
+    def test_center_is_half(self):
+        dialog = self._dialog()
+        center = dialog.area.image_rect().center()
+        ratio_x, ratio_y = dialog.area.ratio_at(center)
+        self.assertAlmostEqual(ratio_x, 0.5, places=2)
+        self.assertAlmostEqual(ratio_y, 0.5, places=2)
+
+    def test_out_of_bounds_allowed(self):
+        dialog = self._dialog()
+        rect = dialog.area.image_rect()
+        ratio_x, ratio_y = dialog.area.ratio_at(
+            QPointF(rect.x() + rect.width() * 1.5,
+                    rect.y() - rect.height() * 0.5))
+        self.assertGreater(ratio_x, 1.0)
+        self.assertLess(ratio_y, 0.0)
+
+    def test_pick_enables_confirm_and_returns_ratio(self):
+        dialog = self._dialog()
+        self.assertFalse(dialog.ok_btn.isEnabled())
+        self.assertFalse(dialog.picked())
+        dialog.area.pick_at(dialog.area.image_rect().center())
+        self.assertTrue(dialog.ok_btn.isEnabled())
+        self.assertTrue(dialog.picked())
+        ratio_x, ratio_y = dialog.ratio()
+        self.assertAlmostEqual(ratio_x, 0.5, places=2)
+        self.assertAlmostEqual(ratio_y, 0.5, places=2)
+
+    def test_missing_image_disables_picking(self):
+        from ui.dialogs.ratio_dialog import RatioDialog
+
+        dialog = RatioDialog(None, (0.5, 0.5))
+        self.addCleanup(dialog.deleteLater)
+        dialog.area.resize(600, 420)
+        dialog.area.set_pixmap(None)
+        self.assertFalse(dialog.area.has_image())
+        dialog.area.pick_at(QPointF(100, 100))
+        self.assertFalse(dialog.picked())
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class SceneCanvasInteractionTest(unittest.TestCase):
+    """画布交互模式：ROI 框选 / 坐标点选信号与模式切换。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _canvas(self):
+        from ui.widgets.scene_canvas import SceneCanvas
+
+        canvas = SceneCanvas()
+        canvas.resize(800, 400)
+        canvas.set_base_image(None)
+        self.addCleanup(canvas.deleteLater)
+        return canvas
+
+    def test_roi_mode_emits_world_rect(self):
+        canvas = self._canvas()
+        received = []
+        canvas.roi_selected.connect(lambda *args: received.append(args))
+        canvas.set_mode("roi")
+        self.assertEqual(canvas.mode(), "roi")
+        canvas.begin_selection(100, 100)
+        canvas.update_selection(300, 250)
+        canvas.finish_selection(300, 250)
+        self.assertEqual(canvas.mode(), None)
+        self.assertEqual(len(received), 1)
+        roi_x, roi_y, roi_w, roi_h = received[0]
+        self.assertGreater(roi_w, 0)
+        self.assertGreater(roi_h, 0)
+
+    def test_coordinate_mode_emits_point(self):
+        canvas = self._canvas()
+        received = []
+        canvas.coordinate_picked.connect(lambda x, y: received.append((x, y)))
+        canvas.set_mode("coordinate")
+        canvas.begin_selection(400, 200)
+        self.assertEqual(canvas.mode(), None)
+        self.assertEqual(len(received), 1)
+
+    def test_tiny_roi_ignored(self):
+        canvas = self._canvas()
+        received = []
+        canvas.roi_selected.connect(lambda *args: received.append(args))
+        canvas.set_mode("roi")
+        canvas.begin_selection(100, 100)
+        canvas.finish_selection(100, 100)          # 原地松开 → 无有效区域
+        self.assertEqual(received, [])
+
+    def test_roi_preview_draws_without_crash(self):
+        canvas = self._canvas()
+        canvas.set_mode("roi")
+        canvas.begin_selection(100, 100)
+        canvas.update_selection(300, 250)
+        canvas.grab()
+        canvas.cancel_selection()
+        canvas.set_mode(None)
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")

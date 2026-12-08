@@ -7,10 +7,10 @@
 * 无底图时画白色 1600×900 占位块（与旧前端一致，"无底图(白色占位)"）；
 * 绘制选中元素标注（旧前端 ``drawElement`` 语义）：
   IMG=ROI 矩形+附着点、COORDINATE=十字、OCR=ROI 矩形；选中一律红色；
-* 拖入 PNG 文件 → ``base_image_dropped`` 信号（页面负责上传）。
-
-> ROI 框选 / 坐标点选 / Ratio 点选等交互在 S2.2b；本控件先把"画"这部分做好，
-> 后面加交互只需挂鼠标事件，不改绘制契约。
+* 拖入 PNG 文件 → ``base_image_dropped`` 信号（页面负责上传）；
+* 交互模式（S2.2b）：``set_mode("roi")`` 拖拽框选 ROI（实时预览虚线框）、
+  ``set_mode("coordinate")`` 点击底图拾取坐标；结果通过
+  ``roi_selected(x,y,w,h)`` / ``coordinate_picked(x,y)`` 信号回传（底图像素坐标）。
 """
 from __future__ import annotations
 
@@ -35,8 +35,11 @@ ZOOM_FACTOR = 1.15
 class SceneCanvas(QWidget):
     """底图 + 元素标注画布。"""
 
-    base_image_dropped = Signal(str)   # 拖入的图片文件路径
+    base_image_dropped = Signal(str)          # 拖入的图片文件路径
     view_changed = Signal()
+    roi_selected = Signal(int, int, int, int)  # ROI 框选完成（底图像素坐标）
+    coordinate_picked = Signal(int, int)       # 坐标点选完成（底图像素坐标）
+    mode_changed = Signal(object)              # None / "roi" / "coordinate"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +60,10 @@ class SceneCanvas(QWidget):
         self.view_ty = 0.0
         self._panning = False
         self._pan_last = QPointF()
+        # 交互模式（S2.2b）：None 普通（拖拽平移）/ "roi" 框选 / "coordinate" 点选
+        self._mode: str | None = None
+        self._roi_start: QPointF | None = None
+        self._roi_preview: QRectF | None = None
 
     # ---------------------------------------------------------------- 数据
     def set_base_image(self, pixmap: QPixmap | None) -> None:
@@ -92,6 +99,62 @@ class SceneCanvas(QWidget):
 
     def selected_element(self) -> dict | None:
         return self._element
+
+    # ---------------------------------------------------------------- 模式
+    def set_mode(self, mode: str | None) -> None:
+        """切换交互模式：None（平移）/ "roi"（框选）/ "coordinate"（点选）。"""
+        self._mode = mode
+        self._roi_start = None
+        self._roi_preview = None
+        if mode in ("roi", "coordinate"):
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.update()
+        self.mode_changed.emit(mode)
+
+    def mode(self) -> str | None:
+        return self._mode
+
+    def begin_selection(self, sx: float, sy: float) -> None:
+        """开始框选/点选（屏幕坐标）；coordinate 模式按下即完成拾取。"""
+        world = self.canvas_to_world(sx, sy)
+        if self._mode == "roi":
+            self._roi_start = world
+            self._roi_preview = None
+            self.update()
+        elif self._mode == "coordinate":
+            self.coordinate_picked.emit(int(round(world.x())), int(round(world.y())))
+            self.set_mode(None)
+
+    def update_selection(self, sx: float, sy: float) -> None:
+        if self._mode != "roi" or self._roi_start is None:
+            return
+        current = self.canvas_to_world(sx, sy)
+        x1, y1 = self._roi_start.x(), self._roi_start.y()
+        x2, y2 = current.x(), current.y()
+        self._roi_preview = QRectF(QPointF(min(x1, x2), min(y1, y2)),
+                                   QPointF(max(x1, x2), max(y1, y2)))
+        self.update()
+
+    def finish_selection(self, sx: float, sy: float) -> None:
+        if self._mode != "roi" or self._roi_start is None:
+            return
+        self.update_selection(sx, sy)
+        preview = self._roi_preview
+        self._roi_start = None
+        self._roi_preview = None
+        self.set_mode(None)
+        if preview is None or preview.width() < 2 or preview.height() < 2:
+            return
+        self.roi_selected.emit(int(round(preview.x())), int(round(preview.y())),
+                               int(round(preview.width())),
+                               int(round(preview.height())))
+
+    def cancel_selection(self) -> None:
+        self._roi_start = None
+        self._roi_preview = None
+        self.update()
 
     # ---------------------------------------------------------------- 变换
     def _compute_fit(self) -> None:
@@ -137,6 +200,7 @@ class SceneCanvas(QWidget):
             painter.fillRect(self.rect(), QColor(COLORS["page_bg"]))
             self._draw_base_image(painter)
             self._draw_element(painter)
+            self._draw_roi_preview(painter)
         finally:
             painter.end()
 
@@ -152,6 +216,20 @@ class SceneCanvas(QWidget):
             painter.fillRect(target, QColor("#ffffff"))
             painter.setPen(QPen(QColor("#cccccc"), 1))
             painter.drawRect(target)
+
+    def _draw_roi_preview(self, painter: QPainter) -> None:
+        preview = self._roi_preview
+        if preview is None:
+            return
+        top_left = self.world_to_canvas(preview.x(), preview.y())
+        bottom_right = self.world_to_canvas(preview.x() + preview.width(),
+                                            preview.y() + preview.height())
+        rect = QRectF(top_left, bottom_right)
+        pen = QPen(QColor("#ff4d4f"), px(2))
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.fillRect(rect, QColor(255, 77, 79, 20))
+        painter.drawRect(rect)
 
     def _draw_element(self, painter: QPainter) -> None:
         element = self._element
@@ -216,12 +294,21 @@ class SceneCanvas(QWidget):
         self.zoom_at(position.x(), position.y(), factor)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 接口
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._panning = True
-            self._pan_last = event.position()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._mode in ("roi", "coordinate"):
+            position = event.position()
+            self.begin_selection(position.x(), position.y())
+            return
+        self._panning = True
+        self._pan_last = event.position()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        if self._mode == "roi":
+            position = event.position()
+            self.update_selection(position.x(), position.y())
+            return
         if self._panning:
             delta = event.position() - self._pan_last
             self._pan_last = event.position()
@@ -231,9 +318,14 @@ class SceneCanvas(QWidget):
             self.view_changed.emit()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._panning = False
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._mode == "roi":
+            position = event.position()
+            self.finish_selection(position.x(), position.y())
+            return
+        self._panning = False
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.mimeData().hasUrls():

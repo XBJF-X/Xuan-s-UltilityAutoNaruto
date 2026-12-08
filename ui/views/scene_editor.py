@@ -64,6 +64,7 @@ class SceneEditorPage(QWidget):
         self._elements: list[dict] = []
         self._element: dict | None = None
         self._pending_image_element = ""
+        self._pending_image_action = ""       # "view" / "ratio"
         self._pending_scene_lookup = False
 
         root = QVBoxLayout(self)
@@ -150,6 +151,8 @@ class SceneEditorPage(QWidget):
         props_scroll = QScrollArea()
         props_scroll.setWidgetResizable(True)
         props_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        props_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         props_scroll.setWidget(self.props_stack)
         right_layout.addWidget(props_scroll, 3)
         body.addWidget(right, 1)
@@ -160,6 +163,9 @@ class SceneEditorPage(QWidget):
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
 
+        self.canvas.roi_selected.connect(self._on_roi_selected)
+        self.canvas.coordinate_picked.connect(self._on_coordinate_picked)
+        self.canvas.mode_changed.connect(self._on_canvas_mode_changed)
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
             self._http.bytes_ready.connect(self._on_bytes)
@@ -242,13 +248,13 @@ class SceneEditorPage(QWidget):
         img_form.addRow("阈值：", self.el_threshold_spin)
         self.roi_label = QLabel("—")
         self.roi_pick_btn = text_button("框选ROI")
-        self.roi_pick_btn.setEnabled(False)
-        self.roi_pick_btn.setToolTip("画布框选将在 S2.2b 实现")
+        self.roi_pick_btn.setToolTip("在底图上拖拽框选 ROI 区域")
+        self.roi_pick_btn.clicked.connect(self._on_enter_roi_mode)
         img_form.addRow("ROI：", self._label_with_button(self.roi_label, self.roi_pick_btn))
         self.ratio_label = QLabel("—")
         self.ratio_pick_btn = text_button("设置Ratio")
-        self.ratio_pick_btn.setEnabled(False)
-        self.ratio_pick_btn.setToolTip("Ratio 点选弹窗将在 S2.2b 实现")
+        self.ratio_pick_btn.setToolTip("在元素图片上点选附着点（Ratio 可越界）")
+        self.ratio_pick_btn.clicked.connect(self._on_ratio_pick)
         img_form.addRow("Ratio：", self._label_with_button(self.ratio_label, self.ratio_pick_btn))
         img_actions = QHBoxLayout()
         self.view_image_btn = text_button("查看图片", "VisibilityOutlined")
@@ -271,8 +277,8 @@ class SceneEditorPage(QWidget):
         coord_form.setHorizontalSpacing(px(8))
         self.coord_label = QLabel("—")
         self.coord_pick_btn = text_button("设置坐标")
-        self.coord_pick_btn.setEnabled(False)
-        self.coord_pick_btn.setToolTip("画布点选将在 S2.2b 实现")
+        self.coord_pick_btn.setToolTip("点击底图拾取坐标")
+        self.coord_pick_btn.clicked.connect(self._on_enter_coord_mode)
         coord_form.addRow("坐标：", self._label_with_button(self.coord_label, self.coord_pick_btn))
         self.type_stack.addWidget(coord_page)
         # OCR 专属
@@ -285,8 +291,8 @@ class SceneEditorPage(QWidget):
         self.ocr_symbol_check = self._symbol_row(ocr_form, "标志")
         self.ocr_roi_label = QLabel("—")
         self.ocr_roi_pick_btn = text_button("框选ROI")
-        self.ocr_roi_pick_btn.setEnabled(False)
-        self.ocr_roi_pick_btn.setToolTip("画布框选将在 S2.2b 实现")
+        self.ocr_roi_pick_btn.setToolTip("在底图上拖拽框选 OCR 识别区域")
+        self.ocr_roi_pick_btn.clicked.connect(self._on_enter_roi_mode)
         ocr_form.addRow("ROI：", self._label_with_button(self.ocr_roi_label,
                                                         self.ocr_roi_pick_btn))
         self.ocr_score_spin = self._double_spin(0.0, 1.0, 0.05)
@@ -407,6 +413,7 @@ class SceneEditorPage(QWidget):
         self.hint.setText("演示模式：以上为示例数据（未连接后端）")
 
     def refresh_scene(self) -> None:
+        self._cancel_canvas_mode()
         if self._http is None:
             self._open_demo()
             return
@@ -484,6 +491,7 @@ class SceneEditorPage(QWidget):
     def _on_tree_selection(self, current: QTreeWidgetItem | None, _previous=None) -> None:
         if current is None:
             return
+        self._cancel_canvas_mode()
         if current.parent() is None:
             # 根节点 = 场景属性
             self._element = None
@@ -585,6 +593,111 @@ class SceneEditorPage(QWidget):
             "coordinate_x": int(base.get("coordinate_x") or 0),
             "coordinate_y": int(base.get("coordinate_y") or 0),
         }
+
+    # ---------------------------------------------------------------- 画布点选
+    def _cancel_canvas_mode(self) -> None:
+        if self.canvas.mode() is not None:
+            self.canvas.set_mode(None)
+
+    def _on_canvas_mode_changed(self, mode) -> None:
+        if mode == "roi":
+            self.mode_hint.setText("框选 ROI 模式：拖拽鼠标绘制区域")
+            self.mode_hint.setVisible(True)
+            self.hint.setText("框选 ROI 模式：在底图上拖拽绘制区域（Esc 或再点按钮取消）")
+        elif mode == "coordinate":
+            self.mode_hint.setText("坐标点选模式：点击底图设置坐标")
+            self.mode_hint.setVisible(True)
+            self.hint.setText("坐标点选模式：点击底图拾取坐标（Esc 或再点按钮取消）")
+        else:
+            self.mode_hint.setVisible(False)
+
+    def _on_enter_roi_mode(self) -> None:
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        if self.canvas.mode() == "roi":
+            self._cancel_canvas_mode()
+            return
+        element_type = int(self._element.get("element_type") or 0)
+        if element_type not in (ELEMENT_TYPE_IMG, ELEMENT_TYPE_OCR):
+            self.hint.setText("仅 IMG / OCR 元素支持 ROI 框选")
+            return
+        self.canvas.set_mode("roi")
+
+    def _on_enter_coord_mode(self) -> None:
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        if self.canvas.mode() == "coordinate":
+            self._cancel_canvas_mode()
+            return
+        if int(self._element.get("element_type") or 0) != ELEMENT_TYPE_COORDINATE:
+            self.hint.setText("仅 COORDINATE 元素支持坐标点选")
+            return
+        self.canvas.set_mode("coordinate")
+
+    def _on_roi_selected(self, roi_x: int, roi_y: int,
+                         roi_w: int, roi_h: int) -> None:
+        if not self._element:
+            return
+        self._element = dict(self._element)
+        self._element.update({"roi_x": roi_x, "roi_y": roi_y,
+                              "roi_width": roi_w, "roi_height": roi_h})
+        # 更新元素树里的同一份数据，避免保存后刷新又回滚
+        self._replace_element_in_list(self._element)
+        self.roi_label.setText(self._roi_text(self._element))
+        self.ocr_roi_label.setText(self._roi_text(self._element))
+        self.canvas.set_selected_element(self._element)
+        self.hint.setText("已框选 ROI（点「保存修改」写入数据库）")
+
+    def _on_coordinate_picked(self, coord_x: int, coord_y: int) -> None:
+        if not self._element:
+            return
+        self._element = dict(self._element)
+        self._element.update({"coordinate_x": coord_x, "coordinate_y": coord_y})
+        self._replace_element_in_list(self._element)
+        self.coord_label.setText(f"({coord_x}, {coord_y})")
+        self.canvas.set_selected_element(self._element)
+        self.hint.setText("已拾取坐标（点「保存修改」写入数据库）")
+
+    def _replace_element_in_list(self, element: dict) -> None:
+        for index, current in enumerate(self._elements):
+            if current.get("id") == element.get("id"):
+                self._elements[index] = element
+                break
+
+    # ---- Ratio 点选（点元素图片，确定后立即保存——旧前端 onRatioConfirm 行为）
+    def _on_ratio_pick(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        if int(self._element.get("element_type") or 0) != ELEMENT_TYPE_IMG:
+            self.hint.setText("仅 IMG 元素可设置 Ratio")
+            return
+        self._pending_image_element = str(self._element.get("id", ""))
+        self._pending_image_action = "ratio"
+        self.hint.setText("正在加载元素图片…")
+        self._http.get_bytes(f"/api/resource/elements/{self._pending_image_element}/image",
+                             timeout=15.0)
+
+    def _open_ratio_dialog(self, pixmap) -> None:
+        from ui.dialogs.ratio_dialog import RatioDialog
+
+        current = (float(self._element.get("ratio_x") or 0.5),
+                   float(self._element.get("ratio_y") or 0.5))
+        dialog = RatioDialog(pixmap, current, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        ratio_x, ratio_y = dialog.ratio()
+        self._element = dict(self._element)
+        self._element.update({"ratio_x": ratio_x, "ratio_y": ratio_y})
+        self._replace_element_in_list(self._element)
+        self.ratio_label.setText(f"({ratio_x:.2f}, {ratio_y:.2f})")
+        self.canvas.set_selected_element(self._element)
+        self.hint.setText(f"Ratio 已更新为 ({ratio_x:.2f}, {ratio_y:.2f})，正在保存…")
+        self._on_save_element()
 
     # ---------------------------------------------------------------- 场景操作
     def _require_http(self) -> bool:
@@ -688,6 +801,7 @@ class SceneEditorPage(QWidget):
             self.hint.setText("请先选择元素")
             return
         self._pending_image_element = str(self._element.get("id", ""))
+        self._pending_image_action = "view"
         self.hint.setText("正在加载元素图片…")
         self._http.get_bytes(f"/api/resource/elements/{self._pending_image_element}/image",
                              timeout=15.0)
@@ -791,9 +905,16 @@ class SceneEditorPage(QWidget):
                 set_prop(self.base_tag, "tag", "success")
             return
         if "/elements/" in route and route.endswith("/image"):
-            dialog = ImageViewDialog(
-                f"元素图片 · {self._element.get('name', '') if self._element else ''}",
-                pixmap, self)
+            action = self._pending_image_action
+            element_name = self._element.get("name", "") if self._element else ""
+            self._pending_image_action = ""
+            if action == "ratio":
+                if pixmap.isNull():
+                    self.hint.setText("元素图片不存在，无法设置 Ratio")
+                    return
+                self._open_ratio_dialog(pixmap)
+                return
+            dialog = ImageViewDialog(f"元素图片 · {element_name}", pixmap, self)
             dialog.exec()
             return
 
