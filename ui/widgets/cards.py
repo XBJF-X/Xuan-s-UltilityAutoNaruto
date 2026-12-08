@@ -25,7 +25,7 @@ from ui.resources.theme import COLORS, px
 
 CARD_W = px(240)
 COVER_H = px(135)      # 16:9
-CARD_H = px(196)       # 封面 + 底部信息行（下沿留白加大，文字不再贴边）
+CARD_H = COVER_H + px(34)  # 封面 + 用户名一行（2026-12-08 用户：去掉多余留白与进度数字）
 PAD = px(12)
 
 #: 卡片状态 → (角标文字, tag 颜色)
@@ -240,34 +240,20 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), text)
         painter.restore()
 
-    # ---- 底部信息行：左 用户名 / 右 启用数·总数（下沿留白加大，不再贴边）----
-    row_y = rect.top() + COVER_H + px(12)
-    row_h = px(20)
+    # ---- 底部信息行：只保留用户名（用户要求：卡片下方就这一行，不要进度数字）----
+    row_y = rect.top() + COVER_H + px(8)
+    row_h = px(18)
     name_font = QFont(painter.font())
     name_font.setPixelSize(px(15))
     name_font.setBold(True)
-    count_font = QFont(painter.font())
-    count_font.setPixelSize(px(13))
-    count_font.setBold(False)
-
-    count_text = data.progress or ""
-    count_w = (QFontMetrics(count_font).horizontalAdvance(count_text) + px(6)
-               if count_text else 0)
 
     painter.setFont(name_font)
     painter.setPen(QPen(QColor(COLORS["text"])))
-    name_rect = QRect(left, row_y, max(px(20), width - count_w), row_h)
+    name_rect = QRect(left, row_y, width, row_h)
     painter.drawText(name_rect,
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      QFontMetrics(name_font).elidedText(
                          data.name, Qt.TextElideMode.ElideRight, name_rect.width()))
-
-    if count_text:
-        painter.setFont(count_font)
-        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        painter.drawText(QRect(left + width - count_w, row_y, count_w, row_h),
-                         int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                         count_text)
     painter.restore()
 
 

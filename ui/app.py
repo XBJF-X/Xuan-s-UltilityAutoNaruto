@@ -14,8 +14,11 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QFont, QGuiApplication, QLinearGradient, QPainter, QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStackedWidget,
@@ -27,7 +30,6 @@ from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
 from ui.resources.theme import COLORS, px, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
-from ui.views.resource_page import ResourcePage
 from ui.views.scene_editor import SceneEditorPage
 from ui.views.scene_graph import SceneGraphPage
 from ui.views.settings import SettingsPage
@@ -39,6 +41,9 @@ from ui.widgets.toast import ToastManager
 from ui.widgets.table import SimpleTableModel, level_color
 
 RESOURCES = Path(__file__).resolve().parent / "resources"
+
+#: 顶栏 GitHub 按钮打开的项目主页（与 README 一致）
+GITHUB_URL = "https://github.com/XBJF-X/Xuan-s-UltilityAutoNaruto"
 
 #: 右键菜单动作 → 状态栏提示文案
 ACTION_LABEL = {
@@ -97,7 +102,7 @@ class TopBar(QFrame):
     graph = Signal()
     update = Signal()
     settings = Signal()
-    screenshot = Signal()
+    github = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -130,7 +135,7 @@ class TopBar(QFrame):
         for name, tip, signal in (
             ("RefreshOutlined", "刷新", self.refresh),
             ("HubOutlined", "场景资源", self.graph),
-            ("CameraOutlined", "截图当前配置", self.screenshot),
+            ("OpenInNewOutlined", "打开 GitHub 项目页", self.github),
             ("SystemUpdateOutlined", "检查更新", self.update),
             ("SettingsOutlined", "设置", self.settings),
         ):
@@ -317,7 +322,7 @@ class MainWindow(QMainWindow):
         self.topbar.refresh.connect(self._refresh_all)
         self.topbar.settings.connect(self.open_settings)
         self.topbar.update.connect(self._open_update_dialog)
-        self.topbar.screenshot.connect(self._screenshot_current)
+        self.topbar.github.connect(self._open_github)
 
         # 设置页（与首页/详情页同一个 QStackedWidget）
         self.settings_page = SettingsPage()
@@ -326,14 +331,11 @@ class MainWindow(QMainWindow):
         self.settings_page.reload_requested.connect(self._load_settings)
         self.settings_page.reveal_requested.connect(self._on_settings_reveal)
 
-        # 场景资源只读浏览（M7 S2.1 第一切片，统一待办 U3）
-        # 场景资源子系统（M7）：场景资源图 →（双击）场景编辑器；图里可进资源管理器
+        # 场景资源子系统（M7）：场景资源图 →（双击）场景编辑器
+        # 2026-12-08：资源管理器已删除（被场景图 + 单场景编辑器覆盖）
         self.scene_graph = SceneGraphPage(http=None)
         self.scene_graph.back.connect(self._back_to_home)
         self.scene_graph.open_editor.connect(self.open_scene_editor)
-        self.scene_graph.open_manager.connect(self.open_resource)
-        self.resource_page = ResourcePage(http=None)
-        self.resource_page.back.connect(self._back_to_graph)
         self.topbar.graph.connect(self.open_scene_graph)
         self.scene_editor = SceneEditorPage(http=None)
         self.scene_editor.back.connect(self._back_to_graph)
@@ -381,7 +383,7 @@ class MainWindow(QMainWindow):
         self.home = CardView()
         self.home.set_action_gate(self._card_action_gate)
         self.home.setModel(CardModel([], self.home))
-        self.home.card_clicked.connect(self._on_card_clicked)
+        self.home.card_activated.connect(self._on_card_activated)
         self.home.card_action.connect(self._on_card_action)
 
         # 主程序日志（页面底部）：标题与过滤项同一行，不再单独占一行
@@ -424,7 +426,6 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.detail)
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.scene_graph)
-        self.stack.addWidget(self.resource_page)
         self.stack.addWidget(self.scene_editor)
         self._home = home_page
         outer.addWidget(self.stack)
@@ -439,7 +440,6 @@ class MainWindow(QMainWindow):
             self._http.failed.connect(self._on_http_failed)
             # 场景资源页后建：把同一个 HTTP 客户端注入（它自己订阅 json/bytes/failed）
             self.scene_graph.attach_http(self._http)
-            self.resource_page.attach_http(self._http)
             self.scene_editor.attach_http(self._http)
             self._thumbs = ThumbnailPoller(self._http, self)
             self._thumbs.thumb_ready.connect(self._on_thumb)
@@ -471,10 +471,40 @@ class MainWindow(QMainWindow):
     def _on_mode_changed(self, kind: str) -> None:
         self._refresh_cards()
 
-    def _on_card_clicked(self, card_id: str) -> None:
+    def _on_card_activated(self, card_id: str) -> None:
+        """双击卡片才进详情（单击只是选中，用户 2026-12-08 要求）。"""
         self.open_detail(card_id)
 
-    def _on_card_action(self, card_id: str, action: str) -> None:
+    def _on_card_action(self, card_ids, action: str) -> None:
+        """卡片右键菜单：单卡走原逻辑，多卡对全部选中卡依次执行同一动作。"""
+        ids = [str(cid) for cid in (card_ids or []) if str(cid)]
+        if not ids:
+            return
+        if len(ids) > 1 and action in ("rename", "schedule_start"):
+            return                     # 菜单已置灰，兜底不执行
+        if len(ids) == 1:
+            self._perform_card_action(ids[0], action)
+            return
+        # 批量：整组门禁（菜单已聚合置灰，这里兜底防止绕过）
+        cards = [c for c in self._all_cards if c.id in set(ids)]
+        for card in cards:
+            enabled, _reason = self._card_action_gate(card, action)
+            if not enabled:
+                return
+        if action == "delete":
+            self._delete_configs(ids)
+            return
+        for cid in ids:
+            self._perform_card_action(cid, action, batch=True)
+        label = ACTION_LABEL.get(action, action)
+        self._status(f"已对 {len(ids)} 个配置执行{label}")
+        self.toast(f"已对 {len(ids)} 个配置执行{label}", "info")
+        if action == "copy":
+            QTimer.singleShot(800, self._load_configs)
+
+    def _perform_card_action(self, card_id: str, action: str,
+                             batch: bool = False) -> None:
+        """单张卡片的一个右键动作（批量时由 `_on_card_action` 逐卡调用）。"""
         if action == "detail":      # 菜单已移除该项（v0.18 第十二轮）；保留兜底
             self.open_detail(card_id)
             return
@@ -495,7 +525,8 @@ class MainWindow(QMainWindow):
             self._rename_config(card_id)
             return
         if action == "delete":
-            self._delete_config(card_id)
+            if not batch:
+                self._delete_config(card_id)
             return
         if action == "open_log":
             self._http.get(f"/api/utils/open-log-dir?config_id={card_id}")
@@ -525,13 +556,32 @@ class MainWindow(QMainWindow):
             self._http.post(path, timeout=60.0)
         else:
             self._http.post(path)
-        if action in ("copy", "delete"):
+        if action == "copy" and not batch:
             QTimer.singleShot(800, self._load_configs)
         if action in ("start", "pause", "run_once"):
             QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
         if action == "launch_chain":
             self._launch_phase.pop(card_id, None)   # 新一轮：清掉上一轮的终态
             self._launch_poll(card_id, 0)
+
+    def _delete_configs(self, card_ids: list[str]) -> None:
+        """批量删除配置：只确认一次，然后逐卡 DELETE。"""
+        if self._http is None:
+            return
+        names = [self._card_name(cid) for cid in card_ids[:5]]
+        more = " 等" if len(card_ids) > 5 else ""
+        answer = QMessageBox.question(
+            self, "批量删除配置",
+            f"确定删除 {len(card_ids)} 个配置（{', '.join(names)}{more}）？该操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for cid in card_ids:
+            self._http.delete(f"/api/configs/{cid}")
+        self._status(f"已提交删除 {len(card_ids)} 个配置")
+        self.toast(f"已提交删除 {len(card_ids)} 个配置", "info")
+        QTimer.singleShot(600, self._load_configs)
 
     # ---- 启动门禁（模拟器 / 火影 / 一键启动排他）----
     def _launch_busy(self, config_id: str) -> bool:
@@ -628,14 +678,9 @@ class MainWindow(QMainWindow):
         self.scene_graph.refresh()
 
     def _back_to_graph(self) -> None:
-        """资源子页面（编辑器/管理器）返回场景资源图。"""
+        """场景编辑器返回场景资源图。"""
         self.stack.setCurrentWidget(self.scene_graph)
         self.scene_graph.canvas.update()
-
-    def open_resource(self) -> None:
-        """资源管理器（M7 S2.1d；从场景图工具栏进入）。"""
-        self.stack.setCurrentWidget(self.resource_page)
-        self.resource_page.refresh()
 
     def open_scene_editor(self, scene_id: str = "", name: str = "") -> None:
         """打开场景编辑器（M7 S2.2a；S2.3 起由场景资源图双击节点调用）。"""
@@ -705,19 +750,21 @@ class MainWindow(QMainWindow):
         self._status(f"已补 {len(rows)} 条历史日志")
 
     # ---- 顶栏 ----
+    def _open_github(self) -> None:
+        """顶栏 GitHub 按钮：用系统浏览器打开项目主页（失败时复制地址兜底）。"""
+        if QDesktopServices.openUrl(QUrl(GITHUB_URL)):
+            self._status("已在浏览器打开 GitHub 项目页")
+            return
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(GITHUB_URL)
+        self.toast("无法打开浏览器，GitHub 地址已复制到剪贴板", "error", 5000)
+
     def _refresh_all(self) -> None:
         self._load_configs()
         if self.stack.currentWidget() is self.detail and self._detail_cid:
             self._request_state(self._detail_cid)
         self._status("已刷新")
-
-    def _screenshot_current(self) -> None:
-        """顶栏 / 快捷键入口：截图在当前配置或第一张卡片上，属于**全局动作**。"""
-        cid = self._detail_cid or (self._all_cards[0].id if self._all_cards else "")
-        if not cid:
-            self._status("没有可截图的配置")
-            return
-        self._save_screenshot(cid, announce_global=True)
 
     def _save_screenshot(self, config_id: str, announce_global: bool = False) -> None:
         if self._http is None:

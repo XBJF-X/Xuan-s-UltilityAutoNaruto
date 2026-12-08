@@ -1,0 +1,282 @@
+# -*- coding: utf-8 -*-
+"""回归：主界面顶栏 GitHub 入口 + 卡片多选/双击/批量操作（2026-12-08）。
+
+用户口径：
+* 顶栏"截图当前配置"删除，换成打开 GitHub 项目页；
+* 卡片单击=选中、双击=进详情、Ctrl/Shift 多选；右键菜单对**全部选中卡**生效；
+* 多选时"重命名 / 预约启动"置灰（tooltip 说明原因，不额外展示）；
+* 卡片信息区只保留用户名一行，下方不留多余空白。
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+try:
+    from PySide6.QtCore import QItemSelectionModel, QModelIndex
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    _HAS_QT = True
+except Exception:                                   # pragma: no cover
+    _HAS_QT = False
+
+
+def _menu_items(view, row):
+    """构造右键菜单（不 exec）并返回动作快照。"""
+    menu = view.build_menu(view.model().index(row, 0))
+    if menu is None:
+        return []
+    return [(action.text(), action.isEnabled(), action.toolTip())
+            for action in menu.actions()]
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
+class TopBarGitHubTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def _window(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        self.addCleanup(window.deleteLater)
+        window.show()
+        QApplication.processEvents()
+        return window
+
+    def test_topbar_has_github_but_no_screenshot(self):
+        window = self._window()
+        bar = window.topbar
+        tips = [btn.toolTip() for btn in bar.findChildren(QPushButton)]
+        self.assertIn("打开 GitHub 项目页", tips)
+        self.assertNotIn("截图当前配置", tips,
+                         "用户要求删除主界面截图键，改 GitHub 跳转")
+        self.assertTrue(hasattr(bar, "github"))
+        self.assertFalse(hasattr(bar, "screenshot"))
+
+    def test_open_github_uses_browser_and_falls_back_to_clipboard(self):
+        from ui.app import GITHUB_URL
+
+        window = self._window()
+        opened = []
+        with patch("ui.app.QDesktopServices.openUrl",
+                   side_effect=lambda url: opened.append(url.toString()) or True):
+            window._open_github()
+        self.assertEqual(opened, [GITHUB_URL])
+        self.assertIn("github.com/XBJF-X/Xuan-s-UltilityAutoNaruto",
+                      opened[0])
+
+        copied = []
+        class _FakeClipboard:
+            def setText(self, text):
+                copied.append(text)
+
+        with patch("ui.app.QDesktopServices.openUrl", return_value=False), \
+                patch("ui.app.QGuiApplication.clipboard",
+                      return_value=_FakeClipboard()):
+            window._open_github()
+        self.assertEqual(copied, [GITHUB_URL], "打不开浏览器时复制地址兜底")
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
+class CardSelectionTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def setUp(self):
+        from ui.app import MainWindow
+
+        self.window = MainWindow(demo=True)
+        self.window.resize(1100, 700)
+        self.window.show()
+        QApplication.processEvents()
+        self.view = self.window.home
+        self.addCleanup(self.window.deleteLater)
+
+    def _index(self, row: int) -> QModelIndex:
+        return self.view.model().index(row, 0)
+
+    def test_selection_mode_is_extended(self):
+        self.assertEqual(self.view.selectionMode(),
+                         self.view.SelectionMode.ExtendedSelection,
+                         "卡片墙要支持多选")
+
+    def test_single_click_does_not_open_detail(self):
+        self.window.home.clicked.emit(self._index(0))
+        QApplication.processEvents()
+        self.assertIs(self.window.stack.currentWidget(), self.window._home,
+                      "单击只是选中，不能进详情")
+
+    def test_double_click_opens_detail(self):
+        index = self._index(1)
+        self.window.home.doubleClicked.emit(index)
+        QApplication.processEvents()
+        self.assertIs(self.window.stack.currentWidget(), self.window.detail)
+        self.assertTrue(self.window._detail_cid)
+
+    def test_multi_select_and_selected_ids(self):
+        selection = self.view.selectionModel()
+        selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)
+        selection.select(self._index(2), QItemSelectionModel.SelectionFlag.Select)
+        ids = self.view.selected_ids()
+        self.assertEqual(len(ids), 2)
+        cards = self.view.model().cards()
+        self.assertEqual(ids, [cards[0].id, cards[2].id])
+
+    def test_menu_applies_to_all_selected(self):
+        selection = self.view.selectionModel()
+        selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)
+        selection.select(self._index(1), QItemSelectionModel.SelectionFlag.Select)
+        items = _menu_items(self.view, 1)
+        texts = [text for text, _enabled, _tip in items]
+        self.assertIn("启动调度器", texts)
+        # "已选 2 张" 的实际执行交给下面的批量动作测试
+        start = next(item for item in items if item[0] == "启动调度器")
+        self.assertTrue(start[1], "普通动作在多选时应保持可用")
+
+    def test_single_input_actions_disabled_for_multi_select(self):
+        selection = self.view.selectionModel()
+        selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)
+        selection.select(self._index(1), QItemSelectionModel.SelectionFlag.Select)
+        items = {text: (enabled, tip) for text, enabled, tip in _menu_items(self.view, 1)}
+        for text in ("重命名", "预约启动…"):
+            self.assertIn(text, items)
+            enabled, tip = items[text]
+            self.assertFalse(enabled, f"多选时 {text} 应置灰")
+            self.assertIn("多选", tip, "置灰原因放在 tooltip 里")
+        # 单选时应可用
+        self.view.clear_selection()
+        self.view.selectionModel().select(
+            self._index(0), QItemSelectionModel.SelectionFlag.Select)
+        single = {text: enabled for text, enabled, _tip in _menu_items(self.view, 0)}
+        self.assertTrue(single.get("重命名"), "单选时重命名应可用")
+
+    def test_batch_start_runs_each_card(self):
+        ids = [c.id for c in self.view.model().cards()[:3]]
+        called = []
+
+        class _FakeHttp:
+            def post(self, *args, **kwargs):
+                return None
+
+            def get(self, *args, **kwargs):
+                return None
+
+        self.window._http = _FakeHttp()
+        self.window._gate_then_run = lambda cid, action: called.append((cid, action))
+        with patch.object(self.window, "_card_action_gate", return_value=(True, "")), \
+                patch("ui.app.QTimer.singleShot"):
+            self.window._on_card_action(ids, "start")
+        self.assertEqual(called, [(cid, "start") for cid in ids])
+
+    def test_batch_copy_posts_each_card(self):
+        ids = [c.id for c in self.view.model().cards()[:3]]
+        posted = []
+
+        class _FakeHttp:
+            def post(self, path, timeout=None):
+                posted.append(path)
+
+            def get(self, path, timeout=None):
+                posted.append("GET " + path)
+
+        self.window._http = _FakeHttp()
+        calls = []
+        self.window._perform_card_action = lambda cid, action, batch=False: calls.append(
+            (cid, action, batch))
+        with patch("ui.app.QTimer.singleShot"):
+            self.window._on_card_action(ids, "copy")
+        self.assertEqual([(cid, "copy", True) for cid in ids], calls)
+
+    def test_batch_delete_confirms_once_and_deletes_all(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        ids = [c.id for c in self.view.model().cards()[:2]]
+        deleted = []
+
+        class _FakeHttp:
+            def delete(self, path):
+                deleted.append(path)
+
+        self.window._http = _FakeHttp()
+        with patch("ui.app.QMessageBox.question",
+                   return_value=QMessageBox.StandardButton.Yes) as question, \
+                patch("ui.app.QTimer.singleShot"):
+            self.window._on_card_action(ids, "delete")
+        self.assertEqual(question.call_count, 1, "批量删除只能确认一次")
+        self.assertEqual(deleted, [f"/api/configs/{cid}" for cid in ids])
+
+    def test_rename_disabled_when_multi_selected_via_app_guard(self):
+        ids = [c.id for c in self.view.model().cards()[:2]]
+        called = []
+        self.window._perform_card_action = lambda *args, **kwargs: called.append(args)
+        self.window._on_card_action(ids, "rename")
+        self.assertEqual(called, [], "多选重命名兜底不执行")
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
+class CardLayoutTest(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_card_is_compact_name_only(self):
+        from ui.resources.theme import px
+        from ui.widgets.cards import CARD_H, COVER_H
+
+        self.assertEqual(CARD_H, COVER_H + px(34),
+                         "卡片信息区只留用户名一行，不能有多余留白")
+        self.assertLessEqual(CARD_H - COVER_H, px(36))
+
+    def test_draw_card_renders(self):
+        from PySide6.QtGui import QPainter, QPixmap
+        from ui.widgets.cards import CARD_H, CARD_W, CardData, draw_card
+
+        pm = QPixmap(CARD_W, CARD_H)
+        pm.fill()
+        painter = QPainter(pm)
+        try:
+            draw_card(painter, pm.rect(),
+                      CardData("Config_x", "测试用户", "account", "running",
+                               progress="6/14", current_task="追击晓组织"))
+        finally:
+            painter.end()
+        self.assertFalse(pm.isNull())
+
+    def test_selection_preserved_across_refresh(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        self.addCleanup(window.deleteLater)
+        window.resize(1100, 700)
+        window.show()
+        QApplication.processEvents()
+        view = window.home
+        selection = view.selectionModel()
+        selection.select(view.model().index(0, 0),
+                         QItemSelectionModel.SelectionFlag.Select)
+        selection.select(view.model().index(2, 0),
+                         QItemSelectionModel.SelectionFlag.Select)
+        before = view.selected_ids()
+        window._refresh_cards()
+        QApplication.processEvents()
+        self.assertEqual(view.selected_ids(), before,
+                         "刷新配置后要按 id 恢复选中")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

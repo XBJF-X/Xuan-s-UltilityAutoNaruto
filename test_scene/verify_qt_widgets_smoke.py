@@ -1371,14 +1371,17 @@ class Round12FeedbackTest(unittest.TestCase):
             self.assertNotIn("detail", keys, f"{label}模式右键菜单不该再有「打开详情」")
             self.assertNotIn("打开详情", [a[1] for a in actions if a[1]])
 
-    def test_card_click_still_opens_detail(self):
+    def test_card_double_click_opens_detail(self):
+        """v18：单击=选中，双击=进详情（2026-12-08 用户要求）。"""
         from ui.app import MainWindow
 
         window = MainWindow(demo=True)
         try:
             card = window._all_cards[0]
-            window._on_card_clicked(card.id)
-            self.assertEqual(window._detail_cid, card.id, "点卡片仍要能进二级页")
+            window._on_card_activated(card.id)
+            self.assertEqual(window._detail_cid, card.id, "双击卡片要能进二级页")
+            self.assertFalse(hasattr(window, "_on_card_clicked"),
+                             "单击不应再进详情（旧 `_on_card_clicked` 入口应删除）")
         finally:
             window.deleteLater()
 

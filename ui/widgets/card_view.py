@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractListModel, QItemSelectionModel, QModelIndex, QRect, QSize, Qt, Signal,
+)
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QListView, QMenu, QStyle, QStyledItemDelegate, QWidget,
@@ -88,10 +90,12 @@ class CardDelegate(QStyledItemDelegate):
 
 
 class CardView(QListView):
-    """卡片墙视图：点击进详情，右键出菜单，悬停描边。"""
+    """卡片墙视图：单击选中、双击进详情、右键菜单（对全部选中卡生效）。"""
 
-    card_clicked = Signal(str)
-    card_action = Signal(str, str)
+    #: 双击卡片（进入详情）
+    card_activated = Signal(str)
+    #: 右键菜单动作：选中卡片 id 列表 + 动作 key（单卡时列表长度为 1）
+    card_action = Signal(list, str)
     #: 卡片之间的最小/最大间距（按视口宽度自适应，见 `_update_grid`）
     MIN_GAP = px(8)
     MAX_GAP = px(24)
@@ -107,7 +111,7 @@ class CardView(QListView):
         # 自己定网格尺寸（含间距），否则 IconMode 会把 spacing 算两次
         self.setSpacing(0)
         self.setUniformItemSizes(True)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QListView.Shape.NoFrame)
@@ -117,7 +121,7 @@ class CardView(QListView):
         self.setItemDelegate(CardDelegate(self))
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
-        self.clicked.connect(self._on_clicked)
+        self.doubleClicked.connect(self._on_double_clicked)
         self._action_gate = None        # (card, action) -> (enabled, reason)
         self.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
         self._update_grid()
@@ -170,8 +174,50 @@ class CardView(QListView):
     def set_cards(self, cards: list[CardData]) -> None:
         model = self.model()
         if isinstance(model, CardModel):
+            keep = self.selected_ids()          # 刷新（配置重载）后尽量保持选中
             model.set_cards(cards)
+            self._select_ids(keep)
             self.scrollToTop()
+
+    def selected_ids(self) -> list[str]:
+        """按行序返回当前选中卡片 id（批量动作用）。"""
+        model = self.model()
+        if not isinstance(model, CardModel):
+            return []
+        selection = self.selectionModel()
+        if selection is None:
+            return []
+        ids = []
+        for index in sorted(selection.selectedIndexes(), key=lambda i: i.row()):
+            card = model.card_at(index.row())
+            if card is not None:
+                ids.append(card.id)
+        return ids
+
+    def clear_selection(self) -> None:
+        selection = self.selectionModel()
+        if selection is not None:
+            selection.clear()
+
+    def _select_ids(self, ids: list[str]) -> None:
+        """按 id 恢复选中（找不到的行自然跳过）。"""
+        model = self.model()
+        selection = self.selectionModel()
+        if not isinstance(model, CardModel) or selection is None or not ids:
+            return
+        wanted = set(ids)
+        flags = QItemSelectionModel.SelectionFlag.Select
+        for row, card in enumerate(model.cards()):
+            if card.id in wanted:
+                selection.select(model.index(row, 0), flags)
+        selected = self.selected_ids()
+        if selected:
+            last = model.index(len(selected) - 1, 0)
+            for row, card in enumerate(model.cards()):
+                if card.id == selected[-1]:
+                    last = model.index(row, 0)
+                    break
+            selection.setCurrentIndex(last, QItemSelectionModel.SelectionFlag.NoUpdate)
 
     def update_card(self, card: CardData) -> None:
         model = self.model()
@@ -183,17 +229,59 @@ class CardView(QListView):
         return model.card_at(row) if isinstance(model, CardModel) else None
 
     # ---- 内部 ----
-    def _on_clicked(self, index: QModelIndex) -> None:
+    def _on_double_clicked(self, index: QModelIndex) -> None:
         card = index.data(DATA_ROLE)
         if isinstance(card, CardData):
-            self.card_clicked.emit(card.id)
+            self.card_activated.emit(card.id)
 
-    def _show_menu(self, pos) -> None:
-        index = self.indexAt(pos)
+    #: 多选时不允许的"需要单个输入"的动作（用户确认：置灰 + tooltip 原因）
+    SINGLE_ONLY_ACTIONS = {
+        "rename": "多选时不支持重命名（请单选后操作）",
+        "schedule_start": "多选时不支持预约启动（请单选后操作）",
+    }
+
+    def _selected_action_targets(self, index: QModelIndex) -> list[str]:
+        """右键点在哪张卡上：若它不在选中集合里，先把它变成唯一选中。"""
+        model = self.model()
+        if not isinstance(model, CardModel):
+            return []
+        card = index.data(DATA_ROLE) if index.isValid() else None
+        selection = self.selectionModel()
+        if isinstance(card, CardData) and selection is not None:
+            if not selection.isSelected(index):
+                selection.setCurrentIndex(
+                    index, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        ids = self.selected_ids()
+        if not ids and isinstance(card, CardData):
+            ids = [card.id]
+        return ids
+
+    def _aggregate_gate(self, cards: list[CardData], key: str) -> tuple[bool, str]:
+        """批量动作门禁：任一卡不满足就整项置灰（原因取第一张卡的）。"""
+        if not callable(self._action_gate):
+            return True, ""
+        for card in cards:
+            try:
+                enabled, reason = self._action_gate(card, key)
+            except Exception:                   # 门禁实现出错不能连菜单都打不开
+                enabled, reason = True, ""
+            if not enabled:
+                return False, reason
+        return True, ""
+
+    def build_menu(self, index: QModelIndex) -> QMenu | None:
+        """构造右键菜单（不 exec，便于回归测试直接检查可用状态/tooltip）。"""
         card = index.data(DATA_ROLE) if index.isValid() else None
         if not isinstance(card, CardData):
-            return
+            return None
+        ids = self._selected_action_targets(index)
+        model = self.model()
+        cards = [c for c in (model.cards() if isinstance(model, CardModel) else [])
+                 if c.id in set(ids)]
+        if not cards:
+            return None
         menu = QMenu(self)
+        menu.addSection(f"已选 {len(ids)} 张")
         items = PRESET_ACTIONS if card.kind == "preset" else ACCOUNT_ACTIONS
         for key, text, icon_name in items:
             if key is None:
@@ -201,18 +289,28 @@ class CardView(QListView):
                 continue
             action = menu.addAction(
                 icons.icon(icon_name or "", COLORS["text_secondary"], 16), text)
-            action.triggered.connect(lambda _=False, k=key: self.card_action.emit(card.id, k))
+            action.triggered.connect(
+                lambda _=False, k=key: self.card_action.emit(ids, k))
+            # 多选：需要单个输入的动作置灰（用户确认：悬停提示原因，不额外展示）
+            if len(ids) > 1 and key in self.SINGLE_ONLY_ACTIONS:
+                action.setEnabled(False)
+                action.setToolTip(self.SINGLE_ONLY_ACTIONS[key])
+                continue
             # 门禁：一键启动进行中/条件未满足时置灰，并把原因挂在 tooltip 上
-            enabled, reason = True, ""
-            if callable(self._action_gate):
-                try:
-                    enabled, reason = self._action_gate(card, key)
-                except Exception:               # 门禁实现出错不能连菜单都打不开
-                    enabled, reason = True, ""
+            enabled, reason = self._aggregate_gate(cards, key)
             if not enabled:
                 action.setEnabled(False)
                 if reason:
                     action.setToolTip(reason)
+        return menu
+
+    def _show_menu(self, pos) -> None:
+        index = self.indexAt(pos)
+        menu = self.build_menu(index)
+        if menu is None:
+            if not self.indexAt(pos).isValid():
+                self.clear_selection()          # 点空白处：取消选择
+            return
         menu.exec(self.viewport().mapToGlobal(pos))
 
 
