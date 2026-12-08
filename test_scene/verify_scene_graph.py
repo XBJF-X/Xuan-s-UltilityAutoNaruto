@@ -178,19 +178,35 @@ class ForceLayoutTest(unittest.TestCase):
         self.assertTrue(all(distance > 1.0 for distance in distances),
                         "节点不能堆在同一点")
 
-    def test_degree_link_distance_scales_with_degree(self):
-        from ui.widgets.force_layout import degree_link_distance, link_distance
+    def test_edges_use_uniform_target_length_not_degree_stretched(self):
+        """用户 2026-12-08：每条边表示 1 个跳转，长度不能因度数差出几倍。"""
+        from ui.widgets.force_layout import node_height, node_width, run_force_layout
 
-        base = link_distance(201)
-        leaf = degree_link_distance(201, 1, 1)
-        mid = degree_link_distance(201, 20, 5)
-        hub = degree_link_distance(201, 64, 2)
-        self.assertAlmostEqual(leaf, base, places=1,
-                               msg="低度数边用基础长度")
-        self.assertGreater(mid, leaf, "出入度大的节点，连线目标距离要更长")
-        self.assertGreater(hub, mid)
-        self.assertGreater(hub, base * 1.8,
-                           "hub 边要显著更长，线才有地方舒展（用户反馈）")
+        nodes = {"hub": {"id": "hub", "name": "中心场景", "width": 120,
+                         "height": node_height()}}
+        edges = []
+        leaves = 20
+        for i in range(leaves):
+            sid = f"leaf-{i}"
+            nodes[sid] = {"id": sid, "name": f"叶子场景{i}", "width": node_width(f"叶子场景{i}"),
+                          "height": node_height()}
+            edges.append({"source_scene_id": "hub", "target_scene_id": sid})
+        for i in range(leaves - 1):
+            edges.append({"source_scene_id": f"leaf-{i}",
+                          "target_scene_id": f"leaf-{i + 1}"})
+        run_force_layout(nodes, edges)
+        lengths = []
+        for edge in edges:
+            a, b = edge["source_scene_id"], edge["target_scene_id"]
+            dx = nodes[a]["x"] - nodes[b]["x"]
+            dy = nodes[a]["y"] - nodes[b]["y"]
+            lengths.append((dx * dx + dy * dy) ** 0.5)
+        lengths.sort()
+        median = lengths[len(lengths) // 2]
+        self.assertLess(max(lengths) / median, 2.0,
+                        "hub 边的长度不应再被按度放大成 2~3 倍长射线")
+        self.assertLess(sum(lengths) / len(lengths) / median, 1.35,
+                        "绝大多数边长度应接近单位跳转长度")
 
     def test_hub_collision_padding_scales_with_degree(self):
         from ui.widgets.force_layout import hub_collide_padding
@@ -199,6 +215,8 @@ class ForceLayoutTest(unittest.TestCase):
         self.assertGreater(hub_collide_padding(10), hub_collide_padding(5))
         self.assertEqual(hub_collide_padding(100), hub_collide_padding(1000),
                          "碰撞留白有上限，避免单个超级 hub 撑爆画布")
+        self.assertLessEqual(hub_collide_padding(1000), 36.0,
+                             "只保留温和 hub 泡泡，不能再把邻居沿边甩远")
 
     def test_link_weight_is_degree_normalized(self):
         from ui.widgets.force_layout import link_weight

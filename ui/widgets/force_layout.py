@@ -28,18 +28,20 @@ LINK_STRENGTH = 0.4
 CENTER_STRENGTH = 0.01
 VELOCITY_DECAY = 0.4
 COLLIDE_PADDING = 12.0
-#: 高出入度节点：连线目标距离放大系数（度=50 时 +150%），让 hub 的邻居围得更开
-LINK_DEGREE_BOOST = 2.0
-#: 计算"度放大"的参考度数（50 = 当前最大 hub；超过按上限处理）
-HUB_DEGREE_REF = 50.0
 #: 高出入度节点：碰撞半径额外留白 = min(MAX, 度数 × FACTOR)
-HUB_COLLIDE_FACTOR = 2.0
-HUB_COLLIDE_MAX = 60.0
+#: 注意：**不能再按度数放大连线长度**——场景图的每条边都表示 1 个跳转，
+#: 长度差太大反而误导（2026-12-08 用户反馈长射线）。hub 的空间只靠碰撞泡泡。
+HUB_COLLIDE_FACTOR = 1.0
+HUB_COLLIDE_MAX = 36.0
 
 
 def charge_strength(count: int) -> float:
-    """节点越多斥力越强（保持一屏全图时也把节点摊开，避免挤成一团）。"""
-    return CHARGE * min(3.0, max(1.0, count / 80.0))
+    """斥力：以旧前端 d3-force 的 -800 为基准，200 节点时温和放大到约 -1000。
+
+    之前按 ``count/80`` 放大到 -2400 会让弹簧被拉得很长、边长差异变大；
+    用户 2026-12-08 反馈"边应该差不多长"，这里回到接近原版的量级。
+    """
+    return CHARGE * min(1.5, max(1.0, count / 160.0))
 
 
 def link_distance(count: int) -> float:
@@ -48,26 +50,16 @@ def link_distance(count: int) -> float:
 
 
 def collide_padding(count: int) -> float:
-    """节点越多碰撞间距越大，减少重叠方块。"""
-    return COLLIDE_PADDING + min(32.0, count * 0.16)
-
-
-def degree_link_distance(count: int, degree_source: int, degree_target: int) -> float:
-    """按边两端最大出入度放大连线目标距离（2026-12-08 用户反馈）。
-
-    用户直觉：出入度越多的节点（hub）应该离其他节点更远，线才有地方舒展。
-    纯 global 斥力做不到这点（会整体摊开，fit 后又挤回去），所以直接让
-    **hub 的每条边更长**：deg=1 边用基础距离，deg=50 边约 2.5× 基础距离。
-    """
-    base = link_distance(count)
-    degree = max(1, int(degree_source), int(degree_target))
-    # deg=1 不放大（普通边保持基础长度）；deg=50 放大到 base*(1+BOOST)
-    ratio = ((math.log1p(degree) - math.log1p(1)) / math.log1p(HUB_DEGREE_REF))
-    return base * (1.0 + LINK_DEGREE_BOOST * min(2.0, max(0.0, ratio)))
+    """节点越多碰撞间距略增，但保持温和（不再是每边 44 的大留白）。"""
+    return COLLIDE_PADDING + min(16.0, count * 0.08)
 
 
 def hub_collide_padding(degree: int) -> float:
-    """高出入度节点的额外碰撞半径（hub 周围留出更宽的"泡泡"）。"""
+    """高出入度节点的额外碰撞半径（hub 周围留出更宽的"泡泡"）。
+
+    这是"让高度数节点离其他节点远一点"的**唯一**手段；连线目标长度保持统一，
+    保证场景图里每条跳转边的视觉长度接近 1 单位（用户 2026-12-08 反馈）。
+    """
     return min(HUB_COLLIDE_MAX, max(0, int(degree)) * HUB_COLLIDE_FACTOR)
 
 
@@ -128,10 +120,8 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
     link_weights = np.array(
         [link_weight(int(degrees[s]), int(degrees[t]))
          for s, t in link_pairs], dtype=float)
-    link_degrees = np.maximum(degrees[link_src], degrees[link_dst])
-    link_ratio = (np.log1p(link_degrees) - np.log1p(1)) / np.log1p(HUB_DEGREE_REF)
-    link_targets = distance_target * (1.0 + LINK_DEGREE_BOOST * np.minimum(
-        2.0, np.maximum(0.0, link_ratio)))
+    # 所有连线使用同一目标长度：边表示 1 个跳转，长度差过大会误导（用户反馈）
+    link_targets = np.full(len(link_pairs), distance_target, dtype=float)
     link_count = max(1, len(link_pairs))
 
     for step in range(max(1, iterations)):
@@ -215,8 +205,7 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
             dy = positions[target][1] - positions[source][1]
             length = math.hypot(dx, dy) or 1e-6
             weight = link_weight(degrees[source], degrees[target])
-            target_distance = degree_link_distance(
-                count, degrees[source], degrees[target])
+            target_distance = link_distance(count)
             correction = ((length - target_distance) / length
                           * LINK_STRENGTH * 0.5 * weight)
             forces[source][0] += dx * correction
@@ -284,8 +273,7 @@ def node_height() -> float:
 
 __all__ = ["run_force_layout", "node_width", "node_height",
            "charge_strength", "link_distance", "collide_padding", "link_weight",
-           "degree_link_distance", "hub_collide_padding",
+           "hub_collide_padding",
            "DEFAULT_ITERATIONS", "DEFAULT_SEED", "CHARGE", "LINK_DISTANCE",
            "LINK_STRENGTH", "CENTER_STRENGTH", "VELOCITY_DECAY",
-           "COLLIDE_PADDING", "LINK_DEGREE_BOOST", "HUB_DEGREE_REF",
-           "HUB_COLLIDE_FACTOR", "HUB_COLLIDE_MAX"]
+           "COLLIDE_PADDING", "HUB_COLLIDE_FACTOR", "HUB_COLLIDE_MAX"]
