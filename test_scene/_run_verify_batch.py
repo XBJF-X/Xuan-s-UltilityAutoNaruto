@@ -87,6 +87,10 @@ def _tail_lines(text: str, limit: int = 15) -> str:
 
 
 def run_ts(name: str) -> tuple[bool, str]:
+    # v18 Qt-only：frontend/ 已停止跟踪（本地在 archive/frontend-legacy/），
+    # TS 用例直接 import Vue 源码，目录不存在时视为跳过（不是回归失败）。
+    if not os.path.isdir(os.path.join(ROOT, "frontend")):
+        return True, "SKIP: frontend/ 未跟踪（v18 Qt-only，TS 用例跳过）"
     node = shutil.which("node")
     if node is None:
         return True, NODE_REQUIRED_HINT
