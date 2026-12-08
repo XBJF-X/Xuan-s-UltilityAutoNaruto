@@ -162,14 +162,18 @@ class SceneGraphBudgetTest(_DbMixin, unittest.TestCase):
         ]
         self.assertTrue(raw_img_with_bgra,
                         "资源库里应当有带 bgra 的 IMG 元素（否则本用例失去意义）")
+        # 2026-12-08：新建元素精简弹窗允许先建 IMG 元素、稍后再选图片，
+        # 因此"无图片的 IMG 元素"是合法数据：只校验**带图片**的元素必须有 gray/mask。
+        expected_img_ids = {str(el.id) for el in raw_img_with_bgra}
 
         graph = SceneGraph(db)
         elements = [el for scene in graph.scenes.values() for el in scene.elements]
         img_elements = [el for el in elements if el.type == ElementType.IMG]
         missing_gray = [
             el.name for el in img_elements
-            if not isinstance(getattr(el, "gray", None), np.ndarray)
-            or not isinstance(getattr(el, "mask", None), np.ndarray)
+            if str(el.id) in expected_img_ids
+            and (not isinstance(getattr(el, "gray", None), np.ndarray)
+                 or not isinstance(getattr(el, "mask", None), np.ndarray))
         ]
         self.assertTrue(elements, "元素不能为空")
         self.assertEqual(

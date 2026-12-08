@@ -17,6 +17,8 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from ui.resources.theme import COLORS
+
 
 MIN_SCALE = 0.2
 MAX_SCALE = 3.0
@@ -56,6 +58,7 @@ class SceneGraphCanvas(QWidget):
         self._edges: list[dict] = []
         self._order: list[str] = []
         self._selected = ""
+        self._hovered = ""
         self._dragging: str | None = None
         self._dragging_offset = QPointF()
         self._panning = False
@@ -70,6 +73,7 @@ class SceneGraphCanvas(QWidget):
         self._order = list(nodes.keys())
         self._edges = edges
         self._selected = ""
+        self._hovered = ""
         self._dragging = None
         self.view_scale, self.view_tx, self.view_ty = 1.0, 0.0, 0.0
         self.fit_view()
@@ -82,6 +86,26 @@ class SceneGraphCanvas(QWidget):
 
     def selected_id(self) -> str:
         return self._selected
+
+    def hovered_id(self) -> str:
+        return self._hovered
+
+    def focus_id(self) -> str:
+        """当前聚焦节点：选中优先，其次悬停（用于连线淡显/局部高亮）。"""
+        return self._selected or self._hovered
+
+    def edge_alpha(self, edge: dict, focus: str | None = None) -> int:
+        """边的透明度：无焦点总览淡显；有焦点时关联边醒目、其余进一步压暗。
+
+        2026-12-08 用户反馈"中心线条密集没法看"：一屏 200 节点时不再平均用力，
+        悬停/选中哪个节点就只把它的连线点亮，其余降到接近背景色。
+        """
+        current = self.focus_id() if focus is None else str(focus or "")
+        if not current:
+            return 55 if self.view_scale < 0.5 else 120
+        incident = (str(edge.get("source_scene_id", "")) == current
+                    or str(edge.get("target_scene_id", "")) == current)
+        return 230 if incident else 30
 
     def set_selected(self, scene_id: str) -> None:
         self._selected = scene_id if scene_id in self._nodes else ""
@@ -158,15 +182,30 @@ class SceneGraphCanvas(QWidget):
             # 2026-12-08 用户反馈"箭头线条有锯齿"：边/箭头/节点统一抗锯齿
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-            painter.fillRect(self.rect(), QColor("#f7f9fc"))
+            painter.fillRect(self.rect(), QColor(COLORS["canvas_bg"]))
             painter.save()
             painter.translate(self.view_tx, self.view_ty)
             painter.scale(self.view_scale, self.view_scale)
+            focus = self.focus_id()
+            # 先画暗边，再画焦点关联边（保证高亮线在最上层）
             for edge in self._edges:
                 source = self._nodes.get(str(edge.get("source_scene_id", "")))
                 target = self._nodes.get(str(edge.get("target_scene_id", "")))
-                if source is not None and target is not None:
-                    self._draw_edge(painter, source, target, edge)
+                if source is None or target is None:
+                    continue
+                if focus and (str(edge.get("source_scene_id", "")) == focus
+                              or str(edge.get("target_scene_id", "")) == focus):
+                    continue
+                self._draw_edge(painter, source, target, edge)
+            if focus:
+                for edge in self._edges:
+                    source = self._nodes.get(str(edge.get("source_scene_id", "")))
+                    target = self._nodes.get(str(edge.get("target_scene_id", "")))
+                    if source is None or target is None:
+                        continue
+                    if (str(edge.get("source_scene_id", "")) == focus
+                            or str(edge.get("target_scene_id", "")) == focus):
+                        self._draw_edge(painter, source, target, edge)
             for scene_id in self._order:
                 node = self._nodes.get(scene_id)
                 if node is not None:
@@ -183,19 +222,23 @@ class SceneGraphCanvas(QWidget):
         y = float(node.get("y") or 0.0) - height / 2
         rect = QRectF(x, y, width, height)
         is_selected = scene_id == self._selected
-        linked = bool(self._selected) and any(
-            str(edge.get("source_scene_id", "")) == self._selected
+        is_hovered = scene_id == self._hovered
+        focus = self.focus_id()
+        linked = bool(focus) and any(
+            str(edge.get("source_scene_id", "")) == focus
             and str(edge.get("target_scene_id", "")) == scene_id
             for edge in self._edges)
         highlighted = is_selected or linked
         if highlighted:
             fill = QColor(NODE_COLORS["highlight"])
+        elif is_hovered:
+            fill = QColor(NODE_COLORS["drag"])
         elif self._dragging == scene_id:
             fill = QColor(NODE_COLORS["drag"])
         else:
             fill = QColor(NODE_COLORS["normal"])
         painter.setBrush(fill)
-        painter.setPen(QPen(QColor("#d03050" if is_selected else "#222222"),
+        painter.setPen(QPen(QColor(COLORS["danger"] if is_selected else COLORS["node_border"]),
                             2.5 if is_selected else 1.2))
         painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
         if highlighted:
@@ -235,18 +278,22 @@ class SceneGraphCanvas(QWidget):
         else:
             color = EDGE_COLORS["implemented"]
         edge_color = QColor(color)
-        # 一屏 200 节点时普通边降低不透明度，减少"毛线团"观感；选中边保持醒目
-        if not selected:
-            edge_color.setAlpha(150 if self.view_scale >= 0.5 else 110)
-        pen = QPen(edge_color, 2.6 if selected else 1.6)
+        # 分级淡显：无焦点总览≈55；悬停/选中时关联边 230、其余 30
+        alpha = self.edge_alpha(edge)
+        edge_color.setAlpha(alpha)
+        focused = bool(self.focus_id()) and alpha >= 200
+        width = 2.4 if focused else (2.6 if selected else 1.4)
+        pen = QPen(edge_color, width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.drawLine(QPointF(*start), QPointF(*end))
         # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示
-        if self.view_scale >= 0.5 or selected:
-            painter.setBrush(QColor(color))
-            painter.setPen(QPen(QColor(color), 0.8, Qt.PenStyle.SolidLine,
+        if self.view_scale >= 0.5 or focused:
+            arrow_color = QColor(color)
+            arrow_color.setAlpha(alpha)
+            painter.setBrush(arrow_color)
+            painter.setPen(QPen(arrow_color, 0.8, Qt.PenStyle.SolidLine,
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPolygon(self.arrow_polygon(start, end))
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -291,8 +338,19 @@ class SceneGraphCanvas(QWidget):
             return
         # 语义缩放时名称靠悬停 tooltip 显示（选中/双击仍是主操作）
         scene_id = self.hit_test(position.x(), position.y())
-        node = self._nodes.get(scene_id or "") or {}
-        self.setToolTip(str(node.get("name", "")) if scene_id else "")
+        hovered = scene_id or ""
+        if hovered != self._hovered:
+            self._hovered = hovered
+            self.update()               # 悬停切换时重绘：只点亮该节点的连线
+        node = self._nodes.get(hovered) or {}
+        self.setToolTip(str(node.get("name", "")) if hovered else "")
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
+        if self._hovered:
+            self._hovered = ""
+            self.setToolTip("")
+            self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.button() != Qt.MouseButton.LeftButton:

@@ -37,8 +37,8 @@ ROUTE_FULL = "/api/resource/full"
 ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
-HINT_TEXT = ("单击节点高亮关联 · 双击进入编辑器 · 右键节点菜单 · 拖拽节点移动 · 滚轮缩放"
-             "（缩放过小时只画节点，悬停看名称，放大后显示名称）")
+HINT_TEXT = ("单击选中 · 双击进入编辑器 · 右键节点菜单 · 拖拽移动 · 滚轮缩放"
+             "（总览只看节点，悬停/选中点亮该节点连线并显示名称，放大后显示全部名称）")
 
 
 def _demo_data() -> tuple[dict, list[dict]]:
@@ -134,10 +134,10 @@ class SceneGraphPage(QWidget):
 
         # ---- 底部提示 ----
         footer = QHBoxLayout()
-        footer.addStretch(1)
         self.hint_label = QLabel(HINT_TEXT)
         self.hint_label.setProperty("role", "tertiary")
-        footer.addWidget(self.hint_label)
+        self.hint_label.setWordWrap(True)
+        footer.addWidget(self.hint_label, 1)
         root.addLayout(footer)
 
         self.hint = QLabel("")

@@ -178,6 +178,44 @@ class ForceLayoutTest(unittest.TestCase):
         self.assertTrue(all(distance > 1.0 for distance in distances),
                         "节点不能堆在同一点")
 
+    def test_link_weight_is_degree_normalized(self):
+        from ui.widgets.force_layout import link_weight
+
+        self.assertAlmostEqual(link_weight(1, 1), 1.0)
+        self.assertLess(link_weight(50, 2), link_weight(2, 1))
+        self.assertLess(link_weight(50, 2), 0.2,
+                        "高度数 hub 的连线拉力必须显著衰减")
+
+    def test_hub_does_not_collapse_center(self):
+        """一个 hub 连 40 个叶子 + 叶子间少量边：中心集中度不能回到旧版拥堵水平。"""
+        from ui.widgets.force_layout import run_force_layout
+        from ui.widgets.force_layout import node_height, node_width
+
+        nodes = {"hub": {"id": "hub", "name": "主场景", "width": 80,
+                         "height": node_height()}}
+        edges = []
+        for index in range(40):
+            scene_id = f"leaf-{index:02d}"
+            nodes[scene_id] = {"id": scene_id, "name": f"子场景{index}",
+                               "width": node_width(f"子场景{index}"),
+                               "height": node_height()}
+            edges.append({"source_scene_id": "hub",
+                          "target_scene_id": scene_id})
+        # 叶子之间加少量跳转边（模拟真实图谱的非星形结构）
+        for index in range(0, 40, 2):
+            edges.append({"source_scene_id": f"leaf-{index:02d}",
+                          "target_scene_id": f"leaf-{(index + 3) % 40:02d}"})
+        run_force_layout(nodes, edges)
+        positions = [(node["x"], node["y"]) for node in nodes.values()]
+        xs = [x for x, _ in positions]
+        ys = [y for _, y in positions]
+        cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
+        distances = [((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for x, y in positions]
+        max_distance = max(distances)
+        concentration = sum(1 for d in distances if d < 0.4 * max_distance) / len(positions)
+        self.assertLess(concentration, 0.45,
+                        "度归一化后中心集中度不应回到旧版 0.4+ 的拥堵水平")
+
     def test_empty_layout_is_noop(self):
         from ui.widgets.force_layout import run_force_layout
 
@@ -226,6 +264,54 @@ class SceneGraphCanvasTest(unittest.TestCase):
             sx, sy = self._screen_of(canvas, scene_id)
             self.assertTrue(0 <= sx <= 900)
             self.assertTrue(0 <= sy <= 600)
+
+    def _edges_for_focus(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+        from ui.widgets.force_layout import node_height, node_width
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "主场景", "x": 0.0, "y": 0.0,
+                  "width": node_width("主场景"), "height": node_height(),
+                  "hasBaseImage": True},
+            "b": {"id": "b", "name": "任务集会所", "x": 300.0, "y": 0.0,
+                  "width": node_width("任务集会所"), "height": node_height(),
+                  "hasBaseImage": True},
+            "c": {"id": "c", "name": "忍界指引", "x": 0.0, "y": 300.0,
+                  "width": node_width("忍界指引"), "height": node_height(),
+                  "hasBaseImage": True},
+        }
+        edges = [
+            {"source_scene_id": "a", "target_scene_id": "b"},
+            {"source_scene_id": "b", "target_scene_id": "c"},
+        ]
+        canvas.set_data(nodes, edges)
+        return canvas
+
+    def test_edge_alpha_fades_by_focus(self):
+        canvas = self._edges_for_focus()
+        edge_ab, edge_bc = canvas.edges()
+        canvas.view_scale = 0.3
+        self.assertEqual(canvas.edge_alpha(edge_ab), 55,
+                         "总览（无焦点）普通边应淡显")
+        canvas.view_scale = 1.0
+        self.assertEqual(canvas.edge_alpha(edge_ab), 120)
+        canvas.set_selected("a")
+        self.assertEqual(canvas.edge_alpha(edge_ab), 230)
+        self.assertEqual(canvas.edge_alpha(edge_bc), 30,
+                         "非关联边应进一步压暗，减少中心毛线团")
+
+    def test_hover_sets_focus_and_tooltip(self):
+        canvas = self._edges_for_focus()
+        sx, sy = self._screen_of(canvas, "b")
+        canvas.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, sx, sy))
+        self.assertEqual(canvas.hovered_id(), "b")
+        self.assertEqual(canvas.focus_id(), "b")
+        self.assertIn("任务集会所", canvas.toolTip())
+        canvas.leaveEvent(QEvent(QEvent.Type.Leave))
+        self.assertEqual(canvas.hovered_id(), "")
 
     def test_hit_test(self):
         canvas = self._canvas()

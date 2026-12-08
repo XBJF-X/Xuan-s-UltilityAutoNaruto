@@ -45,6 +45,19 @@ def collide_padding(count: int) -> float:
     return COLLIDE_PADDING + min(16.0, count * 0.08)
 
 
+def link_weight(degree_source: int, degree_target: int) -> float:
+    """连线弹簧的度归一化权重（2026-12-08 去中心拥挤）。
+
+    旧实现每条边对两端施加同等拉力，度数 50 的 hub 会把 50 个邻居全拽在
+    中心形成密集团。这里按两端最大度数衰减：``1 / sqrt(max(1, deg))``，
+    hub 对每个邻居的拉拽显著变弱，邻居由斥力自然摊开。
+
+    纯 Python 兜底与 numpy 主路径共用同一权重，保证结果一致。
+    """
+    degree = max(1, int(degree_source), int(degree_target))
+    return 1.0 / math.sqrt(float(degree))
+
+
 def _seed_ring(node_ids: list[str], nodes: dict[str, dict],
                seed: int = DEFAULT_SEED) -> list[list[float]]:
     """环形初始分布（半径与随机抖动同旧前端）。"""
@@ -69,17 +82,26 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
     charge = charge_strength(count)
     distance_target = link_distance(count)
     padding = collide_padding(count)
+    link_pairs = [(source, target) for source, target in links
+                  if source != target]
+    degrees = np.zeros(count, dtype=float)
+    for source, target in link_pairs:
+        degrees[source] += 1
+        degrees[target] += 1
+    # 高度数节点的碰撞半径轻微放大：hub 邻域留出空隙（不与弹簧权重重复过强）
+    hub_pad = np.minimum(16.0, degrees * 0.6)
     radii = np.array([
         max(float(nodes[sid].get("width") or 60.0),
             float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
-        for sid in node_ids], dtype=float)
-    link_pairs = [(source, target) for source, target in links
-                  if source != target]
+        for sid in node_ids], dtype=float) + hub_pad
     # 成对索引只算一次（~20000 对），碰撞从 O(n²) Python 循环改为 numpy 向量化
     pair_i, pair_j = np.triu_indices(count, k=1)
     pair_radii = radii[pair_i] + radii[pair_j]
     link_src = np.array([source for source, _target in link_pairs], dtype=int)
     link_dst = np.array([target for _source, target in link_pairs], dtype=int)
+    link_weights = np.array(
+        [link_weight(int(degrees[s]), int(degrees[t]))
+         for s, t in link_pairs], dtype=float)
     link_count = max(1, len(link_pairs))
 
     for step in range(max(1, iterations)):
@@ -98,7 +120,7 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
             lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
             lengths[lengths == 0] = 1e-6
             correction = ((lengths - distance_target) / lengths
-                          * LINK_STRENGTH * 0.5)
+                          * LINK_STRENGTH * 0.5 * link_weights[:, None])
             contributions = vectors * correction
             np.add.at(force, link_src, contributions)
             np.add.at(force, link_dst, -contributions)
@@ -135,10 +157,15 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
     charge = charge_strength(count)
     distance_target = link_distance(count)
     padding = collide_padding(count)
+    degrees = [0] * count
+    for source, target in links:
+        degrees[source] += 1
+        degrees[target] += 1
     radii = [
         max(float(nodes[sid].get("width") or 60.0),
             float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
-        for sid in node_ids]
+        + min(16.0, degrees[position] * 0.6)
+        for position, sid in enumerate(node_ids)]
     for step in range(max(1, iterations)):
         alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))
         forces = [[0.0, 0.0] for _ in range(count)]
@@ -158,7 +185,9 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
             dx = positions[target][0] - positions[source][0]
             dy = positions[target][1] - positions[source][1]
             length = math.hypot(dx, dy) or 1e-6
-            correction = (length - distance_target) / length * LINK_STRENGTH * 0.5
+            weight = link_weight(degrees[source], degrees[target])
+            correction = ((length - distance_target) / length
+                          * LINK_STRENGTH * 0.5 * weight)
             forces[source][0] += dx * correction
             forces[source][1] += dy * correction
             forces[target][0] -= dx * correction
@@ -223,7 +252,7 @@ def node_height() -> float:
 
 
 __all__ = ["run_force_layout", "node_width", "node_height",
-           "charge_strength", "link_distance", "collide_padding",
+           "charge_strength", "link_distance", "collide_padding", "link_weight",
            "DEFAULT_ITERATIONS", "DEFAULT_SEED", "CHARGE", "LINK_DISTANCE",
            "LINK_STRENGTH", "CENTER_STRENGTH", "VELOCITY_DECAY",
            "COLLIDE_PADDING"]
