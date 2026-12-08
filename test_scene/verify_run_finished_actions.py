@@ -291,6 +291,9 @@ class UiExitTest(unittest.TestCase):
 
         window = self._window()
         scheduled = []
+        window._detail_cid = "Config_1"       # 二级页正在看该配置
+        window.detail.logs.clear()
+        window.main_logs.clear()
         # 注意：QTimer.singleShot 是**类方法**，toast 的自动消失也会走到这里，
         # 所以只统计「3000ms 且回调是退出函数」的那一次。
         with patch("ui.app.QTimer.singleShot",
@@ -303,8 +306,12 @@ class UiExitTest(unittest.TestCase):
         self.assertEqual(len(exits), 1, f"同一原因只调度一次退出：{scheduled}")
         self.assertTrue(any("3 秒后退出" in toast.text
                             for toast in window.toast_mgr._items))
+        # 2026-12-08 日志分流：配置级"运行结束"只进该配置日志，不进主程序日志
         self.assertTrue(any("运行结束" in r.message
-                            for r in window.main_logs.model._rows))
+                            for r in window.detail.logs.model._rows))
+        self.assertFalse(any("运行结束" in r.message
+                             for r in window.main_logs.model._rows),
+                         "配置级运行结束不能进主程序日志")
 
     def test_empty_reason_ignored(self):
         from unittest.mock import patch

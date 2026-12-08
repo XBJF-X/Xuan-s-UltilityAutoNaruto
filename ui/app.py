@@ -1583,9 +1583,10 @@ class MainWindow(QMainWindow):
         于是出现"程序已经启动了，它还在等待…"这种过期状态。日志是追加的流水，
         天然没有"残留过期状态"的问题；配置状态由上角标表达。
 
-        路由规则：
-        * 一律写进主程序日志（底部面板）；
-        * 形如 ``Config_1：…`` 的配置级消息，若二级页正停在该配置，同时写进它的日志；
+        路由规则（2026-12-08 用户要求）：
+        * 非配置级消息写进主程序日志（底部面板）；
+        * 形如 ``Config_1：…`` 的配置级消息**只**写进该配置自己的日志（二级页打开时）；
+          但"用户对某配置发起的一键启动/启动模拟器/启动火影"等动作仍算主程序级；
         * 含"失败/异常/超时"等词的按 WARNING 记，便于用日志面板的 W 过滤。
         """
         text = str(text or "").strip()
@@ -1593,17 +1594,35 @@ class MainWindow(QMainWindow):
             return
         level = "WARNING" if any(w in text for w in self._WARN_WORDS) else "INFO"
         ts = time.time()
-        logs = getattr(self, "main_logs", None)
-        if logs is not None:
-            logs.append(level, text, ts)
-        else:                                   # 构造早期（日志面板还没建好）
-            logging.getLogger("Xuan.UI").log(
-                logging.WARNING if level == "WARNING" else logging.INFO, text)
         config_id = self._status_config_id(text)
+        config_level = bool(config_id) and not self._is_main_config_action(text)
+        logs = getattr(self, "main_logs", None)
+        if not config_level:
+            if logs is not None:
+                logs.append(level, text, ts)
+            else:                               # 构造早期（日志面板还没建好）
+                logging.getLogger("Xuan.UI").log(
+                    logging.WARNING if level == "WARNING" else logging.INFO, text)
+        # 配置级日志：只进该配置的日志面板（二级页打开时），不再写主程序日志。
+        # 用户 2026-12-08：主程序日志只记录配置无关操作；调度器启动后的详情、
+        # 配置/任务参数修改等属于配置级。少数"用户对某个配置发起的启动动作"
+        # （一键启动/启动模拟器/启动火影等）仍作为主程序级操作保留。
         if config_id and getattr(self, "_detail_cid", "") == config_id:
             detail_logs = getattr(getattr(self, "detail", None), "logs", None)
             if detail_logs is not None:
                 detail_logs.append(level, text, ts, config_id=config_id)
+
+    #: 配置级消息里仍算"主程序级操作"的动作（用户发起、跨配置可见的启动动作）
+    _MAIN_CONFIG_ACTIONS = ("一键启动", "启动模拟器", "启动火影", "关闭模拟器",
+                            "执行一次", "预约启动")
+
+    def _is_main_config_action(self, text: str) -> bool:
+        """``Config_1：一键启动…`` 这类用户发起动作仍进主程序日志。"""
+        _prefix, sep, rest = str(text or "").partition("：")
+        if not sep:
+            return False
+        rest = rest.strip()
+        return any(rest.startswith(label) for label in self._MAIN_CONFIG_ACTIONS)
 
     def _status_config_id(self, text: str) -> str:
         """``Config_1：xxx`` → ``Config_1``（只认真实存在的配置 id，避免误判）。"""

@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""回归：日志面板「连续重复行折叠」+ 开「调试模式」前的风险确认。
+"""回归：日志面板「不省略 / 不折叠 / 多行完整显示」+ 开「调试模式」前的风险确认。
 
-对应 `docs/v18-日志优化计划.md` 的 G2（风险确认）与 G4（重复折叠）——
-Vue 版做过，Qt 重写后需要在新面板上补齐（统一待办 L1/L2）。
-
-折叠是**纯展示层**：文件日志与缓存必须保持全量，所以这里同时断言
-"源模型行数不变、只改渲染行数"。
+2026-12-08 用户反馈：
+* 日志不再省略，超出长度也不再省略，自动多行全部显示，不再需要展开；
+* 停止调度器时日志时间一直在变、顺序不连续；排查发现旧实现的 `LogRow.clock`
+  对 ts=0 每次重绘都用 `time.time()` 造成假时间跳变；重复行折叠机制一并移除，
+  现在源模型每行 ↔ 视图每行。
 """
 
 from __future__ import annotations
@@ -46,90 +46,90 @@ class LogFoldTest(unittest.TestCase):
                 view._chips[level].setChecked(True)
         return view
 
-    def test_consecutive_rows_fold_into_one(self):
+    def test_all_rows_visible_without_folding(self):
         view = self._view()
         for _ in range(5):
             view.append("INFO", "重复行", 0.0)
         view.append("INFO", "另一条", 0.0)
         for _ in range(3):
             view.append("WARNING", "重复行", 0.0)
+        self.assertEqual(view.model.rowCount(), 9, "源模型保留全部日志")
+        self.assertEqual(view.proxy.rowCount(), 9,
+                         "不再折叠：视图行数必须等于源日志行数（用户要求全部显示）")
 
-        self.assertEqual(view.model.rowCount(), 9, "源模型必须保留全部 9 行（文件/缓存不动）")
-        self.assertEqual(view.proxy.rowCount(), 3, "视图只剩 3 行：5×重复 / 1 / 3×重复")
-        from ui.widgets.log_view import FOLD_COUNT_ROLE
-
-        counts = [view.proxy.data(view.proxy.index(r, 0), FOLD_COUNT_ROLE)
-                  for r in range(view.proxy.rowCount())]
-        self.assertEqual(counts, [5, 1, 3])
-
-    def test_non_adjacent_identical_rows_do_not_merge(self):
-        view = self._view()
-        for level in ("INFO", "INFO", "WARNING", "INFO"):
-            view.append(level, "同一句", 0.0)
-        self.assertEqual(view.proxy.rowCount(), 3, "只合并**连续**相同行，时序不能乱")
-
-    def test_expand_and_collapse(self):
+    def test_duplicate_rows_each_visible(self):
         view = self._view()
         for _ in range(4):
             view.append("INFO", "刷屏", 0.0)
-        self.assertEqual(view.proxy.rowCount(), 1)
-        self.assertTrue(view.proxy.is_folded(0))
+        self.assertEqual(view.proxy.rowCount(), 4,
+                         "连续重复日志也原样显示，不再 ×N 折叠")
 
-        self.assertTrue(view.proxy.toggle_expand(0))
-        self.assertEqual(view.proxy.rowCount(), 4, "展开后能看到原始 4 行")
-        self.assertFalse(view.proxy.is_folded(0))
-
-        self.assertTrue(view.proxy.toggle_expand(0))
-        self.assertEqual(view.proxy.rowCount(), 1, "再点收起")
-
-    def test_original_lines_gives_verbatim_rows(self):
+    def test_long_message_is_multiline_not_elided(self):
         view = self._view()
-        for _ in range(3):
-            view.append("INFO", "原文", 0.0)
-        lines = view.proxy.original_lines(0)
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(all("原文" in line for line in lines))
+        view.resize(420, 300)
+        view.show()
+        view.append("WARNING", "这是一条很长的日志，" * 20, 0.0)
+        view.append("ERROR", "多行日志第一行\n第二行内容\n第三行内容", 0.0)
+        from PySide6.QtWidgets import QApplication
 
-    def test_copy_selected_expands_folded_group(self):
-        from PySide6.QtCore import QItemSelectionModel
+        QApplication.processEvents()
+        delegate = view.view.itemDelegate()
+        index = view.proxy.index(0, 0)
+        height = view.view.sizeHintForIndex(index).height()
+        self.assertGreater(height, 32, "长日志应自动换行并增加行高，而不是省略")
+        self.assertIsNotNone(delegate)
+        # 多行文本至少 3 行高
+        h2 = view.view.sizeHintForIndex(view.proxy.index(1, 0)).height()
+        self.assertGreaterEqual(h2, 60)
 
-        view = self._view()
-        for _ in range(3):
-            view.append("INFO", "重复原文", 0.0)
-        view.append("INFO", "单独一条", 0.0)
+    def test_clock_is_stable_when_ts_missing(self):
+        from ui.widgets.log_view import LogRow
 
-        selection = view.view.selectionModel()
-        selection.select(view.proxy.index(0, 0), QItemSelectionModel.SelectionFlag.Select)
-        text = view.selected_text()
-        self.assertEqual(len(text.splitlines()), 3, "复制折叠行要给展开后的 3 条原文")
+        row = LogRow("INFO", "无时间戳日志", 0.0)
+        first = row.clock
+        self.assertGreater(row.ts, 0, "ts=0 时应在创建时固定当前时间")
+        import time as _time
 
-    def test_filter_rebuilds_folds(self):
+        _time.sleep(0.01)
+        self.assertEqual(row.clock, first, "同一条日志的时间不能每次显示都变化")
+
+    def test_filter_keeps_all_matching_rows(self):
         view = self._view()
         view.append("INFO", "重复", 0.0)
         view.append("INFO", "重复", 0.0)
         view.append("WARNING", "重复", 0.0)
-        view.append("WARNING", "重复", 0.0)
-        self.assertEqual(view.proxy.rowCount(), 2)
-
-        view.search.setText("重复")          # 不改变结果，但要走一遍过滤
-        self.assertEqual(view.proxy.rowCount(), 2)
-
-        view.search.setText("不存在的关键词")
+        self.assertEqual(view.proxy.rowCount(), 3)
+        view.search.setText("重复")
+        self.assertEqual(view.proxy.rowCount(), 3)
+        view.search.setText("不存在")
         self.assertEqual(view.proxy.rowCount(), 0)
         view.search.setText("")
-        self.assertEqual(view.proxy.rowCount(), 2)
+        self.assertEqual(view.proxy.rowCount(), 3)
 
     def test_append_is_incremental_not_reset(self):
-        """追加只在折叠计数变化时发 dataChanged，不能整表 reset（会打断选中/滚动）。"""
         view = self._view()
         view.append("INFO", "a", 0.0)
-
         resets = {"n": 0}
         view.proxy.modelReset.connect(lambda: resets.__setitem__("n", resets["n"] + 1))
         for _ in range(10):
             view.append("INFO", "a", 0.0)
-        self.assertEqual(resets["n"], 0, "连续追加 10 条不该触发 modelReset")
-        self.assertEqual(view.proxy.rowCount(), 1)
+        self.assertEqual(resets["n"], 0, "连续追加不该整表 reset")
+        self.assertEqual(view.proxy.rowCount(), 11)
+
+    def test_history_merge_orders_by_timestamp_and_dedupes(self):
+        from ui.widgets.log_view import LogRow
+
+        view = self._view()
+        view.append("INFO", "实时最新", 300.0)
+        view.merge_rows([
+            LogRow("INFO", "历史一", 100.0),
+            LogRow("INFO", "历史二", 200.0),
+            LogRow("INFO", "历史一", 100.0),   # 重复历史（重连补发）
+        ])
+        messages = [row.message for row in view.model.rows()]
+        self.assertEqual(messages, ["历史一", "历史二", "实时最新"],
+                         "补历史后必须按时间归并，不能把旧日志追加到实时日志后面")
+        self.assertEqual(len(messages), 3, "重复历史只保留一条")
 
     def test_clear_resets_both(self):
         view = self._view()
@@ -175,6 +175,8 @@ class DebugModeConfirmTest(unittest.TestCase):
         window._detail_cid = card.id
         window._config_detail[card.id] = {"setting_dics": {"调试模式": 0, "保存截图": 0}}
         window._http = self._FakeHttp()
+        window.detail.logs.clear()
+        window.main_logs.clear()
         return card
 
     def test_cancel_keeps_debug_off(self):
@@ -188,8 +190,10 @@ class DebugModeConfirmTest(unittest.TestCase):
         self.assertEqual(window._http.calls, [], "取消后不能写盘")
         self.assertEqual(window._config_detail[window._detail_cid]["setting_dics"]["调试模式"], 0)
         self.assertFalse(window.detail.debug_switch.isChecked(), "开关要拨回关闭")
-        texts = [r.message for r in window.main_logs.model._rows]
+        texts = [r.message for r in window.detail.logs.model._rows]
         self.assertTrue(any("取消开启调试模式" in t for t in texts), texts)
+        self.assertEqual(window.main_logs.model._rows, [],
+                         "配置级日志不能进主程序日志")
 
     def test_confirm_writes_debug_on(self):
         from unittest.mock import patch

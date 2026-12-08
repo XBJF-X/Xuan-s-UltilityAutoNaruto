@@ -819,14 +819,18 @@ class Round8LayoutTest(unittest.TestCase):
         try:
             card = window._all_cards[0]
             window._snapshots[card.id] = {}
+            window._detail_cid = card.id          # 二级页正在看该配置
+            window.detail.logs.clear()
             window.main_logs.clear()
             window._apply_snapshot({"config_id": card.id, "running": False,
                                     "starting": False, "stopping": True,
                                     "stop_message": "正在释放设备…"})
             self.assertEqual(card.state, "stopping")
-            # 第十四轮起状态文案进日志（首页顶部横条已去掉）
-            texts = [r.message for r in window.main_logs.model._rows]
+            # 2026-12-08 用户要求配置级生命周期日志只进该配置日志，不进主程序日志
+            texts = [r.message for r in window.detail.logs.model._rows]
             self.assertTrue(any("正在释放设备" in t for t in texts), texts)
+            self.assertEqual(window.main_logs.model._rows, [],
+                             "配置级停止状态不能进主程序日志")
         finally:
             window.deleteLater()
 
@@ -1525,15 +1529,22 @@ class Round14FeedbackTest(unittest.TestCase):
         finally:
             window.deleteLater()
 
-    def test_failure_words_become_warning(self):
+    def test_config_level_failure_does_not_pollute_main_log(self):
+        """2026-12-08 用户要求：配置级日志（启动失败/运行状态等）不进主程序日志。"""
         from ui.app import MainWindow
 
         window = MainWindow(demo=True)
         try:
+            card = window._all_cards[0]
+            window._detail_cid = card.id          # 二级页正停在该配置
             window.main_logs.clear()
-            window._status("Config_1：启动失败 —— 火影未进入可识别画面")
-            rows = window.main_logs.model._rows
-            self.assertEqual(rows[0].level, "WARNING", "失败类文案按 WARNING 记，便于过滤")
+            window.detail.logs.clear()
+            window._status(f"{card.id}：启动失败 —— 火影未进入可识别画面")
+            self.assertEqual(window.main_logs.model._rows, [],
+                             "配置级失败不能进主程序日志")
+            rows = window.detail.logs.model._rows
+            self.assertTrue(rows and rows[-1].level == "WARNING",
+                            "配置级失败按 WARNING 记进该配置日志")
         finally:
             window.deleteLater()
 
@@ -1544,17 +1555,33 @@ class Round14FeedbackTest(unittest.TestCase):
         try:
             card = window._all_cards[0]
             window._detail_cid = card.id          # 二级页正停在该配置
+            window.main_logs.clear()
             window.detail.logs.clear()
             window._status(f"{card.id}：正在等待模拟器 adb 就绪…")
             rows = window.detail.logs.model._rows
             self.assertTrue(any("等待模拟器" in r.message for r in rows),
-                            "配置级消息要同时写进该配置自己的日志")
+                            "配置级消息要写进该配置自己的日志")
             self.assertEqual(rows[-1].config_id, card.id)
+            self.assertEqual(window.main_logs.model._rows, [],
+                             "配置级日志不能同时写主程序日志（用户要求分流）")
 
             # 别的配置的消息不能串到当前页面
             window.detail.logs.clear()
             window._status("Config_999：别的配置的消息")
             self.assertEqual(window.detail.logs.model._rows, [])
+        finally:
+            window.deleteLater()
+
+    def test_global_operation_still_goes_to_main_log(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            window.main_logs.clear()
+            window._status("已对 2 个配置执行一键启动", )
+            rows = window.main_logs.model._rows
+            self.assertTrue(rows and "一键启动" in rows[-1].message,
+                            "非配置级操作（跨配置动作）仍要进主程序日志")
         finally:
             window.deleteLater()
 
