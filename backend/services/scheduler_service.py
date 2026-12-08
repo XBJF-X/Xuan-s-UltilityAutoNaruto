@@ -1444,7 +1444,11 @@ class SchedulerService:
         # 更新内存快照并推送（状态写入统一走 TaskStateStore，阶段 4.7）
         self.task_state_store.mark_running(False)
         self.task_state_store.reset_tasks()
-        self._push_snapshot()
+        # 关键：框架级错误是在扫描线程里**直接**调用 stop()（不经过 _run_stop），
+        # 若这里只 push_snapshot，最后一条快照仍带 stopping=True（前面 _set_phase
+        # 写入了 stop:* 阶段），前端卡片会永远停在"停止中"。
+        # 因此 stop() 自己负责把生命周期收敛为 stop:done（_run_stop 再调一次也幂等）。
+        self._finish_lifecycle("stop")
         # 内存优化：显式释放任务执行相关引用，便于 GC 回收任务对象与设备连接
         # （共享 SceneGraph / OnnxOcr 为全局单例，保留复用；截图接口已判空 sched.device）
         self.task_queue = PriorityQueue()

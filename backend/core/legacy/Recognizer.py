@@ -694,6 +694,22 @@ class Recognizer:
         for element in template.elements:
             if not element.symbol:
                 continue
+            # 2026-12-08：标志元素可能尚未上传图片（新建元素允许先建后选图）。
+            # 没有 gray/mask 的标志元素永远无法命中：直接判定本场景不匹配，
+            # 并在日志里点名，避免 AttributeError 打断整轮识别/拖垮调度器。
+            if (element.type == ElementType.IMG
+                    and getattr(element, "gray", None) is None):
+                warn_key = (str(template.name), str(element.name))
+                warned = getattr(self, "_missing_image_warned", None)
+                if warned is None:
+                    warned = self._missing_image_warned = set()
+                if warn_key not in warned:
+                    warned.add(warn_key)
+                    self.logger.warning(
+                        "场景[%s]的标志元素[%s]缺少图片（gray/mask 为空），"
+                        "已跳过该场景匹配；请上传图片或取消「标志元素」",
+                        template.name, element.name)
+                return False
             with scoped(ctx, f"scene:{template.name}|element:{element.name}"):
                 if element.type == ElementType.OCR_AREA:
                     # OCR 标志元素：识别 ROI 内文本，元素名作为子串出现即视为匹配
@@ -757,6 +773,11 @@ class Recognizer:
             List[Tuple[int, int, int, int]]：命中的框坐标列表（x1, y1, x2, y2）
         """
         ctx = self._ensure_ctx(ctx, bool_debug)
+        if getattr(template, "gray", None) is None:
+            self.logger.warning(
+                "元素[%s]缺少图片（gray/mask 为空），匹配返回未命中",
+                getattr(template, "name", ""))
+            return []
         if template.match_type == MatchType.SIFT:
             return self.sift_match(template, scene_img, ctx=ctx)
         return self.template_match(template, scene_img, bool_debug, ctx=ctx)
@@ -805,8 +826,13 @@ class Recognizer:
             List[Tuple[int, int, int, int]]：命中的外接矩形（0 或 1 个）
         """
         ctx = self._ensure_ctx(ctx, False)
+        template_gray = getattr(template, "gray", None)
+        if template_gray is None:
+            self.logger.warning(
+                "SIFT 元素[%s]缺少图片（gray/mask 为空），匹配返回未命中",
+                getattr(template, "name", ""))
+            return []
         min_match_ratio = template.threshold
-        template_gray = template.gray
         scene_gray = self._scene_gray(ctx, scene_img)
 
         x, y, w_roi, h_roi = template.roi_x, template.roi_y, template.roi_width, template.roi_height
@@ -908,9 +934,19 @@ class Recognizer:
         ``np.isfinite`` 过滤（与 ``template_match`` 原逻辑一致）。
         """
         ctx = self._ensure_ctx(ctx, False)
-        template_img = template.gray
-        mask = template.mask
-        threshold = float(template.threshold)
+        # 2026-12-08：新建元素允许"先建 IMG 元素、稍后再选图片"，此时元素没有
+        # gray/mask（SceneGraph 只在有 bgra 时预处理）。识别/热力图必须把这种
+        # 元素当作"无法匹配"处理，而不是抛 AttributeError 把整个调度器打挂。
+        template_img = getattr(template, "gray", None)
+        mask = getattr(template, "mask", None)
+        threshold = float(getattr(template, "threshold", 0.0) or 0.0)
+        if template_img is None:
+            return None, {
+                "roi": (0, 0, 0, 0), "roi_width": 0, "roi_height": 0,
+                "threshold": threshold, "template_img": None,
+                "template_size": (0, 0), "x": 0, "y": 0,
+                "error": "元素缺少图片（gray/mask 为空），无法执行模板匹配",
+            }
 
         # 取本帧灰度图（按帧缓存：同一帧内所有元素共用一次转换）
         scene_gray = self._scene_gray(ctx, scene_img)
@@ -983,7 +1019,9 @@ class Recognizer:
             "best_box": None,
         }
         if result is None:
-            metrics["error"] = "模板匹配无法执行（ROI 越界/模板大于 ROI/图像解码失败）"
+            metrics["error"] = str(
+                info.get("error")
+                or "模板匹配无法执行（ROI 越界/模板大于 ROI/图像解码失败）")
             return metrics
         max_val, (dx, dy) = self._max_finite_response(result)
         x = int(info.get("x", roi[0]))
@@ -1085,7 +1123,13 @@ class Recognizer:
                         "hit": bool(matches),
                         "match_count": len(matches),
                         "threshold": float(getattr(element, "threshold", 0.0) or 0.0),
-                        "reason": "SIFT 标志元素无模板匹配热力图",
+                        "reason": ("" if getattr(element, "gray", None) is not None
+                                   else "元素缺少图片（gray/mask 为空）"),
+                    })
+                elif getattr(element, "gray", None) is None:
+                    entry.update({
+                        "heatmap_available": False,
+                        "reason": "元素缺少图片（gray/mask 为空），无法匹配/生成热力图",
                     })
                 else:
                     metrics = self.template_match_metrics(element, scene_img)

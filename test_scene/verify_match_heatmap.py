@@ -137,6 +137,50 @@ class TemplateHeatmapTest(unittest.TestCase):
         self.assertIn("OCR", symbol["reason"])
 
 
+class MissingImageSafetyTest(unittest.TestCase):
+    """2026-12-08 现场：场景标志元素尚未上传图片时识别崩溃 → 调度器停止。
+
+    ``Test`` 场景里把「3」勾成了标志但没选图片，识别扫描到它时
+    ``AttributeError: 'Element' object has no attribute 'gray'``。这里钉住：
+    缺图元素必须被当作"未命中/无法匹配"安全跳过，不能让整个调度器挂掉。
+    """
+
+    def _missing_gray_element(self):
+        return types.SimpleNamespace(
+            id="el-no-image", name="3", symbol=True,
+            type=ElementType.IMG, match_type=MatchType.TEMPLATE,
+            threshold=0.8, roi_x=0, roi_y=0, roi_width=100, roi_height=60,
+        )
+
+    def test_scene_match_returns_false_without_crash(self):
+        scene_img, _template = _scene_and_template()
+        element = self._missing_gray_element()
+        scene = types.SimpleNamespace(name="Test", elements=[element])
+        rec = _recognizer()
+        self.assertFalse(rec.scene_match(scene_img, scene),
+                         "缺图标志元素让该场景判定为不匹配，但不能抛异常")
+
+    def test_template_match_returns_empty_and_metrics_explain(self):
+        scene_img, _template = _scene_and_template()
+        element = self._missing_gray_element()
+        rec = _recognizer()
+        self.assertEqual(rec.template_match(element, scene_img), [])
+        self.assertEqual(rec.element_match(scene_img, element), [])
+        metrics = rec.template_match_metrics(element, scene_img)
+        self.assertIn("缺少图片", metrics["error"])
+        png, _meta = rec.template_match_heatmap(element, scene_img)
+        self.assertIsNone(png)
+
+    def test_failure_details_marks_heatmap_unavailable(self):
+        scene_img, _template = _scene_and_template()
+        element = self._missing_gray_element()
+        scene = types.SimpleNamespace(name="Test", elements=[element])
+        detail = _recognizer().scene_failure_details(scene, scene_img)
+        symbol = detail["symbols"][0]
+        self.assertFalse(symbol["heatmap_available"])
+        self.assertIn("缺少图片", symbol["reason"])
+
+
 class MatchApiTest(unittest.TestCase):
     """直接调用路由函数（不启 uvicorn），钉住热力图/失败详情的接口契约。"""
 

@@ -224,6 +224,33 @@ class AsyncStopTest(unittest.TestCase):
             stuck.join(3)
 
 
+class FrameworkStopLifecycleTest(unittest.TestCase):
+    """2026-12-08 现场：框架级错误从扫描线程直接 stop()，卡片永远显示"停止中"。
+
+    根因：``scan_loop.scan()`` 在框架级错误时直接 ``service.stop(reason)``，
+    而清空 stopping 生命周期只在 ``_run_stop()`` 里做；``stop()`` 末尾只推快照，
+    最后一条快照仍带 stopping=True。这里钉住 stop() 自己必须收敛生命周期。
+    """
+
+    def setUp(self):
+        self.service_src = (
+            _PROJECT_ROOT / "backend" / "services" / "scheduler_service.py"
+        ).read_text(encoding="utf-8")
+        self.scan_src = (
+            _PROJECT_ROOT / "backend" / "services" / "scheduler" / "scan_loop.py"
+        ).read_text(encoding="utf-8")
+
+    def test_framework_error_calls_stop_directly(self):
+        self.assertIn("service.stop(stop_reason)", self.scan_src,
+                      "框架级错误是在扫描线程里直接 stop()（不能 join 自己）")
+
+    def test_stop_clears_stopping_lifecycle(self):
+        stop_block = self.service_src.split("    def stop(", 1)[1].split(
+            "    def get_status", 1)[0]
+        self.assertIn('_finish_lifecycle("stop")', stop_block,
+                      "直接调用 stop() 也必须清空 stopping，否则前端永远停在停止中")
+
+
 class RouteContractTest(unittest.TestCase):
 
     def setUp(self):

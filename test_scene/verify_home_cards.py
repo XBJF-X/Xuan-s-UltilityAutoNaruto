@@ -88,6 +88,35 @@ class TopBarGitHubTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
+class LifecycleSnapshotTest(unittest.TestCase):
+    """停止快照顺序：stopping=True 后必须能被最终 stopped 快照收敛为未启动。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_stopping_snapshot_converges_to_idle(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        window.show()
+        QApplication.processEvents()
+        self.addCleanup(window.deleteLater)
+        card = window._all_cards[0]
+        base = {"config_id": card.id, "tasks": [], "alerts": []}
+        window._apply_snapshot({**base, "running": False, "starting": False,
+                                "stopping": True, "stop_message": "正在停止调度器…"})
+        QApplication.processEvents()
+        self.assertEqual(card.state, "stopping")
+        window._apply_snapshot({**base, "running": False, "starting": False,
+                                "stopping": False})
+        QApplication.processEvents()
+        self.assertEqual(card.state, "idle",
+                         "后端最终 stop:done 快照必须让卡片退出停止中（用户反馈 6）")
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
 class CardSelectionTest(unittest.TestCase):
 
     @classmethod
