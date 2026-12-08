@@ -86,6 +86,14 @@ def _tail_lines(text: str, limit: int = 15) -> str:
     return "\n".join(lines[-limit:])
 
 
+def _test_env() -> dict:
+    """测试子进程环境：固定浅色主题 + offscreen，避免用户手动暗色偏好影响断言。"""
+    env = dict(os.environ)
+    env["XUAN_THEME_MODE"] = "light"
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    return env
+
+
 def run_ts(name: str) -> tuple[bool, str]:
     # v18 Qt-only：frontend/ 已停止跟踪（本地在 archive/frontend-legacy/），
     # TS 用例直接 import Vue 源码，目录不存在时视为跳过（不是回归失败）。
