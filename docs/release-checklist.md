@@ -128,7 +128,9 @@ type build\release\log\launcher.log
 | `build_release.py assemble` | ✅ 组装 516MB；`_check_release_no_frontend` 通过（**不含 frontend/**）；`_check_release_ui` 通过（ui 源码 + PySide6 + release 内真实 `import ui.main`）；OCR 模型 29.7MB |
 | `build_release.py inno` | ✅ `build/out/XuanInstaller_V0.18.2.exe` **149.1MB**（旧无 Qt 版 117.4MB；Qt 瘦身后增量约 32MB） |
 | 安装包内容 | Xuan.exe + `_internal/venv` + backend + ui + src + bin/ppocrv5；**无 frontend** |
-| ⚠️ 已知限制 | 本机 VaultPlugin/LiteMonitor 等安全软件占用异常，PyInstaller 重建引导器时 `import PyInstaller` 挂起 >3min，故本次预演沿用了 **U4a 版引导器**（U4b-1 的 launcher Qt-only 改动未进包）。环境正常后需重跑一次：`build_release.py launcher assemble inno` |
+| 引导器重建 | ✅ 第二轮已成功重建（`build/dist/Xuan` 13:21 新产物；构建 venv 加了本地 WMI 兜底 `sitecustomize.py` 后 PyInstaller 正常） |
+| 第二轮 `inno` | ⚠️ 压缩阶段被安全软件拖到约 2% CPU（15 分钟仅 85 CPU 秒），为避免阻塞已中止；release 目录（v0.18.2、新引导器、WMI 修复、无 frontend）已就绪，环境恢复后重跑 `build_release.py inno` 即可出包 |
+| ⚠️ 已知限制 | 本机 VaultPlugin/LiteMonitor 等安全软件会拖死 WMI/文件扫描（`wmic`、PyInstaller、Inno 压缩均可能挂起）。代码侧已加 `wmi_compat` 兜底；根治需管理员重启 winmgmt 或重启电脑 |
 | 教训 | **改了 `launcher.py` 必须重跑 `launcher` 步骤**；`assemble` 只复用 `build/dist`，增量组装会沿用旧引导器 |
 
 ## 4.3 排障：本机 WMI 卡死会导致"后端 60s 起不来"（2026-12-08）
