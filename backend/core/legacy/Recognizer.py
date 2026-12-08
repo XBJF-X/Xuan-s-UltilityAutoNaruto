@@ -895,6 +895,224 @@ class Recognizer:
         self._record_match_debug(ctx, template.name, location=location)
         return [location]
 
+    def _template_match_raw(self, template: Element, scene_img,
+                            ctx: Optional[_MatchContext] = None):
+        """执行一次原始模板匹配（不筛阈值、不做 NMS），供命中/指标/热力图共用。
+
+        返回 ``(result, info)``：
+        * ``result``：`cv2.matchTemplate` 的响应矩阵（错误/ROI 非法时为 None）；
+        * ``info``：ROI（越界收敛后的绝对坐标）、阈值、模板 gray/mask/尺寸、
+          模板原始 x/y（命中框换算用）。
+
+        说明：掩码匹配会在边缘/平坦区产生 NaN/±Inf，调用方必须自行用
+        ``np.isfinite`` 过滤（与 ``template_match`` 原逻辑一致）。
+        """
+        ctx = self._ensure_ctx(ctx, False)
+        template_img = template.gray
+        mask = template.mask
+        threshold = float(template.threshold)
+
+        # 取本帧灰度图（按帧缓存：同一帧内所有元素共用一次转换）
+        scene_gray = self._scene_gray(ctx, scene_img)
+        scene_h, scene_w = scene_gray.shape
+
+        # ROI 裁剪（越界收敛，保证框合法）
+        x, y = template.roi_x, template.roi_y
+        roi_w, roi_h = template.roi_width, template.roi_height
+        x_end = min(x + roi_w, scene_w)
+        y_end = min(y + roi_h, scene_h)
+        x_start = max(x, 0)
+        y_start = max(y, 0)
+        tmpl_h, tmpl_w = template_img.shape[:2]
+        info = {
+            "roi": (x_start, y_start, x_end, y_end),
+            "roi_width": max(0, x_end - x_start),
+            "roi_height": max(0, y_end - y_start),
+            "threshold": threshold,
+            "template_img": template_img,
+            "template_size": (tmpl_w, tmpl_h),
+            "x": x,
+            "y": y,
+        }
+        if info["roi_width"] <= 0 or info["roi_height"] <= 0:
+            return None, info
+        scene_gray_roi = scene_gray[y_start:y_end, x_start:x_end]
+        if scene_gray_roi.shape[0] < tmpl_h or scene_gray_roi.shape[1] < tmpl_w:
+            return None, info
+
+        try:
+            result = cv2.matchTemplate(
+                image=scene_gray_roi,
+                templ=template_img,
+                method=cv2.TM_CCOEFF_NORMED,
+                mask=mask,
+            )
+        except cv2.error as e:
+            self.logger.error(f"[{template.name}] 模板匹配执行错误：{e}")
+            return None, info
+        return result, info
+
+    @staticmethod
+    def _max_finite_response(result) -> Tuple[float, Tuple[int, int]]:
+        """响应矩阵的最大有限值及其位置（无有限值返回 (-1.0, (0, 0))）。"""
+        finite = np.isfinite(result)
+        if not finite.any():
+            return -1.0, (0, 0)
+        masked = np.where(finite, result, -np.inf)
+        index = int(np.argmax(masked))
+        row, col = np.unravel_index(index, result.shape)
+        return float(masked[row, col]), (int(col), int(row))
+
+    def template_match_metrics(self, template: Element, scene_img) -> dict:
+        """单次模板匹配的结构化指标（不筛阈值），用于失败原因/阈值调整。
+
+        返回字段：``method / max_val / threshold / hit / roi / template_size /
+        best_box``；匹配无法执行时 ``error`` 非空。
+        """
+        result, info = self._template_match_raw(template, scene_img)
+        roi = info.get("roi") or (0, 0, 0, 0)
+        threshold = float(info.get("threshold", 0.0))
+        tmpl_w, tmpl_h = info.get("template_size", (0, 0))
+        metrics = {
+            "method": "TEMPLATE",
+            "max_val": -1.0,
+            "threshold": threshold,
+            "hit": False,
+            "roi": [int(roi[0]), int(roi[1]), int(roi[2] - roi[0]), int(roi[3] - roi[1])],
+            "template_size": [int(tmpl_w), int(tmpl_h)],
+            "best_box": None,
+        }
+        if result is None:
+            metrics["error"] = "模板匹配无法执行（ROI 越界/模板大于 ROI/图像解码失败）"
+            return metrics
+        max_val, (dx, dy) = self._max_finite_response(result)
+        x = int(info.get("x", roi[0]))
+        y = int(info.get("y", roi[1]))
+        metrics.update({
+            "max_val": round(float(max_val), 4),
+            "hit": bool(max_val >= threshold),
+            "best_box": [x + dx, y + dy, x + dx + tmpl_w, y + dy + tmpl_h],
+        })
+        return metrics
+
+    def template_match_heatmap(self, template: Element, scene_img,
+                               max_width: int = 1000) -> Tuple[Optional[bytes], dict]:
+        """生成"模板匹配失败"热力图（PNG bytes）+ 指标。
+
+        热力图 = ROI 原图（灰度转 BGR）叠加 JET 响应图（alpha 0.55），并画出最高
+        响应框；颜色越暖相似度越高，方便在底图上定位问题/调整阈值。
+        返回 ``(png_bytes, metrics)``；无法生成时 ``png_bytes=None``。
+        """
+        result, info = self._template_match_raw(template, scene_img)
+        metrics = self.template_match_metrics(template, scene_img)
+        if result is None:
+            return None, metrics
+        roi = info.get("roi") or (0, 0, 0, 0)
+        x_start, y_start, x_end, y_end = roi
+        if x_end <= x_start or y_end <= y_start:
+            return None, metrics
+
+        safe = np.where(np.isfinite(result), result, -1.0)
+        normalized = np.clip(safe, 0.0, 1.0)
+        color_map = cv2.applyColorMap(np.uint8(normalized * 255.0), cv2.COLORMAP_JET)
+        color_map = cv2.resize(
+            color_map,
+            (max(1, x_end - x_start), max(1, y_end - y_start)),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+        scene_gray = self._scene_gray(self._make_ctx(False), scene_img)
+        roi_gray = scene_gray[y_start:y_end, x_start:x_end]
+        roi_bgr = cv2.cvtColor(roi_gray, cv2.COLOR_GRAY2BGR)
+        overlay = cv2.addWeighted(roi_bgr, 0.45, color_map, 0.55, 0.0)
+
+        best_box = metrics.get("best_box")
+        if best_box:
+            bx1, by1, bx2, by2 = [int(v) for v in best_box]
+            local_box = (bx1 - x_start, by1 - y_start, bx2 - x_start, by2 - y_start)
+            color = (0, 200, 0) if metrics.get("hit") else (0, 0, 255)
+            cv2.rectangle(overlay, local_box[:2], local_box[2:], color, 2)
+
+        if max_width and overlay.shape[1] > max_width:
+            ratio = max_width / float(overlay.shape[1])
+            overlay = cv2.resize(
+                overlay,
+                (max_width, max(1, int(round(overlay.shape[0] * ratio)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, encoded = cv2.imencode(".png", overlay)
+        if not ok:
+            return None, metrics
+        return encoded.tobytes(), metrics
+
+    def scene_failure_details(self, scene: Scene, scene_img) -> dict:
+        """场景识别失败时，逐个标志元素给出"差多少"的指标（供编辑器展示）。
+
+        只对 ``symbol=True`` 的元素计算；IMG/TEMPLATE 额外给出 ``heatmap_available``
+        （热力图由独立接口按需生成），SIFT/OCR 标志元素只报指标/原因。
+        """
+        symbols: List[dict] = []
+        for element in getattr(scene, "elements", []) or []:
+            if not getattr(element, "symbol", False):
+                continue
+            entry = {
+                "element_id": str(getattr(element, "id", "") or ""),
+                "name": str(getattr(element, "name", "") or ""),
+                "type": int(getattr(element, "type", ElementType.IMG)),
+                "match_type": int(getattr(element, "match_type", MatchType.TEMPLATE)),
+                "heatmap_available": False,
+                "hit": False,
+                "max_score": None,
+                "threshold": None,
+                "roi": None,
+                "best_box": None,
+                "match_count": 0,
+                "reason": "",
+            }
+            try:
+                element_type = int(getattr(element, "type", ElementType.IMG))
+                match_type = int(getattr(element, "match_type", MatchType.TEMPLATE))
+                if element_type == int(ElementType.OCR_AREA):
+                    matches = self._ocr_element_match(scene_img, element, False)
+                    entry.update({
+                        "hit": bool(matches),
+                        "match_count": len(matches),
+                        "reason": "OCR 标志元素无模板匹配热力图",
+                    })
+                elif match_type == int(MatchType.SIFT):
+                    matches = self.element_match(scene_img, element, False)
+                    entry.update({
+                        "hit": bool(matches),
+                        "match_count": len(matches),
+                        "threshold": float(getattr(element, "threshold", 0.0) or 0.0),
+                        "reason": "SIFT 标志元素无模板匹配热力图",
+                    })
+                else:
+                    metrics = self.template_match_metrics(element, scene_img)
+                    entry.update({
+                        "heatmap_available": True,
+                        "hit": bool(metrics.get("hit")),
+                        "max_score": metrics.get("max_val"),
+                        "threshold": metrics.get("threshold"),
+                        "roi": metrics.get("roi"),
+                        "best_box": metrics.get("best_box"),
+                        "match_count": 1 if metrics.get("hit") else 0,
+                        "reason": metrics.get("error") or "",
+                    })
+            except Exception as e:  # noqa: BLE001 - 单个元素失败不应拖垮整个诊断
+                self.logger.warning("场景失败诊断元素 %s 出错：%s",
+                                    getattr(element, "name", ""), e)
+                entry["reason"] = f"诊断失败：{e}"
+            symbols.append(entry)
+
+        if not symbols:
+            reason = "no_symbol"
+        elif any(not item.get("hit") for item in symbols):
+            reason = "template_below_threshold"
+        else:
+            reason = "recognized_other"
+        return {"reason": reason, "symbols": symbols}
+
     def template_match(self, template: Element, scene_img, bool_debug: bool = True,
                        ctx: Optional[_MatchContext] = None) -> List:
         """模板匹配（TM_CCOEFF_NORMED + 掩码，忽略模板透明像素），支持多目标 + NMS 去重。
@@ -909,34 +1127,13 @@ class Recognizer:
             List[Tuple[int, int, int, int]]：去重后的命中框（x1, y1, x2, y2）
         """
         ctx = self._ensure_ctx(ctx, bool_debug)
-        template_img = template.gray
-        mask = template.mask
-        threshold = template.threshold
-
-        # 1. 取本帧灰度图（按帧缓存：同一帧内所有元素共用一次转换）
-        scene_gray = self._scene_gray(ctx, scene_img)
-        scene_h, scene_w = scene_gray.shape
-
-        # 2. ROI 裁剪（越界收敛，保证框合法）
-        x, y = template.roi_x, template.roi_y
-        roi_w, roi_h = template.roi_width, template.roi_height
-        x_end = min(x + roi_w, scene_w)
-        y_end = min(y + roi_h, scene_h)
-        x_start = max(x, 0)
-        y_start = max(y, 0)
-        scene_gray_roi = scene_gray[y_start:y_end, x_start:x_end]
-
-        # 3. 执行模板匹配（此时尺寸已合法）
-        try:
-            result = cv2.matchTemplate(
-                image=scene_gray_roi,
-                templ=template_img,
-                method=cv2.TM_CCOEFF_NORMED,
-                mask=mask,
-            )
-        except cv2.error as e:
-            self.logger.error(f"[{template.name}] 模板匹配执行错误：{e}")
+        result, info = self._template_match_raw(template, scene_img, ctx)
+        if result is None:
             return []
+        template_img = info["template_img"]
+        threshold = info["threshold"]
+        x_start, y_start, x_end, y_end = info["roi"]
+        x, y = info["x"], info["y"]
 
         # 4. 一次筛出候选：掩码匹配在边缘/平坦区会产生 NaN/±Inf，用 isfinite 与阈值一并排除
         #    （省掉 nan_to_num 的整块拷贝，也不再单独跑一次 minMaxLoc 全图扫描）

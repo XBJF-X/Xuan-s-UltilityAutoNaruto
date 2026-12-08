@@ -573,10 +573,22 @@ def _hold_ocr(func):
     return wrapper
 
 
+def _find_scene_in_graph(recognizer, scene_id: str):
+    """从 recognizer.scene_graph 中按场景 id 查找共享场景对象（含 gray/mask 元素）。"""
+    for scene in recognizer.scene_graph.scenes.values():
+        if str(getattr(scene, "id", "")) == str(scene_id):
+            return scene
+    return None
+
+
 @router.post("/scenes/{scene_id}/match")
 @_hold_ocr
 def match_scene(scene_id: str):
-    """场景执行匹配：加载底图并调用 recognizer.scene() 识别当前底图属于哪个场景"""
+    """场景执行匹配：加载底图并调用 recognizer.scene() 识别当前底图属于哪个场景
+
+    未匹配时附带 ``failure``：当前场景每个标志元素的最高相似度/阈值/最高响应框，
+    供编辑器显示"差多少"并可打开模板匹配热力图（调阈值用）。
+    """
     scene = _db.get_scene_by_id(scene_id)
     if scene is None:
         raise HTTPException(status_code=404, detail="场景不存在")
@@ -585,16 +597,67 @@ def match_scene(scene_id: str):
     try:
         recognized = recognizer.scene(scene_img, bool_debug=False)
         recognized_name = recognized.name if hasattr(recognized, "name") else str(recognized)
-        return {
+        matched = recognized_name == scene.name
+        result = {
             "ok": True,
             "scene_id": scene_id,
             "scene_name": scene.name,
             "recognized": recognized_name,
-            "matched": recognized_name == scene.name,
+            "matched": matched,
         }
+        if not matched:
+            graph_scene = _find_scene_in_graph(recognizer, scene_id)
+            if graph_scene is not None:
+                try:
+                    failure = recognizer.scene_failure_details(graph_scene, scene_img)
+                except Exception as e:  # noqa: BLE001 - 诊断失败不应破坏主匹配结果
+                    logger.warning("场景失败诊断出错（scene_id=%s）: %s", scene_id, e)
+                    failure = {"reason": "debug_error", "error": str(e), "symbols": []}
+            else:
+                failure = {"reason": "scene_not_in_graph", "symbols": []}
+            if failure.get("reason") == "recognized_other":
+                failure["reason"] = "other_scene"
+            failure["recognized"] = recognized_name
+            result["failure"] = failure
+        return result
     except Exception as e:
         logger.error("场景匹配失败（scene_id=%s）: %s", scene_id, e, exc_info=e)
         return {"ok": False, "matched": False, "error": str(e)}
+
+
+@router.get("/scenes/{scene_id}/match-heatmap/{element_id}")
+@_hold_ocr
+def match_scene_heatmap(scene_id: str, element_id: str):
+    """生成某标志元素对当前底图的模板匹配热力图（PNG）。
+
+    仅支持 IMG/TEMPLATE 标志元素；SIFT/OCR/非标志元素返回 400 并说明原因。
+    热力图用于场景识别失败时定位最高响应区域、判断阈值是否偏高。
+    """
+    scene = _db.get_scene_by_id(scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail="场景不存在")
+    recognizer = _get_recognizer()
+    graph_scene = _find_scene_in_graph(recognizer, scene_id)
+    element = None
+    if graph_scene is not None:
+        for candidate in getattr(graph_scene, "elements", []) or []:
+            if str(getattr(candidate, "id", "")) == str(element_id):
+                element = candidate
+                break
+    if element is None:
+        raise HTTPException(status_code=404, detail="元素不存在或不属于该场景")
+    if not getattr(element, "symbol", False):
+        raise HTTPException(status_code=400, detail="仅标志元素支持匹配热力图")
+    if int(getattr(element, "type", -1)) != int(ElementType.IMG):
+        raise HTTPException(status_code=400, detail="仅 IMG 类型标志元素支持模板匹配热力图")
+    if int(getattr(element, "match_type", -1)) != int(MatchType.TEMPLATE):
+        raise HTTPException(status_code=400, detail="仅模板匹配（TEMPLATE）标志元素支持热力图")
+    scene_img = _load_scene_image(scene_id)
+    png, metrics = recognizer.template_match_heatmap(element, scene_img)
+    if png is None:
+        detail = metrics.get("error") or "无法生成热力图（模板/ROI 尺寸不合法）"
+        raise HTTPException(status_code=400, detail=detail)
+    return Response(content=png, media_type="image/png")
 
 
 def _find_element_in_graph(recognizer, element_id: str):

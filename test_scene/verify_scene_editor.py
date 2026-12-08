@@ -462,9 +462,12 @@ class SceneEditorLoadTest(unittest.TestCase):
         with patch("ui.views.scene_editor.QMessageBox.information",
                    side_effect=AssertionError("结果不能再用 modal 弹窗（会卡事件循环）")):
             http.emit_json("/api/resource/elements/el-1/match",
-                           {"matched": True, "score": 0.92})
+                           {"ok": True, "matched": True, "count": 1,
+                            "positions": [[10, 20, 40, 60]]})
         text = page.element_match_result.text()
-        self.assertIn("0.92", text)
+        self.assertIn("匹配成功", text)
+        self.assertIn("1 处", text)
+        self.assertIn("x=10", text)
         self.assertTrue(page.match_btn.isEnabled(), "响应后按钮要恢复")
 
     def test_element_ocr_result_inline(self):
@@ -473,7 +476,7 @@ class SceneEditorLoadTest(unittest.TestCase):
         page._on_element_ocr()
         self.assertFalse(page.ocr_btn.isEnabled())
         http.emit_json("/api/resource/elements/el-3/ocr",
-                       {"results": [{"text": "体力 120"}]})
+                       {"ok": True, "results": [{"text": "体力 120"}]})
         self.assertIn("体力 120", page.element_match_result.text())
         self.assertTrue(page.ocr_btn.isEnabled())
 
@@ -826,9 +829,51 @@ class SceneEditorPolishTest(unittest.TestCase):
         with patch("ui.views.scene_editor.QMessageBox.information",
                    side_effect=AssertionError("识别结果不能 modal")):
             _http.emit_json("/api/resource/scenes/scene-a/match",
-                            {"scene": "主场景", "score": 0.95})
+                            {"ok": True, "scene_id": "scene-a",
+                             "scene_name": "主场景", "recognized": "主场景",
+                             "matched": True})
+        self.assertIn("识别成功", page.scene_match_result.text())
         self.assertIn("主场景", page.scene_match_result.text())
+        self.assertEqual(page.scene_match_state.text(), "识别成功")
         self.assertTrue(page.scene_match_btn.isEnabled())
+
+    def test_scene_match_failure_shows_details_and_heatmap(self):
+        """识别失败：人类可读原因 + 每个标志元素指标 + 热力图入口（不 modal）。"""
+        page, http = self._page()
+        page._on_scene_match()
+        http.emit_json("/api/resource/scenes/scene-a/match", {
+            "ok": True, "scene_id": "scene-a", "scene_name": "主场景",
+            "recognized": "未知场景", "matched": False,
+            "failure": {"reason": "template_below_threshold",
+                        "symbols": [{"element_id": "el-1", "name": "返回",
+                                     "type": 0, "match_type": 0,
+                                     "heatmap_available": True, "hit": False,
+                                     "max_score": 0.6234, "threshold": 0.85,
+                                     "roi": [10, 20, 120, 60],
+                                     "best_box": [30, 40, 90, 100],
+                                     "reason": ""}]}})
+        text = page.scene_match_result.text()
+        self.assertEqual(page.scene_match_state.text(), "识别失败")
+        self.assertIn("最高相似度 0.623", text)
+        self.assertIn("阈值 0.850", text)
+        self.assertIn("建议阈值", text)
+        self.assertEqual(page.scene_heatmap_layout.count(), 1, "失败应有热力图入口")
+        button = page.scene_heatmap_layout.itemAt(0).widget()
+        button.click()
+        self.assertTrue(any(call[0] == "BYTES"
+                            and "match-heatmap/el-1" in call[1]
+                            for call in http.calls))
+
+    def test_scene_match_failure_without_symbols_human_readable(self):
+        page, http = self._page()
+        page._on_scene_match()
+        http.emit_json("/api/resource/scenes/scene-a/match", {
+            "ok": True, "scene_id": "scene-a", "scene_name": "主场景",
+            "recognized": "未知场景", "matched": False,
+            "failure": {"reason": "no_symbol", "symbols": []}})
+        text = page.scene_match_result.text()
+        self.assertIn("没有标志元素", text)
+        self.assertEqual(page.scene_heatmap_layout.count(), 0)
 
     def test_toolbar_is_compact(self):
         from ui.resources.theme import px

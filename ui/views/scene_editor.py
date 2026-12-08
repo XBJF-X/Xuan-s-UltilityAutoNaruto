@@ -17,7 +17,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
+    QDialog, QFormLayout, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QScrollArea, QStackedWidget,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -25,8 +25,13 @@ from PySide6.QtWidgets import (
 from ui.api.client import HttpClient
 from ui.dialogs.element_edit import ELEMENT_TYPES, ElementDialog
 from ui.dialogs.image_view import ImageViewDialog
+from ui.dialogs.match_heatmap import MatchHeatmapDialog
 from ui.resources.theme import px
 from ui.widgets.common import compact_button, icon_button, set_prop, toolbar_button
+from ui.widgets.controls import (
+    NoWheelComboBox, NoWheelDoubleSpinBox, ThresholdSpinBox, dense_form, make_dense,
+)
+from ui.widgets.switch import LineSwitch
 from ui.widgets.scene_canvas import (
     ELEMENT_TYPE_COORDINATE, ELEMENT_TYPE_IMG, ELEMENT_TYPE_OCR, SceneCanvas,
 )
@@ -66,6 +71,10 @@ class SceneEditorPage(QWidget):
         self._pending_image_element = ""
         self._pending_image_action = ""       # "view" / "ratio"
         self._pending_scene_lookup = False
+        self._pending_heatmap_element = ""
+        self._scene_failure: dict = {}
+        self._heatmap_meta: dict[str, dict] = {}
+        self._heatmap_dialogs: list[MatchHeatmapDialog] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(12), px(16), px(12))
@@ -177,6 +186,12 @@ class SceneEditorPage(QWidget):
             self._http.bytes_ready.connect(self._on_bytes)
             self._http.failed.connect(self._on_failed)
         self._show_props("empty")
+        dense_form(self)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
+        super().showEvent(event)
+        dense_form(self)
 
     # ---------------------------------------------------------------- 构建
     def _build_scene_form(self) -> QWidget:
@@ -192,6 +207,7 @@ class SceneEditorPage(QWidget):
         form.setVerticalSpacing(px(5))
         self.scene_name_edit = QLineEdit()
         self.scene_name_edit.setMaximumWidth(px(190))
+        make_dense(self.scene_name_edit)
         form.addRow("场景名称：", self.scene_name_edit)
         self.base_path_label = QLabel("—")
         self.base_path_label.setProperty("role", "tertiary")
@@ -214,11 +230,22 @@ class SceneEditorPage(QWidget):
         buttons.addWidget(self.save_scene_btn)
         buttons.addStretch(1)
         layout.addLayout(buttons)
+        self.scene_match_state = QLabel("")
+        self.scene_match_state.setVisible(False)
+        self.scene_match_state.setFixedHeight(px(22))
+        layout.addWidget(self.scene_match_state)
         self.scene_match_result = QLabel("")
         self.scene_match_result.setWordWrap(True)
         self.scene_match_result.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.scene_match_result)
+        # 失败时每个可生成热力图的标志元素一个按钮（动态重建）
+        self.scene_heatmap_box = QWidget()
+        self.scene_heatmap_layout = QVBoxLayout(self.scene_heatmap_box)
+        self.scene_heatmap_layout.setContentsMargins(0, 0, 0, 0)
+        self.scene_heatmap_layout.setSpacing(px(4))
+        self.scene_heatmap_box.setVisible(False)
+        layout.addWidget(self.scene_heatmap_box)
         layout.addStretch(1)
         return page
 
@@ -236,11 +263,13 @@ class SceneEditorPage(QWidget):
         common.setVerticalSpacing(px(4))
         self.el_name_edit = QLineEdit()
         self.el_name_edit.setMaximumWidth(px(190))
+        make_dense(self.el_name_edit)
         common.addRow("名称：", self.el_name_edit)
-        self.el_type_box = QComboBox()
+        self.el_type_box = NoWheelComboBox()
         self.el_type_box.setMaximumWidth(px(170))
         for label, value in ELEMENT_TYPES:
             self.el_type_box.addItem(label, value)
+        make_dense(self.el_type_box)
         self.el_type_box.currentIndexChanged.connect(self._on_element_type_changed)
         common.addRow("类型：", self.el_type_box)
         layout.addLayout(common)
@@ -254,10 +283,10 @@ class SceneEditorPage(QWidget):
         img_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         img_form.setHorizontalSpacing(px(8))
         img_form.setVerticalSpacing(px(4))
-        self.img_symbol_check = self._symbol_row(img_form, "标志")
+        self.img_symbol_check = self._symbol_row(img_form, "标志元素")
         self.el_match_box = self._match_combo()
         img_form.addRow("匹配方式：", self.el_match_box)
-        self.el_threshold_spin = self._double_spin(0.0, 1.0, 0.01)
+        self.el_threshold_spin = self._double_spin(0.0, 1.0, 0.01, wheel=True)
         img_form.addRow("阈值：", self.el_threshold_spin)
         self.roi_label = QLabel("—")
         self.roi_pick_btn = compact_button("框选ROI")
@@ -302,14 +331,14 @@ class SceneEditorPage(QWidget):
         ocr_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         ocr_form.setHorizontalSpacing(px(8))
         ocr_form.setVerticalSpacing(px(4))
-        self.ocr_symbol_check = self._symbol_row(ocr_form, "标志")
+        self.ocr_symbol_check = self._symbol_row(ocr_form, "标志元素")
         self.ocr_roi_label = QLabel("—")
         self.ocr_roi_pick_btn = compact_button("框选ROI")
         self.ocr_roi_pick_btn.setToolTip("在底图上拖拽框选 OCR 识别区域")
         self.ocr_roi_pick_btn.clicked.connect(self._on_enter_roi_mode)
         ocr_form.addRow("ROI：", self._label_with_button(self.ocr_roi_label,
                                                         self.ocr_roi_pick_btn))
-        self.ocr_score_spin = self._double_spin(0.0, 1.0, 0.05)
+        self.ocr_score_spin = self._double_spin(0.0, 1.0, 0.05, wheel=True)
         ocr_form.addRow("OCR阈值：", self.ocr_score_spin)
         self.ocr_btn = compact_button("执行 OCR 识别")
         self.ocr_btn.clicked.connect(self._on_element_ocr)
@@ -336,38 +365,39 @@ class SceneEditorPage(QWidget):
         layout.addStretch(1)
         return page
 
-    def _symbol_row(self, form: QFormLayout, label: str):
-        from PySide6.QtWidgets import QCheckBox
-
+    def _symbol_row(self, form: QFormLayout, label: str) -> LineSwitch:
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(px(6))
-        check = QCheckBox("标志")
-        check.setToolTip("作为该场景的标志元素（优先级最高）")
-        check.toggled.connect(self._on_symbol_toggled)
-        layout.addWidget(check)
+        switch = LineSwitch(track_width=px(46), height=px(26))
+        switch.setToolTip("作为该场景的标志元素（优先级最高）")
+        switch.toggled.connect(self._on_symbol_toggled)
+        layout.addWidget(switch)
         layout.addStretch(1)
         form.addRow(f"{label}：", row)
-        return check
+        return switch
 
     @staticmethod
-    def _match_combo() -> QComboBox:
+    def _match_combo() -> NoWheelComboBox:
         from ui.dialogs.element_edit import MATCH_TYPES
 
-        box = QComboBox()
+        box = NoWheelComboBox()
         box.setMaximumWidth(px(170))
         for label, value in MATCH_TYPES:
             box.addItem(label, value)
+        make_dense(box)
         return box
 
     @staticmethod
-    def _double_spin(minimum: float, maximum: float, step: float) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
+    def _double_spin(minimum: float, maximum: float, step: float,
+                     *, wheel: bool = False):
+        spin = ThresholdSpinBox() if wheel else NoWheelDoubleSpinBox()
         spin.setRange(minimum, maximum)
         spin.setSingleStep(step)
         spin.setDecimals(2)
         spin.setMaximumWidth(px(110))
+        make_dense(spin)
         return spin
 
     @staticmethod
@@ -788,9 +818,8 @@ class SceneEditorPage(QWidget):
         if not self._scene_id:
             self.hint.setText("未指定场景")
             return
-        scene = {"id": self._scene_id, "name": self._scene_name}
-        dialog = ElementDialog(scenes=[scene], scene_id=self._scene_id,
-                               parent=self, type_defaults=True,
+        dialog = ElementDialog(scene_id=self._scene_id, parent=self,
+                               type_defaults=True,
                                base_size=self.canvas.base_size())
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -914,8 +943,9 @@ class SceneEditorPage(QWidget):
                 if route_scene != self._scene_id:
                     self.scene_match_btn.setEnabled(True)
                     return
-            title = "元素 OCR 识别" if route.endswith("/ocr") else (
-                "元素匹配" if "/elements/" in route else "场景识别")
+                self._show_scene_result(result)
+                return
+            title = "元素 OCR 识别" if route.endswith("/ocr") else "元素匹配"
             self._show_result(title, result)
             return
         if "/resource/scenes" in route:
@@ -937,6 +967,16 @@ class SceneEditorPage(QWidget):
 
     def _on_bytes(self, path: str, data: bytes) -> None:
         route = path.split("?")[0]
+        if "/match-heatmap/" in route:
+            scene_part = route.split("/scenes/")[-1].split("/match-heatmap/")[0]
+            if scene_part != self._scene_id:
+                return                       # 别的场景的迟到热力图
+            pixmap = QPixmap()
+            if data:
+                pixmap.loadFromData(bytes(data))
+            element_id = route.split("/match-heatmap/")[-1].split("?")[0]
+            self._open_heatmap_dialog(element_id, pixmap)
+            return
         if route.endswith("/base_image") and "/scenes/" in route:
             route_scene = route.split("/scenes/")[-1].split("/base_image")[0]
             if route_scene != self._scene_id:
@@ -972,6 +1012,11 @@ class SceneEditorPage(QWidget):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
+        if "/match-heatmap/" in route:
+            scene_part = route.split("/scenes/")[-1].split("/match-heatmap/")[0]
+            if scene_part == self._scene_id:
+                self.hint.setText(f"热力图加载失败：{message}")
+            return
         if route.endswith("/base_image") and "/scenes/" in route:
             route_scene = route.split("/scenes/")[-1].split("/base_image")[0]
             if route_scene != self._scene_id:
@@ -985,24 +1030,173 @@ class SceneEditorPage(QWidget):
             self.ocr_btn.setEnabled(True)
             label = self.scene_match_result if "/scenes/" in route else self.element_match_result
             label.setText(f"执行失败：{message}")
+            if "/scenes/" in route:
+                self.scene_match_state.setText("识别失败")
+                set_prop(self.scene_match_state, "tag", "error")
+                self.scene_match_state.setVisible(True)
         self.hint.setText(f"场景编辑器请求失败：{message}")
 
+    # ---------------------------------------------------------------- 结果展示
+    def _clear_heatmap_buttons(self) -> None:
+        while self.scene_heatmap_layout.count():
+            item = self.scene_heatmap_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.scene_heatmap_box.setVisible(False)
+        self._heatmap_meta = {}
+
+    def _show_scene_result(self, result: dict) -> None:
+        """场景识别结果：成功/失败一句话 + 失败标志元素指标 + 热力图入口。
+
+        2026-12-08 起不再弹 modal，也不直接打印 JSON（用户要求人类可读）。
+        """
+        self.scene_match_btn.setEnabled(True)
+        self._clear_heatmap_buttons()
+        failure = result.get("failure") if isinstance(result.get("failure"), dict) else {}
+        self._scene_failure = failure
+        self.scene_match_state.setVisible(True)
+
+        if not result.get("ok", True) or result.get("error"):
+            self.scene_match_state.setText("识别失败")
+            set_prop(self.scene_match_state, "tag", "error")
+            self.scene_match_result.setText(
+                f"识别失败：{result.get('error') or '请求失败'}")
+            self.hint.setText("场景识别失败")
+            return
+
+        recognized = str(result.get("recognized") or "")
+        scene_name = str(result.get("scene_name") or self._scene_name or "")
+        if result.get("matched"):
+            self.scene_match_state.setText("识别成功")
+            set_prop(self.scene_match_state, "tag", "success")
+            self.scene_match_result.setText(
+                f"识别成功：当前底图 = 「{scene_name}」（识别结果：{recognized}）")
+            self.hint.setText("场景识别成功")
+            return
+
+        self.scene_match_state.setText("识别失败")
+        set_prop(self.scene_match_state, "tag", "error")
+        lines: list[str] = []
+        if recognized:
+            lines.append(f"识别结果：{recognized}（与当前场景「{scene_name}」不一致）")
+        symbols = failure.get("symbols") or []
+        reason = str(failure.get("reason") or "")
+        if reason == "no_symbol" or not symbols:
+            lines.append("该场景没有标志元素，无法匹配；请勾选至少一个元素的「标志元素」。")
+        else:
+            lines.append(f"当前场景标志元素（{len(symbols)} 个）：")
+            for item in symbols:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "")
+                max_score = item.get("max_score")
+                threshold = item.get("threshold")
+                if max_score is not None and threshold is not None:
+                    line = (f"标志元素「{name}」：最高相似度 {float(max_score):.3f}"
+                            f" {'≥' if item.get('hit') else '<'} 阈值 {float(threshold):.3f}")
+                    roi = item.get("roi")
+                    if isinstance(roi, (list, tuple)) and len(roi) == 4:
+                        line += (f"；ROI (x={int(roi[0])}, y={int(roi[1])}, "
+                                 f"w={int(roi[2])}, h={int(roi[3])})")
+                    if not item.get("hit"):
+                        line += f"；建议阈值 ≤ {float(max_score):.3f}"
+                else:
+                    line = f"标志元素「{name}」：未命中"
+                    if item.get("reason"):
+                        line += f"（{item.get('reason')}）"
+                lines.append(line)
+            if failure.get("error"):
+                lines.append(f"诊断提示：{failure.get('error')}")
+
+            for item in symbols:
+                if not isinstance(item, dict) or not item.get("heatmap_available"):
+                    continue
+                element_id = str(item.get("element_id") or "")
+                if not element_id:
+                    continue
+                self._heatmap_meta[element_id] = item
+                button = compact_button(f"查看「{item.get('name') or ''}」热力图")
+                button.clicked.connect(
+                    lambda _checked=False, eid=element_id: self._request_heatmap(eid))
+                self.scene_heatmap_layout.addWidget(button)
+            if self._heatmap_meta:
+                self.scene_heatmap_box.setVisible(True)
+
+        self.scene_match_result.setText("\n".join(lines))
+        self.hint.setText("场景识别失败")
+
+    def _request_heatmap(self, element_id: str) -> None:
+        if not self._require_http():
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        self._pending_heatmap_element = element_id
+        self.hint.setText("正在加载模板匹配热力图…")
+        self._http.get_bytes(
+            f"{ROUTE_SCENES}/{self._scene_id}/match-heatmap/{element_id}", timeout=20.0)
+
+    def _open_heatmap_dialog(self, element_id: str, pixmap: QPixmap) -> None:
+        info = dict(self._heatmap_meta.get(element_id) or {})
+        dialog = MatchHeatmapDialog(pixmap, info, self)
+
+        def _cleanup(_result: int = 0, target=dialog) -> None:
+            if target in self._heatmap_dialogs:
+                self._heatmap_dialogs.remove(target)
+
+        dialog.finished.connect(_cleanup)
+        self._heatmap_dialogs.append(dialog)
+        dialog.show()
+        self.hint.setText("模板匹配热力图已打开")
+
     def _show_result(self, title: str, result: dict) -> None:
-        """匹配/OCR 结果内联展示（2026-12-08：modal 消息框会卡住事件循环，去掉）。"""
-        lines = [f"{key}: {value}" for key, value in result.items()
-                 if key not in ("results",)]
-        results = result.get("results")
-        if isinstance(results, list):
-            lines.append(f"识别到 {len(results)} 条文本")
-            for item in results[:10]:
-                if isinstance(item, dict):
-                    lines.append(f"  · {item.get('text', '')}")
-            if len(results) > 10:
-                lines.append("…（完整结果见日志）")
-        text = "\n".join(lines) or "（无内容）"
-        target = (self.scene_match_result if title == "场景识别"
-                  else self.element_match_result)
-        target.setText(f"[{title}]\n{text}")
+        """元素匹配/OCR 结果内联展示（人类可读，不再打印 JSON/放 modal）。"""
+        text = ""
+        if title == "元素 OCR 识别":
+            results = result.get("results")
+            if not result.get("ok", True) or result.get("error"):
+                text = f"识别失败：{result.get('error') or '请求失败'}"
+            elif isinstance(results, list):
+                if results:
+                    text = f"识别成功：识别到 {len(results)} 条文本\n"
+                    rows = []
+                    for item in results[:10]:
+                        if isinstance(item, dict):
+                            box = item.get("box") or []
+                            pos = ""
+                            if len(box) == 4:
+                                pos = (f"（x={int(box[0])}, y={int(box[1])}, "
+                                       f"w={int(box[2] - box[0])}, "
+                                       f"h={int(box[3] - box[1])}）")
+                            rows.append(f"· {item.get('text', '')}{pos}")
+                    text += "\n".join(rows)
+                    if len(results) > 10:
+                        text += "\n…（完整结果见日志）"
+                else:
+                    text = "识别成功：未识别到文本"
+            else:
+                text = "识别成功：无文本结果"
+        else:
+            positions = result.get("positions") or []
+            if not result.get("ok", True) or result.get("error"):
+                text = f"匹配失败：{result.get('error') or '请求失败'}"
+            elif result.get("matched"):
+                count = int(result.get("count") or len(positions) or 0)
+                text = f"匹配成功：找到 {count} 处"
+                lines = []
+                for pos in positions[:10]:
+                    if isinstance(pos, (list, tuple)) and len(pos) == 4:
+                        lines.append(
+                            f"· (x={int(pos[0])}, y={int(pos[1])}, "
+                            f"w={int(pos[2] - pos[0])}, h={int(pos[3] - pos[1])})")
+                if lines:
+                    text += "\n" + "\n".join(lines)
+            else:
+                text = "匹配失败：未找到模板匹配结果"
+
+        target = self.element_match_result
+        target.setText(text or "（无结果）")
         # 无论成功失败都恢复按钮，避免"识别一次后按钮永远置灰"
         self.scene_match_btn.setEnabled(True)
         self.match_btn.setEnabled(True)
