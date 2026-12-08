@@ -118,6 +118,19 @@ type build\release\log\launcher.log
 | `inno` 步骤 | ⏳ Inno Setup 6 已装（`D:\Program Files (x86)\Inno Setup 6\ISCC.exe`）；U4b 收口后由 AI 预演、用户最终执行发布（R2 暂缓） |
 | release 体积 | 517MB（U4a 时含 frontend/dist；U4b 起不再携带，待重建后重测） |
 
+### 4.2 v0.18.2 本地预演打包记录（2026-12-08）
+
+用户 Q1 已确认"本地预演打包（不上传、不推送）"。
+
+| 步骤 | 结果 |
+|---|---|
+| 版本 bump | `0.18.1 → 0.18.2`（`.cz.toml`、`_version.py`、本地 tag `v0.18.2`；commitizen CLI 在本机安全软件负载下挂起，手动等价更新） |
+| `build_release.py assemble` | ✅ 组装 516MB；`_check_release_no_frontend` 通过（**不含 frontend/**）；`_check_release_ui` 通过（ui 源码 + PySide6 + release 内真实 `import ui.main`）；OCR 模型 29.7MB |
+| `build_release.py inno` | ✅ `build/out/XuanInstaller_V0.18.2.exe` **149.1MB**（旧无 Qt 版 117.4MB；Qt 瘦身后增量约 32MB） |
+| 安装包内容 | Xuan.exe + `_internal/venv` + backend + ui + src + bin/ppocrv5；**无 frontend** |
+| ⚠️ 已知限制 | 本机 VaultPlugin/LiteMonitor 等安全软件占用异常，PyInstaller 重建引导器时 `import PyInstaller` 挂起 >3min，故本次预演沿用了 **U4a 版引导器**（U4b-1 的 launcher Qt-only 改动未进包）。环境正常后需重跑一次：`build_release.py launcher assemble inno` |
+| 教训 | **改了 `launcher.py` 必须重跑 `launcher` 步骤**；`assemble` 只复用 `build/dist`，增量组装会沿用旧引导器 |
+
 ## 5. 回归批次与 `frontend/` 的关系（v18）
 
 > v18 起 `frontend/` **未跟踪**（`.gitignore` 忽略）、安装包不携带。回归批中仍有一批
