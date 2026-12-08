@@ -118,7 +118,14 @@ type build\release\log\launcher.log
 | `inno` 步骤 | ⏳ Inno Setup 6 已装（`D:\Program Files (x86)\Inno Setup 6\ISCC.exe`）；U4b 收口后由 AI 预演、用户最终执行发布（R2 暂缓） |
 | release 体积 | 517MB（U4a 时含 frontend/dist；U4b 起不再携带，待重建后重测） |
 
-## 5. 发布
+## 5. 回归批次与 `frontend/` 的关系（v18）
+
+> v18 起 `frontend/` **未跟踪**（`.gitignore` 忽略）、安装包不携带。回归批中仍有一批
+> "旧前端源码接线"脚本（如 `verify_api_endpoints_split.py`、`verify_feedback_system_log.py`）
+> 读取本地 `frontend/` 做历史对照；这些脚本已加守卫：目录不存在时**只跳过 frontend
+> 相关测试类**，后端用例照常执行。本地保留该目录的机器上，它们仍全量运行。
+
+## 6. 发布
 
 1. 用户执行：`git push origin dev` / `v18` / `git push origin vX.Y.Z`；
 2. GitHub Release 上传 `XuanInstaller_<version>.exe`，写更新说明（引用
@@ -130,6 +137,6 @@ type build\release\log\launcher.log
 
 | 项 | 说明 |
 |---|---|
-| `frontend/` 处置 | **2026-12-08 用户约定**：v18 不需要 Vue 回退 → 安装包**不携带** `frontend/`，仓库**停止跟踪**该目录（本地保留作 M7 parity 参照）；同时去掉 `launcher.py` 的 vue 回退与后端 SPA 中间件。删除本地目录需用户最后确认（见 v18 计划 Q3） |
+| `frontend/` 处置（U4b-2 已停止跟踪） | **2026-12-08 用户约定**：v18 不需要 Vue 回退 → 安装包**不携带** `frontend/`，仓库**停止跟踪**该目录（本地保留作 M7 parity 参照）；同时去掉 `launcher.py` 的 vue 回退与后端 SPA 中间件。删除本地目录需用户最后确认（见 v18 计划 Q3） |
 | `v0.18.2` 版本号 | 当前 `_version.py = 0.18.1`，dev 已领先 80+ 提交；打安装包前先 `commitizen bump --increment patch` |
 | 安装包体积 | Qt 运行时约 +110MB（已瘦身 ~112MB），预期安装包 ~240MB；如需再降可评估 `PySide6` 二次裁剪（风险高，需真机回归） |
