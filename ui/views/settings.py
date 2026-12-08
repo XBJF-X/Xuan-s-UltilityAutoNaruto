@@ -21,14 +21,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
     QWidget,
 )
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
-from ui.widgets.common import content_form, fit_combo, fit_content, text_button
+from ui.widgets.common import compact_button, content_form, fit_combo, fit_content
+from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.spin import NoWheelSpinBox
 
 SECTION = "助手设置"
@@ -143,10 +144,10 @@ class SettingsPage(QWidget):
         head.addWidget(self.hint)
         head.addStretch(1)
 
-        self.reload_btn = text_button("重新载入")
+        self.reload_btn = compact_button("重新载入")
         self.reload_btn.clicked.connect(self._on_reload)
         head.addWidget(self.reload_btn)
-        self.save_btn = text_button("保存修改", "CheckCircleOutlined", "primary")
+        self.save_btn = compact_button("保存修改", "CheckCircleOutlined", accent=True)
         self.save_btn.clicked.connect(self._on_save)
         head.addWidget(self.save_btn)
         root.addLayout(head)
@@ -166,6 +167,11 @@ class SettingsPage(QWidget):
         root.addWidget(self.status)
 
     # ---------------------------------------------------------------- 数据
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后统一 dense（动态重建/顶层 polish 都可能改变控件高度）。"""
+        super().showEvent(event)
+        dense_form(self)
+
     def set_values(self, data: dict[str, dict[str, str]]) -> None:
         self._values = data or {}
         sections = [name for name, items in self._values.items() if items]
@@ -205,6 +211,7 @@ class SettingsPage(QWidget):
                 self._rows.append(_Row(section_name, key, kind, widget, str(value),
                                        sensitive=str(value or "") == SENSITIVE_MASK))
             panel_layout.addLayout(form)
+            dense_form(panel)
             self.container_layout.addWidget(panel)
 
         self.container_layout.addStretch(1)
@@ -239,7 +246,7 @@ class SettingsPage(QWidget):
             _widen(edit)
             if hint:
                 edit.setToolTip(hint)
-            browse = text_button("浏览…")
+            browse = compact_button("浏览…")
             browse.clicked.connect(lambda _=False, e=edit, k=key: self._browse(e, k))
             row.addWidget(edit, 1)
             row.addWidget(browse)
@@ -251,7 +258,7 @@ class SettingsPage(QWidget):
 
         if key in CHOICES or (_is_int(text) and key in ("每日截图上限", "连点间隔")):
             if key in CHOICES:
-                combo = QComboBox()
+                combo = NoWheelComboBox()
                 combo.setEditable(False)         # 枚举项用下拉框（用户反馈：不要可填输入框）
                 combo.addItems(CHOICES[key])
                 if text and text not in CHOICES[key]:
@@ -295,7 +302,7 @@ class SettingsPage(QWidget):
         _widen(edit)
         if hint:
             edit.setToolTip(hint)
-        reveal = text_button("显示")
+        reveal = compact_button("显示")
         reveal.setToolTip("显示当前值（明文只在本机接口返回，不写日志）")
         reveal.clicked.connect(lambda _=False, k=key: self.reveal_requested.emit(SECTION, k))
         row.addWidget(edit, 1)

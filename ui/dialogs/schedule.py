@@ -14,13 +14,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import QTime, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidget,
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
 from ui.resources.theme import px
-from ui.widgets.common import text_button
+from ui.widgets.common import compact_button
+from ui.widgets.controls import NoWheelComboBox, dense_form
 
 #: 预约列表刷新间隔（后端到点触发后条目会自己消失）
 REFRESH_MS = 5000
@@ -66,7 +67,7 @@ class ScheduleStartDialog(QDialog):
         # 默认 5 分钟后：比"整点"更接近用户随手预约的真实意图
         self.time_edit.setTime(QTime.currentTime().addSecs(300))
         row_time.addWidget(self.time_edit)
-        self.day_box = QComboBox()
+        self.day_box = NoWheelComboBox()
         self.day_box.setEditable(False)
         for label, _value in DAY_CHOICES:
             self.day_box.addItem(label)
@@ -81,7 +82,7 @@ class ScheduleStartDialog(QDialog):
 
         row_btn = QHBoxLayout()
         row_btn.addStretch(1)
-        self.submit_btn = text_button("预约启动", "RefreshOutlined", "primary")
+        self.submit_btn = compact_button("预约启动", "RefreshOutlined", accent=True)
         self.submit_btn.clicked.connect(self._on_submit)
         row_btn.addWidget(self.submit_btn)
         root.addLayout(row_btn)
@@ -98,14 +99,15 @@ class ScheduleStartDialog(QDialog):
         self.list_widget = QListWidget()
         root.addWidget(self.list_widget, 1)
         row_cancel = QHBoxLayout()
-        self.cancel_btn = text_button("取消选中的预约")
+        self.cancel_btn = compact_button("取消选中的预约")
         self.cancel_btn.clicked.connect(self._on_cancel)
         row_cancel.addWidget(self.cancel_btn)
         row_cancel.addStretch(1)
-        close = text_button("关闭")
+        close = compact_button("关闭")
         close.clicked.connect(self.accept)
         row_cancel.addWidget(close)
         root.addLayout(row_cancel)
+        dense_form(self)
 
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
@@ -125,6 +127,11 @@ class ScheduleStartDialog(QDialog):
             "day": DAY_CHOICES[self.day_box.currentIndex()][1],
             "start_scheduler": bool(self.start_scheduler.isChecked()),
         }
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
+        super().showEvent(event)
+        dense_form(self)
 
     def refresh(self) -> None:
         if self._http is not None:

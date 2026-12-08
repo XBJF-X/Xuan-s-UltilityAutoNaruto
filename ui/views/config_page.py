@@ -25,14 +25,15 @@ import re
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QProgressBar, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
 from ui.widgets.common import (
-    content_form, fit_combo, fit_content, hint_label, icon_button, text_button,
+    compact_button, content_form, fit_combo, fit_content, hint_label, icon_button,
 )
+from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.spin import NoWheelSpinBox
 
 SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
@@ -96,10 +97,10 @@ class ConfigSettingsPage(QWidget):
         title.setProperty("role", "title")
         head.addWidget(title)
         head.addStretch(1)
-        self.reload_btn = text_button("重新载入")
+        self.reload_btn = compact_button("重新载入")
         self.reload_btn.clicked.connect(self._on_reload)
         head.addWidget(self.reload_btn)
-        self.save_btn = text_button("保存", "CheckCircleOutlined", "primary")
+        self.save_btn = compact_button("保存", "CheckCircleOutlined", accent=True)
         self.save_btn.clicked.connect(self._on_save)
         head.addWidget(self.save_btn)
         root.addLayout(head)
@@ -129,14 +130,20 @@ class ConfigSettingsPage(QWidget):
         root.addWidget(self.hint)
 
         self._apply_mode_visibility()
+        dense_form(self)
         self._keymap_pending = False
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
+        super().showEvent(event)
+        dense_form(self)
+
     # ---------------------------------------------------------------- 分区
     def _build_connection(self) -> QFrame:
         panel, form = _panel("连接")
-        self.serial = QComboBox()
+        self.serial = NoWheelComboBox()
         self.serial.setEditable(False)
         fit_combo(self.serial)
         current = str(self.fields.get("串口") or "")
@@ -146,7 +153,7 @@ class ConfigSettingsPage(QWidget):
         serial_layout.setContentsMargins(0, 0, 0, 0)
         serial_layout.setSpacing(px(6))
         serial_layout.addWidget(self.serial, 1)
-        pick = text_button("串口列表")
+        pick = compact_button("串口列表")
         pick.clicked.connect(self._open_serial_list)
         serial_layout.addWidget(pick)
         form.addRow(QLabel("串口"), serial_row)
@@ -161,7 +168,7 @@ class ConfigSettingsPage(QWidget):
 
     def _build_screenshot(self) -> QFrame:
         panel, form = _panel("截图")
-        self.screen_mode = QComboBox()
+        self.screen_mode = NoWheelComboBox()
         self.screen_mode.setEditable(False)
         fit_combo(self.screen_mode)
         for label, value in SCREEN_MODES:
@@ -208,7 +215,7 @@ class ConfigSettingsPage(QWidget):
         self.password.setPlaceholderText(
             "已配置（留空不修改）" if self._password_masked else "六位数字，留空表示没有")
         row.addWidget(self.password)
-        self.password_reveal_btn = text_button("显示")
+        self.password_reveal_btn = compact_button("显示")
         self.password_reveal_btn.setToolTip("显示当前二级密码（明文只在本机接口返回，不写日志）")
         self.password_reveal_btn.setVisible(self._password_masked)
         self.password_reveal_btn.clicked.connect(self._reveal_password)
@@ -252,7 +259,7 @@ class ConfigSettingsPage(QWidget):
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(px(6))
         row_layout.addWidget(self.keymap_label, 1)
-        self.keymap_btn = text_button("打开键位配置")
+        self.keymap_btn = compact_button("打开键位配置")
         self.keymap_btn.clicked.connect(self._open_keymap)
         row_layout.addWidget(self.keymap_btn)
         form.addRow(QLabel("键位"), row)
@@ -272,7 +279,7 @@ class ConfigSettingsPage(QWidget):
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(px(6))
-        self.clean_btn = text_button("清理残留触点")
+        self.clean_btn = compact_button("清理残留触点")
         self.clean_btn.clicked.connect(self._clean_contacts)
         row_layout.addWidget(self.clean_btn)
         row_layout.addStretch(1)

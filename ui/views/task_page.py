@@ -15,13 +15,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout,
     QWidget,
 )
 
 from ui.resources.theme import px
+from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.common import (
-    add_hint_row, content_form, fit_combo, fit_content, icon_button, text_button,
+    add_hint_row, compact_button, content_form, fit_combo, fit_content, icon_button,
 )
 from ui.widgets.spin import NoWheelSpinBox
 from ui.widgets.switch import LineSwitch
@@ -72,7 +73,7 @@ class TaskParamsPage(QWidget):
         title.setProperty("role", "title")
         head.addWidget(title)
         head.addStretch(1)
-        self.save_btn = text_button("保存", "CheckCircleOutlined", "primary")
+        self.save_btn = compact_button("保存", "CheckCircleOutlined", accent=True)
         self.save_btn.clicked.connect(self._on_save)
         self.save_btn.setEnabled(bool(schema))
         head.addWidget(self.save_btn)
@@ -138,6 +139,12 @@ class TaskParamsPage(QWidget):
         self.hint = QLabel("")
         self.hint.setProperty("role", "tertiary")
         root.addWidget(self.hint)
+        dense_form(self)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
+        super().showEvent(event)
+        dense_form(self)
 
     # ---------------------------------------------------------------- 控件
     @staticmethod
@@ -164,7 +171,7 @@ class TaskParamsPage(QWidget):
             switch.setChecked(str(on).strip().lower() in ("1", "true", "yes", "on"))
             return switch
         if kind == "COMBOX":
-            combo = QComboBox()
+            combo = NoWheelComboBox()
             combo.setEditable(False)
             for index, text in enumerate(spec.get("枚举列表") or []):
                 combo.addItem(str(text), index)

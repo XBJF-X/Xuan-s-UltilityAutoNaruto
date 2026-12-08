@@ -1,24 +1,28 @@
 # -*- coding: utf-8 -*-
-"""元素新建/编辑对话框（M7 S2.1d，对齐旧前端 ResourceManager.vue 的元素弹窗）。
+"""新建元素弹窗（2026-12-08 精简版）。
 
-旧前端元素弹窗字段（原样保留语义）：
-    名称 / 所属场景（编辑时禁用）/ 元素类型 / 匹配方式 / 阈值 /
-    比例 X、Y / ROI X、Y、宽、高 / OCR 阈值 / 坐标 X、Y / 点击坐标（symbol）
+用户要求：新建时只填必要字段，其余参数全部走默认值，创建后在场景编辑器右侧
+属性面板里再调整。因此这里只保留：
+* 元素名称；
+* 元素类型（IMG / 坐标 / OCR）；
+* 标志元素（绿色拨杆；勾选后名称自动改为「标志」）。
 
-> 图片不在本弹窗里设置（旧前端也是在「场景编辑器」里通过「选择图片」上传）；
-> 坐标/ROI 的数字输入保留（旧前端弹窗就是数字输入），画布点选在场景编辑器里做，
-> 两者最终写同一批字段。
+默认值见 ``DEFAULT_ELEMENT``：模板匹配、阈值 0.8、比例 0.5/0.5、ROI 全屏
+（按传入底图尺寸）、OCR 阈值 0.6、坐标 0/0。
+
+> 注意：`symbol` 是「场景标志元素」语义，不是"点击坐标"（旧文案有误，已删除）。
 """
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QSpinBox, QVBoxLayout, QWidget,
+    QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
-from ui.widgets.common import text_button
+from ui.widgets.common import compact_button
+from ui.widgets.controls import NoWheelComboBox, dense_form, make_dense
+from ui.widgets.switch import LineSwitch
 
 #: 元素类型（与后端 core/enums.py ElementType 对齐）
 ELEMENT_TYPES = (
@@ -26,7 +30,7 @@ ELEMENT_TYPES = (
     ("坐标 (COORDINATE)", 1),
     ("OCR 区域 (OCR_AREA)", 2),
 )
-#: 匹配方式（后端 MatchType）
+#: 匹配方式（后端 MatchType；新建默认模板匹配，编辑器里可改）
 MATCH_TYPES = (
     ("模板匹配 (TEMPLATE)", 0),
     ("SIFT 特征匹配", 1),
@@ -51,36 +55,8 @@ DEFAULT_ELEMENT = {
 }
 
 
-def _double_spin(minimum: float, maximum: float, step: float,
-                 decimals: int = 2) -> QDoubleSpinBox:
-    spin = QDoubleSpinBox()
-    spin.setRange(minimum, maximum)
-    spin.setSingleStep(step)
-    spin.setDecimals(decimals)
-    spin.setMaximumWidth(px(110))
-    return spin
-
-
-def _int_spin(minimum: int, maximum: int) -> QSpinBox:
-    spin = QSpinBox()
-    spin.setRange(minimum, maximum)
-    spin.setMaximumWidth(px(110))
-    return spin
-
-
-def _pair(first: QWidget, second: QWidget) -> QWidget:
-    row = QWidget()
-    layout = QHBoxLayout(row)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(px(6))
-    layout.addWidget(first)
-    layout.addWidget(second)
-    layout.addStretch(1)
-    return row
-
-
 class ElementDialog(QDialog):
-    """元素新建/编辑弹窗（字段与旧前端一致）。"""
+    """新建元素弹窗（只保留名称/类型/标志元素，其余用默认值）。"""
 
     def __init__(self, element: dict | None = None,
                  scenes: list[dict] | None = None,
@@ -90,179 +66,115 @@ class ElementDialog(QDialog):
                  type_defaults: bool = False,
                  base_size: tuple[int, int] = (1600, 900)) -> None:
         super().__init__(parent)
+        # 兼容旧调用签名：本弹窗已不再承担"编辑"职责（编辑在场景编辑器内联完成）
         self._element = dict(element) if element else None
-        self._scenes = list(scenes or [])
-        self._editing = self._element is not None
-        #: 类型切换时是否重置为该类型默认值（旧前端"场景编辑器"的新建弹窗行为）
-        self._type_defaults = bool(type_defaults) and not self._editing
-        self._base_size = base_size
-        self.setWindowTitle("编辑元素" if self._editing else "新建元素")
-        self.resize(px(560), px(640))
+        self._scene_id = str(scene_id or "")
+        self._base_size = base_size or (1600, 900)
+        self._type_defaults = bool(type_defaults)
+        self.setWindowTitle("新建元素")
+        self.resize(px(430), px(260))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(14), px(16), px(14))
         root.setSpacing(px(10))
-        title = QLabel("编辑元素" if self._editing else "新建元素")
+        title = QLabel("新建元素")
         title.setProperty("role", "title")
         root.addWidget(title)
 
         form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         form.setHorizontalSpacing(px(10))
-        form.setVerticalSpacing(px(6))
+        form.setVerticalSpacing(px(8))
 
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("元素名称")
+        make_dense(self.name_edit)
         form.addRow("元素名称：", self.name_edit)
-        self.scene_box = QComboBox()
-        for scene in self._scenes:
-            self.scene_box.addItem(str(scene.get("name", scene.get("id", ""))),
-                                   str(scene.get("id", "")))
-        if scene_id:
-            index = self.scene_box.findData(scene_id)
-            if index >= 0:
-                self.scene_box.setCurrentIndex(index)
-        self.scene_box.setEnabled(not self._editing)
-        form.addRow("所属场景：", self.scene_box)
-        self.type_box = QComboBox()
+
+        self.type_box = NoWheelComboBox()
         for label, value in ELEMENT_TYPES:
             self.type_box.addItem(label, value)
+        make_dense(self.type_box)
         form.addRow("元素类型：", self.type_box)
-        self.match_box = QComboBox()
-        for label, value in MATCH_TYPES:
-            self.match_box.addItem(label, value)
-        form.addRow("匹配方式：", self.match_box)
-        self.threshold_spin = _double_spin(0.0, 1.0, 0.01)
-        form.addRow("阈值：", self.threshold_spin)
-        self.ratio_x_spin = _double_spin(0.0, 1.0, 0.01, 3)
-        self.ratio_y_spin = _double_spin(0.0, 1.0, 0.01, 3)
-        form.addRow("比例 X/Y：", _pair(self.ratio_x_spin, self.ratio_y_spin))
-        self.roi_x_spin = _int_spin(-99999, 99999)
-        self.roi_y_spin = _int_spin(-99999, 99999)
-        self.roi_w_spin = _int_spin(-99999, 99999)
-        self.roi_h_spin = _int_spin(-99999, 99999)
-        self.roi_row = _pair(self.roi_x_spin, self.roi_y_spin)
-        roi_row2 = _pair(self.roi_w_spin, self.roi_h_spin)
-        roi_box = QWidget()
-        roi_layout = QVBoxLayout(roi_box)
-        roi_layout.setContentsMargins(0, 0, 0, 0)
-        roi_layout.setSpacing(px(4))
-        roi_layout.addWidget(self.roi_row)
-        roi_layout.addWidget(roi_row2)
-        form.addRow("ROI X/Y、宽/高：", roi_box)
-        self.ocr_spin = _double_spin(0.0, 1.0, 0.05)
-        form.addRow("OCR 阈值：", self.ocr_spin)
-        self.coord_x_spin = _int_spin(-99999, 99999)
-        self.coord_y_spin = _int_spin(-99999, 99999)
-        form.addRow("坐标 X/Y：", _pair(self.coord_x_spin, self.coord_y_spin))
-        self.symbol_check = QCheckBox("点击坐标（symbol）")
-        form.addRow("点击坐标：", self.symbol_check)
+
+        self.symbol_switch = LineSwitch(track_width=px(46), height=px(26))
+        self.symbol_switch.setToolTip("勾选后该元素作为场景的标志元素，名称自动改为「标志」")
+        self.symbol_switch.toggled.connect(self._on_symbol_toggled)
+        form.addRow("标志元素：", self.symbol_switch)
         root.addLayout(form)
 
-        self.hint = QLabel("")
-        self.hint.setProperty("role", "tertiary")
-        self.hint.setWordWrap(True)
-        root.addWidget(self.hint)
+        hint = QLabel("其余参数使用默认值（模板匹配/阈值 0.8/比例 0.5/ROI 全屏等），"
+                      "创建后可在场景编辑器右侧属性面板修改。")
+        hint.setProperty("role", "tertiary")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
         root.addStretch(1)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
-        cancel = text_button("取消")
+        cancel = compact_button("取消")
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
-        self.ok_btn = text_button("确定", None, "primary")
+        self.ok_btn = compact_button("确定", None, accent=True)
         self.ok_btn.clicked.connect(self._on_accept)
         footer.addWidget(self.ok_btn)
         root.addLayout(footer)
 
+        self.type_box.currentIndexChanged.connect(self._on_type_changed)
         self._load(DEFAULT_ELEMENT)
         if self._element:
+            # 兼容旧调用：只回填名称/类型/标志，不再展示被移除的字段
             self._load(self._element)
-        elif self._type_defaults:
-            self.type_box.currentIndexChanged.connect(self._on_type_changed)
-            self._on_type_changed(self.type_box.currentIndex())
+        # 布局完成后再统一 dense 一次：QSS repolish 会重置最小高度（实测 29→32）
+        dense_form(self)
 
-    # ---------------------------------------------------------------- 数据
+    def showEvent(self, event) -> None:  # noqa: N802
+        """显示后再套一次 dense：顶层窗口首次 polish 会按 QSS 重置最小高度。"""
+        super().showEvent(event)
+        dense_form(self)
+
+    # ---------------------------------------------------------------- 行为
     def _on_type_changed(self, _index: int) -> None:
-        """旧前端 onCreateTypeChange：切换类型时重置为该类型默认值。"""
-        if not self._type_defaults or self._editing:
+        """切换类型时重置标志元素（旧前端 onCreateTypeChange 语义）。"""
+        if not self._type_defaults:
             return
-        element_type = int(self.type_box.currentData())
-        width, height = self._base_size
-        self.symbol_check.setChecked(False)
-        self.match_box.setCurrentIndex(0)
-        self.threshold_spin.setValue(0.8)
-        self.ratio_x_spin.setValue(0.5)
-        self.ratio_y_spin.setValue(0.5)
-        self.ocr_spin.setValue(0.6)
-        self.coord_x_spin.setValue(0)
-        self.coord_y_spin.setValue(0)
-        if element_type in (0, 2):
-            # IMG / OCR：ROI 默认全屏（可后续框选）
-            self.roi_x_spin.setValue(0)
-            self.roi_y_spin.setValue(0)
-            self.roi_w_spin.setValue(int(width))
-            self.roi_h_spin.setValue(int(height))
+        self.symbol_switch.setChecked(False)
+
+    def _on_symbol_toggled(self, checked: bool) -> None:
+        """勾选标志元素 → 名称默认改成「标志」；取消且未改过则清空。"""
+        if checked:
+            self.name_edit.setText("标志")
+        elif self.name_edit.text().strip() == "标志":
+            self.name_edit.clear()
 
     def _load(self, values: dict) -> None:
         self.name_edit.setText(str(values.get("name", "")))
-        self.symbol_check.setChecked(bool(values.get("symbol")))
+        self.symbol_switch.setChecked(bool(values.get("symbol")))
         index = self.type_box.findData(int(values.get("element_type") or 0))
         if index >= 0:
             self.type_box.setCurrentIndex(index)
-        index = self.match_box.findData(int(values.get("match_type") or 0))
-        if index >= 0:
-            self.match_box.setCurrentIndex(index)
-        for spin, key in (
-            (self.threshold_spin, "threshold"),
-            (self.ratio_x_spin, "ratio_x"),
-            (self.ratio_y_spin, "ratio_y"),
-            (self.ocr_spin, "ocr_min_score"),
-        ):
-            value = values.get(key)
-            if value is not None:
-                spin.setValue(float(value))
-        for spin, key in (
-            (self.roi_x_spin, "roi_x"),
-            (self.roi_y_spin, "roi_y"),
-            (self.roi_w_spin, "roi_width"),
-            (self.roi_h_spin, "roi_height"),
-            (self.coord_x_spin, "coordinate_x"),
-            (self.coord_y_spin, "coordinate_y"),
-        ):
-            value = values.get(key)
-            if value is not None:
-                spin.setValue(int(value))
 
     def _on_accept(self) -> None:
         if not self.name_edit.text().strip():
-            self.hint.setText("元素名称不能为空")
-            return
-        if not self._editing and not self.scene_id():
-            self.hint.setText("请选择所属场景")
+            self.name_edit.setFocus()
             return
         self.accept()
 
     def scene_id(self) -> str:
-        return str(self.scene_box.currentData() or "")
+        return self._scene_id
 
     def payload(self) -> dict:
-        return {
+        """返回包含默认值的完整新建请求体（scene_id 由调用方补）。"""
+        width, height = self._base_size
+        payload = dict(DEFAULT_ELEMENT)
+        payload.update({
             "name": self.name_edit.text().strip(),
-            "symbol": bool(self.symbol_check.isChecked()),
+            "symbol": bool(self.symbol_switch.isChecked()),
             "element_type": int(self.type_box.currentData()),
-            "match_type": int(self.match_box.currentData()),
-            "threshold": float(self.threshold_spin.value()),
-            "ratio_x": float(self.ratio_x_spin.value()),
-            "ratio_y": float(self.ratio_y_spin.value()),
-            "roi_x": int(self.roi_x_spin.value()),
-            "roi_y": int(self.roi_y_spin.value()),
-            "roi_width": int(self.roi_w_spin.value()),
-            "roi_height": int(self.roi_h_spin.value()),
-            "ocr_min_score": float(self.ocr_spin.value()),
-            "coordinate_x": int(self.coord_x_spin.value()),
-            "coordinate_y": int(self.coord_y_spin.value()),
-        }
+            "roi_width": int(width),
+            "roi_height": int(height),
+        })
+        return payload
 
 
 __all__ = ["ElementDialog", "ELEMENT_TYPES", "MATCH_TYPES", "DEFAULT_ELEMENT"]
