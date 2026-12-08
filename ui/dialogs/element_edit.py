@@ -85,11 +85,17 @@ class ElementDialog(QDialog):
     def __init__(self, element: dict | None = None,
                  scenes: list[dict] | None = None,
                  scene_id: str = "",
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None,
+                 *,
+                 type_defaults: bool = False,
+                 base_size: tuple[int, int] = (1600, 900)) -> None:
         super().__init__(parent)
         self._element = dict(element) if element else None
         self._scenes = list(scenes or [])
         self._editing = self._element is not None
+        #: 类型切换时是否重置为该类型默认值（旧前端"场景编辑器"的新建弹窗行为）
+        self._type_defaults = bool(type_defaults) and not self._editing
+        self._base_size = base_size
         self.setWindowTitle("编辑元素" if self._editing else "新建元素")
         self.resize(px(560), px(640))
 
@@ -172,8 +178,32 @@ class ElementDialog(QDialog):
         self._load(DEFAULT_ELEMENT)
         if self._element:
             self._load(self._element)
+        elif self._type_defaults:
+            self.type_box.currentIndexChanged.connect(self._on_type_changed)
+            self._on_type_changed(self.type_box.currentIndex())
 
     # ---------------------------------------------------------------- 数据
+    def _on_type_changed(self, _index: int) -> None:
+        """旧前端 onCreateTypeChange：切换类型时重置为该类型默认值。"""
+        if not self._type_defaults or self._editing:
+            return
+        element_type = int(self.type_box.currentData())
+        width, height = self._base_size
+        self.symbol_check.setChecked(False)
+        self.match_box.setCurrentIndex(0)
+        self.threshold_spin.setValue(0.8)
+        self.ratio_x_spin.setValue(0.5)
+        self.ratio_y_spin.setValue(0.5)
+        self.ocr_spin.setValue(0.6)
+        self.coord_x_spin.setValue(0)
+        self.coord_y_spin.setValue(0)
+        if element_type in (0, 2):
+            # IMG / OCR：ROI 默认全屏（可后续框选）
+            self.roi_x_spin.setValue(0)
+            self.roi_y_spin.setValue(0)
+            self.roi_w_spin.setValue(int(width))
+            self.roi_h_spin.setValue(int(height))
+
     def _load(self, values: dict) -> None:
         self.name_edit.setText(str(values.get("name", "")))
         self.symbol_check.setChecked(bool(values.get("symbol")))

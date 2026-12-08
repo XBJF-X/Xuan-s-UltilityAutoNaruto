@@ -28,6 +28,7 @@ from ui.resources import icons
 from ui.resources.theme import COLORS, px, qss
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
 from ui.views.resource_page import ResourcePage
+from ui.views.scene_editor import SceneEditorPage
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
@@ -328,6 +329,9 @@ class MainWindow(QMainWindow):
         self.resource_page = ResourcePage(http=None)
         self.resource_page.back.connect(self._back_to_home)
         self.topbar.graph.connect(self.open_resource)
+        # 场景编辑器（M7 S2.2a；入口暂由 --page editor / 后续场景图双击进入）
+        self.scene_editor = SceneEditorPage(http=None)
+        self.scene_editor.back.connect(self._back_to_home)
 
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
@@ -415,6 +419,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.detail)
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.resource_page)
+        self.stack.addWidget(self.scene_editor)
         self._home = home_page
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
@@ -428,6 +433,7 @@ class MainWindow(QMainWindow):
             self._http.failed.connect(self._on_http_failed)
             # 场景资源页后建：把同一个 HTTP 客户端注入（它自己订阅 json/bytes/failed）
             self.resource_page.attach_http(self._http)
+            self.scene_editor.attach_http(self._http)
             self._thumbs = ThumbnailPoller(self._http, self)
             self._thumbs.thumb_ready.connect(self._on_thumb)
             self._ws = WsClient(port, self)
@@ -610,9 +616,14 @@ class MainWindow(QMainWindow):
 
     # ---- 设置页 ----
     def open_resource(self) -> None:
-        """顶栏「场景资源」：打开只读资源库浏览页并加载数据（M7 S2.1 切片）。"""
+        """顶栏「场景资源」：打开资源管理器并加载数据（M7 S2.1d）。"""
         self.stack.setCurrentWidget(self.resource_page)
         self.resource_page.refresh()
+
+    def open_scene_editor(self, scene_id: str = "", name: str = "") -> None:
+        """打开场景编辑器（M7 S2.2a；S2.3 起由场景资源图双击节点调用）。"""
+        self.stack.setCurrentWidget(self.scene_editor)
+        self.scene_editor.open_scene(scene_id, name)
 
     def open_settings(self) -> None:
         self.stack.setCurrentWidget(self.settings_page)

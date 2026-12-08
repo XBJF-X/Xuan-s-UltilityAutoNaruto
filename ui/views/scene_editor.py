@@ -1,0 +1,823 @@
+# -*- coding: utf-8 -*-
+"""场景编辑器（M7 S2.2a 骨架，对齐旧前端 ResourceSceneEditor.vue）。
+
+本切片（S2.2a）已实现：
+* 三栏布局：顶部工具栏 + 左 3/4 画布（底图 fit/缩放/平移/拖入 PNG）+ 右 1/4 元素树与属性；
+* 元素树（根=场景，叶=元素，带类型角标：★标志/IMG/坐标/OCR）；
+* 场景属性：场景名称编辑保存、底图路径/元素数量、识别当前场景；
+* 元素属性：名称/类型/标志/匹配方式/阈值/OCR 阈值可编辑；ROI、Ratio、坐标以标签展示
+  （点选交互在 S2.2b）；查看图片/选择图片/执行匹配/执行 OCR 识别/删除/保存修改；
+* 画布标注：选中元素按旧前端 drawElement 语义绘制（IMG=ROI+附着点、坐标=十字、OCR=ROI）。
+
+S2.2b 待补：ROI 框选、坐标点选、Ratio 点选弹窗、类型切换默认值联动等画布交互
+（按钮已占位且禁用，避免"看起来能点但行为缺失"）。
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QScrollArea, QStackedWidget,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+from ui.api.client import HttpClient
+from ui.dialogs.element_edit import ELEMENT_TYPES, ElementDialog
+from ui.dialogs.image_view import ImageViewDialog
+from ui.resources.theme import px
+from ui.widgets.common import icon_button, set_prop, text_button
+from ui.widgets.scene_canvas import (
+    ELEMENT_TYPE_COORDINATE, ELEMENT_TYPE_IMG, ELEMENT_TYPE_OCR, SceneCanvas,
+)
+
+ROUTE_SCENES = "/api/resource/scenes"
+BADGES = {
+    "symbol": ("★标志", "#d03050"),
+    "img": ("IMG", "#2080f0"),
+    "coord": ("坐标", "#4a4a4a"),
+    "ocr": ("OCR", "#e8820c"),
+}
+TYPE_BADGE_KEY = {ELEMENT_TYPE_IMG: "img",
+                  ELEMENT_TYPE_COORDINATE: "coord",
+                  ELEMENT_TYPE_OCR: "ocr"}
+
+
+def badge_for(element: dict) -> tuple[str, str]:
+    """元素角标文案与颜色（树节点/属性头部共用，语义与旧前端 getBadgeInfo 一致）。"""
+    if element.get("symbol"):
+        return BADGES["symbol"]
+    return BADGES[TYPE_BADGE_KEY.get(int(element.get("element_type") or 0), "img")]
+
+
+class SceneEditorPage(QWidget):
+    """场景编辑器（画布 + 元素树 + 属性面板）。"""
+
+    back = Signal()
+
+    def __init__(self, http: HttpClient | None = None,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._http = http
+        self._scene_id = ""
+        self._scene_name = ""
+        self._elements: list[dict] = []
+        self._element: dict | None = None
+        self._pending_image_element = ""
+        self._pending_scene_lookup = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(px(16), px(12), px(16), px(12))
+        root.setSpacing(px(8))
+
+        # ---- 顶部工具栏 ----
+        top = QHBoxLayout()
+        top.setSpacing(px(8))
+        self.back_btn = icon_button("ArrowBackBold", "返回场景图")
+        self.back_btn.clicked.connect(self.back)
+        top.addWidget(self.back_btn)
+        self.title = QLabel("场景编辑器")
+        self.title.setProperty("role", "title")
+        top.addWidget(self.title)
+        self.base_tag = QLabel("无底图(白色占位)")
+        set_prop(self.base_tag, "tag", "warning")
+        top.addWidget(self.base_tag)
+        self.mode_hint = QLabel("")
+        self.mode_hint.setProperty("role", "tertiary")
+        self.mode_hint.setVisible(False)
+        top.addWidget(self.mode_hint)
+        top.addStretch(1)
+        self.set_base_btn = text_button("设置底图", "CameraOutlined")
+        self.set_base_btn.clicked.connect(self._on_pick_base_image)
+        top.addWidget(self.set_base_btn)
+        self.refresh_base_btn = text_button("刷新底图", "RefreshOutlined")
+        self.refresh_base_btn.clicked.connect(self._load_base_image)
+        top.addWidget(self.refresh_base_btn)
+        self.refresh_scene_btn = text_button("刷新场景", "RefreshOutlined")
+        self.refresh_scene_btn.clicked.connect(self.refresh_scene)
+        top.addWidget(self.refresh_scene_btn)
+        self.add_element_btn = text_button("新建元素", "AddOutlined", "primary")
+        self.add_element_btn.clicked.connect(self._on_add_element)
+        top.addWidget(self.add_element_btn)
+        root.addLayout(top)
+
+        # ---- 主体：画布 + 右侧树/属性 ----
+        body = QHBoxLayout()
+        body.setSpacing(px(10))
+        self.canvas = SceneCanvas()
+        self.canvas.base_image_dropped.connect(self._on_upload_base_file)
+        body.addWidget(self.canvas, 3)
+
+        right = QFrame()
+        right.setObjectName("Panel")
+        right.setFixedWidth(px(320))
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(px(10), px(8), px(10), px(8))
+        right_layout.setSpacing(px(6))
+        tree_head = QHBoxLayout()
+        tree_title = QLabel("元素列表")
+        tree_title.setProperty("role", "panel_title")
+        tree_head.addWidget(tree_title)
+        self.tree_count = QLabel("0")
+        set_prop(self.tree_count, "tag", "info")
+        tree_head.addWidget(self.tree_count)
+        tree_head.addStretch(1)
+        right_layout.addLayout(tree_head)
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(2)
+        self.tree.setHeaderLabels(["元素", "类型"])
+        tree_header = self.tree.header()
+        tree_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        tree_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setMinimumHeight(px(140))
+        self.tree.currentItemChanged.connect(self._on_tree_selection)
+        right_layout.addWidget(self.tree, 2)
+
+        props_title = QLabel("属性")
+        props_title.setProperty("role", "panel_title")
+        right_layout.addWidget(props_title)
+        self.props_stack = QStackedWidget()
+        self.props_empty = QLabel("点击左侧树节点查看/编辑属性")
+        self.props_empty.setProperty("role", "tertiary")
+        self.props_empty.setWordWrap(True)
+        self.props_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.props_scene = self._build_scene_form()
+        self.props_element = self._build_element_form()
+        self.props_stack.addWidget(self.props_empty)
+        self.props_stack.addWidget(self.props_scene)
+        self.props_stack.addWidget(self.props_element)
+        props_scroll = QScrollArea()
+        props_scroll.setWidgetResizable(True)
+        props_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        props_scroll.setWidget(self.props_stack)
+        right_layout.addWidget(props_scroll, 3)
+        body.addWidget(right, 1)
+        root.addLayout(body, 1)
+
+        self.hint = QLabel("")
+        self.hint.setProperty("role", "tertiary")
+        self.hint.setWordWrap(True)
+        root.addWidget(self.hint)
+
+        if self._http is not None:
+            self._http.json_ready.connect(self._on_json)
+            self._http.bytes_ready.connect(self._on_bytes)
+            self._http.failed.connect(self._on_failed)
+        self._show_props("empty")
+
+    # ---------------------------------------------------------------- 构建
+    def _build_scene_form(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(px(6))
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        form.setHorizontalSpacing(px(8))
+        form.setVerticalSpacing(px(5))
+        self.scene_name_edit = QLineEdit()
+        self.scene_name_edit.setMaximumWidth(px(190))
+        form.addRow("场景名称：", self.scene_name_edit)
+        self.base_path_label = QLabel("—")
+        self.base_path_label.setProperty("role", "tertiary")
+        self.base_path_label.setWordWrap(True)
+        form.addRow("底图文件：", self.base_path_label)
+        self.scene_count_label = QLabel("0")
+        form.addRow("元素数量：", self.scene_count_label)
+        self.scene_match_hint = QLabel("识别当前底图属于哪个场景（recognizer.scene）")
+        self.scene_match_hint.setProperty("role", "tertiary")
+        self.scene_match_hint.setWordWrap(True)
+        form.addRow("执行匹配：", self.scene_match_hint)
+        layout.addLayout(form)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.scene_match_btn = text_button("识别当前场景")
+        self.scene_match_btn.clicked.connect(self._on_scene_match)
+        buttons.addWidget(self.scene_match_btn)
+        self.save_scene_btn = text_button("保存场景名", "CheckCircleOutlined", "primary")
+        self.save_scene_btn.clicked.connect(self._on_save_scene_name)
+        buttons.addWidget(self.save_scene_btn)
+        layout.addLayout(buttons)
+        self.scene_match_result = QLabel("")
+        self.scene_match_result.setWordWrap(True)
+        layout.addWidget(self.scene_match_result)
+        layout.addStretch(1)
+        return page
+
+    def _build_element_form(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(px(6))
+        self.element_badge = QLabel("")
+        layout.addWidget(self.element_badge)
+        common = QFormLayout()
+        common.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        common.setHorizontalSpacing(px(8))
+        common.setVerticalSpacing(px(4))
+        self.el_name_edit = QLineEdit()
+        self.el_name_edit.setMaximumWidth(px(190))
+        common.addRow("名称：", self.el_name_edit)
+        self.el_type_box = QComboBox()
+        self.el_type_box.setMaximumWidth(px(170))
+        for label, value in ELEMENT_TYPES:
+            self.el_type_box.addItem(label, value)
+        self.el_type_box.currentIndexChanged.connect(self._on_element_type_changed)
+        common.addRow("类型：", self.el_type_box)
+        layout.addLayout(common)
+
+        self.type_stack = QStackedWidget()
+        # IMG 专属
+        img_page = QWidget()
+        img_form = QFormLayout(img_page)
+        img_form.setContentsMargins(0, 0, 0, 0)
+        img_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        img_form.setHorizontalSpacing(px(8))
+        img_form.setVerticalSpacing(px(4))
+        self.img_symbol_check = self._symbol_row(img_form, "标志")
+        self.el_match_box = self._match_combo()
+        img_form.addRow("匹配方式：", self.el_match_box)
+        self.el_threshold_spin = self._double_spin(0.0, 1.0, 0.01)
+        img_form.addRow("阈值：", self.el_threshold_spin)
+        self.roi_label = QLabel("—")
+        self.roi_pick_btn = text_button("框选ROI")
+        self.roi_pick_btn.setEnabled(False)
+        self.roi_pick_btn.setToolTip("画布框选将在 S2.2b 实现")
+        img_form.addRow("ROI：", self._label_with_button(self.roi_label, self.roi_pick_btn))
+        self.ratio_label = QLabel("—")
+        self.ratio_pick_btn = text_button("设置Ratio")
+        self.ratio_pick_btn.setEnabled(False)
+        self.ratio_pick_btn.setToolTip("Ratio 点选弹窗将在 S2.2b 实现")
+        img_form.addRow("Ratio：", self._label_with_button(self.ratio_label, self.ratio_pick_btn))
+        img_actions = QHBoxLayout()
+        self.view_image_btn = text_button("查看图片", "VisibilityOutlined")
+        self.view_image_btn.clicked.connect(self._on_view_image)
+        img_actions.addWidget(self.view_image_btn)
+        self.pick_image_btn = text_button("选择图片", "CameraOutlined")
+        self.pick_image_btn.clicked.connect(self._on_pick_image)
+        img_actions.addWidget(self.pick_image_btn)
+        self.match_btn = text_button("执行匹配")
+        self.match_btn.clicked.connect(self._on_element_match)
+        img_actions.addWidget(self.match_btn)
+        img_actions.addStretch(1)
+        img_form.addRow("图片/匹配：", self._row_widget(img_actions))
+        self.type_stack.addWidget(img_page)
+        # 坐标专属
+        coord_page = QWidget()
+        coord_form = QFormLayout(coord_page)
+        coord_form.setContentsMargins(0, 0, 0, 0)
+        coord_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        coord_form.setHorizontalSpacing(px(8))
+        self.coord_label = QLabel("—")
+        self.coord_pick_btn = text_button("设置坐标")
+        self.coord_pick_btn.setEnabled(False)
+        self.coord_pick_btn.setToolTip("画布点选将在 S2.2b 实现")
+        coord_form.addRow("坐标：", self._label_with_button(self.coord_label, self.coord_pick_btn))
+        self.type_stack.addWidget(coord_page)
+        # OCR 专属
+        ocr_page = QWidget()
+        ocr_form = QFormLayout(ocr_page)
+        ocr_form.setContentsMargins(0, 0, 0, 0)
+        ocr_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        ocr_form.setHorizontalSpacing(px(8))
+        ocr_form.setVerticalSpacing(px(4))
+        self.ocr_symbol_check = self._symbol_row(ocr_form, "标志")
+        self.ocr_roi_label = QLabel("—")
+        self.ocr_roi_pick_btn = text_button("框选ROI")
+        self.ocr_roi_pick_btn.setEnabled(False)
+        self.ocr_roi_pick_btn.setToolTip("画布框选将在 S2.2b 实现")
+        ocr_form.addRow("ROI：", self._label_with_button(self.ocr_roi_label,
+                                                        self.ocr_roi_pick_btn))
+        self.ocr_score_spin = self._double_spin(0.0, 1.0, 0.05)
+        ocr_form.addRow("OCR阈值：", self.ocr_score_spin)
+        self.ocr_btn = text_button("执行 OCR 识别")
+        self.ocr_btn.clicked.connect(self._on_element_ocr)
+        ocr_form.addRow("执行识别：", self.ocr_btn)
+        self.type_stack.addWidget(ocr_page)
+        layout.addWidget(self.type_stack)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.delete_element_btn = text_button("删除")
+        self.delete_element_btn.clicked.connect(self._on_delete_element)
+        footer.addWidget(self.delete_element_btn)
+        self.save_element_btn = text_button("保存修改", "CheckCircleOutlined", "primary")
+        self.save_element_btn.clicked.connect(self._on_save_element)
+        footer.addWidget(self.save_element_btn)
+        layout.addLayout(footer)
+        layout.addStretch(1)
+        return page
+
+    def _symbol_row(self, form: QFormLayout, label: str):
+        from PySide6.QtWidgets import QCheckBox
+
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(px(6))
+        check = QCheckBox("标志")
+        check.setToolTip("作为该场景的标志元素（优先级最高）")
+        check.toggled.connect(self._on_symbol_toggled)
+        layout.addWidget(check)
+        layout.addStretch(1)
+        form.addRow(f"{label}：", row)
+        return check
+
+    @staticmethod
+    def _match_combo() -> QComboBox:
+        from ui.dialogs.element_edit import MATCH_TYPES
+
+        box = QComboBox()
+        box.setMaximumWidth(px(170))
+        for label, value in MATCH_TYPES:
+            box.addItem(label, value)
+        return box
+
+    @staticmethod
+    def _double_spin(minimum: float, maximum: float, step: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setSingleStep(step)
+        spin.setDecimals(2)
+        spin.setMaximumWidth(px(110))
+        return spin
+
+    @staticmethod
+    def _row_widget(layout) -> QWidget:
+        row = QWidget()
+        row.setLayout(layout)
+        return row
+
+    @staticmethod
+    def _label_with_button(label: QLabel, button) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(px(6))
+        layout.addWidget(label)
+        layout.addWidget(button)
+        layout.addStretch(1)
+        return row
+
+    # ---------------------------------------------------------------- 打开
+    def attach_http(self, http: HttpClient | None) -> None:
+        """注入 HTTP 客户端（窗口先建页面、后建客户端时用）。"""
+        if http is self._http:
+            return
+        self._http = http
+        if http is not None:
+            http.json_ready.connect(self._on_json)
+            http.bytes_ready.connect(self._on_bytes)
+            http.failed.connect(self._on_failed)
+
+    def open_scene(self, scene_id: str = "", name: str = "") -> None:
+        """打开一个场景（演示模式 http=None 时加载内置示例）。"""
+        if self._http is None:
+            self._open_demo()
+            return
+        self._scene_id = scene_id
+        self._scene_name = name
+        self._pending_scene_lookup = not bool(name)
+        self._update_title()
+        if not scene_id:
+            self.hint.setText("未指定场景：请从场景资源图双击节点进入")
+            self._apply_elements([])
+            return
+        self._load_elements()
+        self._load_base_image()
+        if self._pending_scene_lookup:
+            self._http.get(ROUTE_SCENES, timeout=15.0)
+
+    def _open_demo(self) -> None:
+        from ui.views.resource_page import _demo_payload
+
+        scenes = _demo_payload()["scenes"]
+        scene = scenes[0]
+        self._scene_id = str(scene.get("id"))
+        self._scene_name = str(scene.get("name"))
+        self._update_title()
+        self._apply_elements(scene.get("elements") or [])
+        self.canvas.set_base_image(None)
+        self.base_tag.setText("无底图(白色占位)")
+        set_prop(self.base_tag, "tag", "warning")
+        self.base_path_label.setText(f"test_scene/{self._scene_name}.png")
+        self.scene_name_edit.setText(self._scene_name)
+        self._show_props("scene")
+        self.hint.setText("演示模式：以上为示例数据（未连接后端）")
+
+    def refresh_scene(self) -> None:
+        if self._http is None:
+            self._open_demo()
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        self._load_elements()
+        self._load_base_image()
+
+    def _load_elements(self) -> None:
+        self.hint.setText("正在加载元素…")
+        self._http.get(f"{ROUTE_SCENES}/{self._scene_id}/elements", timeout=20.0)
+
+    def _load_base_image(self) -> None:
+        if self._http is None or not self._scene_id:
+            return
+        self._http.get_bytes(f"{ROUTE_SCENES}/{self._scene_id}/base_image",
+                             timeout=30.0)
+
+    def _update_title(self) -> None:
+        self.title.setText(f"场景编辑器：{self._scene_name or '未选择场景'}")
+
+    # ---------------------------------------------------------------- 渲染
+    def _apply_elements(self, elements) -> None:
+        self._elements = list(elements or [])
+        self.tree_count.setText(str(len(self._elements)))
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        root = QTreeWidgetItem([self._scene_name or "场景", ""])
+        self.tree.addTopLevelItem(root)
+        for element in self._elements:
+            name, color = badge_for(element)
+            item = QTreeWidgetItem(
+                [str(element.get("name", "")), name])
+            item.setData(0, Qt.ItemDataRole.UserRole, element)
+            item.setForeground(1, QColor(color))
+            root.addChild(item)
+        root.setExpanded(True)
+        self.tree.blockSignals(False)
+        # 保持选中
+        if self._element:
+            target_id = self._element.get("id")
+            self._element = next((element for element in self._elements
+                                  if element.get("id") == target_id), None)
+        if self._element is None:
+            self._element = None
+            self._show_props("scene")
+        else:
+            self._load_element_form(self._element)
+        self.canvas.set_selected_element(self._element)
+        self.scene_count_label.setText(str(len(self._elements)))
+        self.hint.setText(f"已加载 {len(self._elements)} 个元素")
+
+    def _find_element(self, element_id: str) -> dict | None:
+        return next((element for element in self._elements
+                     if element.get("id") == element_id), None)
+
+    def _show_props(self, mode: str) -> None:
+        if mode == "scene":
+            self._scene_name_form_fill()
+            self.props_stack.setCurrentWidget(self.props_scene)
+        elif mode == "element":
+            self.props_stack.setCurrentWidget(self.props_element)
+        else:
+            self.props_stack.setCurrentWidget(self.props_empty)
+
+    def _scene_name_form_fill(self) -> None:
+        self.scene_name_edit.setText(self._scene_name)
+        if self._scene_id:
+            self.base_path_label.setText(f"test_scene/{self._scene_name}.png")
+        else:
+            self.base_path_label.setText("—")
+        self.scene_count_label.setText(str(len(self._elements)))
+
+    def _on_tree_selection(self, current: QTreeWidgetItem | None, _previous=None) -> None:
+        if current is None:
+            return
+        if current.parent() is None:
+            # 根节点 = 场景属性
+            self._element = None
+            self.canvas.set_selected_element(None)
+            self._show_props("scene")
+            return
+        element = current.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(element, dict):
+            return
+        self._element = element
+        self.canvas.set_selected_element(element)
+        self._load_element_form(element)
+        self._show_props("element")
+
+    def _load_element_form(self, element: dict) -> None:
+        element_type = int(element.get("element_type") or 0)
+        index = self.el_type_box.findData(element_type)
+        self.el_type_box.blockSignals(True)
+        if index >= 0:
+            self.el_type_box.setCurrentIndex(index)
+        self.el_type_box.blockSignals(False)
+        self.el_name_edit.setText(str(element.get("name", "")))
+        symbol = bool(element.get("symbol"))
+        self.img_symbol_check.setChecked(symbol and element_type == ELEMENT_TYPE_IMG)
+        self.ocr_symbol_check.setChecked(symbol and element_type == ELEMENT_TYPE_OCR)
+        match_index = self.el_match_box.findData(int(element.get("match_type") or 0))
+        if match_index >= 0:
+            self.el_match_box.setCurrentIndex(match_index)
+        self.el_threshold_spin.setValue(float(element.get("threshold") or 0.0))
+        self.ocr_score_spin.setValue(float(element.get("ocr_min_score") or 0.0))
+        self.roi_label.setText(self._roi_text(element))
+        self.ocr_roi_label.setText(self._roi_text(element))
+        self.ratio_label.setText(
+            f"({float(element.get('ratio_x') or 0.0):.2f}, "
+            f"{float(element.get('ratio_y') or 0.0):.2f})")
+        self.coord_label.setText(
+            f"({int(element.get('coordinate_x') or 0)}, "
+            f"{int(element.get('coordinate_y') or 0)})")
+        name, color = badge_for(element)
+        self.element_badge.setText(name)
+        self.element_badge.setStyleSheet(f"color: {color};")
+        self._sync_type_page(element_type)
+
+    def _sync_type_page(self, element_type: int) -> None:
+        page_index = {ELEMENT_TYPE_IMG: 0, ELEMENT_TYPE_COORDINATE: 1,
+                      ELEMENT_TYPE_OCR: 2}.get(element_type, 0)
+        self.type_stack.setCurrentIndex(page_index)
+
+    def _on_element_type_changed(self, _index: int) -> None:
+        if self._element is None:
+            return
+        self._sync_type_page(int(self.el_type_box.currentData()))
+        # 切换类型后角标要跟着变
+        preview = dict(self._element)
+        preview["element_type"] = int(self.el_type_box.currentData())
+        name, color = badge_for(preview)
+        self.element_badge.setText(name)
+        self.element_badge.setStyleSheet(f"color: {color};")
+
+    @staticmethod
+    def _roi_text(element: dict) -> str:
+        roi_w = int(element.get("roi_width") or 0)
+        roi_h = int(element.get("roi_height") or 0)
+        if roi_w <= 0 or roi_h <= 0:
+            return "未设置"
+        return "{} {} {} {}".format(
+            int(element.get("roi_x") or 0), int(element.get("roi_y") or 0),
+            roi_w, roi_h)
+
+    # ---------------------------------------------------------------- 表单
+    def _symbol_checked(self) -> bool:
+        element_type = int(self.el_type_box.currentData())
+        if element_type == ELEMENT_TYPE_OCR:
+            return self.ocr_symbol_check.isChecked()
+        return self.img_symbol_check.isChecked()
+
+    def _on_symbol_toggled(self, checked: bool) -> None:
+        # 旧前端：勾选标志后名字自动改为「标志」
+        if checked:
+            self.el_name_edit.setText("标志")
+
+    def element_payload(self) -> dict:
+        """当前元素属性表单 → 更新/新建请求体。"""
+        base = dict(self._element) if self._element else {}
+        element_type = int(self.el_type_box.currentData())
+        return {
+            "name": self.el_name_edit.text().strip(),
+            "symbol": self._symbol_checked(),
+            "element_type": element_type,
+            "match_type": int(self.el_match_box.currentData()),
+            "threshold": float(self.el_threshold_spin.value()),
+            "ratio_x": float(base.get("ratio_x") or 0.5),
+            "ratio_y": float(base.get("ratio_y") or 0.5),
+            "roi_x": int(base.get("roi_x") or 0),
+            "roi_y": int(base.get("roi_y") or 0),
+            "roi_width": int(base.get("roi_width") or 0),
+            "roi_height": int(base.get("roi_height") or 0),
+            "ocr_min_score": float(self.ocr_score_spin.value()),
+            "coordinate_x": int(base.get("coordinate_x") or 0),
+            "coordinate_y": int(base.get("coordinate_y") or 0),
+        }
+
+    # ---------------------------------------------------------------- 场景操作
+    def _require_http(self) -> bool:
+        if self._http is None:
+            self.hint.setText("演示模式：写操作需要连接后端")
+            return False
+        return True
+
+    def _on_save_scene_name(self) -> None:
+        if not self._require_http():
+            return
+        name = self.scene_name_edit.text().strip()
+        if not name:
+            self.hint.setText("场景名称不能为空")
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        self.hint.setText("正在保存场景名…")
+        self._http.put(f"{ROUTE_SCENES}/{self._scene_id}", {"name": name})
+
+    def _on_scene_match(self) -> None:
+        if not self._require_http():
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        self.hint.setText("正在识别当前场景…")
+        self._http.post(f"{ROUTE_SCENES}/{self._scene_id}/match")
+
+    def _on_pick_base_image(self) -> None:
+        if not self._require_http():
+            return
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _f = QFileDialog.getOpenFileName(
+            self, "选择场景底图", "", "PNG 图片 (*.png)")
+        if path:
+            self._on_upload_base_file(path)
+
+    def _on_upload_base_file(self, path: str) -> None:
+        if not self._require_http():
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        self.hint.setText("正在上传场景底图…")
+        self._http.post_file(f"{ROUTE_SCENES}/{self._scene_id}/base_image", path)
+
+    # ---------------------------------------------------------------- 元素操作
+    def _on_add_element(self) -> None:
+        if not self._require_http():
+            return
+        if not self._scene_id:
+            self.hint.setText("未指定场景")
+            return
+        scene = {"id": self._scene_id, "name": self._scene_name}
+        dialog = ElementDialog(scenes=[scene], scene_id=self._scene_id,
+                               parent=self, type_defaults=True,
+                               base_size=self.canvas.base_size())
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        payload = dialog.payload()
+        payload["scene_id"] = self._scene_id
+        self.hint.setText(f"正在新建元素「{payload['name']}」…")
+        self._http.post("/api/resource/elements", payload)
+
+    def _on_save_element(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        payload = self.element_payload()
+        if not payload["name"]:
+            self.hint.setText("元素名称不能为空")
+            return
+        self.hint.setText("正在保存元素修改…")
+        self._http.put(f"/api/resource/elements/{self._element.get('id')}", payload)
+
+    def _on_delete_element(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        answer = QMessageBox.question(
+            self, "删除元素",
+            f"确定删除元素「{self._element.get('name', '')}」？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.hint.setText("正在删除元素…")
+        self._http.delete(f"/api/resource/elements/{self._element.get('id')}")
+
+    def _on_view_image(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        self._pending_image_element = str(self._element.get("id", ""))
+        self.hint.setText("正在加载元素图片…")
+        self._http.get_bytes(f"/api/resource/elements/{self._pending_image_element}/image",
+                             timeout=15.0)
+
+    def _on_pick_image(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        if int(self._element.get("element_type") or 0) != ELEMENT_TYPE_IMG:
+            self.hint.setText("仅 IMG 元素可设置图片")
+            return
+        from PySide6.QtWidgets import QFileDialog
+
+        path, _f = QFileDialog.getOpenFileName(
+            self, "选择元素图片", "", "图片 (*.png *.jpg *.jpeg *.bmp);;所有文件 (*.*)")
+        if not path:
+            return
+        self.hint.setText("正在上传元素图片…")
+        self._http.post_file(f"/api/resource/elements/{self._element.get('id')}/image",
+                             path)
+
+    def _on_element_match(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        self.hint.setText("正在执行匹配…")
+        self._http.post(f"/api/resource/elements/{self._element.get('id')}/match")
+
+    def _on_element_ocr(self) -> None:
+        if not self._require_http():
+            return
+        if not self._element:
+            self.hint.setText("请先选择元素")
+            return
+        self.hint.setText("正在执行 OCR 识别…")
+        self._http.post(f"/api/resource/elements/{self._element.get('id')}/ocr")
+
+    # ---------------------------------------------------------------- 响应
+    def _on_json(self, path: str, data) -> None:
+        route = path.split("?")[0]
+        result = data if isinstance(data, dict) else {}
+        if route.endswith("/base_image") and "ok" in result:
+            if result.get("ok"):
+                self.hint.setText("底图已更新，正在重新加载…")
+                self._load_base_image()
+            else:
+                self.hint.setText(f"底图上传失败：{result.get('detail') or result}")
+            return
+        if route.endswith("/elements") and "elements" in result:
+            self._apply_elements(result.get("elements"))
+            return
+        if route.endswith("/resource/scenes") and "scenes" in result:
+            for scene in result.get("scenes") or []:
+                if str(scene.get("id")) == self._scene_id:
+                    self._scene_name = str(scene.get("name", ""))
+                    break
+            self._update_title()
+            self._apply_elements(self._elements)
+            return
+        if route.endswith("/match") or route.endswith("/ocr"):
+            title = "元素 OCR 识别" if route.endswith("/ocr") else (
+                "元素匹配" if "/elements/" in route else "场景识别")
+            self._show_result(title, result)
+            return
+        if "/resource/scenes" in route:
+            if result.get("ok"):
+                self._scene_name = self.scene_name_edit.text().strip()
+                self._update_title()
+                self._apply_elements(self._elements)
+                self.hint.setText("场景已保存")
+            else:
+                self.hint.setText(f"场景操作失败：{result.get('detail') or result}")
+            return
+        if "/resource/elements" in route:
+            if result.get("ok") or "element" in result:
+                self.hint.setText("元素已保存，正在刷新…")
+            else:
+                self.hint.setText(f"元素操作失败：{result.get('detail') or result}")
+                return
+            self._load_elements()
+
+    def _on_bytes(self, path: str, data: bytes) -> None:
+        pixmap = QPixmap()
+        if data:
+            pixmap.loadFromData(bytes(data))
+        route = path.split("?")[0]
+        if route.endswith("/base_image"):
+            if pixmap.isNull():
+                self.canvas.set_base_image(None)
+                self.base_tag.setText("无底图(白色占位)")
+                set_prop(self.base_tag, "tag", "warning")
+                self.hint.setText("该场景没有可用底图")
+            else:
+                self.canvas.set_base_image(pixmap)
+                width, height = pixmap.width(), pixmap.height()
+                self.base_tag.setText(f"底图 {width}×{height}")
+                set_prop(self.base_tag, "tag", "success")
+            return
+        if "/elements/" in route and route.endswith("/image"):
+            dialog = ImageViewDialog(
+                f"元素图片 · {self._element.get('name', '') if self._element else ''}",
+                pixmap, self)
+            dialog.exec()
+            return
+
+    def _on_failed(self, path: str, message: str) -> None:
+        route = path.split("?")[0]
+        if route.endswith("/base_image"):
+            self.canvas.set_base_image(None)
+            self.base_tag.setText("无底图(白色占位)")
+            set_prop(self.base_tag, "tag", "warning")
+        self.hint.setText(f"场景编辑器请求失败：{message}")
+
+    def _show_result(self, title: str, result: dict) -> None:
+        """匹配/OCR 结果弹窗（旧前端用 modal 展示，Qt 版用消息框）。"""
+        lines = [f"{key}: {value}" for key, value in result.items()
+                 if key not in ("results",)]
+        results = result.get("results")
+        if isinstance(results, list):
+            lines.append(f"识别到 {len(results)} 条文本")
+            for item in results[:10]:
+                if isinstance(item, dict):
+                    lines.append(f"  · {item.get('text', '')}")
+        text = "\n".join(lines) or "（无内容）"
+        QMessageBox.information(self, title, text)
+        self.hint.setText(f"{title}完成")
+
+
+__all__ = ["SceneEditorPage", "badge_for", "BADGES", "TYPE_BADGE_KEY"]
