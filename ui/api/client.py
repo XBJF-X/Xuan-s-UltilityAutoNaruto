@@ -150,6 +150,11 @@ class HttpClient(QObject):
     def delete(self, path: str, timeout: float = 15.0) -> None:
         self._request("DELETE", path, None, timeout)
 
+    def delete_body(self, path: str, payload: dict | None = None,
+                    timeout: float = 15.0) -> None:
+        """带请求体的 DELETE（资源库跳转边删除接口把 source/target 放 body）。"""
+        self._request("DELETE", path, payload, timeout)
+
     def post_file(self, path: str, file_path: str, *, field: str = "file",
                   timeout: float = 60.0) -> None:
         """multipart 上传单个文件（资源库换图用），成功后按 JSON 回调。

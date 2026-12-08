@@ -152,8 +152,13 @@ def main(argv: list[str] | None = None) -> int:
     elif args.page == "settings":
         QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
     elif args.page == "resource":
-        # 场景资源只读浏览（M7 S2.1 切片）：演示模式用内置示例数据出图
-        QTimer.singleShot(0 if args.demo else 1500, window.open_resource)
+        # 场景资源管理器（M7 S2.1d）：演示模式选第一个场景 + 展开跳转边，便于截图评审
+        def _open_resource() -> None:
+            window.open_resource()
+            if args.demo:
+                window.resource_page.scene_list.setCurrentRow(0)
+
+        QTimer.singleShot(0 if args.demo else 1500, _open_resource)
     elif args.page == "task":
         # 进二级页后再点任务树里的某个任务（评审任务参数页）
         def _open_task() -> None:
