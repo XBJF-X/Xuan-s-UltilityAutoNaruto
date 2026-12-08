@@ -160,6 +160,20 @@ _FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 if not _FRONTEND_DIR.is_dir():
     import inspect as _inspect_skip
     import unittest as _unittest_skip
+
+    def _module_reads_frontend() -> bool:
+        """模块级常量是否指向 frontend/（这类脚本在 setUpClass 就会读文件）。"""
+        for _key, _value in globals().items():
+            if _key.startswith("_"):
+                continue
+            if isinstance(_value, Path):
+                if "frontend" in _value.parts:
+                    return True
+            elif isinstance(_value, str) and "frontend" in _value.lower():
+                return True
+        return False
+
+    _all_legacy = _module_reads_frontend()
     for _name, _obj in list(globals().items()):
         if not (isinstance(_obj, type) and issubclass(_obj, _unittest_skip.TestCase)):
             continue
@@ -167,7 +181,7 @@ if not _FRONTEND_DIR.is_dir():
             _source = _inspect_skip.getsource(_obj).lower()
         except (OSError, TypeError):
             _source = ""
-        if "frontend" in _source:
+        if _all_legacy or "frontend" in _source:
             globals()[_name] = _unittest_skip.skipUnless(
                 False, "frontend/ 已停止跟踪（v18 Qt-only）")(_obj)
 
