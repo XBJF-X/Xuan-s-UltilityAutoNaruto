@@ -132,14 +132,14 @@ def _default_cover_gradient(rect: QRectF, state: str) -> tuple[QLinearGradient, 
     if state in ("running", "starting"):
         grad.setColorAt(0.0, QColor(COLORS["primary"]))
         grad.setColorAt(1.0, QColor(COLORS["primary_active"]))
-        return grad, QColor("#ffffff")
+        return grad, QColor(COLORS["on_primary"])
     if state == "error":
         grad.setColorAt(0.0, QColor(COLORS["danger"]))
-        grad.setColorAt(1.0, QColor("#b71c1c"))
-        return grad, QColor("#ffffff")
+        grad.setColorAt(1.0, QColor(COLORS["danger"]))
+        return grad, QColor(COLORS["on_primary"])
     # 未启动 / 停止后：浅色渐变 + 深灰字（用户要的"回默认封面"）
-    grad.setColorAt(0.0, QColor("#f0f1f3"))
-    grad.setColorAt(1.0, QColor(COLORS["primary_bg"]))
+    grad.setColorAt(0.0, QColor(COLORS["cover_idle_start"]))
+    grad.setColorAt(1.0, QColor(COLORS["cover_idle_end"]))
     return grad, QColor(COLORS["text_tertiary"])
 
 
@@ -188,7 +188,7 @@ def _draw_badge(painter: QPainter, rect: QRect, text: str, fg: str) -> None:
     painter.drawEllipse(QRectF(badge.left() + px(8),
                                badge.center().y() - dot / 2, dot, dot))
     painter.setFont(font)
-    painter.setPen(QPen(QColor("#ffffff")))
+    painter.setPen(QPen(QColor(COLORS["on_primary"])))
     painter.drawText(badge.adjusted(px(8) + dot + px(4), 0, 0, 0),
                      int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
     painter.restore()
@@ -236,7 +236,7 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 120))
         painter.drawRoundedRect(strip, strip_h / 2, strip_h / 2)
-        painter.setPen(QPen(QColor("#ffffff")))
+        painter.setPen(QPen(QColor(COLORS["on_primary"])))
         painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), text)
         painter.restore()
 

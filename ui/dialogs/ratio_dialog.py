@@ -16,7 +16,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from ui.resources.theme import px
+from ui.resources.theme import COLORS, px
 from ui.widgets.common import set_prop, text_button
 
 #: 图片展示区最大尺寸（旧前端 max-height 480，640px 弹窗）
@@ -98,17 +98,17 @@ class RatioPickArea(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 接口
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#fafafa"))
+            painter.fillRect(self.rect(), QColor(COLORS["page_bg"]))
             if self.has_image():
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                 painter.drawPixmap(self._image_rect, self._pixmap,
                                    QRectF(self._pixmap.rect()))
             else:
-                painter.setPen(QPen(QColor("#999999"), 1))
+                painter.setPen(QPen(QColor(COLORS["text_tertiary"]), 1))
                 painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
                                  "元素图片不存在")
             if self._mark is not None:
-                painter.setPen(QPen(QColor("#ff4d4f"), px(2)))
+                painter.setPen(QPen(QColor(COLORS["danger"]), px(2)))
                 size = px(20)
                 painter.drawLine(QPointF(self._mark.x() - size / 2, self._mark.y()),
                                  QPointF(self._mark.x() + size / 2, self._mark.y()))

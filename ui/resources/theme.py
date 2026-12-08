@@ -36,8 +36,8 @@ def px(value: float) -> int:
     return max(1, int(round(float(value) * SCALE)))
 
 
-#: 颜色 token ｜ 括号内是它在现有前端源码里的出现次数
-COLORS = {
+#: 浅色 token（保持原有前端取色；括号内是它在现有前端源码里的出现次数）
+LIGHT_COLORS = {
     "primary": "#1677ff",          # 主色（11）
     "primary_hover": "#4096ff",
     "primary_active": "#0958d9",
@@ -59,7 +59,68 @@ COLORS = {
     "success_bg": "#f6ffed",
     "info": "#2080f0",
     "disabled": "#c2c2c2",
+    # 主题/自绘控件补充 token（2026-12-08 日夜主题）
+    "on_primary": "#ffffff",       # 主色底上的文字/圆钮
+    "switch_off": "#d9d9d9",       # 拨杆关闭轨道
+    "canvas_bg": "#f7f9fc",        # 场景图/画布底
+    "brand_grad_end": "#36ad6a",   # 品牌渐变尾色
+    "cover_idle_start": "#f0f1f3", # 无截图卡片封面渐变起点
+    "cover_idle_end": "#e6f4ff",   # 无截图卡片封面渐变终点
+    "input_bg": "#ffffff",         # 复选框/输入控件底色
+    "log_selected_bg": "#e6f4ff",  # 日志选中行底
+    "node_border": "#222222",      # 场景图节点描边
 }
+
+#: 暗色 token（Naive UI 深色语义；主色/成功/警告/危险保持品牌色）
+DARK_COLORS = {
+    **LIGHT_COLORS,
+    "page_bg": "#101014",
+    "card_bg": "#18181c",
+    "border": "#2a2a30",
+    "border_strong": "#34343b",
+    "surface": "#1d1d22",
+    "surface_alt": "#242429",
+    "text": "#e6e6e9",
+    "text_secondary": "#a8a8b0",
+    "text_tertiary": "#7c7c86",
+    "primary_bg": "#112a45",
+    "danger_bg": "#3a1b1b",
+    "warning_bg": "#33260b",
+    "success_bg": "#112b16",
+    "disabled": "#55555d",
+    "switch_off": "#3a3a42",
+    "canvas_bg": "#131317",
+    "brand_grad_end": "#4cd07d",
+    "cover_idle_start": "#222228",
+    "cover_idle_end": "#1c2430",
+    "input_bg": "#18181c",
+    "log_selected_bg": "#112a45",
+    "node_border": "#e6e6e9",
+}
+
+PALETTES = {"light": LIGHT_COLORS, "dark": DARK_COLORS}
+
+#: 当前生效颜色（可变 dict：切主题时**原地更新**，自绘控件的 ``COLORS[...]`` 立即生效）
+COLORS = dict(LIGHT_COLORS)
+
+
+def set_palette(name: str) -> str:
+    """切换当前色板（不负责重设 QApplication 样式，theme_manager 负责）。
+
+    Returns 实际生效的色板名（非法值回退 light）。
+    """
+    palette = PALETTES.get(str(name or "").strip().lower())
+    if palette is None:
+        palette = LIGHT_COLORS
+        name = "light"
+    COLORS.clear()
+    COLORS.update(palette)
+    return name
+
+
+def current_palette() -> str:
+    """当前色板名（``COLORS`` 与哪套 token 一致；用于测试/调试）。"""
+    return "dark" if COLORS.get("page_bg") == DARK_COLORS["page_bg"] else "light"
 
 #: 圆角（Naive UI 默认 4px；卡片 6~8px）
 RADIUS = {"sm": px(4), "md": px(6), "lg": px(8)}
@@ -165,15 +226,15 @@ QPushButton:hover { border-color: %(primary)s; color: %(primary)s; }
 QPushButton:pressed { border-color: %(primary_active)s; color: %(primary_active)s; }
 QPushButton:disabled { color: %(disabled)s; border-color: %(border)s; background: %(page_bg)s; }
 QPushButton[variant="primary"] {
-    background: %(primary)s; border: 1px solid %(primary)s; color: #ffffff;
+    background: %(primary)s; border: 1px solid %(primary)s; color: %(on_primary)s;
 }
-QPushButton[variant="primary"]:hover { background: %(primary_hover)s; border-color: %(primary_hover)s; color: #ffffff; }
+QPushButton[variant="primary"]:hover { background: %(primary_hover)s; border-color: %(primary_hover)s; color: %(on_primary)s; }
 QPushButton[variant="primary"]:pressed { background: %(primary_active)s; border-color: %(primary_active)s; }
 QPushButton[variant="primary"]:disabled {
-    background: %(border_strong)s; border-color: %(border_strong)s; color: #ffffff;
+    background: %(border_strong)s; border-color: %(border_strong)s; color: %(on_primary)s;
 }
 QPushButton[variant="danger"] { color: %(danger)s; border-color: %(border_strong)s; }
-QPushButton[variant="danger"]:hover { color: #ffffff; background: %(danger)s; border-color: %(danger)s; }
+QPushButton[variant="danger"]:hover { color: %(on_primary)s; background: %(danger)s; border-color: %(danger)s; }
 QPushButton[variant="text"] { border: none; background: transparent; padding: 4px 6px; }
 QPushButton[variant="text"]:hover { background: %(surface)s; color: %(primary)s; }
 
@@ -182,18 +243,18 @@ QPushButton[variant="toolbar"] {
     padding: 0px 10px; min-height: 24px; font-size: 14px;
 }
 QPushButton[variant="compact"] {
-    padding: 0px 8px; min-height: 22px; font-size: 13px;
+    padding: 0px 8px; min-height: 24px; font-size: 13px;
 }
 QPushButton[variant="toolbar"]:hover, QPushButton[variant="compact"]:hover {
     border-color: %(primary)s; color: %(primary)s;
 }
 QPushButton[variant="toolbar"][accent="true"],
 QPushButton[variant="compact"][accent="true"] {
-    background: %(primary)s; border: 1px solid %(primary)s; color: #ffffff;
+    background: %(primary)s; border: 1px solid %(primary)s; color: %(on_primary)s;
 }
 QPushButton[variant="toolbar"][accent="true"]:hover,
 QPushButton[variant="compact"][accent="true"]:hover {
-    background: %(primary_hover)s; border-color: %(primary_hover)s; color: #ffffff;
+    background: %(primary_hover)s; border-color: %(primary_hover)s; color: %(on_primary)s;
 }
 QPushButton[variant="toolbar"][accent="true"]:pressed,
 QPushButton[variant="compact"][accent="true"]:pressed {
@@ -201,7 +262,7 @@ QPushButton[variant="compact"][accent="true"]:pressed {
 }
 QPushButton[variant="toolbar"][accent="true"]:disabled,
 QPushButton[variant="compact"][accent="true"]:disabled {
-    background: %(border_strong)s; border-color: %(border_strong)s; color: #ffffff;
+    background: %(border_strong)s; border-color: %(border_strong)s; color: %(on_primary)s;
 }
 /* 正方形图标按钮：padding 必须为 0，否则图标偏心（日志清空按钮实测） */
 QPushButton[variant="square"] { border: none; background: transparent; padding: 0px; }
@@ -262,6 +323,15 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     selection-background-color: %(primary_bg)s;
     selection-color: %(text)s;
 }
+/* 参数页密度统一（2026-12-08：与 compact 按钮同高 26px/字号 13px，
+   控件自身通过 make_dense() 设 fixedHeight，QSS 这里只负责留白/字号） */
+QLineEdit[dense="true"], QComboBox[dense="true"],
+QSpinBox[dense="true"], QDoubleSpinBox[dense="true"] {
+    min-height: 20px;
+    padding: 1px 6px;
+    font-size: 13px;
+}
+QLineEdit[dense="true"]:hover, QComboBox[dense="true"]:hover { border-color: %(primary_hover)s; }
 QLineEdit:hover, QComboBox:hover { border-color: %(primary_hover)s; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid %(primary)s; }
 QLineEdit::placeholder { color: %(text_tertiary)s; }
@@ -278,7 +348,7 @@ QComboBox QAbstractItemView {
     outline: none;
 }
 QCheckBox { spacing: 6px; }
-QCheckBox::indicator { width: 16px; height: 16px; border-radius: 3px; border: 1px solid %(border_strong)s; background: #ffffff; }
+QCheckBox::indicator { width: 16px; height: 16px; border-radius: 3px; border: 1px solid %(border_strong)s; background: %(input_bg)s; }
 QCheckBox::indicator:checked { background: %(primary)s; border-color: %(primary)s; }
 
 /* 数字框的上下按钮：不设会挤成一条竖杠（设置页实测） */
@@ -286,12 +356,12 @@ QCheckBox::indicator:checked { background: %(primary)s; border-color: %(primary)
 QCheckBox[role="switch"] { spacing: 0px; }
 QCheckBox[role="switch"]::indicator {
     width: 14px; height: 14px; border-radius: 7px;
-    border: 1px solid #d9d9d9; background: #ffffff;
+    border: 1px solid %(switch_off)s; background: %(input_bg)s;
 }
 QCheckBox[role="switch"]::indicator:checked {
-    background: #1677ff; border-color: #1677ff;
+    background: %(primary)s; border-color: %(primary)s;
 }
-QCheckBox[role="switch"]::indicator:hover { border-color: #1677ff; }
+QCheckBox[role="switch"]::indicator:hover { border-color: %(primary)s; }
 
 /* 数字框：直接隐藏上下按钮（Naive UI 风格；键盘输入/滚轮仍然可用），
    否则默认样式在 30px 高度里会被挤成一条竖杠（设置页实测）。 */
@@ -334,10 +404,10 @@ QListView#CardWall::item { background: transparent; }
 
 /* ===== 滚动条（Naive 风格细条）===== */
 QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
-QScrollBar::handle:vertical { background: #d9d9d9; border-radius: 5px; min-height: 30px; }
+QScrollBar::handle:vertical { background: %(switch_off)s; border-radius: 5px; min-height: 30px; }
 QScrollBar::handle:vertical:hover { background: %(border_strong)s; }
 QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
-QScrollBar::handle:horizontal { background: #d9d9d9; border-radius: 5px; min-width: 30px; }
+QScrollBar::handle:horizontal { background: %(switch_off)s; border-radius: 5px; min-width: 30px; }
 QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 

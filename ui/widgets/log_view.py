@@ -418,7 +418,7 @@ class LogDelegate(QStyledItemDelegate):
         level_font.setPixelSize(px(10))
         level_font.setBold(True)
         painter.setFont(level_font)
-        painter.setPen(QPen(QColor("#ffffff")))
+        painter.setPen(QPen(QColor(COLORS["on_primary"])))
         painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), level[0])
 
         msg_font = QFont(option.font)

@@ -15,6 +15,8 @@ CI 没有装 PySide6 时整文件 SKIP（CI 装依赖在 M8 之后，见方案 �
 """
 import os
 import sys
+
+os.environ.setdefault("XUAN_THEME_MODE", "light")
 import unittest
 from pathlib import Path
 
@@ -36,6 +38,7 @@ class ThemeTokenTest(unittest.TestCase):
     def setUp(self):
         from ui.resources import theme
         self.theme = theme
+        theme.set_palette("light")
 
     def test_primary_palette(self):
         c = self.theme.COLORS
@@ -57,6 +60,14 @@ class ThemeTokenTest(unittest.TestCase):
         self.assertEqual(self.theme.FONT_FAMILY, "Microsoft YaHei UI")
         self.assertGreaterEqual(self.theme.SCALE, 1.0)
         self.assertEqual(self.theme.px(10), round(10 * self.theme.SCALE))
+
+    def test_dark_palette_tokens(self):
+        palette = self.theme.DARK_COLORS
+        self.assertEqual(palette["page_bg"], "#101014")
+        self.assertEqual(palette["card_bg"], "#18181c")
+        self.assertEqual(palette["text"], "#e6e6e9")
+        self.assertEqual(palette["primary"], self.theme.COLORS["primary"],
+                         "暗色保持品牌主色")
 
     def test_qss_renders_with_tokens(self):
         qss = self.theme.qss()

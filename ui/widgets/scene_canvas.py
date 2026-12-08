@@ -213,8 +213,8 @@ class SceneCanvas(QWidget):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
         else:
-            painter.fillRect(target, QColor("#ffffff"))
-            painter.setPen(QPen(QColor("#cccccc"), 1))
+            painter.fillRect(target, QColor(COLORS["card_bg"]))
+            painter.setPen(QPen(QColor(COLORS["border"]), 1))
             painter.drawRect(target)
 
     def _draw_roi_preview(self, painter: QPainter) -> None:
@@ -225,7 +225,7 @@ class SceneCanvas(QWidget):
         bottom_right = self.world_to_canvas(preview.x() + preview.width(),
                                             preview.y() + preview.height())
         rect = QRectF(top_left, bottom_right)
-        pen = QPen(QColor("#ff4d4f"), px(2))
+        pen = QPen(QColor(COLORS["danger"]), px(2))
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.fillRect(rect, QColor(255, 77, 79, 20))
@@ -237,7 +237,7 @@ class SceneCanvas(QWidget):
             return
         element_type = int(element.get("element_type") or 0)
         # 选中一律红色（旧前端 drawElement(high=True)）
-        color = QColor("#ff4d4f")
+        color = QColor(COLORS["danger"])
         painter.setPen(QPen(color, px(2)))
         roi_x = int(element.get("roi_x") or 0)
         roi_y = int(element.get("roi_y") or 0)

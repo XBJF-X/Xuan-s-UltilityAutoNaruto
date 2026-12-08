@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
 from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
-from ui.resources.theme import COLORS, px, qss
+from ui.resources.theme import COLORS, px
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
 from ui.views.scene_editor import SceneEditorPage
 from ui.views.scene_graph import SceneGraphPage
@@ -83,7 +83,7 @@ class GradientLabel(QLabel):
         painter.setFont(self.font())
         gradient = QLinearGradient(0, 0, max(1, self.width()), 0)
         gradient.setColorAt(0.0, QColor(COLORS["primary"]))
-        gradient.setColorAt(1.0, QColor("#36ad6a"))
+        gradient.setColorAt(1.0, QColor(COLORS["brand_grad_end"]))
         pen = QPen()
         pen.setBrush(gradient)
         painter.setPen(pen)
@@ -132,16 +132,23 @@ class TopBar(QFrame):
         layout.addWidget(self.conn)
         layout.addStretch(1)
 
+        from ui.widgets.theme_button import ThemeButton
+
         for name, tip, signal in (
             ("RefreshOutlined", "刷新", self.refresh),
             ("HubOutlined", "场景资源", self.graph),
             ("OpenInNewOutlined", "打开 GitHub 项目页", self.github),
             ("SystemUpdateOutlined", "检查更新", self.update),
-            ("SettingsOutlined", "设置", self.settings),
         ):
             btn = icon_button(name, tip)
             btn.clicked.connect(signal)
             layout.addWidget(btn)
+        self.theme_btn = ThemeButton()
+        layout.addWidget(self.theme_btn)
+
+        settings_btn = icon_button("SettingsOutlined", "设置")
+        settings_btn.clicked.connect(self.settings)
+        layout.addWidget(settings_btn)
 
         help_btn = icon_button("HelpOutlineOutlined", "Q&A")
         layout.addWidget(help_btn)
@@ -1686,14 +1693,19 @@ class MainWindow(QMainWindow):
 
 
 def build_app(argv: list[str] | None = None):
-    """创建 QApplication 并套上主题（供 ``ui/main.py`` 与测试共用）。"""
+    """创建 QApplication 并套上主题（供 ``ui/main.py`` 与测试共用）。
+
+    主题由 :mod:`ui.resources.theme_manager` 初始化：默认跟随 Windows，
+    手动偏好持久化在用户配置目录；测试/截图可用 ``XUAN_THEME_MODE`` 强制。
+    """
     from PySide6.QtWidgets import QApplication
 
+    from ui.resources import theme_manager
     from ui.resources.theme import app_font
 
     app = QApplication.instance() or QApplication(argv or sys.argv[:1])
     app.setFont(app_font())
-    app.setStyleSheet(qss())
+    theme_manager.init(app)
     return app
 
 

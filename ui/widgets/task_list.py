@@ -198,7 +198,7 @@ class TaskDelegate(QStyledItemDelegate):
         painter.setBrush(QColor(pill_color))
         painter.drawRoundedRect(pill, PILL_H // 2, PILL_H // 2)
         painter.setFont(pill_font)
-        painter.setPen(QPen(QColor("#ffffff")))
+        painter.setPen(QPen(QColor(COLORS["on_primary"])))
         painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), geometry["pill_text"])
 
         # ---- 副行：下次执行 ----
