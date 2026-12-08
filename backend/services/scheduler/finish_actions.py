@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""运行结束后的可选动作：自动关闭模拟器 / 自动退出程序（Todo B5，统一待办 T1）。
+"""运行结束后的可选动作：无 / 关闭模拟器 / 关闭程序 / 关机（用户 2026-12-09 反馈 8）。
 
 ## 什么时候算"运行结束"
 
@@ -8,39 +8,50 @@
 * **预设模式**（`run_once`）：勾选的任务全部执行完毕 → `notify_preset_finished`；
 * **账号配置模式**：执行队列/就绪队列为空、且 1 小时内没有排期 → `notify_account_idle`。
 
-> 注意：账号配置模式的"告一段落"是**可以重复发生**的（第二天又会跑）。所以本模块
-> 只在**通知真正发出的那一次**执行动作（由 `IdleNotifier` 返回是否通知来判定），
-> 不会在每次扫描时空转。
+## 行为（`[助手设置] 运行结束后行为`）
 
-## 两个开关（`[助手设置]`，默认都关）
-
-| 键 | 行为 |
+| 值 | 行为 |
 |---|---|
-| `运行结束自动关闭模拟器` | 运行结束后调 `Device.stop_emulator()`（按配置的模拟器类型走 MuMu/雷电控制台） |
-| `运行结束自动关闭程序` | 先请求停止调度器（非阻塞），等它停稳后把 `exit_requested` 写进状态快照 → 前端退出 → launcher 清理后端与 adb |
+| `none` | 不执行（默认） |
+| `close_emulator` | 停调度器 → 关模拟器 |
+| `close_program` | 停调度器 → 退出助手 |
+| `shutdown` | 停调度器 → flush 日志 → Windows 关机 |
 
-顺序：**先停调度器 → 再关模拟器 → 最后让前端退出**。反过来（先关模拟器）会让
-仍在跑的任务全部报错。等待停稳放在后台线程里，绝不阻塞扫描线程。
+旧版 `运行结束自动关闭模拟器/程序` 仅用于迁移，不再由新界面显示。
 """
-
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
-#: 等调度器完全停止的上限（秒）：超过就照常关模拟器/退出，不等了
+#: 等调度器完全停止的上限（秒）：超过就照常执行动作，不等了
 STOP_WAIT_TIMEOUT = 30.0
 #: 轮询调度器是否已停的间隔
 STOP_POLL_INTERVAL = 0.2
+
+BEHAVIOR_NONE = "none"
+BEHAVIOR_CLOSE_EMULATOR = "close_emulator"
+BEHAVIOR_CLOSE_PROGRAM = "close_program"
+BEHAVIOR_SHUTDOWN = "shutdown"
+BEHAVIORS = {
+    BEHAVIOR_NONE: "无",
+    BEHAVIOR_CLOSE_EMULATOR: "关闭模拟器",
+    BEHAVIOR_CLOSE_PROGRAM: "关闭程序",
+    BEHAVIOR_SHUTDOWN: "关机",
+}
 
 
 class FinishActions:
     """运行结束后的动作执行器（协作对象，由 SchedulerService 懒加载持有）。"""
 
-    def __init__(self, service: Any):
+    def __init__(self, service: Any,
+                 shutdown_fn: Callable[[], bool] | None = None):
         self.service = service
+        self.shutdown_fn = shutdown_fn or self._default_shutdown
         # 可替换的线程工厂（测试里换成同步执行，避免真的起线程等 30 秒）
         self._thread_factory = self._default_thread_factory
 
@@ -56,48 +67,66 @@ class FinishActions:
 
     # ---------------------------------------------------------------- 配置
     @staticmethod
-    def flags() -> tuple[bool, bool]:
-        """读 `[助手设置]` 的两个开关：(关模拟器, 关程序)。读取失败按"都关"。"""
+    def behavior() -> str:
+        """读取新枚举；新键缺失时从旧两个布尔迁移。读取失败按 none。"""
         try:
             from backend.services.settings_service import SettingsService
 
             settings = SettingsService()
-            return (settings.getboolean("助手设置", "运行结束自动关闭模拟器", default=False),
-                    settings.getboolean("助手设置", "运行结束自动关闭程序", default=False))
+            raw = str(settings.get("助手设置", "运行结束后行为", "") or "").strip().lower()
+            # 只有用户 setting.ini 显式写了新键才直接采用；否则（DefaultSetting 合并出的
+            # 默认 none）继续检查旧布尔并迁移。
+            if raw in BEHAVIORS and settings.has_user_option("助手设置", "运行结束后行为"):
+                return raw
+            # 迁移旧版：关闭程序优先于关闭模拟器（旧版两者都开时先退出程序）
+            if settings.getboolean("助手设置", "运行结束自动关闭程序", default=False):
+                logging.getLogger("FinishActions").info(
+                    "旧设置「运行结束自动关闭程序」→ 运行结束后行为=close_program")
+                return BEHAVIOR_CLOSE_PROGRAM
+            if settings.getboolean("助手设置", "运行结束自动关闭模拟器", default=False):
+                logging.getLogger("FinishActions").info(
+                    "旧设置「运行结束自动关闭模拟器」→ 运行结束后行为=close_emulator")
+                return BEHAVIOR_CLOSE_EMULATOR
+            return raw if raw in BEHAVIORS else BEHAVIOR_NONE
         except Exception as e:
             logging.getLogger("FinishActions").warning(
-                f"读取运行结束自动关闭配置失败，按都不执行处理: {e}")
-            return False, False
+                f"读取运行结束后行为失败，按不执行处理: {e}")
+            return BEHAVIOR_NONE
+
+    @classmethod
+    def flags(cls) -> tuple[bool, bool]:
+        """兼容旧调用：返回 (关模拟器, 关程序)。新代码用 behavior()。"""
+        behavior = cls.behavior()
+        return (behavior == BEHAVIOR_CLOSE_EMULATOR,
+                behavior == BEHAVIOR_CLOSE_PROGRAM)
 
     # ---------------------------------------------------------------- 入口
     def after_run_finished(self, reason: str) -> bool:
-        """运行结束：按开关执行动作。返回是否真的做了动作（便于测试/日志）。"""
-        close_emulator, close_app = self.flags()
-        if not close_emulator and not close_app:
+        """运行结束：按行为执行动作。返回是否真的做了动作（便于测试/日志）。"""
+        behavior = self.behavior()
+        if behavior == BEHAVIOR_NONE:
             return False
-        self.logger.info(
-            "运行结束（%s）：自动动作 =%s%s",
-            reason,
-            " 关闭模拟器" if close_emulator else "",
-            " 退出程序" if close_app else "",
-        )
-        # 停稳/关模拟器可能耗时数秒，放到后台线程；本函数立即返回
-        self._thread_factory(
-            lambda: self._run(reason, close_emulator, close_app))
+        self.logger.info("运行结束（%s）：行为=%s", reason, BEHAVIORS.get(behavior, behavior))
+        # 停稳/关模拟器/关机可能耗时数秒，放到后台线程；本函数立即返回
+        self._thread_factory(lambda: self._run(reason, behavior))
         return True
 
     # ---------------------------------------------------------------- 执行
-    def _run(self, reason: str, close_emulator: bool, close_app: bool) -> None:
+    def _run(self, reason: str, behavior: str) -> None:
         try:
-            if close_app:
-                # 非阻塞：扫描线程会消费这个请求并真正 stop()
-                self.service.request_stop(reason)
-                self._wait_stopped()
-            if close_emulator:
+            self.service.request_stop(reason)
+            self._wait_stopped()
+            if behavior == BEHAVIOR_CLOSE_EMULATOR:
                 self._close_emulator(reason)
-            if close_app:
+            elif behavior == BEHAVIOR_CLOSE_PROGRAM:
                 self.service.request_exit(reason)
                 self.logger.info("已请求退出程序（%s）：前端收到状态后会自动关闭", reason)
+            elif behavior == BEHAVIOR_SHUTDOWN:
+                self._flush_logs()
+                if self.shutdown_fn():
+                    self.logger.warning("运行结束（%s）：已发起 Windows 关机", reason)
+                else:
+                    self.logger.error("运行结束（%s）：关机命令执行失败", reason)
         except Exception as e:                     # 后台线程顶层兜底：绝不静默
             self.logger.error("运行结束自动动作异常（%s）: %s", reason, e, exc_info=True)
 
@@ -136,5 +165,27 @@ class FinishActions:
             self.logger.warning("运行结束自动关闭模拟器：模拟器未响应关闭命令（%s）", reason)
         return ok
 
+    def _flush_logs(self) -> None:
+        try:
+            from backend.log_setup import flush_all_handlers
+            flush_all_handlers()
+        except Exception as e:
+            self.logger.warning("关机前 flush 日志失败（继续关机）: %s", e)
 
-__all__ = ["FinishActions", "STOP_WAIT_TIMEOUT", "STOP_POLL_INTERVAL"]
+    def _default_shutdown(self) -> bool:
+        """Windows 关机；其它平台返回 False（不静默执行危险动作）。"""
+        if os.name != "nt":
+            self.logger.error("当前平台不支持自动关机（仅 Windows）")
+            return False
+        try:
+            subprocess.run(["shutdown", "/s", "/t", "0"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except Exception as e:
+            self.logger.error("执行关机命令失败: %s", e)
+            return False
+
+
+__all__ = ["FinishActions", "BEHAVIOR_NONE", "BEHAVIOR_CLOSE_EMULATOR",
+           "BEHAVIOR_CLOSE_PROGRAM", "BEHAVIOR_SHUTDOWN", "BEHAVIORS",
+           "STOP_WAIT_TIMEOUT", "STOP_POLL_INTERVAL"]

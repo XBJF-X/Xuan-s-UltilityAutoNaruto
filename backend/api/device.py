@@ -631,7 +631,8 @@ def launch_chain_status(config_id: str):
 # 预约启动（Todo B1，统一待办 T2）
 # ============================================================
 class ScheduleStartRequest(BaseModel):
-    time: str = ""                 # "HH:MM"
+    time: str = ""                 # "HH:MM"（daily）
+    at: str = ""                   # once："YYYY-MM-DDTHH:MM"（本地时间，可选）
     day: str = "auto"              # auto / today / tomorrow（旧字段，兼容既有调用）
     mode: str = ""                 # once / daily；新界面只发这个（空则按 day 的旧语义）
     start_scheduler: bool = False  # 启动火影后是否顺带启动调度器
@@ -670,15 +671,29 @@ def schedule_start(config_id: str, req: ScheduleStartRequest):
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     try:
+        from datetime import datetime as _dt
+
         mode = str(req.mode or "").strip().lower()
+        now = start_schedule.now()
         if mode not in (MODE_ONCE, MODE_DAILY):
             mode = MODE_ONCE
             # 旧调用没有 mode：保留 day=today/tomorrow 的既有测试/接口语义
-            day = req.day
+            at = resolve_at(now, req.time, req.day)
+        elif mode == MODE_ONCE and str(req.at or "").strip():
+            # 一次模式：用户明确选择月日时分，必须严格晚于当前时间
+            raw = str(req.at).strip().replace("Z", "+00:00")
+            try:
+                at = _dt.fromisoformat(raw)
+            except ValueError as e:
+                raise ValueError(f"预约时间格式不正确：{req.at}") from e
+            if at.tzinfo is not None:
+                at = at.astimezone().replace(tzinfo=None)
+            at = at.replace(second=0, microsecond=0)
+            if at <= now:
+                raise ValueError("预约时间必须晚于当前时间")
         else:
-            # 新界面只有"一次 / 每天"：首次时间统一取下一个未来时刻
-            day = "auto"
-        at = resolve_at(start_schedule.now(), req.time, day)
+            # 每天定时：首次取下一个未来时刻（今天已过则明天）
+            at = resolve_at(now, req.time, "auto")
         entry = start_schedule.add(config_id, at,
                                    start_scheduler=bool(req.start_scheduler),
                                    mode=mode)

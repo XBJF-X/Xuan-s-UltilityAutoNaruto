@@ -26,6 +26,7 @@ class Setting:
         # readonly=True：只读场景（探测/单测）构造时不写盘
         self.readonly = bool(readonly)
         self.config = self._new_parser()
+        self._user_keys: set[tuple[str, str]] = set()
         self.load_and_merge_config()
         self._normalize_legacy_keys()
         # 仅在"合并结果与磁盘不一致"时写盘（等价于 config_model 的免写盘优化）：
@@ -139,7 +140,26 @@ class Setting:
 
         default_config = self._load_default_config()
         user_config = self._load_user_config()
+        self._user_keys = {
+            (section, key)
+            for section in user_config.sections()
+            for key in user_config.options(section)
+        }
         self.config = self._merge_configs(user_config, default_config)
+        # 2026-12-09 运行结束后行为迁移：用户文件还没有新键时，从旧两个布尔推导一次，
+        # 避免 DefaultSetting 合并出的默认 none 把用户原来的选择吃掉。
+        if not user_config.has_option("助手设置", "运行结束后行为"):
+            try:
+                old_prog = (user_config.has_option("助手设置", "运行结束自动关闭程序")
+                            and user_config.getboolean("助手设置", "运行结束自动关闭程序"))
+                old_emu = (user_config.has_option("助手设置", "运行结束自动关闭模拟器")
+                           and user_config.getboolean("助手设置", "运行结束自动关闭模拟器"))
+            except (ValueError, configparser.Error):
+                old_prog = old_emu = False
+            if old_prog:
+                self.config.set("助手设置", "运行结束后行为", "close_program")
+            elif old_emu:
+                self.config.set("助手设置", "运行结束后行为", "close_emulator")
         self.logger.info(f"设置加载并合并完成，共 {len(self.config.sections())} 个节")
 
     def _serialize(self) -> str:
@@ -155,6 +175,10 @@ class Setting:
         except (OSError, UnicodeDecodeError):
             return True
         return current != self._serialize()
+
+    def has_user_option(self, section: str, key: str) -> bool:
+        """用户 setting.ini 里是否显式写了该键（用于新键缺失时的旧值迁移）。"""
+        return (str(section), str(key)) in self._user_keys
 
     def save_to_file(self) -> bool:
         """原子写回 setting.ini（tmp + os.replace），返回是否成功。

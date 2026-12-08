@@ -269,6 +269,31 @@ class ScheduleApiTest(unittest.TestCase):
         self.assertEqual(result["entry"]["mode"], "daily")
         self.assertEqual(self.schedule.list()[0]["mode"], "daily")
 
+    def test_post_once_explicit_future_at(self):
+        from unittest.mock import patch
+
+        api = self._api()
+        with patch.object(api.config_service, "get_config", return_value=object()):
+            result = api.schedule_start(
+                "Config_1", api.ScheduleStartRequest(
+                    mode="once", at="2026-12-07T11:30", start_scheduler=True))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["entry"]["at"], "2026-12-07 11:30")
+        self.assertEqual(result["entry"]["mode"], "once")
+
+    def test_post_once_past_at_400(self):
+        from fastapi import HTTPException
+        from unittest.mock import patch
+
+        api = self._api()
+        with patch.object(api.config_service, "get_config", return_value=object()):
+            with self.assertRaises(HTTPException) as ctx:
+                api.schedule_start(
+                    "Config_1", api.ScheduleStartRequest(
+                        mode="once", at="2026-12-07T09:00"))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("晚于当前时间", ctx.exception.detail)
+
     def test_post_missing_config_404(self):
         from fastapi import HTTPException
         from unittest.mock import patch
@@ -375,6 +400,39 @@ class ScheduleDialogTest(unittest.TestCase):
         self.assertEqual(payload["mode"], "daily")
         self.assertTrue(payload["start_scheduler"])
         self.assertRegex(payload["time"], r"^\d{2}:\d{2}$")
+
+    def test_once_mode_uses_datetime_and_width(self):
+        from PySide6.QtCore import QDateTime
+
+        dialog, _ = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        self.assertEqual(dialog.mode_box.currentData() if hasattr(
+            dialog.mode_box, "currentData") else None, None)
+        self.assertIs(dialog.time_stack.currentWidget(), dialog.datetime_edit)
+        self.assertGreaterEqual(dialog.datetime_edit.width(), 160)
+        self.assertGreaterEqual(dialog.time_edit.width(), 100)
+        from PySide6.QtCore import QPoint
+        mode_y = dialog.mode_box.mapTo(dialog, QPoint(0, 0)).y()
+        time_y = dialog.datetime_edit.mapTo(dialog, QPoint(0, 0)).y()
+        self.assertLess(mode_y, time_y, "预约类型应排在时间前面")
+        self.assertGreaterEqual(dialog.datetime_edit.minimumDateTime(),
+                                QDateTime.currentDateTime().addSecs(-1))
+        payload = dialog.payload()
+        self.assertEqual(payload["mode"], "once")
+        self.assertRegex(payload["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+    def test_once_rejects_past_before_post(self):
+        from PySide6.QtCore import QDateTime
+
+        dialog, http = self._dialog()
+        dialog.datetime_edit.setMinimumDateTime(QDateTime.currentDateTime().addSecs(-3600))
+        dialog.datetime_edit.setDateTime(QDateTime.currentDateTime().addSecs(-60))
+        before = len([c for c in http.calls if c[0] == "POST"])
+        dialog._on_submit()
+        after = len([c for c in http.calls if c[0] == "POST"])
+        self.assertEqual(before, after)
+        self.assertIn("晚于当前时间", dialog.status.text())
 
     def test_daily_items_render_mode_and_countdown(self):
         dialog, _ = self._dialog()

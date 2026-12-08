@@ -92,6 +92,7 @@ class SettingsKeysTest(unittest.TestCase):
         from backend.core.settings_store import SettingsService
 
         service = SettingsService()
+        self.assertEqual(service.get("助手设置", "运行结束后行为"), "none")
         self.assertFalse(service.getboolean("助手设置", "运行结束自动关闭模拟器",
                                             default=None))
         self.assertFalse(service.getboolean("助手设置", "运行结束自动关闭程序",
@@ -99,18 +100,18 @@ class SettingsKeysTest(unittest.TestCase):
 
 
 class FinishActionsTest(unittest.TestCase):
-    def _actions(self, service, flags=(False, False)):
+    def _actions(self, service, behavior="none", shutdown_ok=True):
         from backend.services.scheduler.finish_actions import FinishActions
 
-        actions = FinishActions(service)
-        actions.flags = lambda: flags                     # type: ignore[assignment]
+        actions = FinishActions(service, shutdown_fn=lambda: shutdown_ok)
+        actions.behavior = lambda: behavior                 # type: ignore[assignment]
         # 同步执行"后台线程"，测试不需要真线程
         actions._thread_factory = lambda target: target()
         return actions
 
-    def test_both_off_does_nothing(self):
+    def test_none_does_nothing(self):
         service = _Service(device=_Device())
-        actions = self._actions(service, (False, False))
+        actions = self._actions(service, "none")
         self.assertFalse(actions.after_run_finished("预设任务全部执行完毕"))
         self.assertEqual(service.order, [])
         self.assertEqual(service.device.calls, [])
@@ -118,30 +119,35 @@ class FinishActionsTest(unittest.TestCase):
     def test_close_emulator_only(self):
         device = _Device()
         service = _Service(device=device)
-        actions = self._actions(service, (True, False))
+        actions = self._actions(service, "close_emulator")
         self.assertTrue(actions.after_run_finished("任务告一段落"))
+        self.assertEqual(service.order, ["request_stop"])
         self.assertEqual(device.calls, ["stop_emulator"])
-        self.assertEqual(service.stop_requests, [], "没开自动退出就不该停调度器")
         self.assertEqual(service.exit_requests, [])
         self.assertTrue(any("自动关闭模拟器" in t for t in service.logger.texts("INFO")))
 
-    def test_exit_only_stops_then_requests_exit(self):
+    def test_close_program_stops_then_requests_exit(self):
         service = _Service(running=True)
-        actions = self._actions(service, (False, True))
-        # running 一直是 True 会等满超时，这里让等待立刻看到"已停"
+        actions = self._actions(service, "close_program")
         service.running = False
         self.assertTrue(actions.after_run_finished("预设任务全部执行完毕"))
         self.assertEqual(service.order, ["request_stop", "request_exit"])
         self.assertEqual(service.exit_requests, ["预设任务全部执行完毕"])
         self.assertEqual(service.device, None)
 
-    def test_both_order_is_stop_emulator_exit(self):
-        device = _Device()
-        service = _Service(running=False, device=device)
-        actions = self._actions(service, (True, True))
+    def test_shutdown_stops_flushes_and_calls_shutdown(self):
+        service = _Service(running=False)
+        actions = self._actions(service, "shutdown", shutdown_ok=True)
         self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertEqual(service.order, ["request_stop", "request_exit"])
-        self.assertEqual(device.calls, ["stop_emulator"])
+        self.assertEqual(service.order, ["request_stop"])
+        self.assertTrue(any("关机" in t for t in service.logger.texts("WARNING")))
+
+    def test_shutdown_failure_is_logged(self):
+        service = _Service(running=False)
+        actions = self._actions(service, "shutdown", shutdown_ok=False)
+        self.assertTrue(actions.after_run_finished("任务告一段落"))
+        self.assertTrue(any("关机命令执行失败" in t
+                            for t in service.logger.texts("ERROR")))
 
     def test_waits_for_scheduler_stop(self):
         from backend.services.scheduler import finish_actions as fa
@@ -153,7 +159,7 @@ class FinishActionsTest(unittest.TestCase):
             service.running = False
 
         service.request_stop = _stop
-        actions = self._actions(service, (False, True))
+        actions = self._actions(service, "close_program")
         old = fa.STOP_POLL_INTERVAL
         fa.STOP_POLL_INTERVAL = 0.01
         try:
@@ -167,7 +173,7 @@ class FinishActionsTest(unittest.TestCase):
         from backend.services.scheduler import finish_actions as fa
 
         service = _Service(running=True)          # 永远不停止
-        actions = self._actions(service, (False, True))
+        actions = self._actions(service, "close_program")
         old_timeout, old_poll = fa.STOP_WAIT_TIMEOUT, fa.STOP_POLL_INTERVAL
         fa.STOP_WAIT_TIMEOUT, fa.STOP_POLL_INTERVAL = 0.05, 0.01
         try:
@@ -181,16 +187,92 @@ class FinishActionsTest(unittest.TestCase):
     def test_emulator_failure_is_logged_not_raised(self):
         device = _Device(ok=False)
         service = _Service(device=device)
-        actions = self._actions(service, (True, False))
+        actions = self._actions(service, "close_emulator")
         self.assertTrue(actions.after_run_finished("任务告一段落"))
         self.assertTrue(any("未响应关闭命令" in t
                             for t in service.logger.texts("WARNING")))
 
     def test_missing_device_is_safe(self):
         service = _Service(device=None)
-        actions = self._actions(service, (True, False))
+        actions = self._actions(service, "close_emulator")
         self.assertTrue(actions.after_run_finished("任务告一段落"))
         self.assertTrue(any("设备未初始化" in t for t in service.logger.texts("WARNING")))
+
+
+class BehaviorMigrationTest(unittest.TestCase):
+    """新键缺失时从旧两个布尔迁移（用户 2026-12-09 反馈 8）。"""
+
+    class _FakeSettings:
+        def __init__(self, has_new=False, new="none", old_prog=False, old_emu=False):
+            self.has_new = has_new
+            self.new = new
+            self.old_prog = old_prog
+            self.old_emu = old_emu
+
+        def get(self, section, key, default=""):
+            return self.new if key == "运行结束后行为" else default
+
+        def getboolean(self, section, key, default=False):
+            if key == "运行结束自动关闭程序":
+                return self.old_prog
+            if key == "运行结束自动关闭模拟器":
+                return self.old_emu
+            return default
+
+        def has_user_option(self, section, key):
+            return self.has_new
+
+    def _behavior(self, fake):
+        from unittest.mock import patch
+
+        from backend.services.scheduler.finish_actions import FinishActions
+
+        with patch("backend.services.settings_service.SettingsService", return_value=fake):
+            return FinishActions.behavior()
+
+    def test_explicit_new_value_wins(self):
+        self.assertEqual(self._behavior(self._FakeSettings(
+            has_new=True, new="shutdown", old_prog=True)), "shutdown")
+
+    def test_old_program_flag_migrates(self):
+        self.assertEqual(self._behavior(self._FakeSettings(old_prog=True)),
+                         "close_program")
+
+    def test_old_emulator_flag_migrates(self):
+        self.assertEqual(self._behavior(self._FakeSettings(old_emu=True)),
+                         "close_emulator")
+
+    def test_nothing_set_is_none(self):
+        self.assertEqual(self._behavior(self._FakeSettings()), "none")
+
+
+class SettingMigrationTest(unittest.TestCase):
+    """旧 setting.ini 只有两个布尔时，加载阶段迁移成新枚举。"""
+
+    def _load(self, text):
+        import logging
+        import tempfile
+
+        from backend.core.setting_model import Setting
+
+        folder = tempfile.mkdtemp(prefix="xuan_behavior_")
+        path = Path(folder) / "setting.ini"
+        path.write_text(text, encoding="utf-8")
+        setting = Setting(logging.getLogger("test.behavior"), path, readonly=True)
+        return setting.get("助手设置", "运行结束后行为")
+
+    def test_old_program_flag_migrates_on_load(self):
+        self.assertEqual(self._load("[助手设置]\n运行结束自动关闭程序 = True\n"),
+                         "close_program")
+
+    def test_old_emulator_flag_migrates_on_load(self):
+        self.assertEqual(self._load("[助手设置]\n运行结束自动关闭模拟器 = True\n"),
+                         "close_emulator")
+
+    def test_explicit_new_value_wins(self):
+        self.assertEqual(self._load(
+            "[助手设置]\n运行结束后行为 = none\n运行结束自动关闭程序 = True\n"),
+            "none")
 
 
 class SchedulerExitSignalTest(unittest.TestCase):

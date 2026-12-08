@@ -93,11 +93,14 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
     if not is_within(log_root, user_dir):
         logger.warning("反馈选项请求的用户名越界（config_id=%s）", config_id)
         return {"ok": False, "message": "配置用户名非法"}
+    log_dir = str(user_dir.resolve())
     if not user_dir.exists():
-        return {"ok": True, "username": username, "dates": [], "screenshots": {}}
+        return {"ok": True, "username": username, "dates": [], "screenshots": {},
+                "log_dir": log_dir, "date_dirs": {}}
 
     dates = []
     screenshots: dict[str, list[str]] = {}
+    date_dirs: dict[str, str] = {}
     for date_dir in sorted(user_dir.iterdir(), key=lambda d: d.name, reverse=True):
         if not date_dir.is_dir():
             continue
@@ -113,13 +116,16 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
                 key=str,
             )
         screenshots[date_dir.name] = task_names
+        date_dirs[date_dir.name] = str(date_dir.resolve())
         dates.append({
             "date": date_dir.name,
             "label": date_dir.name[5:],  # MM-DD
             "has_screenshot": bool(task_names),
         })
 
-    result: dict = {"ok": True, "username": username, "dates": dates, "screenshots": screenshots}
+    result: dict = {"ok": True, "username": username, "dates": dates,
+                    "screenshots": screenshots, "log_dir": log_dir,
+                    "date_dirs": date_dirs}
     if date:
         result["tasks"] = screenshots.get(date, [])
     return result

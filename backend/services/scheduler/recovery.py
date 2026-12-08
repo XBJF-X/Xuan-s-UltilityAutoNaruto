@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from backend.core.control_health import control_health
@@ -32,6 +33,21 @@ EMU_STOP_TIMEOUT = 60.0
 DEVICE_READY_TIMEOUT = 120.0
 # 连续恢复失败达到该次数（且每次都"画面有响应"、从未触发重启）→ 判 XUAN 自身问题
 RECOVERY_STREAK_LIMIT = 3
+
+
+@dataclass
+class EnvironmentSnapshot:
+    """未知场景恢复前的设备环境快照（用户 2026-12-09 反馈 1）。
+
+    恢复前必须先确认"模拟器还能不能截图/控制"以及"火影是否在前台"：
+    游戏闪退/被切走时继续点屏幕毫无意义；模拟器半死时点击也发不出去。
+    """
+
+    screen_ok: bool = True
+    control_ok: bool = True
+    foreground: str = ""
+    foreground_query_failed: bool = True
+    detail: str = ""
 
 
 class RecoveryController:
@@ -61,6 +77,83 @@ class RecoveryController:
     @property
     def operationer(self):
         return getattr(self.service, "operationer", None)
+
+    # ---------------- 环境探测（未知场景恢复前置） ----------------
+
+    def _probe_environment(self) -> EnvironmentSnapshot:
+        """探测截图/控制实例/前台应用；任何一项失败都不在这里抛异常。"""
+        device = self.device
+        if device is None:
+            return EnvironmentSnapshot(False, False, "", True, "设备未初始化")
+
+        screen_ok = self._probe_screen(device)
+        control_ok = self._probe_control(device)
+        foreground, query_failed = self._probe_foreground(device)
+        detail = (f"截图={'正常' if screen_ok else '失败'}，"
+                  f"控制={'正常' if control_ok else '异常'}，"
+                  f"前台={'查询失败' if query_failed else (foreground or '空')}")
+        return EnvironmentSnapshot(screen_ok, control_ok, foreground,
+                                   query_failed, detail)
+
+    def _probe_screen(self, device) -> bool:
+        try:
+            try:
+                frame = device.screen_cap(allow_reuse=False)
+            except TypeError:
+                frame = device.screen_cap()
+            return frame is not None
+        except Exception as e:
+            self.logger.debug("[恢复] 环境检查：截图异常: %s", e)
+            return False
+
+    def _probe_control(self, device) -> bool:
+        try:
+            # 测试/旧设备适配器可能没有 device_ready：无法判断时按“未发现问题”处理，
+            # 避免把正常脱困流程误判成模拟器异常。
+            if not hasattr(device, "device_ready"):
+                return True
+            if not bool(getattr(device, "device_ready", False)):
+                return False
+            serial = str(getattr(device, "serial", "") or "")
+            if not serial:
+                # 没有串口就无法分桶查询健康总线；device_ready 为真已足够
+                return True
+            snap = control_health.snapshot(serial)
+            return bool(getattr(snap, "ok", False))
+        except Exception as e:
+            self.logger.debug("[恢复] 环境检查：控制实例异常: %s", e)
+            return False
+
+    def _probe_foreground(self, device) -> tuple[str, bool]:
+        try:
+            raw = device.current_app_package
+            package = str(raw or "").strip().split("/")[0].strip()
+            return package, not bool(package)
+        except Exception as e:
+            self.logger.debug("[恢复] 环境检查：读取前台应用失败: %s", e)
+            return "", True
+
+    def _game_package(self) -> str:
+        try:
+            return str(getattr(self.device, "package_name", "") or "").strip()
+        except Exception:
+            return ""
+
+    def _is_game_foreground(self, env: EnvironmentSnapshot) -> bool:
+        package = self._game_package()
+        return bool(package and env.foreground and env.foreground == package)
+
+    def _try_reconnect_control(self) -> bool:
+        """输入通道/控制实例异常时先尝试一次重连；失败返回 False。"""
+        device = self.device
+        if device is None:
+            return False
+        try:
+            self.logger.warning("[恢复] 控制实例异常，先尝试重连设备")
+            return bool(device.reconnect())
+        except Exception as e:
+            self.logger.warning("[恢复] 重连设备失败: %s", e)
+            return False
 
     # ---------------- 入口 ----------------
 
@@ -141,15 +234,41 @@ class RecoveryController:
             return self._recover_control(event)
 
         if level == FreezeLevel.UNRECOGNIZED:
-            recovered, any_response = self._escape_sequence()
-            if recovered:
-                return True
-            if not any_response:
-                # 所有脱困动作都没换来画面变化 → 等同于画面停滞
-                self.logger.warning("[恢复] 脱困各步均无画面响应，按画面停滞处理")
-            else:
-                self._responsive_streak += 1
-            level = FreezeLevel.PICTURE_FROZEN
+            env = self._probe_environment()
+            self.logger.info("[恢复] 未知场景环境检查：%s", env.detail)
+            if not env.screen_ok:
+                # 截图都拿不到：先重启模拟器，不要再点屏幕（点击也到不了设备）
+                self.logger.warning(
+                    "[恢复] 截图失败，跳过脱困点击，直接按模拟器异常处理")
+                level = FreezeLevel.EMULATOR_FROZEN
+            elif not env.control_ok:
+                if self._try_reconnect_control():
+                    env = self._probe_environment()
+                    self.logger.info("[恢复] 重连后环境检查：%s", env.detail)
+                if not env.control_ok:
+                    self.logger.warning(
+                        "[恢复] 控制实例仍不可用，跳过脱困点击，按模拟器异常处理")
+                    level = FreezeLevel.EMULATOR_FROZEN
+            if level == FreezeLevel.UNRECOGNIZED:
+                if (not env.foreground_query_failed
+                        and env.foreground and not self._is_game_foreground(env)):
+                    # 游戏闪退/被切走：重启火影比点 X/返回更直接，也避免无效点击
+                    self.logger.warning(
+                        "[恢复] 火影不在前台（当前=%s），直接重启游戏，跳过脱困点击",
+                        env.foreground)
+                    if self._restart_game():
+                        return True
+                    level = FreezeLevel.EMULATOR_FROZEN
+                else:
+                    recovered, any_response = self._escape_sequence()
+                    if recovered:
+                        return True
+                    if not any_response:
+                        # 所有脱困动作都没换来画面变化 → 等同于画面停滞
+                        self.logger.warning("[恢复] 脱困各步均无画面响应，按画面停滞处理")
+                    else:
+                        self._responsive_streak += 1
+                    level = FreezeLevel.PICTURE_FROZEN
 
         if level in (FreezeLevel.UNRECOGNIZED, FreezeLevel.PICTURE_FROZEN,
                      FreezeLevel.GAME_FROZEN):
@@ -199,6 +318,15 @@ class RecoveryController:
             time.sleep(1.0)
 
         snap = control_health.snapshot()
+        # 输入通道坏不代表模拟器一定坏：若截图也失败/设备未就绪，先尝试重启模拟器；
+        # 若截图正常，则保持原语义（停调度器 + 通知），不为纯 MiniTouch 问题重启模拟器。
+        env = self._probe_environment()
+        self.logger.info("[恢复] 输入通道恢复超时后环境检查：%s", env.detail)
+        if not env.screen_ok:
+            self.logger.warning(
+                "[恢复] 输入通道不可用且截图失败，尝试重启模拟器")
+            if self._restart_emulator():
+                return True
         detail = (f"输入通道不可用（{snap.reason or 'minitouch 重建失败'}，"
                   f"已等待 {CONTROL_RECOVER_TIMEOUT:.0f}s），已停止调度器。"
                   f"请检查模拟器/ADB 后重试")

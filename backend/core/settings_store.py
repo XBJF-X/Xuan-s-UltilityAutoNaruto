@@ -120,6 +120,12 @@ class SettingsService:
     def getboolean(self, section: str, key: str, default: bool = False) -> bool:
         return self._get_setting().getboolean(section, key, default)
 
+    def has_user_option(self, section: str, key: str) -> bool:
+        """用户 setting.ini 是否显式包含该键（迁移判断用）。"""
+        setting = self._get_setting()
+        checker = getattr(setting, "has_user_option", None)
+        return bool(checker(section, key)) if callable(checker) else False
+
     def set(self, section: str, key: str, value: Any) -> bool:
         """写入设置并落盘，返回是否成功（旧实现无返回值，调用方无法感知失败）"""
         setting = self._get_setting()

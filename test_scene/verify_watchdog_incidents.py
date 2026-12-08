@@ -349,6 +349,40 @@ class RecoveryControllerTest(unittest.TestCase):
         self.assertTrue(controller.handle(self._event()))
         controller._restart_game.assert_called_once()
 
+    def test_background_game_restarts_without_escape_clicks(self):
+        controller, service = self._controller(escape=(True, True))
+        service.device.current_app_package = "com.android.launcher"
+        self.assertTrue(controller.handle(self._event()))
+        controller._escape_sequence.assert_not_called()
+        controller._restart_game.assert_called_once()
+
+    def test_screen_failure_restarts_emulator_without_escape(self):
+        controller, service = self._controller(escape=(True, True),
+                                               restart_emu=True)
+        service.device.frames = [None]
+        self.assertTrue(controller.handle(self._event()))
+        controller._escape_sequence.assert_not_called()
+        controller._restart_emulator.assert_called_once()
+        controller._restart_game.assert_not_called()
+
+    def test_control_unhealthy_reconnects_before_escape(self):
+        controller, service = self._controller(escape=(True, True))
+        service.device.device_ready = False
+
+        def _reconnect():
+            service.device.device_ready = True
+            return True
+
+        service.device.reconnect = _reconnect
+        self.assertTrue(controller.handle(self._event()))
+        controller._escape_sequence.assert_called_once()
+
+    def test_foreground_query_failure_keeps_escape_path(self):
+        controller, service = self._controller(escape=(True, True))
+        service.device.current_app_package = ""
+        self.assertTrue(controller.handle(self._event()))
+        controller._escape_sequence.assert_called_once()
+
     def test_full_failure_records_system_alert_and_stops(self):
         controller, service = self._controller(escape=(False, False),
                                                restart_game=False,
