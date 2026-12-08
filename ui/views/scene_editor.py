@@ -370,7 +370,7 @@ class SceneEditorPage(QWidget):
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(px(6))
-        switch = LineSwitch(track_width=px(46), height=px(26))
+        switch = LineSwitch()
         switch.setToolTip("作为该场景的标志元素（优先级最高）")
         switch.toggled.connect(self._on_symbol_toggled)
         layout.addWidget(switch)

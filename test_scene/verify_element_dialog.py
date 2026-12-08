@@ -104,7 +104,8 @@ class ElementDialogTest(unittest.TestCase):
         self.assertIsInstance(dialog.symbol_switch, LineSwitch)
         self.assertEqual(dialog.name_edit.height(), px(26))
         self.assertEqual(dialog.type_box.height(), px(26))
-        self.assertEqual(dialog.symbol_switch.height(), px(26))
+        self.assertEqual(dialog.symbol_switch.height(), px(14),
+                         "拨杆高度应接近字体、比原来的 26px 更矮")
 
 
 if __name__ == "__main__":

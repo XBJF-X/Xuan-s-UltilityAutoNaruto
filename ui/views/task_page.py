@@ -105,7 +105,7 @@ class TaskParamsPage(QWidget):
         panel_layout.addWidget(panel_title)
 
         form = content_form(QFormLayout())
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         form.setHorizontalSpacing(px(12))
         form.setVerticalSpacing(px(10))
         for name, spec in (schema or {}).items():

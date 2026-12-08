@@ -119,6 +119,12 @@ class DenseControlsTest(unittest.TestCase):
 
         return px(26)
 
+    @staticmethod
+    def _switch_height():
+        from ui.resources.theme import px
+
+        return px(14)
+
     def _collect(self, root: QWidget):
         return (root.findChildren(QLineEdit) + root.findChildren(QComboBox)
                 + root.findChildren(QSpinBox) + root.findChildren(QDoubleSpinBox))
@@ -146,8 +152,17 @@ class DenseControlsTest(unittest.TestCase):
                              f"{type(widget).__name__} 高度应与 compact 按钮一致")
             self.assertEqual(widget.font().pixelSize(),
                              page.el_name_edit.font().pixelSize())
-        self.assertEqual(page.img_symbol_check.height(), self._height())
+        self.assertEqual(page.img_symbol_check.height(), self._switch_height())
         page.deleteLater()
+
+    def test_line_switch_default_size(self):
+        from ui.resources.theme import px
+        from ui.widgets.switch import LineSwitch
+
+        switch = LineSwitch()
+        self.assertEqual(switch.height(), px(14),
+                         "拨杆默认高度应接近字体、比原来的 18px 更矮")
+        self.assertEqual(switch.width(), px(30))
 
     def test_config_page_dense(self):
         from ui.views.config_page import ConfigSettingsPage
@@ -200,6 +215,16 @@ class DenseControlsTest(unittest.TestCase):
         for widget in page.findChildren(QSpinBox):
             self.assertEqual(widget.height(), self._height())
         self.assertEqual(page.save_btn.height(), self._height())
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QFormLayout
+
+        forms = page.findChildren(QFormLayout)
+        self.assertTrue(forms)
+        for form in forms:
+            if form.rowCount():
+                self.assertTrue(
+                    form.labelAlignment() & Qt.AlignmentFlag.AlignLeft,
+                    "任务参数页参数名必须左对齐（用户反馈 2）")
         page.deleteLater()
 
     def test_schedule_dialog_dense(self):

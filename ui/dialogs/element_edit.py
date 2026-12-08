@@ -97,7 +97,7 @@ class ElementDialog(QDialog):
         make_dense(self.type_box)
         form.addRow("元素类型：", self.type_box)
 
-        self.symbol_switch = LineSwitch(track_width=px(46), height=px(26))
+        self.symbol_switch = LineSwitch()
         self.symbol_switch.setToolTip("勾选后该元素作为场景的标志元素，名称自动改为「标志」")
         self.symbol_switch.toggled.connect(self._on_symbol_toggled)
         form.addRow("标志元素：", self.symbol_switch)

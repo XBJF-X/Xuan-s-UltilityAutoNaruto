@@ -6,8 +6,8 @@ QSS 画不出"轨道 + 圆钮"的拨杆（`QCheckBox::indicator` 只能是方块
 
 * 轨道：开启 ``COLORS["success"]``（绿），关闭 ``COLORS["switch_off"]``；
 * 圆钮：``COLORS["on_primary"]``；
-* 尺寸走 ``theme.px()``，跟随全局缩放；默认 34×18，可传 ``track_width/height``
-  放大成与 compact 按钮同高（如场景编辑器标志元素 46×26）；
+* 尺寸走 ``theme.px()``，跟随全局缩放；默认 30×14（约等于字体高度、稍矮），
+  可传 ``track_width/height`` 覆盖；
 * 颜色在 paint 时读取 theme.COLORS，切主题自动跟随。
 """
 
@@ -27,8 +27,8 @@ class LineSwitch(QAbstractButton):
                  track_width: int | None = None,
                  height: int | None = None) -> None:
         super().__init__(parent)
-        self._track_width = track_width or px(34)
-        self._height = height or px(18)
+        self._track_width = track_width or px(30)
+        self._height = height or px(14)
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(QSize(self._track_width, self._height))
