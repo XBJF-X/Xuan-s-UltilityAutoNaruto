@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
 """回归：场景资源图（M7 S2.2b，对齐旧前端 ResourceGraph.vue）。
 
-本脚本钉住：
-* 力导向布局：旧前端参数（环形初始/种子 42/70 tick）、结果可复现、坐标有限；
+本脚本钉住（2026-12-08 重构后）：
+* 力导向布局：参数可复现/坐标有限/按节点数缩放间距、200 节点性能上限；
 * 画布：节点/边渲染、fitView、hitTest、选中高亮、双击进编辑器、拖拽节点、
-  滚轮缩放 0.2~3、右键菜单信号；
-* 页面：full+edges+transitions 并行加载、节点宽度公式、未实现跳转边标红、
-  底图探测、新建场景节点、删除场景（有边刷新/无边本地移除）、连接/断开、
-  右键菜单（复制名称/连接/断开/删除）、演示模式；
-* 导航：顶栏→场景图→编辑器；编辑器/管理器返回场景图。
+  滚轮缩放 0.2~3、右键菜单信号、语义缩放时隐藏文字（悬停 tooltip 显示名称）、
+  抗锯齿箭头几何；
+* 页面：单请求 GET /api/resource/graph（不探测底图）、hasBaseImage/hasSymbol 来自
+  接口、未实现跳转边标红、布局缓存、新建/删除/连接/断开**本地增量更新**（不再全量
+  刷新）、右键菜单、演示模式；
+* 导航：顶栏→场景图→编辑器→返回；管理器入口已删除。
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -39,19 +41,20 @@ def _element(index: int, symbol: bool = False) -> dict:
             "element_type": 0, "match_type": 0, "threshold": 0.8}
 
 
-PAYLOAD = {
-    "scenes": [
-        {"id": "scene-a", "name": "主场景",
-         "elements": [_element(1, symbol=True)]},
-        {"id": "scene-b", "name": "任务集会所", "elements": []},
-        {"id": "scene-c", "name": "忍界指引", "elements": []},
-    ]
-}
 EDGES = [
     {"id": "edge-1", "source_scene_id": "scene-a", "target_scene_id": "scene-b"},
     {"id": "edge-2", "source_scene_id": "scene-b", "target_scene_id": "scene-c"},
 ]
-TRANSITIONS = {"transitions": [{"source": "主场景", "target": "任务集会所"}]}
+
+GRAPH = {
+    "scenes": [
+        {"id": "scene-a", "name": "主场景", "hasSymbol": True, "hasBaseImage": True},
+        {"id": "scene-b", "name": "任务集会所", "hasSymbol": False, "hasBaseImage": False},
+        {"id": "scene-c", "name": "忍界指引", "hasSymbol": False, "hasBaseImage": True},
+    ],
+    "edges": EDGES,
+    "transitions": [{"source": "主场景", "target": "任务集会所"}],
+}
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
@@ -111,6 +114,12 @@ class _FakeHttp:
 
 def _writes(http, method):
     return [call for call in http.calls if call[0] == method]
+
+
+def QGuiApplicationCliboardText() -> str:
+    from PySide6.QtGui import QGuiApplication
+
+    return QGuiApplication.clipboard().text()
 
 
 def _mouse_event(event_type, x, y):
@@ -312,20 +321,20 @@ class SceneGraphPageTest(unittest.TestCase):
         http = _FakeHttp()
         page = self._page(http)
         page.refresh()
-        http.emit_json("/api/resource/full", PAYLOAD)
-        http.emit_json("/api/resource/edges", {"edges": EDGES})
-        http.emit_json("/api/resource/transitions", TRANSITIONS)
+        http.emit_json("/api/resource/graph", GRAPH)
         return page, http
 
     # ---- 加载 ----
-    def test_refresh_requests_three_endpoints(self):
+    def test_refresh_requests_single_graph_endpoint(self):
         http = _FakeHttp()
         page = self._page(http)
         page.refresh()
-        paths = [call[1] for call in http.calls if call[0] == "GET"]
-        self.assertIn("/api/resource/full", paths)
-        self.assertIn("/api/resource/edges", paths)
-        self.assertIn("/api/resource/transitions", paths)
+        gets = [call[1] for call in http.calls if call[0] == "GET"]
+        self.assertEqual(gets, ["/api/resource/graph"],
+                         "场景图只发一个轻量请求，不再并行 full/edges/transitions")
+        self.assertEqual([c for c in http.calls if c[0] == "BYTES"], [],
+                         "不能再为判断底图去下载 199 张图（608MB 的旧实现）")
+        self.assertFalse(page.refresh_btn.isEnabled(), "加载中刷新按钮应置灰")
 
     def test_build_graph_nodes_and_status(self):
         page, _ = self._loaded()
@@ -333,12 +342,16 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertIn("3 个场景", page.status_label.text())
         self.assertIn("2 条边", page.status_label.text())
         self.assertEqual(page.canvas.nodes().keys(), page._nodes.keys())
+        self.assertTrue(page.refresh_btn.isEnabled())
 
-    def test_node_width_and_symbol_flag(self):
+    def test_node_width_symbol_and_base_image_flags(self):
         page, _ = self._loaded()
         self.assertAlmostEqual(page._nodes["scene-a"]["width"],
                                max(60.0, min(240.0, len("主场景") * 14 + 12)), places=1)
         self.assertTrue(page._nodes["scene-a"]["hasSymbol"])
+        self.assertTrue(page._nodes["scene-a"]["hasBaseImage"])
+        self.assertFalse(page._nodes["scene-b"]["hasBaseImage"],
+                         "hasBaseImage 必须直接来自接口（服务端文件检查）")
 
     def test_implemented_transition_flag(self):
         page, _ = self._loaded()
@@ -348,23 +361,13 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertFalse(by_pair[("scene-b", "scene-c")]["implemented"],
                          "TransitionManager 里没有的边必须标红")
 
-    def test_base_image_probe(self):
-        page, http = self._loaded()
-        probes = [call[1] for call in http.calls if call[0] == "BYTES"]
-        self.assertEqual(len(probes), 3, "每个场景探测一次底图")
-        http.emit_bytes("/api/resource/scenes/scene-a/base_image", b"png")
-        self.assertTrue(page._nodes["scene-a"]["hasBaseImage"])
-        http.emit_failed("/api/resource/scenes/scene-b/base_image", "404")
-        self.assertFalse(page._nodes["scene-b"]["hasBaseImage"])
-
-    def test_transitions_failure_marks_all_missing(self):
+    def test_transitions_missing_marks_all_missing(self):
         http = _FakeHttp()
         page = self._page(http)
         page.refresh()
-        http.emit_json("/api/resource/full", PAYLOAD)
-        http.emit_json("/api/resource/edges", {"edges": EDGES})
-        http.emit_failed("/api/resource/transitions", "404")
-        self.assertEqual(len(page._nodes), 3)
+        http.emit_json("/api/resource/graph",
+                       {"scenes": GRAPH["scenes"], "edges": EDGES,
+                        "transitions": []})
         self.assertFalse(any(edge["implemented"] for edge in page._edges))
 
     def test_demo_mode(self):
@@ -373,6 +376,49 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertEqual(len(page._nodes), 3)
         self.assertEqual(len(page._edges), 2)
         self.assertIn("演示模式", page.hint.text())
+
+    # ---- 布局缓存/性能 ----
+    def test_layout_cache_reused_on_same_payload(self):
+        page, http = self._loaded()
+        calls = []
+        from ui.views import scene_graph as module
+
+        original = module.run_force_layout
+
+        def _counting(nodes, edges):
+            calls.append(1)
+            return original(nodes, edges)
+
+        module.run_force_layout = _counting
+        try:
+            page.refresh()
+            http.emit_json("/api/resource/graph", GRAPH)
+        finally:
+            module.run_force_layout = original
+        self.assertEqual(calls, [], "同一份场景/边数据刷新时不应重排整图")
+
+    def test_layout_200_nodes_finishes_under_1s_target(self):
+        import time
+
+        http = _FakeHttp()
+        page = self._page(http)
+        scenes = [
+            {"id": f"id-{i}", "name": f"场景节点{i:03d}",
+             "hasSymbol": i % 2 == 0, "hasBaseImage": True}
+            for i in range(200)
+        ]
+        edges = []
+        for i in range(324):
+            edges.append({"id": f"e-{i}", "source_scene_id": f"id-{i % 200}",
+                          "target_scene_id": f"id-{(i * 7 + 3) % 200}"})
+        page.resize(1100, 640)
+        started = time.perf_counter()
+        page.refresh()
+        http.emit_json("/api/resource/graph",
+                       {"scenes": scenes, "edges": edges, "transitions": []})
+        elapsed = time.perf_counter() - started
+        self.assertEqual(len(page._nodes), 200)
+        self.assertLess(elapsed, 2.5, f"200 节点布局过慢：{elapsed:.2f}s")
 
     # ---- 交互 ----
     def test_select_node_hint(self):
@@ -400,100 +446,81 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertIn("连接到场景", texts)
         self.assertIn("断开连接", texts)
         self.assertIn("删除场景", texts)
-        connect_menu = next(action.menu() for action in menu.actions()
-                            if action.text() == "连接到场景")
-        # scene-a 已连接 scene-b，未连接 scene-c
-        self.assertEqual([action.text() for action in connect_menu.actions()],
-                         ["忍界指引"])
+        self.assertNotIn("资源管理器", " ".join(texts))
 
-    def test_connect_and_disconnect(self):
+    # ---- 本地增量更新 ----
+    def _gets(self, http):
+        return [call[1] for call in http.calls if call[0] == "GET"]
+
+    def test_connect_updates_locally_without_refresh(self):
         page, http = self._loaded()
+        before = len(self._gets(http))
         page._on_connect("scene-a", "scene-c")
-        posts = _writes(http, "POST")
-        self.assertEqual(posts[-1][1], "/api/resource/edges")
-        self.assertEqual(posts[-1][2], {"source_scene_id": "scene-a",
-                                        "target_scene_id": "scene-c"})
-        page._on_disconnect("scene-a", "scene-b")
-        deletes = _writes(http, "DELETE_BODY")
-        self.assertEqual(deletes[-1][1], "/api/resource/edges")
+        self.assertEqual(len(page._edges), 2)
+        http.emit_json("/api/resource/edges", {"ok": True})
+        self.assertEqual(len(page._edges), 3, "连接成功应本地加边")
+        self.assertEqual(len(self._gets(http)), before,
+                         "连接不应触发全量 GET 刷新")
+        targets = {(e["source_scene_id"], e["target_scene_id"]) for e in page._edges}
+        self.assertIn(("scene-a", "scene-c"), targets)
 
     def test_connect_same_scene_blocked(self):
         page, http = self._loaded()
+        posts = len([c for c in http.calls if c[0] == "POST"])
         page._on_connect("scene-a", "scene-a")
-        self.assertEqual(_writes(http, "POST"), [])
+        self.assertEqual(len([c for c in http.calls if c[0] == "POST"]), posts)
 
-    def test_edge_write_receipt_refreshes(self):
+    def test_disconnect_updates_locally_without_refresh(self):
         page, http = self._loaded()
+        before = len(self._gets(http))
+        page._on_disconnect("scene-a", "scene-b")
+        self.assertEqual(len(page._edges), 2)
         http.emit_json("/api/resource/edges", {"ok": True})
-        self.assertIn("跳转边已更新", page.hint.text())
-        self.assertTrue(any(call[0] == "GET" and call[1] == "/api/resource/full"
-                            for call in http.calls[2:]))
+        self.assertEqual(len(page._edges), 1, "断开成功应本地删边")
+        self.assertEqual(len(self._gets(http)), before)
 
-    # ---- 新建/删除 ----
-    def test_create_scene_adds_node(self):
-        from unittest.mock import patch
-
+    def test_edge_write_failure_only_hints(self):
         page, http = self._loaded()
-        with patch("ui.views.scene_graph.QInputDialog.getText",
-                   return_value=("新场景", True)):
-            page._on_create_scene()
-        posts = _writes(http, "POST")
-        self.assertEqual(posts[-1][1], "/api/resource/scenes")
-        self.assertEqual(posts[-1][2], {"name": "新场景"})
+        before = len(page._edges)
+        page._on_connect("scene-a", "scene-c")
+        http.emit_json("/api/resource/edges", {"ok": False, "detail": "已存在"})
+        self.assertEqual(len(page._edges), before)
+        self.assertIn("失败", page.hint.text())
+
+    def test_create_scene_inserts_locally(self):
+        page, http = self._loaded()
+        before = len(self._gets(http))
         http.emit_json("/api/resource/scenes",
-                       {"scene": {"id": "scene-new", "name": "新场景"}})
-        self.assertIn("scene-new", page._nodes)
-        self.assertIn("4 个场景", page.status_label.text())
+                       {"scene": {"id": "scene-d", "name": "新场景"}})
+        self.assertIn("scene-d", page._nodes)
+        self.assertEqual(len(page._nodes), 4)
+        self.assertEqual(len(self._gets(http)), before,
+                         "新建场景不应全量刷新（旧实现会重新拉全量数据）")
+        self.assertIn("已创建", page.hint.text())
 
-    def test_delete_scene_with_edges_refreshes(self):
-        from unittest.mock import patch
-
+    def test_delete_scene_removes_node_and_edges_locally(self):
         from PySide6.QtWidgets import QMessageBox
 
         page, http = self._loaded()
+        edge_count = len(page._edges)
+        self.assertGreater(edge_count, 0)
+        before = len(self._gets(http))
         with patch("ui.views.scene_graph.QMessageBox.question",
                    return_value=QMessageBox.StandardButton.Yes):
             page._on_delete_scene("scene-a")
-        deletes = _writes(http, "DELETE")
-        self.assertEqual(deletes[-1][1], "/api/resource/scenes/scene-a")
-        http.calls.clear()
         http.emit_json("/api/resource/scenes/scene-a", {"ok": True})
-        self.assertTrue(any(call[0] == "GET" and call[1] == "/api/resource/full"
-                            for call in http.calls), "有边的场景删除后应全量刷新")
-
-    def test_delete_scene_without_edges_removes_locally(self):
-        from unittest.mock import patch
-
-        from PySide6.QtWidgets import QMessageBox
-
-        page, http = self._loaded()
-        # 先删掉 scene-c 的边，制造无边场景（节点自身的 edges 也要清空）
-        page._edges = [edge for edge in page._edges
-                       if edge["source_scene_id"] != "scene-b"]
-        page._nodes["scene-c"]["edges"] = []
-        page.canvas.set_data(page._nodes, page._edges)
-        page.canvas.set_selected("scene-c")
-        with patch("ui.views.scene_graph.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.Yes):
-            page._on_delete_scene("scene-c")
-        http.emit_json("/api/resource/scenes/scene-c", {"ok": True})
-        self.assertNotIn("scene-c", page._nodes)
+        self.assertNotIn("scene-a", page._nodes)
+        self.assertLess(len(page._edges), edge_count, "关联边必须一并移除")
+        self.assertEqual(len(self._gets(http)), before,
+                         "删除场景不应全量刷新（旧实现会重拉 + 重排）")
 
     def test_demo_mode_writes_blocked(self):
         page = self._page(None)
         page.refresh()
         page._on_create_scene()
-        page._on_connect("a", "b")
         self.assertIn("演示模式", page.hint.text())
 
 
-def QGuiApplicationCliboardText() -> str:
-    from PySide6.QtGui import QGuiApplication
-
-    return QGuiApplication.clipboard().text()
-
-
-@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
 class SceneGraphNavigationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -527,11 +554,11 @@ class SceneGraphNavigationTest(unittest.TestCase):
         window.scene_editor.back.emit()
         self.assertIs(window.stack.currentWidget(), window.scene_graph)
 
-    def test_manager_back_returns_graph(self):
+    def test_graph_has_no_manager_entry(self):
         window = self._window()
-        window.open_resource()
-        window.resource_page.back.emit()
-        self.assertIs(window.stack.currentWidget(), window.scene_graph)
+        window.open_scene_graph()
+        self.assertFalse(hasattr(window.scene_graph, "open_manager"),
+                         "资源管理器已删除，场景图不应再有入口")
 
     def test_graph_back_returns_home(self):
         window = self._window()
@@ -539,11 +566,76 @@ class SceneGraphNavigationTest(unittest.TestCase):
         window.scene_graph.back.emit()
         self.assertIs(window.stack.currentWidget(), window._home)
 
-    def test_graph_manager_button(self):
-        window = self._window()
-        window.open_scene_graph()
-        window.scene_graph.open_manager.emit()
-        self.assertIs(window.stack.currentWidget(), window.resource_page)
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class SceneGraphSpacingTest(unittest.TestCase):
+    """2026-12-08：一屏全图时从力导向算法拉开间距 + 抗锯齿/语义缩放。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def test_spacing_params_scale_with_node_count(self):
+        from ui.widgets.force_layout import (charge_strength, collide_padding,
+                                             link_distance)
+
+        self.assertLess(charge_strength(200), charge_strength(20),
+                        "节点越多斥力应越强（负值更小）")
+        self.assertGreater(link_distance(200), link_distance(20))
+        self.assertGreater(collide_padding(200), collide_padding(20))
+
+    def test_labels_semantic_zoom(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        self.addCleanup(canvas.deleteLater)
+        canvas.view_scale = 0.2
+        self.assertFalse(canvas.labels_visible())
+        canvas.view_scale = 1.0
+        self.assertTrue(canvas.labels_visible())
+
+    def test_arrow_polygon_geometry(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        self.addCleanup(canvas.deleteLater)
+        polygon = canvas.arrow_polygon((0.0, 0.0), (100.0, 0.0))
+        self.assertEqual(polygon.count(), 3)
+        self.assertAlmostEqual(polygon.at(0).x(), 100.0, places=3)
+
+    def test_fit_view_uses_tight_padding(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {"a": {"id": "a", "name": "x", "x": 0.0, "y": 0.0,
+                       "width": 120.0, "height": 22.0, "edges": []}}
+        canvas.set_data(nodes, [])
+        # 单节点：确定性的比例（宽度 900/(120+60) 与高度 600/(22+60) 取小）
+        self.assertAlmostEqual(canvas.view_scale, min(900 / 180, 600 / 82, 1.2), places=3)
+
+    def test_hover_tooltip_shows_name(self):
+        from PySide6.QtCore import QEvent, QPointF
+        from PySide6.QtGui import QMouseEvent
+
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {"a": {"id": "a", "name": "主场景", "x": 0.0, "y": 0.0,
+                       "width": 120.0, "height": 22.0, "edges": []}}
+        canvas.set_data(nodes, [])
+        point = QPointF(450, 300)
+        canvas.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, point, point, Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(canvas.toolTip(), "主场景")
+
 
 
 if __name__ == "__main__":

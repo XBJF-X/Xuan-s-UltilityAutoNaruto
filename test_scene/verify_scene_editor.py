@@ -449,36 +449,33 @@ class SceneEditorLoadTest(unittest.TestCase):
         self.assertEqual(_writes(http, "POST_FILE"), [])
         self.assertIn("仅 IMG", page.hint.text())
 
-    def test_element_match_and_result_dialog(self):
+    def test_element_match_result_inline(self):
         from unittest.mock import patch
 
         page, http = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
         page._on_element_match()
+        self.assertFalse(page.match_btn.isEnabled(), "请求中按钮应置灰，防重复点击")
         self.assertTrue(any(call[0] == "POST"
                             and call[1].endswith("/elements/el-1/match")
                             for call in http.calls))
-        shown = []
         with patch("ui.views.scene_editor.QMessageBox.information",
-                   lambda _p, title, text: shown.append((title, text))):
+                   side_effect=AssertionError("结果不能再用 modal 弹窗（会卡事件循环）")):
             http.emit_json("/api/resource/elements/el-1/match",
                            {"matched": True, "score": 0.92})
-        self.assertTrue(shown)
-        self.assertIn("0.92", shown[0][1])
+        text = page.element_match_result.text()
+        self.assertIn("0.92", text)
+        self.assertTrue(page.match_btn.isEnabled(), "响应后按钮要恢复")
 
-    def test_element_ocr_result_dialog(self):
-        from unittest.mock import patch
-
+    def test_element_ocr_result_inline(self):
         page, http = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(2))
         page._on_element_ocr()
-        shown = []
-        with patch("ui.views.scene_editor.QMessageBox.information",
-                   lambda _p, title, text: shown.append((title, text))):
-            http.emit_json("/api/resource/elements/el-3/ocr",
-                           {"results": [{"text": "体力 120"}]})
-        self.assertTrue(shown)
-        self.assertIn("体力 120", shown[0][1])
+        self.assertFalse(page.ocr_btn.isEnabled())
+        http.emit_json("/api/resource/elements/el-3/ocr",
+                       {"results": [{"text": "体力 120"}]})
+        self.assertIn("体力 120", page.element_match_result.text())
+        self.assertTrue(page.ocr_btn.isEnabled())
 
     # ---- 底图 ----
     def test_upload_base_image(self):
@@ -761,6 +758,109 @@ class SceneEditorEntryTest(unittest.TestCase):
         window = self._window()
         self.assertIn(window.scene_editor, [window.stack.widget(i)
                                             for i in range(window.stack.count())])
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class SceneEditorPolishTest(unittest.TestCase):
+    """2026-12-08 用户反馈：底图串台/识别卡住/右栏太小/按钮太胖。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _page(self):
+        from ui.views.scene_editor import SceneEditorPage
+
+        http = _FakeHttp()
+        page = SceneEditorPage(http)
+        page.resize(1200, 700)
+        page.open_scene("scene-a", "主场景")
+        http.emit_json("/api/resource/scenes/scene-a/elements",
+                       {"elements": ELEMENTS})
+        http.emit_bytes("/api/resource/scenes/scene-a/base_image", _png_bytes())
+        http.calls.clear()
+        self.addCleanup(page.deleteLater)
+        return page, http
+
+    @staticmethod
+    def _png_bytes(width: int, height: int) -> bytes:
+        from PySide6.QtCore import QBuffer, QByteArray
+        from PySide6.QtGui import QColor, QImage
+
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(QColor("#336699"))
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        buffer.close()
+        return bytes(data)
+
+    def test_other_scene_base_image_is_ignored(self):
+        page, http = self._page()
+        before_tag = page.base_tag.text()
+        bigger = self._png_bytes(320, 180)
+        http.emit_bytes("/api/resource/scenes/scene-b/base_image", bigger)
+        self.assertEqual(page.base_tag.text(), before_tag,
+                         "别的场景的底图不能刷到当前编辑器（用户看到的'不停换底图'）")
+        http.emit_failed("/api/resource/scenes/scene-b/base_image", "404")
+        self.assertTrue(page.canvas.has_base_image(), "迟到失败也不能清掉当前底图")
+
+    def test_stale_scene_match_response_ignored(self):
+        page, http = self._page()
+        page.scene_match_result.setText("")
+        http.emit_json("/api/resource/scenes/scene-b/match",
+                       {"scene": "任务集会所", "score": 0.9})
+        self.assertEqual(page.scene_match_result.text(), "",
+                         "切换场景后旧场景的识别结果不应写进当前编辑器")
+        self.assertTrue(page.scene_match_btn.isEnabled())
+
+    def test_scene_match_inline_result_and_no_modal(self):
+        from unittest.mock import patch
+
+        page, _http = self._page()
+        page._on_scene_match()
+        self.assertFalse(page.scene_match_btn.isEnabled())
+        with patch("ui.views.scene_editor.QMessageBox.information",
+                   side_effect=AssertionError("识别结果不能 modal")):
+            _http.emit_json("/api/resource/scenes/scene-a/match",
+                            {"scene": "主场景", "score": 0.95})
+        self.assertIn("主场景", page.scene_match_result.text())
+        self.assertTrue(page.scene_match_btn.isEnabled())
+
+    def test_toolbar_is_compact(self):
+        from ui.resources.theme import px
+
+        page, _http = self._page()
+        self.assertEqual(page.set_base_btn.height(), px(28),
+                         "工具栏按钮统一 28px（此前 38~40px 太高）")
+        self.assertEqual(page.add_element_btn.height(), px(28))
+        self.assertEqual(page.base_tag.height(), px(22))
+        self.assertEqual(page.tree_count.height(), px(22))
+
+    def test_right_panel_wider_and_compact_buttons(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QFrame, QFormLayout
+
+        from ui.resources.theme import px
+
+        page, _http = self._page()
+        panels = [widget for widget in page.findChildren(QFrame)
+                  if widget.objectName() == "Panel"]
+        self.assertTrue(any(panel.width() == px(360) for panel in panels),
+                        "右侧面板要 360px（原 320 太挤）")
+        self.assertEqual(page.roi_pick_btn.height(), px(26))
+        self.assertEqual(page.match_btn.height(), px(26))
+        self.assertEqual(page.save_element_btn.height(), px(26))
+        forms = page.findChildren(QFormLayout)
+        self.assertTrue(forms)
+        for form in forms:
+            alignment = form.labelAlignment()
+            self.assertTrue(
+                bool(int(alignment) & int(Qt.AlignmentFlag.AlignLeft)),
+                "属性表单标签要左对齐")
 
 
 if __name__ == "__main__":

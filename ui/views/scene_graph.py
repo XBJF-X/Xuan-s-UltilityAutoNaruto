@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
 """场景资源图（M7 S2.2b，对齐旧前端 ResourceGraph.vue）。
 
-功能（与旧前端一致）：
-* 顶部：标题「场景资源图」+「资源管理器」入口 +「新建场景节点」+「刷新场景」；
-* 画布：力导向布局、节点/边渲染、选中高亮**出边**、未实现跳转边标红、
-  无底图节点黄字；拖拽节点/平移/滚轮缩放；双击节点进场景编辑器；
-* 右键节点菜单：复制场景名称 / 连接到场景 ▸ 未连接场景 / 断开连接 ▸ 已连接出边 /
-  删除场景（确认后连带元素与边）；
-* 数据：GET /resource/full + /edges + /transitions；底图探测（并发由 HttpClient 线程池控制）。
+2026-12-08 重构（性能/视觉/交互）：
+* 数据：单请求 ``GET /api/resource/graph``（场景/边/已实现跳转/是否有底图一次取回），
+  不再下载 199 张底图（608MB）只为判断 hasBaseImage，也不再并行拉 full+edges+transitions；
+* 布局：力导向向量化 + 按节点数调间距 + 页面级布局缓存（刷新/删除/连线不再重排整图）；
+* 增删改：新建场景/删除场景/连接/断开**本地增量更新**，不做全量 reload；
+* 交互：单击选中、双击进编辑器、右键菜单（复制/连接/断开/删除）、拖拽/平移/缩放；
+* 视觉：抗锯齿由 SceneGraphCanvas 负责；节点/边数据与旧前端语义一致
+  （未实现跳转标红、无底图黄字、出边高亮）。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Signal
+import logging
+import time
+
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QMenu, QMessageBox,
@@ -20,22 +24,26 @@ from PySide6.QtWidgets import (
 
 from ui.api.client import HttpClient
 from ui.resources.theme import px
-from ui.widgets.common import icon_button, set_prop, text_button
+from ui.widgets.common import icon_button, set_prop, toolbar_button
 from ui.widgets.force_layout import node_height, node_width, run_force_layout
 from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+from ui.views.demo_data import demo_resource_edges, demo_resource_payload
 
+LOG = logging.getLogger("SceneGraph")
+
+ROUTE_GRAPH = "/api/resource/graph"
+#: 旧接口常量保留（其它工具/历史脚本可能 import）；本页不再使用
 ROUTE_FULL = "/api/resource/full"
 ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
-HINT_TEXT = "单击节点高亮关联 · 双击进入编辑器 · 右键节点菜单 · 拖拽节点移动 · 滚轮缩放"
+HINT_TEXT = ("单击节点高亮关联 · 双击进入编辑器 · 右键节点菜单 · 拖拽节点移动 · 滚轮缩放"
+             "（缩放过小时只画节点，悬停看名称，放大后显示名称）")
 
 
 def _demo_data() -> tuple[dict, list[dict]]:
-    """离线演示：3 个场景 + 2 条跳转边（复用资源管理器的示例数据）。"""
-    from ui.views.resource_page import _demo_edges, _demo_payload
-
-    scenes = _demo_payload()["scenes"]
+    """离线演示：3 个场景 + 2 条跳转边（复用抽离后的 demo 数据）。"""
+    scenes = demo_resource_payload()["scenes"]
     nodes: dict[str, dict] = {}
     for scene in scenes:
         name = str(scene.get("name", ""))
@@ -47,27 +55,22 @@ def _demo_data() -> tuple[dict, list[dict]]:
             "height": node_height(),
             "hasSymbol": any(element.get("symbol")
                              for element in scene.get("elements") or []),
-            "hasBaseImage": False,
+            "hasBaseImage": True,
             "edges": [],
         }
-    edges = []
-    for edge in _demo_edges():
+    edges: list[dict] = []
+    for edge in demo_resource_edges():
         source = str(edge.get("source_scene_id", ""))
         target = str(edge.get("target_scene_id", ""))
         if source in nodes and target in nodes:
-            item = {"source_scene_id": source, "target_scene_id": target,
-                    "implemented": True}
+            item = {"id": edge.get("id", ""), "source_scene_id": source,
+                    "target_scene_id": target, "implemented": True}
             edges.append(item)
             nodes[source]["edges"].append(item)
             nodes[target]["edges"].append(item)
+    # 演示里保留一个"无底图"节点，便于看黄字效果
     if nodes:
-        first = next(iter(nodes.values()))
-        first["hasBaseImage"] = True
-        for node in nodes.values():
-            node["hasBaseImage"] = True
-        # 演示里保留一个"无底图"节点，便于看黄字效果
-        last_id = list(nodes)[-1]
-        nodes[last_id]["hasBaseImage"] = False
+        list(nodes.values())[-1]["hasBaseImage"] = False
     return nodes, edges
 
 
@@ -76,7 +79,6 @@ class SceneGraphPage(QWidget):
 
     back = Signal()
     open_editor = Signal(str, str)          # scene_id, scene_name
-    open_manager = Signal()
 
     def __init__(self, http: HttpClient | None = None,
                  parent: QWidget | None = None) -> None:
@@ -86,39 +88,41 @@ class SceneGraphPage(QWidget):
         self._edges: list[dict] = []
         self._nodes: dict[str, dict] = {}
         self._transitions: set[str] = set()
-        self._full_loaded = False
-        self._edges_loaded = False
-        self._transitions_loaded = False
         self._selected_id = ""
         #: 正在删除的场景 id（删除回执时定位用；选中态可能已被清空）
         self._deleting_scene = ""
+        #: 正在进行的边写操作 (action, source, target)；回执后本地增删
+        self._pending_edge: tuple[str, str, str] = ("", "", "")
+        self._loading = False
+        #: (layout_key, {scene_id: (x, y)})；节点/边集合不变时直接复用，不重排
+        self._layout_cache: tuple[tuple, dict[str, tuple[float, float]]] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(10), px(16), px(8))
         root.setSpacing(px(8))
 
-        # ---- 顶部工具栏 ----
+        # ---- 顶部工具栏（紧凑：按钮 28px / 标签 22px）----
         top = QHBoxLayout()
         top.setSpacing(px(8))
-        self.back_btn = icon_button("ArrowBackBold", "返回卡片首页")
+        self.back_btn = icon_button("ArrowBackBold", "返回卡片首页", size=px(28))
         self.back_btn.clicked.connect(self.back)
-        top.addWidget(self.back_btn)
+        top.addWidget(self.back_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.title = QLabel("场景资源图")
         self.title.setProperty("role", "title")
-        top.addWidget(self.title)
+        top.addWidget(self.title, 0, Qt.AlignmentFlag.AlignVCenter)
         self.status_label = QLabel("加载中…")
         set_prop(self.status_label, "tag", "warning")
-        top.addWidget(self.status_label)
+        self.status_label.setFixedHeight(px(22))
+        self.status_label.setSizePolicy(self.status_label.sizePolicy().Policy.Fixed,
+                                        self.status_label.sizePolicy().Policy.Fixed)
+        top.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addStretch(1)
-        self.manager_btn = text_button("资源管理器", "MenuOutlined")
-        self.manager_btn.clicked.connect(self.open_manager)
-        top.addWidget(self.manager_btn)
-        self.create_btn = text_button("新建场景节点", "AddOutlined", "primary")
+        self.create_btn = toolbar_button("新建场景节点", "AddOutlined", accent=True)
         self.create_btn.clicked.connect(self._on_create_scene)
-        top.addWidget(self.create_btn)
-        self.refresh_btn = text_button("刷新场景", "RefreshOutlined")
+        top.addWidget(self.create_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.refresh_btn = toolbar_button("刷新场景", "RefreshOutlined")
         self.refresh_btn.clicked.connect(self.refresh)
-        top.addWidget(self.refresh_btn)
+        top.addWidget(self.refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(top)
 
         # ---- 画布 ----
@@ -143,7 +147,6 @@ class SceneGraphPage(QWidget):
 
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
-            self._http.bytes_ready.connect(self._on_bytes)
             self._http.failed.connect(self._on_failed)
 
     # ---------------------------------------------------------------- HTTP
@@ -153,108 +156,135 @@ class SceneGraphPage(QWidget):
         self._http = http
         if http is not None:
             http.json_ready.connect(self._on_json)
-            http.bytes_ready.connect(self._on_bytes)
             http.failed.connect(self._on_failed)
 
     def refresh(self) -> None:
-        """刷新场景图数据（全量场景 + 跳转边 + 已实现跳转集合）。"""
+        """刷新场景图：一个轻量请求拿到场景/边/跳转/底图标记（布局走缓存）。"""
+        if self._loading:
+            return
         if self._http is None:
             nodes, edges = _demo_data()
             self._nodes = nodes
             self._edges = edges
-            run_force_layout(self._nodes, self._edges)
-            self.canvas.set_data(self._nodes, self._edges)
+            self._transitions = set()       # 演示：边全部视为已实现
+            self._layout_cache = None
+            self._render(force_layout=True)
             self.status_label.setText(f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
             set_prop(self.status_label, "tag", "success")
             self.hint.setText("演示模式：以上为示例数据（未连接后端）")
             return
+        self._loading = True
+        self.refresh_btn.setEnabled(False)
         self.hint.setText("正在加载场景数据…")
         self.status_label.setText("加载中…")
         set_prop(self.status_label, "tag", "warning")
-        self._full_loaded = self._edges_loaded = self._transitions_loaded = False
-        self._transitions = set()
-        self.refresh_btn.setEnabled(False)
-        self._http.get(ROUTE_FULL, timeout=30.0)
-        self._http.get(ROUTE_EDGES, timeout=15.0)
-        self._http.get(ROUTE_TRANSITIONS, timeout=15.0)
+        self._http.get(ROUTE_GRAPH, timeout=15.0)
 
     # ---------------------------------------------------------------- 数据
-    def _apply_full(self, data: dict) -> None:
+    def _apply_graph(self, data: dict) -> None:
         scenes = data.get("scenes") if isinstance(data, dict) else None
-        self._scenes = list(scenes or [])
-        self._full_loaded = True
-        self._maybe_build()
-
-    def _apply_edges(self, data) -> None:
-        edges = data.get("edges") if isinstance(data, dict) else data
-        self._edges = list(edges or [])
-        self._edges_loaded = True
-        self._maybe_build()
-
-    def _apply_transitions(self, data) -> None:
-        transitions = data.get("transitions") if isinstance(data, dict) else data
+        edges = data.get("edges") if isinstance(data, dict) else None
+        transitions = data.get("transitions") if isinstance(data, dict) else None
+        if not isinstance(scenes, list):
+            self._loading = False
+            self.refresh_btn.setEnabled(True)
+            self.status_label.setText("加载失败")
+            set_prop(self.status_label, "tag", "error")
+            self.hint.setText("场景数据格式不正确")
+            return
+        nodes: dict[str, dict] = {}
+        for scene in scenes:
+            scene_id = str(scene.get("id", ""))
+            if not scene_id:
+                continue
+            name = str(scene.get("name") or scene_id)
+            nodes[scene_id] = {
+                "id": scene_id, "name": name,
+                "x": 0.0, "y": 0.0,
+                "width": node_width(name), "height": node_height(),
+                "hasSymbol": bool(scene.get("hasSymbol")),
+                "hasBaseImage": bool(scene.get("hasBaseImage")),
+                "edges": [],
+            }
+        self._scenes = list(scenes)
+        self._nodes = nodes
+        self._edges = []
+        for edge in edges or []:
+            source = str(edge.get("source_scene_id", ""))
+            target = str(edge.get("target_scene_id", ""))
+            if source not in nodes or target not in nodes:
+                continue
+            self._edges.append({
+                "id": edge.get("id", ""),
+                "source_scene_id": source,
+                "target_scene_id": target,
+            })
         self._transitions = {
             f"{item.get('source')}->{item.get('target')}"
             for item in transitions or [] if isinstance(item, dict)
         }
-        self._transitions_loaded = True
-        self._maybe_build()
-
-    def _maybe_build(self) -> None:
-        if not (self._full_loaded and self._edges_loaded
-                and self._transitions_loaded):
-            return
-        self._build_graph()
-
-    def _build_graph(self) -> None:
-        nodes: dict[str, dict] = {}
-        for scene in self._scenes:
-            scene_id = str(scene.get("id"))
-            name = str(scene.get("name", scene_id[:8]))
-            nodes[scene_id] = {
-                "id": scene_id,
-                "name": name,
-                "x": 0.0, "y": 0.0,
-                "width": node_width(name),
-                "height": node_height(),
-                "hasSymbol": any(element.get("symbol")
-                                 for element in scene.get("elements") or []),
-                "hasBaseImage": False,
-                "edges": [],
-            }
-        edges: list[dict] = []
+        # 未实现跳转边标红：按「源场景名->目标场景名」对照 TransitionManager 注册表
         for edge in self._edges:
-            source = str(edge.get("source_scene_id", ""))
-            target = str(edge.get("target_scene_id", ""))
-            source_node = nodes.get(source)
-            target_node = nodes.get(target)
-            if source_node is None or target_node is None:
-                continue
-            implemented = (f"{source_node['name']}->{target_node['name']}"
-                           in self._transitions)
-            item = {"source_scene_id": source, "target_scene_id": target,
-                    "id": edge.get("id", ""), "implemented": implemented}
-            edges.append(item)
-            source_node["edges"].append(item)
-            target_node["edges"].append(item)
-        self._nodes = nodes
-        self._edges = edges
+            edge["implemented"] = (
+                f"{self._scene_name(str(edge['source_scene_id']))}"
+                f"->{self._scene_name(str(edge['target_scene_id']))}"
+                in self._transitions)
+        # 注意：不清 layout_cache——刷新同一份数据时 _ensure_layout 会按 key 命中复用
+        self._loading = False
+        self.refresh_btn.setEnabled(True)
+        self._render(force_layout=False)
+        self.hint.setText("场景图已加载（拖拽/缩放/右键菜单可用）")
+
+    # ---- 布局缓存 ----
+    def _layout_key(self) -> tuple:
+        node_part = tuple(sorted(
+            (scene_id, str(node.get("name", "")))
+            for scene_id, node in self._nodes.items()))
+        edge_part = tuple(sorted(
+            (str(edge.get("source_scene_id", "")),
+             str(edge.get("target_scene_id", "")))
+            for edge in self._edges))
+        return node_part, edge_part
+
+    def _current_positions(self) -> dict[str, tuple[float, float]]:
+        return {scene_id: (float(node.get("x") or 0.0),
+                           float(node.get("y") or 0.0))
+                for scene_id, node in self._nodes.items()}
+
+    def _ensure_layout(self, force: bool = False) -> None:
+        key = self._layout_key()
+        if not force and self._layout_cache and self._layout_cache[0] == key:
+            for scene_id, (x, y) in self._layout_cache[1].items():
+                node = self._nodes.get(scene_id)
+                if node is not None:
+                    node["x"], node["y"] = x, y
+            return
+        started = time.perf_counter()
         run_force_layout(self._nodes, self._edges)
+        elapsed = (time.perf_counter() - started) * 1000.0
+        self._layout_cache = (key, self._current_positions())
+        LOG.debug("force layout %d nodes/%d edges: %.0f ms",
+                  len(self._nodes), len(self._edges), elapsed)
+
+    def _rebuild_node_edges(self) -> None:
+        for node in self._nodes.values():
+            node["edges"] = []
+        for edge in self._edges:
+            source = self._nodes.get(str(edge.get("source_scene_id", "")))
+            target = self._nodes.get(str(edge.get("target_scene_id", "")))
+            if source is not None:
+                source["edges"].append(edge)
+            if target is not None:
+                target["edges"].append(edge)
+
+    def _render(self, force_layout: bool = False) -> None:
+        """重建节点边索引 → 布局（或缓存）→ 交给画布。"""
+        self._rebuild_node_edges()
+        self._ensure_layout(force=force_layout)
         self.canvas.set_data(self._nodes, self._edges)
         self.status_label.setText(
             f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
         set_prop(self.status_label, "tag", "success")
-        self.refresh_btn.setEnabled(True)
-        self.hint.setText("场景图已加载（拖拽/缩放/右键菜单可用）")
-        self._probe_base_images()
-
-    def _probe_base_images(self) -> None:
-        """异步探测底图（旧前端并发 12；这里由 HttpClient 线程池自然限流）。"""
-        if self._http is None:
-            return
-        for scene_id in list(self._nodes):
-            self._http.get_bytes(f"/api/resource/scenes/{scene_id}/base_image",
-                                 timeout=20.0)
 
     # ---------------------------------------------------------------- 交互
     def _on_node_selected(self, scene_id: str) -> None:
@@ -324,6 +354,7 @@ class SceneGraphPage(QWidget):
             self.hint.setText("源场景与目标场景不能相同")
             return
         self.hint.setText("正在创建连接…")
+        self._pending_edge = ("connect", source_id, target_id)
         self._http.post(ROUTE_EDGES, {"source_scene_id": source_id,
                                       "target_scene_id": target_id})
 
@@ -331,6 +362,7 @@ class SceneGraphPage(QWidget):
         if not self._require_http():
             return
         self.hint.setText("正在断开连接…")
+        self._pending_edge = ("disconnect", source_id, target_id)
         self._http.delete_body(ROUTE_EDGES, {
             "source_scene_id": source_id,
             "target_scene_id": target_id,
@@ -372,90 +404,94 @@ class SceneGraphPage(QWidget):
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
         result = data if isinstance(data, dict) else {}
-        if route.endswith("/resource/full"):
-            if isinstance(data, dict):
-                self._apply_full(data)
-            else:
-                self.hint.setText("场景数据格式不正确")
+        if route.endswith("/resource/graph"):
+            self._apply_graph(result)
             return
-        if route.endswith("/resource/edges") and "edges" in result:
-            self._apply_edges(result)
-            return
-        if route.endswith("/resource/transitions"):
-            self._apply_transitions(result)
-            return
-        # 新建场景回执：本地插入节点（旧前端不触发全量刷新）
+        # 新建场景回执：本地插入节点 + 重排（不再全量刷新）
         if "/resource/scenes" in route and "scene" in result:
             scene = result.get("scene") or {}
-            scene_id = str(scene.get("id", ""))
-            name = str(scene.get("name", ""))
-            if scene_id:
+            scene_id = str(scene.get("id") or "")
+            name = str(scene.get("name") or "")
+            if scene_id and scene_id not in self._nodes:
                 self._nodes[scene_id] = {
                     "id": scene_id, "name": name,
                     "x": 0.0, "y": 0.0,
                     "width": node_width(name), "height": node_height(),
                     "hasSymbol": False, "hasBaseImage": False, "edges": [],
                 }
-                run_force_layout(self._nodes, self._edges)
+                self._layout_cache = None
+                self._render(force_layout=True)
+            self.hint.setText(f"场景「{name}」已创建")
+            return
+        # 删除场景回执：本地移除节点与关联边（不再全量刷新）
+        if "/resource/scenes" in route and result.get("ok"):
+            scene_id = self._deleting_scene or self._selected_id
+            self._deleting_scene = ""
+            if scene_id and scene_id in self._nodes:
+                del self._nodes[scene_id]
+                self._edges = [
+                    edge for edge in self._edges
+                    if str(edge.get("source_scene_id")) != scene_id
+                    and str(edge.get("target_scene_id")) != scene_id]
+                if self._selected_id == scene_id:
+                    self._selected_id = ""
+                    self.canvas.set_selected("")
+                # 其余节点位置不变：直接更新缓存 key，避免重排整图
+                self._rebuild_node_edges()
+                self._layout_cache = (self._layout_key(), self._current_positions())
                 self.canvas.set_data(self._nodes, self._edges)
                 self.status_label.setText(
                     f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
                 set_prop(self.status_label, "tag", "success")
-            self.hint.setText(f"场景「{name}」已创建")
+            self.hint.setText("场景已删除")
             return
-        # 删除场景回执：有边则全量刷新，无边则本地移除（旧前端行为）
-        if "/resource/scenes" in route and result.get("ok"):
-            scene_id = self._deleting_scene or self._selected_id
-            self._deleting_scene = ""
-            node = self._nodes.get(scene_id) or {}
-            if node.get("edges"):
-                self.refresh()
-            elif scene_id:
-                self._nodes.pop(scene_id, None)
-                self._edges = [edge for edge in self._edges
-                               if edge.get("source_scene_id") != scene_id
-                               and edge.get("target_scene_id") != scene_id]
+        # 跳转边写回执：本地增删（不再全量刷新/重排）
+        if route.endswith("/resource/edges"):
+            if result.get("ok") and self._pending_edge[0]:
+                action, source, target = self._pending_edge
+                self._pending_edge = ("", "", "")
+                if action == "connect":
+                    self._edges.append({
+                        "id": f"local-{source}-{target}",
+                        "source_scene_id": source,
+                        "target_scene_id": target,
+                        "implemented": (f"{self._scene_name(source)}"
+                                        f"->{self._scene_name(target)}"
+                                        in self._transitions),
+                    })
+                    self.hint.setText("连接已创建")
+                else:
+                    self._edges = [
+                        edge for edge in self._edges
+                        if not (str(edge.get("source_scene_id")) == source
+                                and str(edge.get("target_scene_id")) == target)]
+                    self.hint.setText("已断开连接")
+                self._rebuild_node_edges()
+                self._layout_cache = (self._layout_key(), self._current_positions())
                 self.canvas.set_data(self._nodes, self._edges)
                 self.status_label.setText(
                     f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
-            self.hint.setText("场景已删除")
-            return
-        # 跳转边写回执：重载数据（旧前端 loadData）
-        if route.endswith("/resource/edges"):
-            if result.get("ok") or "edge" in result:
-                self.refresh()
-                self.hint.setText("跳转边已更新，正在刷新…")
+                set_prop(self.status_label, "tag", "success")
             else:
+                self._pending_edge = ("", "", "")
                 self.hint.setText(f"跳转边操作失败：{result.get('detail') or result}")
-
-    def _on_bytes(self, path: str, data: bytes) -> None:
-        route = path.split("?")[0]
-        if "/scenes/" in route and route.endswith("/base_image"):
-            scene_id = route.split("/scenes/")[-1].split("/base_image")[0]
-            node = self._nodes.get(scene_id)
-            if node is not None:
-                node["hasBaseImage"] = bool(data)
-                self.canvas.update()
+            return
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
-        if route.endswith("/resource/transitions"):
-            # 过期/失败时按"没有已实现跳转"处理（旧前端 catch → null → 空集合）
-            self._apply_transitions({"transitions": []})
-            return
-        if "/scenes/" in route and route.endswith("/base_image"):
-            scene_id = route.split("/scenes/")[-1].split("/base_image")[0]
-            node = self._nodes.get(scene_id)
-            if node is not None:
-                node["hasBaseImage"] = False
-                self.canvas.update()
-            return
-        if route.endswith("/resource/full") or route.endswith("/resource/edges"):
+        if route.endswith("/resource/graph"):
+            self._loading = False
+            self.refresh_btn.setEnabled(True)
             self.status_label.setText("加载失败")
             set_prop(self.status_label, "tag", "error")
-            self.refresh_btn.setEnabled(True)
+            self.hint.setText(f"场景资源图请求失败：{message}")
+            return
+        if route.endswith("/resource/edges"):
+            self._pending_edge = ("", "", "")
+            self.hint.setText(f"跳转边操作失败：{message}")
+            return
         self.hint.setText(f"场景资源图请求失败：{message}")
 
 
-__all__ = ["SceneGraphPage", "HINT_TEXT", "ROUTE_FULL", "ROUTE_EDGES",
-           "ROUTE_TRANSITIONS", "_demo_data"]
+__all__ = ["SceneGraphPage", "HINT_TEXT", "ROUTE_GRAPH", "ROUTE_FULL",
+           "ROUTE_EDGES", "ROUTE_TRANSITIONS", "_demo_data"]

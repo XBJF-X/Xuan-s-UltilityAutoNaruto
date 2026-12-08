@@ -22,7 +22,9 @@ MIN_SCALE = 0.2
 MAX_SCALE = 3.0
 ZOOM_FACTOR = 1.15
 NODE_RADIUS = 2.0
-ARROW_SIZE = 14.0
+ARROW_SIZE = 12.0
+#: 文字高度在屏幕上小于该值时不画名称（一屏 200 节点时避免糊成一片），悬停看名称
+LABEL_MIN_SCREEN_H = 9.0
 
 NODE_COLORS = {
     "normal": "#4682B4",
@@ -101,8 +103,8 @@ class SceneGraphCanvas(QWidget):
         max_x = max(float(node["x"]) + node["width"] / 2 for node in self._nodes.values())
         min_y = min(float(node["y"]) - node["height"] / 2 for node in self._nodes.values())
         max_y = max(float(node["y"]) + node["height"] / 2 for node in self._nodes.values())
-        span_x = max(max_x - min_x + 100, 1.0)
-        span_y = max(max_y - min_y + 100, 1.0)
+        span_x = max(max_x - min_x + 60, 1.0)
+        span_y = max(max_y - min_y + 60, 1.0)
         scale = min(width / span_x, height / span_y, 1.2)
         if not math.isfinite(scale) or scale <= 0:
             scale = 1.0
@@ -120,6 +122,23 @@ class SceneGraphCanvas(QWidget):
         self.view_scale = new_scale
         self.update()
 
+    def labels_visible(self, scale: float | None = None) -> bool:
+        """当前缩放下是否值得画节点名称（屏幕高度 < 9px 时只画色块）。"""
+        value = self.view_scale if scale is None else float(scale)
+        return value * 22.0 >= LABEL_MIN_SCREEN_H
+
+    def arrow_polygon(self, start: tuple[float, float],
+                      end: tuple[float, float]) -> QPolygonF:
+        """边箭头（测试可直接检查顶点数/方向），抗锯齿由 paintEvent 统一开启。"""
+        angle = math.atan2(end[1] - start[1], end[0] - start[0])
+        return QPolygonF([
+            QPointF(end[0], end[1]),
+            QPointF(end[0] - ARROW_SIZE * math.cos(angle - math.pi / 8),
+                    end[1] - ARROW_SIZE * math.sin(angle - math.pi / 8)),
+            QPointF(end[0] - ARROW_SIZE * math.cos(angle + math.pi / 8),
+                    end[1] - ARROW_SIZE * math.sin(angle + math.pi / 8)),
+        ])
+
     def hit_test(self, sx: float, sy: float) -> str | None:
         world = self.screen_to_world(sx, sy)
         # 逆向遍历：后画的节点在上层
@@ -136,6 +155,9 @@ class SceneGraphCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 接口
         painter = QPainter(self)
         try:
+            # 2026-12-08 用户反馈"箭头线条有锯齿"：边/箭头/节点统一抗锯齿
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             painter.fillRect(self.rect(), QColor("#f7f9fc"))
             painter.save()
             painter.translate(self.view_tx, self.view_ty)
@@ -183,10 +205,18 @@ class SceneGraphCanvas(QWidget):
         else:
             text_color = NODE_COLORS["text"]
         painter.setPen(QPen(QColor(text_color)))
+        if not self.labels_visible():
+            return                          # 一屏 200 节点：缩太小就只画色块，悬停看名称
         font = QFont()
         font.setPixelSize(max(10, int(14 * 1.0)))
         painter.setFont(font)
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(node.get("name", "")))
+        metrics = painter.fontMetrics()
+        text = metrics.elidedText(str(node.get("name", "")),
+                                  Qt.TextElideMode.ElideRight,
+                                  max(1, int(width) - 8))
+        painter.setClipRect(rect.adjusted(2, 0, -2, 0))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.setClipping(False)
 
     def _draw_edge(self, painter: QPainter, source: dict, target: dict,
                    edge: dict) -> None:
@@ -204,20 +234,22 @@ class SceneGraphCanvas(QWidget):
             color = EDGE_COLORS["missing"]
         else:
             color = EDGE_COLORS["implemented"]
-        painter.setPen(QPen(QColor(color), 3.0 if selected else 2.0))
+        edge_color = QColor(color)
+        # 一屏 200 节点时普通边降低不透明度，减少"毛线团"观感；选中边保持醒目
+        if not selected:
+            edge_color.setAlpha(150 if self.view_scale >= 0.5 else 110)
+        pen = QPen(edge_color, 2.6 if selected else 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
         painter.drawLine(QPointF(*start), QPointF(*end))
-        # 箭头
-        angle = math.atan2(end[1] - start[1], end[0] - start[0])
-        painter.setBrush(QColor(color))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawPolygon(QPolygonF([
-            QPointF(end[0], end[1]),
-            QPointF(end[0] - ARROW_SIZE * math.cos(angle - math.pi / 8),
-                    end[1] - ARROW_SIZE * math.sin(angle - math.pi / 8)),
-            QPointF(end[0] - ARROW_SIZE * math.cos(angle + math.pi / 8),
-                    end[1] - ARROW_SIZE * math.sin(angle + math.pi / 8)),
-        ]))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示
+        if self.view_scale >= 0.5 or selected:
+            painter.setBrush(QColor(color))
+            painter.setPen(QPen(QColor(color), 0.8, Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPolygon(self.arrow_polygon(start, end))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
 
     # ---------------------------------------------------------------- 事件
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 接口
@@ -256,6 +288,11 @@ class SceneGraphCanvas(QWidget):
             self.view_tx += delta.x()
             self.view_ty += delta.y()
             self.update()
+            return
+        # 语义缩放时名称靠悬停 tooltip 显示（选中/双击仍是主操作）
+        scene_id = self.hit_test(position.x(), position.y())
+        node = self._nodes.get(scene_id or "") or {}
+        self.setToolTip(str(node.get("name", "")) if scene_id else "")
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.button() != Qt.MouseButton.LeftButton:
@@ -318,4 +355,5 @@ def _intersect_rect(node: dict, cx1: float, cy1: float,
 
 
 __all__ = ["SceneGraphCanvas", "NODE_COLORS", "EDGE_COLORS",
-           "MIN_SCALE", "MAX_SCALE", "ZOOM_FACTOR"]
+           "MIN_SCALE", "MAX_SCALE", "ZOOM_FACTOR", "ARROW_SIZE",
+           "LABEL_MIN_SCREEN_H"]

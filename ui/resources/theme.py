@@ -176,6 +176,33 @@ QPushButton[variant="danger"] { color: %(danger)s; border-color: %(border_strong
 QPushButton[variant="danger"]:hover { color: #ffffff; background: %(danger)s; border-color: %(danger)s; }
 QPushButton[variant="text"] { border: none; background: transparent; padding: 4px 6px; }
 QPushButton[variant="text"]:hover { background: %(surface)s; color: %(primary)s; }
+
+/* 紧凑按钮（2026-12-08）：工具栏/属性面板不再使用 38~40px 的大按钮 */
+QPushButton[variant="toolbar"] {
+    padding: 0px 10px; min-height: 24px; font-size: 14px;
+}
+QPushButton[variant="compact"] {
+    padding: 0px 8px; min-height: 22px; font-size: 13px;
+}
+QPushButton[variant="toolbar"]:hover, QPushButton[variant="compact"]:hover {
+    border-color: %(primary)s; color: %(primary)s;
+}
+QPushButton[variant="toolbar"][accent="true"],
+QPushButton[variant="compact"][accent="true"] {
+    background: %(primary)s; border: 1px solid %(primary)s; color: #ffffff;
+}
+QPushButton[variant="toolbar"][accent="true"]:hover,
+QPushButton[variant="compact"][accent="true"]:hover {
+    background: %(primary_hover)s; border-color: %(primary_hover)s; color: #ffffff;
+}
+QPushButton[variant="toolbar"][accent="true"]:pressed,
+QPushButton[variant="compact"][accent="true"]:pressed {
+    background: %(primary_active)s; border-color: %(primary_active)s;
+}
+QPushButton[variant="toolbar"][accent="true"]:disabled,
+QPushButton[variant="compact"][accent="true"]:disabled {
+    background: %(border_strong)s; border-color: %(border_strong)s; color: #ffffff;
+}
 /* 正方形图标按钮：padding 必须为 0，否则图标偏心（日志清空按钮实测） */
 QPushButton[variant="square"] { border: none; background: transparent; padding: 0px; }
 QPushButton[variant="square"]:hover { background: %(surface)s; border-radius: 4px; }

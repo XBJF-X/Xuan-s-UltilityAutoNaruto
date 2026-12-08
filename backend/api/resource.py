@@ -103,13 +103,13 @@ def _apply_element_image_upload(element_id: str, data: bytes) -> None:
 def get_scene_base_image(scene_id: str):
     """获取场景底图：优先返回 test_scene/{场景名}.png，不存在则返回 1600x900 白色占位图"""
     from pathlib import Path
-    scene = _db.get_scene_by_id(scene_id)
-    if scene is None:
+    scene_name = _db.get_scene_name_by_id(scene_id)
+    if scene_name is None:
         raise HTTPException(status_code=404, detail="场景不存在")
     candidates = [
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.png",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.jpg",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.jpeg",
+        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.png",
+        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.jpg",
+        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.jpeg",
     ]
     for p in candidates:
         if p.exists():
@@ -135,8 +135,8 @@ async def upload_scene_base_image(scene_id: str, file: UploadFile = File(...)):
 
     cv2 解码/编码 + 落盘在线程池执行（大图编解码可达秒级，不能阻塞事件循环）。
     """
-    scene = _db.get_scene_by_id(scene_id)
-    if scene is None:
+    scene_name = _db.get_scene_name_by_id(scene_id)
+    if scene_name is None:
         raise HTTPException(status_code=404, detail="场景不存在")
     data = await file.read()
     if not data:
@@ -146,7 +146,7 @@ async def upload_scene_base_image(scene_id: str, file: UploadFile = File(...)):
             status_code=413,
             detail=f"图片过大（{len(data) // 1024}KB），上限 {_MAX_UPLOAD_BYTES // 1024}KB")
     safe_name = await run_in_threadpool(
-        _store_scene_base_image, scene.name, data)
+        _store_scene_base_image, scene_name, data)
     return {"ok": True, "path": f"test_scene/{safe_name}.png"}
 
 
@@ -387,13 +387,8 @@ def apply_pending_scene_edges(payload: dict | None = None):
 _transitions_cache: list[dict] | None = None
 
 
-@router.get("/transitions")
-def get_implemented_transitions():
-    """返回 backend/core/legacy/Scene/TransitionManager.py 中已注册的所有场景跳转 (source, target)。
-
-    仅构建注册表（TransitionManager(None) 只执行 _register_transitions 注册装饰器，
-    不依赖 Config/Operationer），返回后可判断 DB 中的每条边是否在 TransitionManager 中实现。
-    """
+def _implemented_transitions() -> list[dict]:
+    """已注册场景跳转 (source, target)（带缓存，旧 /transitions 与 /graph 共用）。"""
     global _transitions_cache
     if _transitions_cache is None:
         from backend.core.legacy.Scene.TransitionManager import TransitionManager
@@ -401,7 +396,62 @@ def get_implemented_transitions():
         _transitions_cache = [
             {"source": s, "target": t} for s, t in tm.transition_map.keys()
         ]
-    return {"transitions": _transitions_cache}
+    return _transitions_cache
+
+
+@router.get("/transitions")
+def get_implemented_transitions():
+    """返回 backend/core/legacy/Scene/TransitionManager.py 中已注册的所有场景跳转 (source, target)。
+
+    仅构建注册表（TransitionManager(None) 只执行 _register_transitions 注册装饰器，
+    不依赖 Config/Operationer），返回后可判断 DB 中的每条边是否在 TransitionManager 中实现。
+    """
+    return {"transitions": _implemented_transitions()}
+
+
+def _scene_image_names() -> set[str]:
+    """test_scene 目录下现有图片文件名集合（一次性 scandir，~1ms/200 场景）。"""
+    try:
+        return {entry.name.lower() for entry in Path(_TEST_SCENE_DIR).iterdir()
+                if entry.is_file() and entry.name.lower().endswith((".png", ".jpg", ".jpeg"))}
+    except OSError:
+        return set()
+
+
+def _scene_has_base_image(scene_name: str, image_names: set[str]) -> bool:
+    safe = _safe_scene_filename(scene_name)
+    for ext in (".png", ".jpg", ".jpeg"):
+        if f"{safe}{ext}".lower() in image_names:
+            return True
+    return False
+
+
+@router.get("/graph")
+def get_resource_graph():
+    """场景资源图专用轻量数据（2026-12-08：替代 full+edges+transitions+200 次底图探测）。
+
+    返回场景（id/name/是否有标志元素/是否有底图）、跳转边、已实现跳转；**不含元素字段、
+    不读任何图片字节**——旧前端的场景图每次要下载 199 张底图（合计 608MB）只为判断一个
+    布尔值，这里改为服务端 scandir 一次。
+    """
+    rows = _db.get_scene_graph_rows()
+    image_names = _scene_image_names()
+    symbols = rows.get("symbols") or {}
+    scenes = [
+        {
+            "id": str(scene_id),
+            "name": str(name or scene_id),
+            "hasSymbol": bool(symbols.get(str(scene_id))),
+            "hasBaseImage": _scene_has_base_image(str(name or ""), image_names),
+        }
+        for scene_id, name in (rows.get("scenes") or [])
+    ]
+    edges = [
+        {"id": edge_id, "source_scene_id": str(source), "target_scene_id": str(target)}
+        for edge_id, source, target in (rows.get("edges") or [])
+    ]
+    return {"scenes": scenes, "edges": edges,
+            "transitions": _implemented_transitions()}
 
 
 # ===== 场景内元素批量读取 =====

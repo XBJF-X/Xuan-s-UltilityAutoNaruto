@@ -26,7 +26,7 @@ from ui.api.client import HttpClient
 from ui.dialogs.element_edit import ELEMENT_TYPES, ElementDialog
 from ui.dialogs.image_view import ImageViewDialog
 from ui.resources.theme import px
-from ui.widgets.common import icon_button, set_prop, text_button
+from ui.widgets.common import compact_button, icon_button, set_prop, toolbar_button
 from ui.widgets.scene_canvas import (
     ELEMENT_TYPE_COORDINATE, ELEMENT_TYPE_IMG, ELEMENT_TYPE_OCR, SceneCanvas,
 )
@@ -74,32 +74,35 @@ class SceneEditorPage(QWidget):
         # ---- 顶部工具栏 ----
         top = QHBoxLayout()
         top.setSpacing(px(8))
-        self.back_btn = icon_button("ArrowBackBold", "返回场景图")
+        self.back_btn = icon_button("ArrowBackBold", "返回场景图", size=px(28))
         self.back_btn.clicked.connect(self.back)
         top.addWidget(self.back_btn)
         self.title = QLabel("场景编辑器")
         self.title.setProperty("role", "title")
-        top.addWidget(self.title)
+        top.addWidget(self.title, 0, Qt.AlignmentFlag.AlignVCenter)
         self.base_tag = QLabel("无底图(白色占位)")
         set_prop(self.base_tag, "tag", "warning")
-        top.addWidget(self.base_tag)
+        self.base_tag.setFixedHeight(px(22))
+        self.base_tag.setSizePolicy(self.base_tag.sizePolicy().Policy.Fixed,
+                                    self.base_tag.sizePolicy().Policy.Fixed)
+        top.addWidget(self.base_tag, 0, Qt.AlignmentFlag.AlignVCenter)
         self.mode_hint = QLabel("")
         self.mode_hint.setProperty("role", "tertiary")
         self.mode_hint.setVisible(False)
         top.addWidget(self.mode_hint)
         top.addStretch(1)
-        self.set_base_btn = text_button("设置底图", "CameraOutlined")
+        self.set_base_btn = toolbar_button("设置底图", "CameraOutlined")
         self.set_base_btn.clicked.connect(self._on_pick_base_image)
-        top.addWidget(self.set_base_btn)
-        self.refresh_base_btn = text_button("刷新底图", "RefreshOutlined")
+        top.addWidget(self.set_base_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.refresh_base_btn = toolbar_button("刷新底图", "RefreshOutlined")
         self.refresh_base_btn.clicked.connect(self._load_base_image)
-        top.addWidget(self.refresh_base_btn)
-        self.refresh_scene_btn = text_button("刷新场景", "RefreshOutlined")
+        top.addWidget(self.refresh_base_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.refresh_scene_btn = toolbar_button("刷新场景", "RefreshOutlined")
         self.refresh_scene_btn.clicked.connect(self.refresh_scene)
-        top.addWidget(self.refresh_scene_btn)
-        self.add_element_btn = text_button("新建元素", "AddOutlined", "primary")
+        top.addWidget(self.refresh_scene_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.add_element_btn = toolbar_button("新建元素", "AddOutlined", accent=True)
         self.add_element_btn.clicked.connect(self._on_add_element)
-        top.addWidget(self.add_element_btn)
+        top.addWidget(self.add_element_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(top)
 
         # ---- 主体：画布 + 右侧树/属性 ----
@@ -111,17 +114,20 @@ class SceneEditorPage(QWidget):
 
         right = QFrame()
         right.setObjectName("Panel")
-        right.setFixedWidth(px(320))
+        right.setFixedWidth(px(360))
         right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(px(10), px(8), px(10), px(8))
-        right_layout.setSpacing(px(6))
+        right_layout.setContentsMargins(px(8), px(8), px(8), px(8))
+        right_layout.setSpacing(px(4))
         tree_head = QHBoxLayout()
         tree_title = QLabel("元素列表")
         tree_title.setProperty("role", "panel_title")
         tree_head.addWidget(tree_title)
         self.tree_count = QLabel("0")
         set_prop(self.tree_count, "tag", "info")
-        tree_head.addWidget(self.tree_count)
+        self.tree_count.setFixedHeight(px(22))
+        self.tree_count.setSizePolicy(self.tree_count.sizePolicy().Policy.Fixed,
+                                      self.tree_count.sizePolicy().Policy.Fixed)
+        tree_head.addWidget(self.tree_count, 0, Qt.AlignmentFlag.AlignVCenter)
         tree_head.addStretch(1)
         right_layout.addLayout(tree_head)
         self.tree = QTreeWidget()
@@ -131,7 +137,7 @@ class SceneEditorPage(QWidget):
         tree_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         tree_header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.setRootIsDecorated(True)
-        self.tree.setMinimumHeight(px(140))
+        self.tree.setMinimumHeight(px(160))
         self.tree.currentItemChanged.connect(self._on_tree_selection)
         right_layout.addWidget(self.tree, 2)
 
@@ -179,7 +185,9 @@ class SceneEditorPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(px(6))
         form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        # WrapLongRows：360px 面板放不下时字段换行，而不是把内容撑出可视区被裁掉
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setHorizontalSpacing(px(8))
         form.setVerticalSpacing(px(5))
         self.scene_name_edit = QLineEdit()
@@ -197,16 +205,19 @@ class SceneEditorPage(QWidget):
         form.addRow("执行匹配：", self.scene_match_hint)
         layout.addLayout(form)
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        self.scene_match_btn = text_button("识别当前场景")
+        buttons.setSpacing(px(6))
+        self.scene_match_btn = compact_button("识别当前场景")
         self.scene_match_btn.clicked.connect(self._on_scene_match)
         buttons.addWidget(self.scene_match_btn)
-        self.save_scene_btn = text_button("保存场景名", "CheckCircleOutlined", "primary")
+        self.save_scene_btn = compact_button("保存场景名", "CheckCircleOutlined", accent=True)
         self.save_scene_btn.clicked.connect(self._on_save_scene_name)
         buttons.addWidget(self.save_scene_btn)
+        buttons.addStretch(1)
         layout.addLayout(buttons)
         self.scene_match_result = QLabel("")
         self.scene_match_result.setWordWrap(True)
+        self.scene_match_result.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.scene_match_result)
         layout.addStretch(1)
         return page
@@ -219,7 +230,8 @@ class SceneEditorPage(QWidget):
         self.element_badge = QLabel("")
         layout.addWidget(self.element_badge)
         common = QFormLayout()
-        common.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        common.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        common.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         common.setHorizontalSpacing(px(8))
         common.setVerticalSpacing(px(4))
         self.el_name_edit = QLineEdit()
@@ -238,7 +250,8 @@ class SceneEditorPage(QWidget):
         img_page = QWidget()
         img_form = QFormLayout(img_page)
         img_form.setContentsMargins(0, 0, 0, 0)
-        img_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        img_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        img_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         img_form.setHorizontalSpacing(px(8))
         img_form.setVerticalSpacing(px(4))
         self.img_symbol_check = self._symbol_row(img_form, "标志")
@@ -247,36 +260,37 @@ class SceneEditorPage(QWidget):
         self.el_threshold_spin = self._double_spin(0.0, 1.0, 0.01)
         img_form.addRow("阈值：", self.el_threshold_spin)
         self.roi_label = QLabel("—")
-        self.roi_pick_btn = text_button("框选ROI")
+        self.roi_pick_btn = compact_button("框选ROI")
         self.roi_pick_btn.setToolTip("在底图上拖拽框选 ROI 区域")
         self.roi_pick_btn.clicked.connect(self._on_enter_roi_mode)
         img_form.addRow("ROI：", self._label_with_button(self.roi_label, self.roi_pick_btn))
         self.ratio_label = QLabel("—")
-        self.ratio_pick_btn = text_button("设置Ratio")
+        self.ratio_pick_btn = compact_button("设置Ratio")
         self.ratio_pick_btn.setToolTip("在元素图片上点选附着点（Ratio 可越界）")
         self.ratio_pick_btn.clicked.connect(self._on_ratio_pick)
         img_form.addRow("Ratio：", self._label_with_button(self.ratio_label, self.ratio_pick_btn))
         img_actions = QHBoxLayout()
-        self.view_image_btn = text_button("查看图片", "VisibilityOutlined")
+        img_actions.setSpacing(px(6))
+        self.view_image_btn = compact_button("查看图片", "VisibilityOutlined")
         self.view_image_btn.clicked.connect(self._on_view_image)
         img_actions.addWidget(self.view_image_btn)
-        self.pick_image_btn = text_button("选择图片", "CameraOutlined")
+        self.pick_image_btn = compact_button("选择图片", "CameraOutlined")
         self.pick_image_btn.clicked.connect(self._on_pick_image)
         img_actions.addWidget(self.pick_image_btn)
-        self.match_btn = text_button("执行匹配")
+        self.match_btn = compact_button("执行匹配")
         self.match_btn.clicked.connect(self._on_element_match)
         img_actions.addWidget(self.match_btn)
         img_actions.addStretch(1)
-        img_form.addRow("图片/匹配：", self._row_widget(img_actions))
+        img_form.addRow(self._row_widget(img_actions))   # 跨整行：避免按钮超出 360 宽被裁
         self.type_stack.addWidget(img_page)
         # 坐标专属
         coord_page = QWidget()
         coord_form = QFormLayout(coord_page)
         coord_form.setContentsMargins(0, 0, 0, 0)
-        coord_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        coord_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         coord_form.setHorizontalSpacing(px(8))
         self.coord_label = QLabel("—")
-        self.coord_pick_btn = text_button("设置坐标")
+        self.coord_pick_btn = compact_button("设置坐标")
         self.coord_pick_btn.setToolTip("点击底图拾取坐标")
         self.coord_pick_btn.clicked.connect(self._on_enter_coord_mode)
         coord_form.addRow("坐标：", self._label_with_button(self.coord_label, self.coord_pick_btn))
@@ -285,32 +299,39 @@ class SceneEditorPage(QWidget):
         ocr_page = QWidget()
         ocr_form = QFormLayout(ocr_page)
         ocr_form.setContentsMargins(0, 0, 0, 0)
-        ocr_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        ocr_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         ocr_form.setHorizontalSpacing(px(8))
         ocr_form.setVerticalSpacing(px(4))
         self.ocr_symbol_check = self._symbol_row(ocr_form, "标志")
         self.ocr_roi_label = QLabel("—")
-        self.ocr_roi_pick_btn = text_button("框选ROI")
+        self.ocr_roi_pick_btn = compact_button("框选ROI")
         self.ocr_roi_pick_btn.setToolTip("在底图上拖拽框选 OCR 识别区域")
         self.ocr_roi_pick_btn.clicked.connect(self._on_enter_roi_mode)
         ocr_form.addRow("ROI：", self._label_with_button(self.ocr_roi_label,
                                                         self.ocr_roi_pick_btn))
         self.ocr_score_spin = self._double_spin(0.0, 1.0, 0.05)
         ocr_form.addRow("OCR阈值：", self.ocr_score_spin)
-        self.ocr_btn = text_button("执行 OCR 识别")
+        self.ocr_btn = compact_button("执行 OCR 识别")
         self.ocr_btn.clicked.connect(self._on_element_ocr)
-        ocr_form.addRow("执行识别：", self.ocr_btn)
+        ocr_form.addRow("执行识别：", self._left_row(self.ocr_btn))
         self.type_stack.addWidget(ocr_page)
         layout.addWidget(self.type_stack)
+        self.element_match_result = QLabel("")
+        self.element_match_result.setProperty("role", "tertiary")
+        self.element_match_result.setWordWrap(True)
+        self.element_match_result.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.element_match_result)
 
         footer = QHBoxLayout()
-        footer.addStretch(1)
-        self.delete_element_btn = text_button("删除")
+        footer.setSpacing(px(6))
+        self.delete_element_btn = compact_button("删除")
         self.delete_element_btn.clicked.connect(self._on_delete_element)
         footer.addWidget(self.delete_element_btn)
-        self.save_element_btn = text_button("保存修改", "CheckCircleOutlined", "primary")
+        self.save_element_btn = compact_button("保存修改", "CheckCircleOutlined", accent=True)
         self.save_element_btn.clicked.connect(self._on_save_element)
         footer.addWidget(self.save_element_btn)
+        footer.addStretch(1)
         layout.addLayout(footer)
         layout.addStretch(1)
         return page
@@ -348,6 +369,17 @@ class SceneEditorPage(QWidget):
         spin.setDecimals(2)
         spin.setMaximumWidth(px(110))
         return spin
+
+    @staticmethod
+    def _left_row(widget: QWidget) -> QWidget:
+        """左对齐的一行（QFormLayout 的字段列不允许把按钮拉满）。"""
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(widget)
+        layout.addStretch(1)
+        return row
 
     @staticmethod
     def _row_widget(layout) -> QWidget:
@@ -396,9 +428,9 @@ class SceneEditorPage(QWidget):
             self._http.get(ROUTE_SCENES, timeout=15.0)
 
     def _open_demo(self) -> None:
-        from ui.views.resource_page import _demo_payload
+        from ui.views.demo_data import demo_resource_payload
 
-        scenes = _demo_payload()["scenes"]
+        scenes = demo_resource_payload()["scenes"]
         scene = scenes[0]
         self._scene_id = str(scene.get("id"))
         self._scene_name = str(scene.get("name"))
@@ -725,6 +757,8 @@ class SceneEditorPage(QWidget):
         if not self._scene_id:
             self.hint.setText("未指定场景")
             return
+        self.scene_match_btn.setEnabled(False)
+        self.scene_match_result.setText("正在识别当前场景…")
         self.hint.setText("正在识别当前场景…")
         self._http.post(f"{ROUTE_SCENES}/{self._scene_id}/match")
 
@@ -831,6 +865,8 @@ class SceneEditorPage(QWidget):
         if not self._element:
             self.hint.setText("请先选择元素")
             return
+        self.match_btn.setEnabled(False)
+        self.element_match_result.setText("正在执行匹配…")
         self.hint.setText("正在执行匹配…")
         self._http.post(f"/api/resource/elements/{self._element.get('id')}/match")
 
@@ -840,6 +876,8 @@ class SceneEditorPage(QWidget):
         if not self._element:
             self.hint.setText("请先选择元素")
             return
+        self.ocr_btn.setEnabled(False)
+        self.element_match_result.setText("正在执行 OCR 识别…")
         self.hint.setText("正在执行 OCR 识别…")
         self._http.post(f"/api/resource/elements/{self._element.get('id')}/ocr")
 
@@ -848,6 +886,8 @@ class SceneEditorPage(QWidget):
         route = path.split("?")[0]
         result = data if isinstance(data, dict) else {}
         if route.endswith("/base_image") and "ok" in result:
+            if "/scenes/" in route and route.split("/scenes/")[-1].split("/base_image")[0] != self._scene_id:
+                return                       # 别的场景的迟到响应，丢弃
             if result.get("ok"):
                 self.hint.setText("底图已更新，正在重新加载…")
                 self._load_base_image()
@@ -855,6 +895,8 @@ class SceneEditorPage(QWidget):
                 self.hint.setText(f"底图上传失败：{result.get('detail') or result}")
             return
         if route.endswith("/elements") and "elements" in result:
+            if "/scenes/" in route and route.split("/scenes/")[-1].split("/elements")[0] != self._scene_id:
+                return                       # 切换场景后旧场景的元素列表，丢弃
             self._apply_elements(result.get("elements"))
             return
         if route.endswith("/resource/scenes") and "scenes" in result:
@@ -866,6 +908,12 @@ class SceneEditorPage(QWidget):
             self._apply_elements(self._elements)
             return
         if route.endswith("/match") or route.endswith("/ocr"):
+            # 场景识别响应带场景 id；切换场景后旧场景的响应必须丢弃
+            if "/scenes/" in route:
+                route_scene = route.split("/scenes/")[-1].split("/")[0]
+                if route_scene != self._scene_id:
+                    self.scene_match_btn.setEnabled(True)
+                    return
             title = "元素 OCR 识别" if route.endswith("/ocr") else (
                 "元素匹配" if "/elements/" in route else "场景识别")
             self._show_result(title, result)
@@ -888,10 +936,14 @@ class SceneEditorPage(QWidget):
             self._load_elements()
 
     def _on_bytes(self, path: str, data: bytes) -> None:
+        route = path.split("?")[0]
+        if route.endswith("/base_image") and "/scenes/" in route:
+            route_scene = route.split("/scenes/")[-1].split("/base_image")[0]
+            if route_scene != self._scene_id:
+                return                       # 不是当前场景的底图：不解码、不画（防闪屏）
         pixmap = QPixmap()
         if data:
             pixmap.loadFromData(bytes(data))
-        route = path.split("?")[0]
         if route.endswith("/base_image"):
             if pixmap.isNull():
                 self.canvas.set_base_image(None)
@@ -920,14 +972,23 @@ class SceneEditorPage(QWidget):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
-        if route.endswith("/base_image"):
+        if route.endswith("/base_image") and "/scenes/" in route:
+            route_scene = route.split("/scenes/")[-1].split("/base_image")[0]
+            if route_scene != self._scene_id:
+                return                       # 别的场景的迟到失败，不影响当前编辑器
             self.canvas.set_base_image(None)
             self.base_tag.setText("无底图(白色占位)")
             set_prop(self.base_tag, "tag", "warning")
+        if route.endswith("/match") or route.endswith("/ocr"):
+            self.scene_match_btn.setEnabled(True)
+            self.match_btn.setEnabled(True)
+            self.ocr_btn.setEnabled(True)
+            label = self.scene_match_result if "/scenes/" in route else self.element_match_result
+            label.setText(f"执行失败：{message}")
         self.hint.setText(f"场景编辑器请求失败：{message}")
 
     def _show_result(self, title: str, result: dict) -> None:
-        """匹配/OCR 结果弹窗（旧前端用 modal 展示，Qt 版用消息框）。"""
+        """匹配/OCR 结果内联展示（2026-12-08：modal 消息框会卡住事件循环，去掉）。"""
         lines = [f"{key}: {value}" for key, value in result.items()
                  if key not in ("results",)]
         results = result.get("results")
@@ -936,8 +997,16 @@ class SceneEditorPage(QWidget):
             for item in results[:10]:
                 if isinstance(item, dict):
                     lines.append(f"  · {item.get('text', '')}")
+            if len(results) > 10:
+                lines.append("…（完整结果见日志）")
         text = "\n".join(lines) or "（无内容）"
-        QMessageBox.information(self, title, text)
+        target = (self.scene_match_result if title == "场景识别"
+                  else self.element_match_result)
+        target.setText(f"[{title}]\n{text}")
+        # 无论成功失败都恢复按钮，避免"识别一次后按钮永远置灰"
+        self.scene_match_btn.setEnabled(True)
+        self.match_btn.setEnabled(True)
+        self.ocr_btn.setEnabled(True)
         self.hint.setText(f"{title}完成")
 
 

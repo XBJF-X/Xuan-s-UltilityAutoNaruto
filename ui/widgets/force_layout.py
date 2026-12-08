@@ -30,6 +30,21 @@ VELOCITY_DECAY = 0.4
 COLLIDE_PADDING = 12.0
 
 
+def charge_strength(count: int) -> float:
+    """节点越多斥力越强（保持一屏全图时也把节点摊开，避免挤成一团）。"""
+    return CHARGE * min(3.0, max(1.0, count / 80.0))
+
+
+def link_distance(count: int) -> float:
+    """节点越多连线越长（适度，不改变一屏全图的观感基准）。"""
+    return LINK_DISTANCE * (1.0 + min(0.6, count / 500.0))
+
+
+def collide_padding(count: int) -> float:
+    """节点越多碰撞间距越大，减少重叠方块。"""
+    return COLLIDE_PADDING + min(16.0, count * 0.08)
+
+
 def _seed_ring(node_ids: list[str], nodes: dict[str, dict],
                seed: int = DEFAULT_SEED) -> list[list[float]]:
     """环形初始分布（半径与随机抖动同旧前端）。"""
@@ -51,12 +66,22 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
     positions = np.array(_seed_ring(node_ids, nodes, seed), dtype=float)
     count = len(node_ids)
     velocities = np.zeros_like(positions)
+    charge = charge_strength(count)
+    distance_target = link_distance(count)
+    padding = collide_padding(count)
     radii = np.array([
         max(float(nodes[sid].get("width") or 60.0),
-            float(nodes[sid].get("height") or 22.0)) / 2.0 + COLLIDE_PADDING
+            float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
         for sid in node_ids], dtype=float)
     link_pairs = [(source, target) for source, target in links
                   if source != target]
+    # 成对索引只算一次（~20000 对），碰撞从 O(n²) Python 循环改为 numpy 向量化
+    pair_i, pair_j = np.triu_indices(count, k=1)
+    pair_radii = radii[pair_i] + radii[pair_j]
+    link_src = np.array([source for source, _target in link_pairs], dtype=int)
+    link_dst = np.array([target for _source, target in link_pairs], dtype=int)
+    link_count = max(1, len(link_pairs))
+
     for step in range(max(1, iterations)):
         # alpha：从 1 线性衰减到 alphaMin=0.02（与 d3 alphaDecay 目标一致）
         alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))
@@ -65,26 +90,31 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
         distance_sq = (delta ** 2).sum(axis=2) + 1e-6
         np.fill_diagonal(distance_sq, np.inf)
         distance = np.sqrt(distance_sq)
-        repulsion = (-CHARGE) * delta / (distance_sq[:, :, None] * distance[:, :, None])
+        repulsion = (-charge) * delta / (distance_sq[:, :, None] * distance[:, :, None])
         force = repulsion.sum(axis=1)
-        # ---- 连线弹簧 ----
-        for source, target in link_pairs:
-            vector = positions[target] - positions[source]
-            length = float(np.linalg.norm(vector)) or 1e-6
-            correction = (length - LINK_DISTANCE) / length * LINK_STRENGTH * 0.5
-            force[source] += vector * correction
-            force[target] -= vector * correction
-        # ---- 向心 + 碰撞拆分 ----
+        # ---- 连线弹簧（向量化）----
+        if link_count:
+            vectors = positions[link_dst] - positions[link_src]
+            lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+            lengths[lengths == 0] = 1e-6
+            correction = ((lengths - distance_target) / lengths
+                          * LINK_STRENGTH * 0.5)
+            contributions = vectors * correction
+            np.add.at(force, link_src, contributions)
+            np.add.at(force, link_dst, -contributions)
+        # ---- 向心 ----
         force -= positions * CENTER_STRENGTH
-        for i in range(count):
-            for j in range(i + 1, count):
-                vector = positions[j] - positions[i]
-                length = float(np.linalg.norm(vector)) or 1e-6
-                minimum = radii[i] + radii[j]
-                if length < minimum:
-                    push = (minimum - length) / length * 0.5
-                    force[i] -= vector * push
-                    force[j] += vector * push
+        # ---- 碰撞拆分（向量化成对处理）----
+        pair_delta = positions[pair_j] - positions[pair_i]
+        pair_distance = np.linalg.norm(pair_delta, axis=1)
+        pair_distance[pair_distance == 0] = 1e-6
+        overlap = pair_distance < pair_radii
+        if bool(overlap.any()):
+            push = ((pair_radii[overlap] - pair_distance[overlap])
+                    / pair_distance[overlap] * 0.5)[:, None]
+            correction = pair_delta[overlap] * push
+            np.add.at(force, pair_i[overlap], -correction)
+            np.add.at(force, pair_j[overlap], correction)
         # ---- 速度积分（速度衰减 0.4，等价 d3 velocityDecay）----
         velocities = (velocities + force * alpha) * (1.0 - VELOCITY_DECAY)
         positions = positions + velocities
@@ -102,9 +132,12 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
     positions = _seed_ring(node_ids, nodes, seed)
     count = len(positions)
     velocities = [[0.0, 0.0] for _ in range(count)]
+    charge = charge_strength(count)
+    distance_target = link_distance(count)
+    padding = collide_padding(count)
     radii = [
         max(float(nodes[sid].get("width") or 60.0),
-            float(nodes[sid].get("height") or 22.0)) / 2.0 + COLLIDE_PADDING
+            float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
         for sid in node_ids]
     for step in range(max(1, iterations)):
         alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))
@@ -116,7 +149,7 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
                 dx = positions[i][0] - positions[j][0]
                 dy = positions[i][1] - positions[j][1]
                 distance_sq = dx * dx + dy * dy + 1e-6
-                scale = (-CHARGE) / (distance_sq * math.sqrt(distance_sq))
+                scale = (-charge) / (distance_sq * math.sqrt(distance_sq))
                 forces[i][0] += dx * scale
                 forces[i][1] += dy * scale
         for source, target in links:
@@ -125,7 +158,7 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
             dx = positions[target][0] - positions[source][0]
             dy = positions[target][1] - positions[source][1]
             length = math.hypot(dx, dy) or 1e-6
-            correction = (length - LINK_DISTANCE) / length * LINK_STRENGTH * 0.5
+            correction = (length - distance_target) / length * LINK_STRENGTH * 0.5
             forces[source][0] += dx * correction
             forces[source][1] += dy * correction
             forces[target][0] -= dx * correction
@@ -190,6 +223,7 @@ def node_height() -> float:
 
 
 __all__ = ["run_force_layout", "node_width", "node_height",
+           "charge_strength", "link_distance", "collide_padding",
            "DEFAULT_ITERATIONS", "DEFAULT_SEED", "CHARGE", "LINK_DISTANCE",
            "LINK_STRENGTH", "CENTER_STRENGTH", "VELOCITY_DECAY",
            "COLLIDE_PADDING"]

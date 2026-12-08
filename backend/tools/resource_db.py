@@ -178,6 +178,57 @@ class ResourceDBManager:
             self.logger.error(f"查询所有场景失败: {str(e)}")
             return []
 
+    def get_scene_graph_rows(self) -> dict:
+        """场景资源图专用轻量查询（**不加载 ORM 对象 / 不读元素字段/图片**）。
+
+        场景图只需要场景 id/name、元素里是否有 symbol、以及跳转边；元素全量字段
+        （``GET /full`` 的 962 行）对图毫无用处。这里用三条裸 SQL：
+        - 200 场景: ~0.7ms
+        - 200 个场景的 symbol 聚合: ~7ms
+        - 324 条边: ~0.5ms
+
+        返回 ``{"scenes": [(id, name)], "symbols": {scene_id: bool},
+        "edges": [(id, source_scene_id, target_scene_id)]}``；失败返回空结构，
+        让接口层统一降级，而不是抛异常把场景图整个打挂。
+        """
+        from sqlalchemy import text as _sql_text
+
+        empty = {"scenes": [], "symbols": {}, "edges": []}
+        try:
+            with Session(self.engine) as session:
+                scenes = session.execute(_sql_text("SELECT id, name FROM scene")).all()
+                symbol_rows = session.execute(_sql_text(
+                    "SELECT scene_id, MAX(symbol) FROM element GROUP BY scene_id"
+                )).all()
+                edges = session.execute(_sql_text(
+                    "SELECT id, source_scene_id, target_scene_id FROM sceneedge"
+                )).all()
+            return {
+                "scenes": [(row[0], row[1]) for row in scenes],
+                "symbols": {str(row[0]): bool(row[1]) for row in symbol_rows},
+                "edges": [(row[0], row[1], row[2]) for row in edges],
+            }
+        except exc.SQLAlchemyError as e:
+            self.logger.error(f"查询场景图数据失败: {str(e)}")
+            return empty
+
+    def get_scene_name_by_id(self, scene_id: str) -> Optional[str]:
+        """只取场景名（底图接口用；**不要**再走 joinedload 元素/边，实测 295ms → ~1ms）。"""
+        from sqlalchemy import text as _sql_text
+
+        if not scene_id:
+            return None
+        try:
+            with Session(self.engine) as session:
+                row = session.execute(
+                    _sql_text("SELECT name FROM scene WHERE id = :sid"),
+                    {"sid": str(scene_id)},
+                ).first()
+            return str(row[0]) if row and row[0] is not None else None
+        except exc.SQLAlchemyError as e:
+            self.logger.error(f"按 id 查询场景名失败: {str(e)}")
+            return None
+
     def get_scene_by_name(self, scene_name: str) -> Optional[Scene]:
         if not scene_name:
             return None

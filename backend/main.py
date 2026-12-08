@@ -174,6 +174,21 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logging.getLogger("WebSocket").warning("adb 预热启动失败（忽略）: %s", e)
 
+    # 2-1b. 场景资源图跳转注册表预热（后台线程）：TransitionManager 首次构建约 3.3s，
+    #       不预热的话用户第一次打开场景图会白等 3 秒；预热后 /resource/graph 首请求 ~20ms。
+    def _warm_resource_transitions() -> None:
+        try:
+            from backend.api.resource import _implemented_transitions
+            total = len(_implemented_transitions())
+            logging.getLogger("ResourceAPI").info(
+                "场景跳转注册表预热完成（%d 条）", total)
+        except Exception as e:                       # 预热失败不影响后端启动
+            logging.getLogger("ResourceAPI").warning(
+                "场景跳转注册表预热失败（忽略）: %s", e)
+
+    threading.Thread(target=_warm_resource_transitions,
+                     name="resource-graph-warmup", daemon=True).start()
+
     # 2-1. 把主事件循环注入调度器 API 层：阻塞型端点（start/stop/precheck…）改由
     #      FastAPI 线程池执行后，后台线程推送状态必须用显式注入的 loop，不能再靠
     #      `asyncio.get_event_loop()`（3.12 下工作线程会抛 RuntimeError 并丢推送）。

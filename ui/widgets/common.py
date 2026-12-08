@@ -85,6 +85,37 @@ def icon_button(icon_name: str, tooltip: str, size: int | None = None,
     return btn
 
 
+def toolbar_button(text: str, icon_name: str = "", accent: bool = False) -> QPushButton:
+    """工具栏紧凑按钮（2026-12-08 用户反馈：默认按钮 38~40px 太高）。
+
+    ``variant="toolbar"`` 的 QSS 去掉大 padding / 大 min-height；这里再固定 28px 高，
+    保证场景资源图 / 场景编辑器工具栏高度一致。``accent=True`` 为主色主按钮。
+    """
+    btn = text_button(text, icon_name, "", "#ffffff" if accent else COLORS["text_secondary"])
+    btn.setProperty("variant", "toolbar")
+    if accent:
+        btn.setProperty("accent", "true")
+    btn.setFixedHeight(px(28))
+    btn.setIconSize(QSize(px(16), px(16)))
+    btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    return btn
+
+
+def compact_button(text: str, icon_name: str = "",
+                   accent: bool = False) -> QPushButton:
+    """属性面板紧凑按钮（26px 高、13px 字号，避免又大又胖占满右栏）。"""
+    btn = text_button(text, icon_name, "", "#ffffff" if accent else COLORS["text_secondary"])
+    btn.setProperty("variant", "compact")
+    if accent:
+        btn.setProperty("accent", "true")
+    btn.setFixedHeight(px(26))
+    btn.setIconSize(QSize(px(14), px(14)))
+    btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    return btn
+
+
 def text_button(text: str, icon_name: str = "", variant: str = "",
                 primary_color: str = "#ffffff") -> QPushButton:
     btn = QPushButton(text)
