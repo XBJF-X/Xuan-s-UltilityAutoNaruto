@@ -26,10 +26,9 @@ from ui.widgets.controls import NoWheelComboBox, dense_form
 #: 预约列表刷新间隔（后端到点触发后条目会自己消失）
 REFRESH_MS = 5000
 
-DAY_CHOICES = [
-    ("自动（未到时间就是今天，否则明天）", "auto"),
-    ("今天", "today"),
-    ("明天", "tomorrow"),
+MODE_CHOICES = [
+    ("只预约启动一次", "once"),
+    ("每天定时启动", "daily"),
 ]
 
 
@@ -53,6 +52,7 @@ class ScheduleStartDialog(QDialog):
         title.setProperty("role", "title")
         root.addWidget(title)
         hint = QLabel("到点自动执行「开模拟器 → 等 adb → 开火影」。"
+                      "可选只启动一次，或每天同一时刻重复启动；"
                       "预约只在本次运行内有效（助手退出后失效）。")
         hint.setProperty("role", "tertiary")
         hint.setWordWrap(True)
@@ -67,12 +67,12 @@ class ScheduleStartDialog(QDialog):
         # 默认 5 分钟后：比"整点"更接近用户随手预约的真实意图
         self.time_edit.setTime(QTime.currentTime().addSecs(300))
         row_time.addWidget(self.time_edit)
-        self.day_box = NoWheelComboBox()
-        self.day_box.setEditable(False)
-        for label, _value in DAY_CHOICES:
-            self.day_box.addItem(label)
-        self.day_box.setMinimumWidth(px(230))
-        row_time.addWidget(self.day_box)
+        self.mode_box = NoWheelComboBox()
+        self.mode_box.setEditable(False)
+        for label, _value in MODE_CHOICES:
+            self.mode_box.addItem(label)
+        self.mode_box.setMinimumWidth(px(150))
+        row_time.addWidget(self.mode_box)
         row_time.addStretch(1)
         root.addLayout(row_time)
 
@@ -124,7 +124,7 @@ class ScheduleStartDialog(QDialog):
     def payload(self) -> dict:
         return {
             "time": self.time_edit.time().toString("HH:mm"),
-            "day": DAY_CHOICES[self.day_box.currentIndex()][1],
+            "mode": MODE_CHOICES[self.mode_box.currentIndex()][1],
             "start_scheduler": bool(self.start_scheduler.isChecked()),
         }
 
@@ -179,7 +179,11 @@ class ScheduleStartDialog(QDialog):
         self._items = list(items)
         self.list_widget.clear()
         for entry in self._items:
-            text = (f"{entry.get('at', '')} · {entry.get('config_id', '')}"
+            prefix = "每天 " if entry.get("mode") == "daily" else ""
+            at_text = str(entry.get("at", ""))
+            if prefix and len(at_text) >= 16:
+                at_text = at_text[11:16]       # 每天模式只显示 HH:MM，避免误以为是单日
+            text = (f"{prefix}{at_text} · {entry.get('config_id', '')}"
                     f"（{self._countdown(entry)}）")
             if entry.get("start_scheduler"):
                 text += " · 启动调度器"
@@ -206,4 +210,4 @@ class ScheduleStartDialog(QDialog):
             self.status.setText(f"请求失败：{message}")
 
 
-__all__ = ["ScheduleStartDialog", "DAY_CHOICES", "REFRESH_MS"]
+__all__ = ["ScheduleStartDialog", "MODE_CHOICES", "REFRESH_MS"]

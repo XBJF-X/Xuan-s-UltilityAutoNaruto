@@ -243,6 +243,21 @@ class TaskParamsPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_back_autosaves_changes(self):
+        """用户 2026-12-08：改完直接点返回不能丢改动（此前只有点保存才提交）。"""
+        page = self._make({"购买体力次数": 3})
+        captured = []
+        page.saved.connect(lambda cid, name, items: captured.append((cid, name, items)))
+        try:
+            for row in page._rows:
+                if row.name == "购买体力次数":
+                    row.widget.setValue(10)
+            page._on_back()
+            self.assertEqual(len(captured), 1, "返回前应自动保存")
+            self.assertEqual(dict(captured[0][2]), {"购买体力次数": 10})
+        finally:
+            page.deleteLater()
+
     def test_save_without_change(self):
         page = self._make()
         captured = []

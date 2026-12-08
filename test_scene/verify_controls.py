@@ -233,7 +233,7 @@ class DenseControlsTest(unittest.TestCase):
         dialog = ScheduleStartDialog(_FakeHttp(), "cfg-1", "示例配置")
         dialog.show()
         self.app.processEvents()
-        for widget in (dialog.day_box, dialog.time_edit):
+        for widget in (dialog.mode_box, dialog.time_edit):
             self.assertEqual(widget.height(), self._height())
         self.assertEqual(dialog.submit_btn.height(), self._height())
         dialog.deleteLater()

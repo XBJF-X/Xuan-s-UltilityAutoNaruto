@@ -165,6 +165,9 @@ class DetailPage(QWidget):
         columns_layout.addWidget(left)
 
         # 中：实时画面（上，16:9 固定宽）+ 任务队列（下）
+        # 2026-12-08：任务队列去掉行内执行按钮后不再需要 292px，列宽收窄，
+        # 上方预览（16:9）同步变窄，把宽度让给右侧日志。
+        center_width = px(252)
         center = QFrame()
         center.setObjectName("Panel")
         center_layout = QVBoxLayout(center)
@@ -190,10 +193,10 @@ class DetailPage(QWidget):
         self.task_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.task_list.execute_requested.connect(self._on_execute)
         center_layout.addWidget(self.task_list, 1)
-        center.setFixedWidth(px(292))
+        center.setFixedWidth(center_width)
         columns_layout.addWidget(center)
         # 画面宽度 = 列宽 - 左右内边距（10+10），高度由 16:9 决定
-        self.preview.set_width(px(292) - px(20))
+        self.preview.set_width(center_width - px(20))
 
         # 右：实时日志（标题与过滤项同一行；右上角挂"调试模式/保存截图"开关）
         right = QFrame()

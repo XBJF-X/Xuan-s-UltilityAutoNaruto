@@ -66,8 +66,8 @@ class TaskParamsPage(QWidget):
         head = QHBoxLayout()
         head.setSpacing(px(8))
         # 纯箭头 + tooltip（与配置设置页一致）
-        back_btn = icon_button("ArrowBackBold", "返回日志面板")
-        back_btn.clicked.connect(self.back)
+        back_btn = icon_button("ArrowBackBold", "返回日志面板（自动保存改动）")
+        back_btn.clicked.connect(self._on_back)
         head.addWidget(back_btn)
         title = QLabel(f"{task_name} · 任务参数")
         title.setProperty("role", "title")
@@ -198,15 +198,31 @@ class TaskParamsPage(QWidget):
         return [(row.name, row.value()) for row in self._rows
                 if row.value() != row.original]
 
-    def _on_save(self) -> None:
+    def _save_changes(self, silent: bool = False) -> bool:
+        """提交当前改动并更新基线；返回是否真的有改动。"""
         changes = self.changes()
         if not changes:
-            self.hint.setText("没有改动")
-            return
+            if not silent:
+                self.hint.setText("没有改动")
+            return False
         self.saved.emit(self.config_id, self.task_name, changes)
         for row in self._rows:
             row.original = row.value()
         self.hint.setText(f"已保存 {len(changes)} 项")
+        return True
+
+    def _on_save(self) -> None:
+        self._save_changes()
+
+    def _on_back(self) -> None:
+        """返回前自动保存：用户改完直接返回不应丢改动（用户 2026-12-08 反馈）。"""
+        self._save_changes(silent=True)
+        self.back.emit()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        """离开任务参数页（返回/切换任务/窗口关闭）时兜底保存。"""
+        self._save_changes(silent=True)
+        super().hideEvent(event)
 
 
 __all__ = ["TaskParamsPage"]
