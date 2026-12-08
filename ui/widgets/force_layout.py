@@ -42,7 +42,7 @@ def link_distance(count: int) -> float:
 
 def collide_padding(count: int) -> float:
     """节点越多碰撞间距越大，减少重叠方块。"""
-    return COLLIDE_PADDING + min(16.0, count * 0.08)
+    return COLLIDE_PADDING + min(32.0, count * 0.16)
 
 
 def link_weight(degree_source: int, degree_target: int) -> float:
@@ -89,7 +89,7 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
         degrees[source] += 1
         degrees[target] += 1
     # 高度数节点的碰撞半径轻微放大：hub 邻域留出空隙（不与弹簧权重重复过强）
-    hub_pad = np.minimum(16.0, degrees * 0.6)
+    hub_pad = np.minimum(24.0, degrees * 0.8)
     radii = np.array([
         max(float(nodes[sid].get("width") or 60.0),
             float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
@@ -164,7 +164,7 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
     radii = [
         max(float(nodes[sid].get("width") or 60.0),
             float(nodes[sid].get("height") or 22.0)) / 2.0 + padding
-        + min(16.0, degrees[position] * 0.6)
+        + min(24.0, degrees[position] * 0.8)
         for position, sid in enumerate(node_ids)]
     for step in range(max(1, iterations)):
         alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))

@@ -66,6 +66,16 @@ class SceneGraphCanvas(QWidget):
         self.view_scale = 1.0
         self.view_tx = 0.0
         self.view_ty = 0.0
+        #: 拖拽/平移期间走快速绘制（跳过文字/箭头），避免 200 节点 50ms/帧的卡顿
+        self._interacting = False
+        #: 筛选后可见节点（None = 全部）
+        self._visible: set[str] | None = None
+        #: 邻接表：聚焦时 O(1) 判断邻居，避免每个节点扫全部边
+        self._adjacency: dict[str, set[str]] = {}
+        #: 节点文字字体/裁剪结果缓存（缩放 1.0 时 201 个节点逐个 QFont 很贵）
+        self._label_font = QFont()
+        self._label_font.setPixelSize(14)
+        self._label_cache: dict[tuple[str, int], str] = {}
 
     # ---------------------------------------------------------------- 数据
     def set_data(self, nodes: dict[str, dict], edges: list[dict]) -> None:
@@ -75,6 +85,16 @@ class SceneGraphCanvas(QWidget):
         self._selected = ""
         self._hovered = ""
         self._dragging = None
+        self._interacting = False
+        self._visible = None
+        self._adjacency = {}
+        for edge in edges:
+            source = str(edge.get("source_scene_id", ""))
+            target = str(edge.get("target_scene_id", ""))
+            if source and target and source != target:
+                self._adjacency.setdefault(source, set()).add(target)
+                self._adjacency.setdefault(target, set()).add(source)
+        self._label_cache.clear()
         self.view_scale, self.view_tx, self.view_ty = 1.0, 0.0, 0.0
         self.fit_view()
 
@@ -107,8 +127,34 @@ class SceneGraphCanvas(QWidget):
                     or str(edge.get("target_scene_id", "")) == current)
         return 230 if incident else 30
 
+    def set_filter(self, visible_ids: set[str] | None) -> None:
+        """设置可见节点筛选（None=全部）；隐藏节点不画、不可点，fit 只适配可见。"""
+        self._visible = None if visible_ids is None else {str(v) for v in visible_ids}
+        if self._selected and not self.is_visible(self._selected):
+            self._selected = ""
+        if self._hovered and not self.is_visible(self._hovered):
+            self._hovered = ""
+        self.fit_view()
+        self.update()
+
+    def is_visible(self, scene_id: str) -> bool:
+        return self._visible is None or str(scene_id) in self._visible
+
+    def visible_ids(self) -> set[str]:
+        return set(self._nodes) if self._visible is None else set(self._visible)
+
+    def node_display_width(self, node: dict) -> float:
+        """节点绘制宽度：一屏总览（文字不可见）时压缩长条，让间隙更大更清晰。"""
+        width = float(node.get("width") or 60.0)
+        if self.labels_visible():
+            return width
+        cap = 30.0 / max(1e-6, self.view_scale)     # 屏幕约 30px 上限
+        return min(width, max(10.0, cap))
+
     def set_selected(self, scene_id: str) -> None:
-        self._selected = scene_id if scene_id in self._nodes else ""
+        self._selected = (scene_id
+                          if scene_id in self._nodes and self.is_visible(scene_id)
+                          else "")
         self.update()
         self.node_selected.emit(self._selected)
 
@@ -120,13 +166,17 @@ class SceneGraphCanvas(QWidget):
                        (sy - self.view_ty) / self.view_scale)
 
     def fit_view(self) -> None:
-        if not self._nodes:
+        visible = [node for scene_id, node in self._nodes.items()
+                   if self.is_visible(scene_id)]
+        if not visible:
             return
         width, height = max(1, self.width()), max(1, self.height())
-        min_x = min(float(node["x"]) - node["width"] / 2 for node in self._nodes.values())
-        max_x = max(float(node["x"]) + node["width"] / 2 for node in self._nodes.values())
-        min_y = min(float(node["y"]) - node["height"] / 2 for node in self._nodes.values())
-        max_y = max(float(node["y"]) + node["height"] / 2 for node in self._nodes.values())
+        min_x = min(float(node["x"]) - self.node_display_width(node) / 2
+                    for node in visible)
+        max_x = max(float(node["x"]) + self.node_display_width(node) / 2
+                    for node in visible)
+        min_y = min(float(node["y"]) - node["height"] / 2 for node in visible)
+        max_y = max(float(node["y"]) + node["height"] / 2 for node in visible)
         span_x = max(max_x - min_x + 60, 1.0)
         span_y = max(max_y - min_y + 60, 1.0)
         scale = min(width / span_x, height / span_y, 1.2)
@@ -168,9 +218,9 @@ class SceneGraphCanvas(QWidget):
         # 逆向遍历：后画的节点在上层
         for scene_id in reversed(self._order):
             node = self._nodes.get(scene_id)
-            if node is None:
+            if node is None or not self.is_visible(scene_id):
                 continue
-            if (abs(world.x() - float(node["x"])) <= node["width"] / 2
+            if (abs(world.x() - float(node["x"])) <= self.node_display_width(node) / 2
                     and abs(world.y() - float(node["y"])) <= node["height"] / 2):
                 return scene_id
         return None
@@ -179,8 +229,10 @@ class SceneGraphCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 接口
         painter = QPainter(self)
         try:
-            # 2026-12-08 用户反馈"箭头线条有锯齿"：边/箭头/节点统一抗锯齿
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            fast = self._interacting
+            # 拖拽/平移期间关闭抗锯齿（500+ 图元时这是最大开销之一）；
+            # 2026-12-08 用户反馈"箭头线条有锯齿"：静止时保持抗锯齿。
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, not fast)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             painter.fillRect(self.rect(), QColor(COLORS["canvas_bg"]))
             painter.save()
@@ -193,30 +245,42 @@ class SceneGraphCanvas(QWidget):
                 target = self._nodes.get(str(edge.get("target_scene_id", "")))
                 if source is None or target is None:
                     continue
+                if not self.is_visible(str(edge.get("source_scene_id", ""))):
+                    continue
+                if not self.is_visible(str(edge.get("target_scene_id", ""))):
+                    continue
+                if fast:
+                    continue                # 拖拽中只保留焦点关联边，减少每帧图元
                 if focus and (str(edge.get("source_scene_id", "")) == focus
                               or str(edge.get("target_scene_id", "")) == focus):
                     continue
-                self._draw_edge(painter, source, target, edge)
+                self._draw_edge(painter, source, target, edge, fast=fast)
             if focus:
                 for edge in self._edges:
                     source = self._nodes.get(str(edge.get("source_scene_id", "")))
                     target = self._nodes.get(str(edge.get("target_scene_id", "")))
                     if source is None or target is None:
                         continue
+                    if not self.is_visible(str(edge.get("source_scene_id", ""))):
+                        continue
+                    if not self.is_visible(str(edge.get("target_scene_id", ""))):
+                        continue
                     if (str(edge.get("source_scene_id", "")) == focus
                             or str(edge.get("target_scene_id", "")) == focus):
-                        self._draw_edge(painter, source, target, edge)
+                        self._draw_edge(painter, source, target, edge, fast=fast)
             for scene_id in self._order:
                 node = self._nodes.get(scene_id)
-                if node is not None:
-                    self._draw_node(painter, node)
+                if node is not None and self.is_visible(scene_id):
+                    self._draw_node(painter, node, draw_text=not fast)
             painter.restore()
         finally:
             painter.end()
 
-    def _draw_node(self, painter: QPainter, node: dict) -> None:
+    def _draw_node(self, painter: QPainter, node: dict,
+                   draw_text: bool = True) -> None:
         scene_id = str(node.get("id", ""))
-        width = float(node.get("width") or 60.0)
+        # 总览（文字不可见）压缩长条宽度，让节点之间的视觉间隙更大
+        width = self.node_display_width(node)
         height = float(node.get("height") or 22.0)
         x = float(node.get("x") or 0.0) - width / 2
         y = float(node.get("y") or 0.0) - height / 2
@@ -224,10 +288,7 @@ class SceneGraphCanvas(QWidget):
         is_selected = scene_id == self._selected
         is_hovered = scene_id == self._hovered
         focus = self.focus_id()
-        linked = bool(focus) and any(
-            str(edge.get("source_scene_id", "")) == focus
-            and str(edge.get("target_scene_id", "")) == scene_id
-            for edge in self._edges)
+        linked = bool(focus) and scene_id in self._adjacency.get(focus, set())
         highlighted = is_selected or linked
         if highlighted:
             fill = QColor(NODE_COLORS["highlight"])
@@ -248,25 +309,29 @@ class SceneGraphCanvas(QWidget):
         else:
             text_color = NODE_COLORS["text"]
         painter.setPen(QPen(QColor(text_color)))
-        if not self.labels_visible():
-            return                          # 一屏 200 节点：缩太小就只画色块，悬停看名称
-        font = QFont()
-        font.setPixelSize(max(10, int(14 * 1.0)))
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
-        text = metrics.elidedText(str(node.get("name", "")),
-                                  Qt.TextElideMode.ElideRight,
-                                  max(1, int(width) - 8))
+        if not draw_text or not self.labels_visible():
+            return                          # 总览/拖拽中：只画色块，缩小渲染成本
+        painter.setFont(self._label_font)
+        key = (scene_id, int(width))
+        text = self._label_cache.get(key)
+        if text is None:
+            metrics = painter.fontMetrics()
+            text = metrics.elidedText(str(node.get("name", "")),
+                                      Qt.TextElideMode.ElideRight,
+                                      max(1, int(width) - 8))
+            self._label_cache[key] = text
         painter.setClipRect(rect.adjusted(2, 0, -2, 0))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.setClipping(False)
 
     def _draw_edge(self, painter: QPainter, source: dict, target: dict,
-                   edge: dict) -> None:
+                   edge: dict, fast: bool = False) -> None:
         start = _intersect_rect(source, source["x"], source["y"],
-                                target["x"], target["y"])
+                                target["x"], target["y"],
+                                half_w=self.node_display_width(source) / 2)
         end = _intersect_rect(target, target["x"], target["y"],
-                              source["x"], source["y"])
+                              source["x"], source["y"],
+                              half_w=self.node_display_width(target) / 2)
         if start is None or end is None:
             return
         selected = (bool(self._selected)
@@ -288,8 +353,9 @@ class SceneGraphCanvas(QWidget):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.drawLine(QPointF(*start), QPointF(*end))
-        # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示
-        if self.view_scale >= 0.5 or focused:
+        # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示；
+        # 拖拽/平移期间跳过箭头，减少每帧绘制成本
+        if not fast and (self.view_scale >= 0.5 or focused):
             arrow_color = QColor(color)
             arrow_color.setAlpha(alpha)
             painter.setBrush(arrow_color)
@@ -312,12 +378,15 @@ class SceneGraphCanvas(QWidget):
             self._dragging_offset = QPointF(world.x() - float(node["x"]),
                                             world.y() - float(node["y"]))
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._interacting = True
+            self.update()
         else:
             if self._selected:
                 self.set_selected("")
             self._panning = True
             self._pan_last = position
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._interacting = True
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         position = event.position()
@@ -336,19 +405,17 @@ class SceneGraphCanvas(QWidget):
             self.view_ty += delta.y()
             self.update()
             return
-        # 语义缩放时名称靠悬停 tooltip 显示（选中/双击仍是主操作）
+        # 悬停只点亮该节点的连线（节点名本身画在节点上，不再用 tooltip 重复显示）
         scene_id = self.hit_test(position.x(), position.y())
         hovered = scene_id or ""
         if hovered != self._hovered:
             self._hovered = hovered
             self.update()               # 悬停切换时重绘：只点亮该节点的连线
-        node = self._nodes.get(hovered) or {}
-        self.setToolTip(str(node.get("name", "")) if hovered else "")
+
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if self._hovered:
             self._hovered = ""
-            self.setToolTip("")
             self.update()
         super().leaveEvent(event)
 
@@ -357,7 +424,9 @@ class SceneGraphCanvas(QWidget):
             return
         self._dragging = None
         self._panning = False
+        self._interacting = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()               # 松手后完整重绘（文字/箭头恢复）
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if event.button() != Qt.MouseButton.LeftButton:
@@ -388,9 +457,11 @@ class SceneGraphCanvas(QWidget):
 
 
 def _intersect_rect(node: dict, cx1: float, cy1: float,
-                    cx2: float, cy2: float) -> tuple[float, float] | None:
+                    cx2: float, cy2: float,
+                    half_w: float | None = None) -> tuple[float, float] | None:
     """从节点中心向目标方向的射线与节点矩形边界的交点（旧前端 intersectRect）。"""
-    half_w = float(node.get("width") or 60.0) / 2
+    half_w = (float(half_w) if half_w is not None
+              else float(node.get("width") or 60.0) / 2)
     half_h = float(node.get("height") or 22.0) / 2
     dx = cx2 - cx1
     dy = cy2 - cy1

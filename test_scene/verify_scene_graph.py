@@ -290,6 +290,25 @@ class SceneGraphCanvasTest(unittest.TestCase):
         canvas.set_data(nodes, edges)
         return canvas
 
+    def test_display_width_capped_when_labels_hidden(self):
+        canvas = self._edges_for_focus()
+        node = canvas.nodes()["a"]
+        node["width"] = 240.0
+        canvas.view_scale = 0.3                       # 总览：文字不可见
+        self.assertLessEqual(canvas.node_display_width(node) * canvas.view_scale,
+                             35.0,
+                             "总览时节点条要有屏幕宽度上限，才能拉开视觉间距（用户反馈 3）")
+        canvas.view_scale = 1.0                       # 放大：文字可见，恢复完整宽度
+        self.assertEqual(canvas.node_display_width(node), 240.0)
+
+    def test_drag_fast_path_sets_and_clears_interacting(self):
+        canvas = self._edges_for_focus()
+        sx, sy = self._screen_of(canvas, "a")
+        canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
+        self.assertTrue(canvas._interacting, "拖拽期间应走快速绘制（跳过文字/边/抗锯齿）")
+        canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
+        self.assertFalse(canvas._interacting)
+
     def test_edge_alpha_fades_by_focus(self):
         canvas = self._edges_for_focus()
         edge_ab, edge_bc = canvas.edges()
@@ -303,13 +322,14 @@ class SceneGraphCanvasTest(unittest.TestCase):
         self.assertEqual(canvas.edge_alpha(edge_bc), 30,
                          "非关联边应进一步压暗，减少中心毛线团")
 
-    def test_hover_sets_focus_and_tooltip(self):
+    def test_hover_sets_focus_without_tooltip(self):
         canvas = self._edges_for_focus()
         sx, sy = self._screen_of(canvas, "b")
         canvas.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, sx, sy))
         self.assertEqual(canvas.hovered_id(), "b")
         self.assertEqual(canvas.focus_id(), "b")
-        self.assertIn("任务集会所", canvas.toolTip())
+        self.assertEqual(canvas.toolTip(), "",
+                         "节点名已画在节点上，悬停不应再弹 tooltip（用户反馈 4）")
         canvas.leaveEvent(QEvent(QEvent.Type.Leave))
         self.assertEqual(canvas.hovered_id(), "")
 
@@ -409,6 +429,46 @@ class SceneGraphPageTest(unittest.TestCase):
         page.refresh()
         http.emit_json("/api/resource/graph", GRAPH)
         return page, http
+
+    # ---- 顶部筛选（用户反馈 5）----
+    def _filter_index(self, page, value):
+        page.filter_box.setCurrentIndex(page.filter_box.findData(value))
+        self.app.processEvents()
+
+    def test_filter_controls_exist(self):
+        page, _ = self._loaded()
+        self.assertTrue(hasattr(page, "filter_box"))
+        self.assertTrue(hasattr(page, "search_edit"))
+        self.assertEqual(page.filter_box.currentData(), "all")
+        self.assertEqual(page.filter_box.height(), page.search_edit.height())
+
+    def test_filter_by_base_image(self):
+        page, _ = self._loaded()
+        self._filter_index(page, "has_base")
+        self.assertEqual(page.canvas.visible_ids(), {"scene-a", "scene-c"})
+        self.assertIn("筛选", page.hint.text())
+        self._filter_index(page, "all")
+        self.assertEqual(page.canvas.visible_ids(),
+                         {"scene-a", "scene-b", "scene-c"})
+
+    def test_filter_by_search(self):
+        page, _ = self._loaded()
+        page.search_edit.setText("任务")
+        self.app.processEvents()
+        self.assertEqual(page.canvas.visible_ids(), {"scene-b"})
+        page.search_edit.clear()
+        self.app.processEvents()
+        self.assertEqual(page.canvas.visible_ids(),
+                         {"scene-a", "scene-b", "scene-c"},
+                         "清空搜索后应恢复全部节点")
+
+    def test_filter_by_symbol_and_isolated(self):
+        page, _ = self._loaded()
+        self._filter_index(page, "has_symbol")
+        self.assertEqual(page.canvas.visible_ids(), {"scene-a"})
+        self._filter_index(page, "isolated")
+        self.assertEqual(page.canvas.visible_ids(), set(),
+                         "fixture 中三个场景都有连线")
 
     # ---- 加载 ----
     def test_refresh_requests_single_graph_endpoint(self):
@@ -704,7 +764,7 @@ class SceneGraphSpacingTest(unittest.TestCase):
         # 单节点：确定性的比例（宽度 900/(120+60) 与高度 600/(22+60) 取小）
         self.assertAlmostEqual(canvas.view_scale, min(900 / 180, 600 / 82, 1.2), places=3)
 
-    def test_hover_tooltip_shows_name(self):
+    def test_hover_highlights_without_tooltip(self):
         from PySide6.QtCore import QEvent, QPointF
         from PySide6.QtGui import QMouseEvent
 
@@ -720,7 +780,9 @@ class SceneGraphSpacingTest(unittest.TestCase):
         canvas.mouseMoveEvent(QMouseEvent(
             QEvent.Type.MouseMove, point, point, Qt.MouseButton.NoButton,
             Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
-        self.assertEqual(canvas.toolTip(), "主场景")
+        self.assertEqual(canvas.hovered_id(), "a")
+        self.assertEqual(canvas.toolTip(), "",
+                         "节点名画在节点上，悬停不再弹 tooltip（用户反馈 4）")
 
 
 

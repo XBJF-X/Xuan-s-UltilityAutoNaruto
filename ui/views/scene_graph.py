@@ -18,13 +18,14 @@ import time
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QHBoxLayout, QInputDialog, QLabel, QMenu, QMessageBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
     QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
 from ui.resources.theme import px
 from ui.widgets.common import icon_button, set_prop, toolbar_button
+from ui.widgets.controls import NoWheelComboBox, make_dense
 from ui.widgets.force_layout import node_height, node_width, run_force_layout
 from ui.widgets.scene_graph_canvas import SceneGraphCanvas
 from ui.views.demo_data import demo_resource_edges, demo_resource_payload
@@ -38,7 +39,7 @@ ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
 HINT_TEXT = ("单击选中 · 双击进入编辑器 · 右键节点菜单 · 拖拽移动 · 滚轮缩放"
-             "（总览只看节点，悬停/选中点亮该节点连线并显示名称，放大后显示全部名称）")
+             "（悬停/选中点亮该节点连线；放大后显示节点名称）")
 
 
 def _demo_data() -> tuple[dict, list[dict]]:
@@ -96,6 +97,9 @@ class SceneGraphPage(QWidget):
         self._loading = False
         #: (layout_key, {scene_id: (x, y)})；节点/边集合不变时直接复用，不重排
         self._layout_cache: tuple[tuple, dict[str, tuple[float, float]]] | None = None
+        #: 节点筛选：combo 数据值 + 名称搜索（空=不过滤）
+        self._filter_mode = "all"
+        self._filter_text = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(10), px(16), px(8))
@@ -117,6 +121,29 @@ class SceneGraphPage(QWidget):
                                         self.status_label.sizePolicy().Policy.Fixed)
         top.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
         top.addStretch(1)
+        # 顶部右侧筛选：按底图/标志元素/孤立节点分类 + 场景名搜索
+        self.filter_box = NoWheelComboBox()
+        for label, value in (
+            ("全部场景", "all"),
+            ("有底图", "has_base"),
+            ("无底图", "no_base"),
+            ("有标志元素", "has_symbol"),
+            ("无标志元素", "no_symbol"),
+            ("孤立节点", "isolated"),
+        ):
+            self.filter_box.addItem(label, value)
+        self.filter_box.setFixedWidth(px(112))
+        self.filter_box.setToolTip("按场景属性筛选节点")
+        make_dense(self.filter_box)
+        self.filter_box.currentIndexChanged.connect(self._on_filter_changed)
+        top.addWidget(self.filter_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("筛选场景名…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedWidth(px(150))
+        make_dense(self.search_edit)
+        self.search_edit.textChanged.connect(self._on_filter_changed)
+        top.addWidget(self.search_edit, 0, Qt.AlignmentFlag.AlignVCenter)
         self.create_btn = toolbar_button("新建场景节点", "AddOutlined", accent=True)
         self.create_btn.clicked.connect(self._on_create_scene)
         top.addWidget(self.create_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -285,6 +312,44 @@ class SceneGraphPage(QWidget):
         self.status_label.setText(
             f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
         set_prop(self.status_label, "tag", "success")
+        self._apply_filter()
+
+    # ---------------------------------------------------------------- 筛选
+    def _on_filter_changed(self, *_args) -> None:
+        self._filter_mode = str(self.filter_box.currentData() or "all")
+        self._filter_text = self.search_edit.text().strip().lower()
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        """按分类 + 名称搜索计算可见节点，交给画布过滤（不重排布局）。"""
+        mode = self._filter_mode or "all"
+        keyword = self._filter_text
+        neighbors: set[str] = set()
+        for edge in self._edges:
+            neighbors.add(str(edge.get("source_scene_id", "")))
+            neighbors.add(str(edge.get("target_scene_id", "")))
+        visible: set[str] = set()
+        for scene_id, node in self._nodes.items():
+            name = str(node.get("name", "")).lower()
+            if keyword and keyword not in name:
+                continue
+            if mode == "has_base" and not node.get("hasBaseImage"):
+                continue
+            if mode == "no_base" and node.get("hasBaseImage"):
+                continue
+            if mode == "has_symbol" and not node.get("hasSymbol"):
+                continue
+            if mode == "no_symbol" and node.get("hasSymbol"):
+                continue
+            if mode == "isolated" and scene_id in neighbors:
+                continue
+            visible.add(scene_id)
+        active = mode != "all" or bool(keyword)
+        self.canvas.set_filter(visible if active else None)
+        if active:
+            self.hint.setText(f"筛选：显示 {len(visible)}/{len(self._nodes)} 个场景")
+        elif self.hint.text().startswith("筛选："):
+            self.hint.setText(f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
 
     # ---------------------------------------------------------------- 交互
     def _on_node_selected(self, scene_id: str) -> None:
@@ -443,6 +508,7 @@ class SceneGraphPage(QWidget):
                 self.status_label.setText(
                     f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
                 set_prop(self.status_label, "tag", "success")
+                self._apply_filter()
             self.hint.setText("场景已删除")
             return
         # 跳转边写回执：本地增删（不再全量刷新/重排）
@@ -472,6 +538,7 @@ class SceneGraphPage(QWidget):
                 self.status_label.setText(
                     f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
                 set_prop(self.status_label, "tag", "success")
+                self._apply_filter()
             else:
                 self._pending_edge = ("", "", "")
                 self.hint.setText(f"跳转边操作失败：{result.get('detail') or result}")
