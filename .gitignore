@@ -57,6 +57,8 @@ docs/scheduler-architecture-review.md
 # 删除方式待用户最终确认（v18 计划 §13.6 Q3）。
 frontend/
 frontend/dist-electron/
+# v18 用户决定：旧前端目录移到 archive/frontend-legacy/ 留档（不参与构建/跟踪）
+archive/
 _version.py
 
 # ---------- Release 构建产物（构建脚本提交入库，产物一律忽略） ----------
