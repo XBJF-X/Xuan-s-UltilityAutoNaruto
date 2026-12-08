@@ -15,13 +15,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import text_button
+from ui.widgets.controls import DenseDialog
 
 
-class ScreenshotLimitDialog(QDialog):
+class ScreenshotLimitDialog(DenseDialog):
     disable_requested = Signal(str)      # config_id
 
     def __init__(self, alert: dict, config_label: str = "",

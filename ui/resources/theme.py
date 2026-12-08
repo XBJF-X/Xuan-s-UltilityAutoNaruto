@@ -67,6 +67,7 @@ LIGHT_COLORS = {
     "cover_idle_start": "#f0f1f3", # 无截图卡片封面渐变起点
     "cover_idle_end": "#e6f4ff",   # 无截图卡片封面渐变终点
     "input_bg": "#ffffff",         # 复选框/输入控件底色
+    "miku": "#39c5bb",             # 初音色（自定义勾选框对勾）
     "log_selected_bg": "#e6f4ff",  # 日志选中行底
     "node_border": "#222222",      # 场景图节点描边
 }
@@ -218,8 +219,10 @@ QPushButton {
     background: %(card_bg)s;
     border: 1px solid %(border_strong)s;
     border-radius: 4px;
-    padding: 4px 12px;
-    min-height: %(control_h)dpx;
+    /* 2026-12-09：普通按钮与配置设置页统一为紧凑 26px / 13px */
+    padding: 0px 8px;
+    min-height: 24px;
+    font-size: 13px;
     color: %(text)s;
 }
 QPushButton:hover { border-color: %(primary)s; color: %(primary)s; }
@@ -235,7 +238,7 @@ QPushButton[variant="primary"]:disabled {
 }
 QPushButton[variant="danger"] { color: %(danger)s; border-color: %(border_strong)s; }
 QPushButton[variant="danger"]:hover { color: %(on_primary)s; background: %(danger)s; border-color: %(danger)s; }
-QPushButton[variant="text"] { border: none; background: transparent; padding: 4px 6px; }
+QPushButton[variant="text"] { border: none; background: transparent; padding: 1px 6px; }
 QPushButton[variant="text"]:hover { background: %(surface)s; color: %(primary)s; }
 
 /* 紧凑按钮（2026-12-08）：工具栏/属性面板不再使用 38~40px 的大按钮 */
@@ -314,24 +317,29 @@ QPushButton[variant="chip"]:checked {
 }
 
 /* ===== 输入类 ===== */
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
+QDateTimeEdit, QTimeEdit {
     background: %(card_bg)s;
     border: 1px solid %(border_strong)s;
     border-radius: 4px;
-    padding: 2px 8px;
-    min-height: %(control_h)dpx;
+    padding: 0px 6px;
+    min-height: 24px;
+    font-size: 13px;
     selection-background-color: %(primary_bg)s;
     selection-color: %(text)s;
 }
 /* 参数页密度统一（2026-12-08：与 compact 按钮同高 26px/字号 13px，
    控件自身通过 make_dense() 设 fixedHeight，QSS 这里只负责留白/字号） */
 QLineEdit[dense="true"], QComboBox[dense="true"],
-QSpinBox[dense="true"], QDoubleSpinBox[dense="true"] {
+QSpinBox[dense="true"], QDoubleSpinBox[dense="true"],
+QDateTimeEdit[dense="true"], QTimeEdit[dense="true"] {
     min-height: 20px;
     padding: 1px 6px;
     font-size: 13px;
 }
 QLineEdit[dense="true"]:hover, QComboBox[dense="true"]:hover { border-color: %(primary_hover)s; }
+/* 日期/时间框带内部按钮，基础 min-height 需比普通输入框少 2px 才能同高 */
+QDateTimeEdit, QTimeEdit { min-height: 21px; }
 QLineEdit:hover, QComboBox:hover { border-color: %(primary_hover)s; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid %(primary)s; }
 QLineEdit::placeholder { color: %(text_tertiary)s; }
@@ -347,21 +355,9 @@ QComboBox QAbstractItemView {
     selection-background-color: %(primary_bg)s; selection-color: %(text)s;
     outline: none;
 }
-QCheckBox { spacing: 6px; }
-QCheckBox::indicator { width: 16px; height: 16px; border-radius: 3px; border: 1px solid %(border_strong)s; background: %(input_bg)s; }
-QCheckBox::indicator:checked { background: %(primary)s; border-color: %(primary)s; }
+/* 勾选框已由自绘 CheckMark 取代（方形 + 初音色对勾，2026-12-09 反馈 7） */
 
 /* 数字框的上下按钮：不设会挤成一条竖杠（设置页实测） */
-/* 任务树右侧的启用开关（小圆点，别用默认的大方块） */
-QCheckBox[role="switch"] { spacing: 0px; }
-QCheckBox[role="switch"]::indicator {
-    width: 14px; height: 14px; border-radius: 7px;
-    border: 1px solid %(switch_off)s; background: %(input_bg)s;
-}
-QCheckBox[role="switch"]::indicator:checked {
-    background: %(primary)s; border-color: %(primary)s;
-}
-QCheckBox[role="switch"]::indicator:hover { border-color: %(primary)s; }
 
 /* 数字框：直接隐藏上下按钮（Naive UI 风格；键盘输入/滚轮仍然可用），
    否则默认样式在 30px 高度里会被挤成一条竖杠（设置页实测）。 */
@@ -417,18 +413,19 @@ QMenu {
     background: %(card_bg)s;
     border: 1px solid %(border)s;
     border-radius: 6px;
-    padding: 4px;
+    padding: 2px;
 }
-QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }
+QMenu::item { padding: 2px 24px 2px 10px; border-radius: 4px; }
 QMenu::item:selected { background: %(primary_bg)s; color: %(primary)s; }
 QMenu::item:disabled { color: %(disabled)s; }
-QMenu::separator { height: 1px; background: %(border)s; margin: 4px 8px; }
+QMenu::separator { height: 1px; background: %(border)s; margin: 2px 8px; }
 QToolTip {
     background: %(card_bg)s;
     color: %(text)s;
     border: 1px solid %(border)s;
     border-radius: 4px;
-    padding: 4px 8px;
+    padding: 2px 6px;
+    font-size: 12px;
 }
 
 /* ===== 其他容器 ===== */

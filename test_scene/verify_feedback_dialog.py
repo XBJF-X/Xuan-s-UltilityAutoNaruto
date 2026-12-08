@@ -43,6 +43,8 @@ OPTIONS = {
         {"date": "2026-12-06", "label": "2026-12-06", "tasks": []},
     ],
     "screenshots": {},
+    "log_dir": "D:/Xuan/log/玄不救非",
+    "date_dirs": {"2026-12-07": "D:/Xuan/log/玄不救非/2026-12-07"},
 }
 
 
@@ -139,6 +141,42 @@ class FeedbackDialogTest(unittest.TestCase):
         dialog._on_start()
         dialog._on_start()                     # 连点：按钮已禁用
         self.assertEqual(len([c for c in http.calls if c[0] == "POST"]), 1)
+
+    # ---- 日志打包模式（卡片右键）----
+    def test_log_mode_title_and_browse(self):
+        from unittest.mock import patch
+
+        from ui.dialogs.feedback import FeedbackDialog
+
+        http = self._FakeHttp()
+        dialog = FeedbackDialog(http, "Config_1", "玄不救非", mode="log")
+        self.addCleanup(dialog.deleteLater)
+        self.assertIn("日志打包", dialog.title.text())
+        dialog._on_json("/api/utils/feedback/options?config_id=Config_1", OPTIONS)
+        self.assertTrue(dialog.browse_logs_btn.isEnabled())
+        opened = []
+        with patch("ui.dialogs.feedback.QDesktopServices.openUrl",
+                   side_effect=lambda url: opened.append(url.toLocalFile())):
+            dialog._browse_logs()
+        self.assertEqual(opened, ["D:/Xuan/log/玄不救非/2026-12-07"])
+
+    def test_log_mode_without_dates_uses_config_dir(self):
+        from unittest.mock import patch
+
+        from ui.dialogs.feedback import FeedbackDialog
+
+        http = self._FakeHttp()
+        dialog = FeedbackDialog(http, "Config_1", "玄不救非", mode="log")
+        self.addCleanup(dialog.deleteLater)
+        dialog._on_json("/api/utils/feedback/options?config_id=Config_1", {
+            "ok": True, "username": "玄不救非", "dates": [],
+            "screenshots": {}, "log_dir": "D:/Xuan/log/玄不救非", "date_dirs": {},
+        })
+        opened = []
+        with patch("ui.dialogs.feedback.QDesktopServices.openUrl",
+                   side_effect=lambda url: opened.append(url.toLocalFile())):
+            dialog._browse_logs()
+        self.assertEqual(opened, ["D:/Xuan/log/玄不救非"])
 
     # ---- 进度 / 结果 ----
     def test_status_progress_updates(self):

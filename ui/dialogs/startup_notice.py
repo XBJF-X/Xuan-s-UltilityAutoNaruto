@@ -12,11 +12,13 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
+from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import text_button
+from ui.widgets.controls import DenseDialog
 
 COUNTDOWN_SECONDS = 15
 
@@ -28,7 +30,7 @@ STEPS = [
 ]
 
 
-class StartupNoticeDialog(QDialog):
+class StartupNoticeDialog(DenseDialog):
     dont_remind_changed = Signal(bool)
     open_log_requested = Signal()
 
@@ -60,7 +62,7 @@ class StartupNoticeDialog(QDialog):
         root.addStretch(1)
 
         footer = QHBoxLayout()
-        self.dont_remind = QCheckBox("不再提示")
+        self.dont_remind = CheckMark("不再提示")
         self.dont_remind.setChecked(False)
         self.dont_remind.toggled.connect(self.dont_remind_changed)
         footer.addWidget(self.dont_remind)

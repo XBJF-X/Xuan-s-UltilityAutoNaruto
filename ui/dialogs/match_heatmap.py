@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ui.resources.theme import px
 from ui.widgets.common import compact_button
+from ui.widgets.controls import DenseDialog
 
 
-class MatchHeatmapDialog(QDialog):
+class MatchHeatmapDialog(DenseDialog):
     """模板匹配热力图查看器（含元素名/相似度/阈值/ROI/最高响应框）。"""
 
     def __init__(self, pixmap: QPixmap, info: dict | None = None,

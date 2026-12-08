@@ -20,7 +20,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStackedWidget,
     QTableView, QVBoxLayout, QWidget,
 )
@@ -35,6 +35,7 @@ from ui.views.scene_graph import SceneGraphPage
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
+from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.toast import ToastManager
@@ -57,7 +58,7 @@ ACTION_LABEL = {
     "copy": "复制配置",
     "rename": "重命名",
     "delete": "删除",
-    "open_log": "打开日志目录",
+    "open_log": "日志打包",
 }
 
 #: 一键启动链路里的动作：彼此互斥（"一键启动"已经包含开模拟器/开火影/启动调度器）
@@ -227,7 +228,7 @@ class SamplePanel(QFrame):
         combo.addItems(["全部配置", "玄不救非", "雷电2号"])
         combo.setFixedWidth(140)
         row.addWidget(combo)
-        check = QCheckBox("调试模式")
+        check = CheckMark("调试模式")
         row.addWidget(check)
         row.addStretch(1)
         layout.addLayout(row)
@@ -487,7 +488,7 @@ class MainWindow(QMainWindow):
         ids = [str(cid) for cid in (card_ids or []) if str(cid)]
         if not ids:
             return
-        if len(ids) > 1 and action in ("rename", "schedule_start"):
+        if len(ids) > 1 and action in ("rename", "schedule_start", "open_log"):
             return                     # 菜单已置灰，兜底不执行
         if len(ids) == 1:
             self._perform_card_action(ids[0], action)
@@ -536,8 +537,7 @@ class MainWindow(QMainWindow):
                 self._delete_config(card_id)
             return
         if action == "open_log":
-            self._http.get(f"/api/utils/open-log-dir?config_id={card_id}")
-            self._status(f"{card_id}：正在打开日志目录…")
+            self._open_log_package_dialog(card_id)
             return
         if action == "schedule_start":
             self._open_schedule_dialog(card_id)
@@ -1499,6 +1499,18 @@ class MainWindow(QMainWindow):
         data = next((c for c in self._all_cards if c.id == config_id), None)
         username = data.name if data is not None else ""
         dialog = FeedbackDialog(self._http, config_id, username, self)
+        dialog.exec()
+
+    def _open_log_package_dialog(self, config_id: str) -> None:
+        """卡片右键「日志打包…」：单配置日志打包窗口（用户 2026-12-09 反馈 4）。"""
+        if self._http is None:
+            self._open_log_dir(config_id)
+            return
+        from ui.dialogs.feedback import FeedbackDialog
+
+        data = next((c for c in self._all_cards if c.id == config_id), None)
+        username = data.name if data is not None else ""
+        dialog = FeedbackDialog(self._http, config_id, username, self, mode="log")
         dialog.exec()
 
     def _open_log_dir(self, config_id: str = "") -> None:

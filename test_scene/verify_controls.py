@@ -25,7 +25,8 @@ try:
     from PySide6.QtCore import QObject, QPoint, QPointF, Qt, Signal
     from PySide6.QtGui import QWheelEvent
     from PySide6.QtWidgets import (
-        QApplication, QComboBox, QDoubleSpinBox, QLineEdit, QSpinBox, QWidget,
+        QApplication, QComboBox, QDateTimeEdit, QDoubleSpinBox, QLineEdit,
+        QPushButton, QSpinBox, QTimeEdit, QWidget,
     )
 
     _HAS_QT = True
@@ -163,6 +164,37 @@ class DenseControlsTest(unittest.TestCase):
         self.assertEqual(switch.height(), px(14),
                          "拨杆默认高度应接近字体、比原来的 18px 更矮")
         self.assertEqual(switch.width(), px(30))
+
+    def test_global_ordinary_controls_are_compact(self):
+        from ui.app import build_app
+
+        app = build_app(["test"])
+        widgets = [QPushButton("普通按钮"), QLineEdit(), QComboBox(),
+                   QDateTimeEdit(), QTimeEdit()]
+        try:
+            for widget in widgets:
+                widget.show()
+                app.processEvents()
+                expected = self._height()
+                if isinstance(widget, (QDateTimeEdit, QTimeEdit)):
+                    # 日期/时间框带内部按钮，QSS 基准高度可能差 1px；页面会再 dense 到 26
+                    self.assertIn(widget.height(), (expected, expected - 1),
+                                  f"{type(widget).__name__} 高度应接近 26px")
+                else:
+                    self.assertEqual(widget.height(), expected,
+                                     f"{type(widget).__name__} 应统一 26px")
+        finally:
+            for widget in widgets:
+                widget.deleteLater()
+
+    def test_tooltip_is_compact(self):
+        from ui.app import build_app
+
+        app = build_app(["test"])
+        qss = app.styleSheet()
+        self.assertIn("QToolTip", qss)
+        self.assertNotIn("padding: 5px 10px", qss)
+        self.assertIn("font-size", qss)
 
     def test_config_page_dense(self):
         from ui.views.config_page import ConfigSettingsPage

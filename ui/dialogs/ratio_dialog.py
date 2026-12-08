@@ -14,10 +14,11 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import set_prop, text_button
+from ui.widgets.controls import DenseDialog
 
 #: 图片展示区最大尺寸（旧前端 max-height 480，640px 弹窗）
 PICK_AREA_SIZE = (600, 420)
@@ -130,7 +131,7 @@ class RatioPickArea(QWidget):
             self.pick_at(event.position())
 
 
-class RatioDialog(QDialog):
+class RatioDialog(DenseDialog):
     """设置 Ratio：点击元素图片选择位置。"""
 
     def __init__(self, pixmap: QPixmap | None = None,

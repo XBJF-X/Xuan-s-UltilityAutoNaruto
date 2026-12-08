@@ -140,6 +140,12 @@ class ConfigSettingsPage(QWidget):
         super().showEvent(event)
         dense_form(self)
 
+    def hideEvent(self, event) -> None:  # noqa: N802
+        """离开页面时收起明文，避免密码长期停留在界面上。"""
+        if getattr(self, "_password_revealed", False):
+            self._hide_password()
+        super().hideEvent(event)
+
     # ---------------------------------------------------------------- 分区
     def _build_connection(self) -> QFrame:
         panel, form = _panel("连接")
@@ -216,12 +222,19 @@ class ConfigSettingsPage(QWidget):
             "已配置（留空不修改）" if self._password_masked else "六位数字，留空表示没有")
         row.addWidget(self.password)
         self.password_reveal_btn = compact_button("显示")
-        self.password_reveal_btn.setToolTip("显示当前二级密码（明文只在本机接口返回，不写日志）")
+        self.password_reveal_btn.setToolTip("显示/隐藏当前二级密码（明文只在本机接口返回，不写日志）")
         self.password_reveal_btn.setVisible(self._password_masked)
-        self.password_reveal_btn.clicked.connect(self._reveal_password)
+        self.password_reveal_btn.clicked.connect(self._toggle_password)
         row.addWidget(self.password_reveal_btn)
         form.addRow(QLabel("二级密码"), holder)
         return panel
+
+    def _toggle_password(self) -> None:
+        """「显示/隐藏」切换（用户 2026-12-09 反馈 2）。"""
+        if self._password_revealed:
+            self._hide_password()
+        else:
+            self._reveal_password()
 
     def _reveal_password(self) -> None:
         """「显示」：单键接口取明文（`?reveal=true`），绝不随详情整表返回。"""
@@ -232,6 +245,18 @@ class ConfigSettingsPage(QWidget):
         self.password_reveal_btn.setEnabled(False)
         self._http.get(f"/api/configs/{self.config_id}/setting/二级密码?reveal=true",
                        timeout=10.0)
+
+    def _hide_password(self) -> None:
+        """隐藏明文：清空输入框并恢复密码模式；空值保存 = 不修改。"""
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setText("")
+        self.password.setPlaceholderText("已配置（留空不修改）")
+        self._password_masked = True
+        self._password_revealed = False
+        self.password_reveal_btn.setText("显示")
+        self.password_reveal_btn.setEnabled(True)
+        self.password_reveal_btn.setVisible(True)
+        self.hint.setText("已隐藏二级密码")
 
     def set_revealed_value(self, key: str, value: str) -> None:
         """拿到明文后填进输入框并取消密码模式（仅二级密码）。"""
@@ -247,6 +272,7 @@ class ConfigSettingsPage(QWidget):
         self._password_revealed = True
         self.password_reveal_btn.setEnabled(True)
         self.password_reveal_btn.setVisible(True)
+        self.password_reveal_btn.setText("隐藏")
         self.hint.setText("已显示二级密码当前值" if plain else "该配置当前没有二级密码")
 
     def _build_keymap(self) -> QFrame:

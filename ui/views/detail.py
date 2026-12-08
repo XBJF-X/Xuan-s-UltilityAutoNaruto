@@ -22,7 +22,7 @@ import time
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QToolTip,
     QPushButton, QSizePolicy, QStackedWidget, QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.widgets.cards import STATE_BADGE, CardData, badge_for
+from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.switch import LineSwitch
@@ -115,7 +116,7 @@ class DetailPage(QWidget):
         head.addWidget(self.btn_log)
 
         self.btn_config = icon_button("TuneOutlined", "配置设置（串口/密码/分辨率…）")
-        self.btn_config.clicked.connect(lambda: self._emit(self.config_requested))
+        self.btn_config.clicked.connect(self._on_config_button)
         head.addWidget(self.btn_config)
         root.addLayout(head)
 
@@ -140,7 +141,7 @@ class DetailPage(QWidget):
         left_title.setProperty("role", "panel_title")
         left_head.addWidget(left_title)
         left_head.addStretch(1)
-        self.show_disabled = QCheckBox("显示禁用")
+        self.show_disabled = CheckMark("显示禁用")
         self.show_disabled.setToolTip("任务树与任务队列是否显示已禁用的任务")
         self.show_disabled.toggled.connect(self._on_show_disabled)
         left_head.addWidget(self.show_disabled)
@@ -283,6 +284,11 @@ class DetailPage(QWidget):
         self.logs.append_many(rows)
 
     # ---- 配置设置页 / 任务参数页（都叠加在队列&日志区域上）----
+    def _on_config_button(self) -> None:
+        """点击 ⚙：先收起 tooltip，避免点击瞬间闪出小提示窗（用户反馈 6）。"""
+        QToolTip.hideText()
+        self._emit(self.config_requested)
+
     def show_config_page(self, data: dict, http=None) -> None:
         if self.card is None:
             return
@@ -296,6 +302,7 @@ class DetailPage(QWidget):
         page.back.connect(self.show_work_page)
         page.saved.connect(self.config_changed)
         self._config_page = page
+        page.hide()                     # 先隐藏，加入堆栈后再显示，避免短暂顶层窗口
         self.right_stack.addWidget(page)
         self.right_stack.setCurrentWidget(page)
 

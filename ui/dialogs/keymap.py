@@ -14,13 +14,14 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
+    QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
     QWidget,
 )
 
 from ui.api.image import to_pixmap as decode_image
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import text_button
+from ui.widgets.controls import DenseDialog
 
 REF_W, REF_H = 1600, 900
 KEY_COUNT = 10
@@ -112,7 +113,7 @@ class _Board(QWidget):
         return result
 
 
-class KeymapDialog(QDialog):
+class KeymapDialog(DenseDialog):
     """打开前必须拿到截图；拿不到就拒绝（并给出操作指引）。"""
 
     saved = Signal(list)

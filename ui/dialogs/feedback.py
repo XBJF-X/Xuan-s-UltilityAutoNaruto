@@ -16,17 +16,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QProgressBar, QVBoxLayout, QWidget,
 )
-from PySide6.QtCore import QUrl
 
 from ui.api.client import HttpClient
 from ui.resources.theme import px
-from ui.widgets.common import text_button
+from ui.widgets.checkbox import CheckMark
+from ui.widgets.common import compact_button, text_button
+from ui.widgets.controls import DenseDialog
 
 #: 轮询间隔（打包在后台线程里做，进度条要跟手）
 POLL_MS = 700
@@ -36,19 +37,23 @@ SYSTEM_LOG_TIP = ("System.log 含进程名与内存占用等信息；仅排查�
                   "打包内容只留在本机，不会自动上传。")
 
 
-class FeedbackDialog(QDialog):
+class FeedbackDialog(DenseDialog):
     """生成反馈包：选日期/截图 → 打包 → 进度 → 打开目录。"""
 
     def __init__(self, http: HttpClient, config_id: str, username: str = "",
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None, *, mode: str = "feedback") -> None:
         super().__init__(parent)
-        self.setWindowTitle("生成反馈包")
+        self.mode = "log" if str(mode) == "log" else "feedback"
+        self._log_mode = self.mode == "log"
+        self.setWindowTitle("日志打包" if self._log_mode else "生成反馈包")
         self.resize(px(560), px(430))
         self._http = http
         self.config_id = config_id
         self._username = username
         self._dates: list[dict] = []
         self._tasks: list[str] = []
+        self._log_dir = ""
+        self._date_dirs: dict[str, str] = {}
         self._running = False
         self._output = ""
 
@@ -56,11 +61,22 @@ class FeedbackDialog(QDialog):
         root.setContentsMargins(px(16), px(14), px(16), px(14))
         root.setSpacing(px(10))
 
-        self.title = QLabel(f"生成反馈包 · {username}" if username else "生成反馈包")
+        head = QHBoxLayout()
+        self.title = QLabel(self._title_text())
         self.title.setProperty("role", "title")
-        root.addWidget(self.title)
+        head.addWidget(self.title)
+        head.addStretch(1)
+        self.browse_logs_btn = compact_button("浏览日志文件", "FolderOpenOutlined")
+        self.browse_logs_btn.setToolTip("打开当前选中日期的日志目录")
+        self.browse_logs_btn.setEnabled(False)
+        self.browse_logs_btn.clicked.connect(self._browse_logs)
+        head.addWidget(self.browse_logs_btn)
+        root.addLayout(head)
 
-        self.hint = QLabel("把该配置当天的日志与截图打成一个 zip，方便反馈问题时一起发。")
+        self.hint = QLabel(
+            "把该配置当天的日志与截图打成一个 zip，方便反馈问题时一起发。"
+            if not self._log_mode else
+            "把该配置当天的日志与截图打成一个 zip；右上角可直接浏览日志文件。")
         self.hint.setProperty("role", "tertiary")
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
@@ -86,7 +102,7 @@ class FeedbackDialog(QDialog):
         root.addWidget(self.tasks)
 
         # ---- System.log（默认不勾）----
-        self.system_log = QCheckBox("包含 System.log（进程/内存监控）")
+        self.system_log = CheckMark("包含 System.log（进程/内存监控）")
         self.system_log.setChecked(False)
         self.system_log.setToolTip("默认不打包：含进程名与内存占用，仅在排查性能问题时勾选")
         self.system_log.toggled.connect(self._on_system_log_toggled)
@@ -141,6 +157,17 @@ class FeedbackDialog(QDialog):
         else:
             self.hint.setText("未连接后端：无法生成反馈包（界面预览）")
 
+    def _title_text(self) -> str:
+        prefix = "日志打包" if self._log_mode else "生成反馈包"
+        return f"{prefix} · {self._username}" if self._username else prefix
+
+    def _browse_logs(self) -> None:
+        path = self._date_dirs.get(self.selected_date()) or self._log_dir
+        if not path:
+            self.status.setText("还没有可浏览的日志目录")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
     # ---------------------------------------------------------------- 选项
     def _load_options(self) -> None:
         self.status.setText("正在读取可用日志…")
@@ -154,7 +181,12 @@ class FeedbackDialog(QDialog):
             return
         self._username = str(data.get("username") or self._username)
         self._dates = list(data.get("dates") or [])
-        self.title.setText(f"生成反馈包 · {self._username}" if self._username else "生成反馈包")
+        self._log_dir = str(data.get("log_dir") or "")
+        self._date_dirs = {
+            str(k): str(v) for k, v in (data.get("date_dirs") or {}).items()
+        }
+        self.title.setText(self._title_text())
+        self.browse_logs_btn.setEnabled(bool(self._log_dir or self._date_dirs))
         self.date_box.blockSignals(True)
         self.date_box.clear()
         for item in self._dates:

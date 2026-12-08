@@ -238,7 +238,22 @@ class CardView(QListView):
     SINGLE_ONLY_ACTIONS = {
         "rename": "多选时不支持重命名（请单选后操作）",
         "schedule_start": "多选时不支持预约启动（请单选后操作）",
+        "open_log": "多选时不支持日志打包（请单选后操作）",
     }
+
+    #: 非"未启动"状态：右键只显示暂停（用户 2026-12-09 反馈 4）
+    RUNNING_STATES = {"running", "starting", "stopping"}
+
+    @classmethod
+    def _start_pause_mode(cls, cards: list[CardData]) -> str:
+        """按选中卡片状态返回 start / pause / mixed。"""
+        states = {str(getattr(c, "state", "idle") or "idle") for c in cards}
+        running = states & cls.RUNNING_STATES
+        if running and len(running) == len(states):
+            return "pause"
+        if not running:
+            return "start"
+        return "mixed"
 
     def _selected_action_targets(self, index: QModelIndex) -> list[str]:
         """右键点在哪张卡上：若它不在选中集合里，先把它变成唯一选中。"""
@@ -287,16 +302,31 @@ class CardView(QListView):
             if key is None:
                 menu.addSeparator()
                 continue
+            # 启动/暂停按当前调度器状态只展示一个（用户 2026-12-09 反馈 4）
+            if key in ("start", "pause"):
+                mode = self._start_pause_mode(cards)
+                if mode == "start" and key == "pause":
+                    continue
+                if mode == "pause" and key == "start":
+                    continue
             action = menu.addAction(
                 icons.icon(icon_name or "", COLORS["text_secondary"], 16), text)
             action.triggered.connect(
                 lambda _=False, k=key: self.card_action.emit(ids, k))
+            if key in ("start", "pause") and self._start_pause_mode(cards) == "mixed":
+                action.setEnabled(False)
+                action.setToolTip("所选配置状态不一致，请单独操作")
             # 多选：需要单个输入的动作置灰（用户确认：悬停提示原因，不额外展示）
             if len(ids) > 1 and key in self.SINGLE_ONLY_ACTIONS:
                 action.setEnabled(False)
                 action.setToolTip(self.SINGLE_ONLY_ACTIONS[key])
                 continue
             # 门禁：一键启动进行中/条件未满足时置灰，并把原因挂在 tooltip 上
+            if key == "pause" and any(
+                    str(getattr(c, "state", "")) == "stopping" for c in cards):
+                action.setEnabled(False)
+                action.setToolTip("正在停止调度器，请稍候")
+                continue
             enabled, reason = self._aggregate_gate(cards, key)
             if not enabled:
                 action.setEnabled(False)

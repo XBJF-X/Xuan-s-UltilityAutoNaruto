@@ -12,14 +12,15 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTime, QTimer
+from PySide6.QtCore import QDateTime, QTime, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
+    QDateTimeEdit, QDialog, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QStackedWidget, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
 from ui.resources.theme import px
+from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import compact_button
 from ui.widgets.controls import NoWheelComboBox, dense_form
 
@@ -58,25 +59,47 @@ class ScheduleStartDialog(QDialog):
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        # ---- 时间 ----
-        row_time = QHBoxLayout()
-        row_time.addWidget(QLabel("启动时间"))
-        self.time_edit = QTimeEdit()
-        self.time_edit.setDisplayFormat("HH:mm")
-        self.time_edit.setWrapping(True)
-        # 默认 5 分钟后：比"整点"更接近用户随手预约的真实意图
-        self.time_edit.setTime(QTime.currentTime().addSecs(300))
-        row_time.addWidget(self.time_edit)
+        # ---- 预约类型（用户 2026-12-09 反馈 3：类型在前，时间在后） ----
+        row_mode = QHBoxLayout()
+        row_mode.addWidget(QLabel("预约类型"))
         self.mode_box = NoWheelComboBox()
         self.mode_box.setEditable(False)
         for label, _value in MODE_CHOICES:
             self.mode_box.addItem(label)
-        self.mode_box.setMinimumWidth(px(150))
-        row_time.addWidget(self.mode_box)
+        self.mode_box.setMinimumWidth(px(170))
+        self.mode_box.currentIndexChanged.connect(self._on_mode_changed)
+        row_mode.addWidget(self.mode_box)
+        row_mode.addStretch(1)
+        root.addLayout(row_mode)
+
+        # ---- 时间：一次=月日时分，每天=HH:mm ----
+        row_time = QHBoxLayout()
+        row_time.addWidget(QLabel("启动时间"))
+        self.time_stack = QStackedWidget()
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setWrapping(True)
+        self.time_edit.setMinimumWidth(px(110))
+        # 默认 5 分钟后：比"整点"更接近用户随手预约的真实意图
+        self.time_edit.setTime(QTime.currentTime().addSecs(300))
+
+        self.datetime_edit = QDateTimeEdit()
+        self.datetime_edit.setCalendarPopup(True)
+        self.datetime_edit.setDisplayFormat("MM-dd HH:mm")
+        self.datetime_edit.setMinimumWidth(px(170))
+        default_at = QDateTime.currentDateTime().addSecs(300)
+        default_at = default_at.addSecs(-default_at.time().second())
+        self.datetime_edit.setDateTime(default_at)
+        self.datetime_edit.setMinimumDateTime(
+            QDateTime.currentDateTime().addSecs(60))
+        self.time_stack.addWidget(self.datetime_edit)
+        self.time_stack.addWidget(self.time_edit)
+        row_time.addWidget(self.time_stack)
         row_time.addStretch(1)
         root.addLayout(row_time)
+        self._on_mode_changed()
 
-        self.start_scheduler = QCheckBox("启动火影后同时启动调度器")
+        self.start_scheduler = CheckMark("启动火影后同时启动调度器")
         self.start_scheduler.setChecked(False)
         root.addWidget(self.start_scheduler)
 
@@ -121,10 +144,29 @@ class ScheduleStartDialog(QDialog):
             self.status.setText("未连接后端：只能查看界面（预约需要后端）")
 
     # ---------------------------------------------------------------- 请求
+    def _current_mode(self) -> str:
+        return MODE_CHOICES[self.mode_box.currentIndex()][1]
+
+    def _on_mode_changed(self, *_args) -> None:
+        if not hasattr(self, "time_stack"):
+            return
+        once = self._current_mode() == "once"
+        self.time_stack.setCurrentWidget(
+            self.datetime_edit if once else self.time_edit)
+        self.datetime_edit.setMinimumDateTime(
+            QDateTime.currentDateTime().addSecs(60))
+
     def payload(self) -> dict:
+        mode = self._current_mode()
+        if mode == "once":
+            return {
+                "at": self.datetime_edit.dateTime().toString("yyyy-MM-ddTHH:mm"),
+                "mode": mode,
+                "start_scheduler": bool(self.start_scheduler.isChecked()),
+            }
         return {
             "time": self.time_edit.time().toString("HH:mm"),
-            "mode": MODE_CHOICES[self.mode_box.currentIndex()][1],
+            "mode": mode,
             "start_scheduler": bool(self.start_scheduler.isChecked()),
         }
 
@@ -140,6 +182,10 @@ class ScheduleStartDialog(QDialog):
     def _on_submit(self) -> None:
         if self._http is None:
             return
+        if self._current_mode() == "once":
+            if self.datetime_edit.dateTime() <= QDateTime.currentDateTime():
+                self.status.setText("预约时间必须晚于当前时间")
+                return
         data = self.payload()
         self.submit_btn.setEnabled(False)
         self.status.setText("正在登记预约…")
@@ -181,8 +227,11 @@ class ScheduleStartDialog(QDialog):
         for entry in self._items:
             prefix = "每天 " if entry.get("mode") == "daily" else ""
             at_text = str(entry.get("at", ""))
-            if prefix and len(at_text) >= 16:
-                at_text = at_text[11:16]       # 每天模式只显示 HH:MM，避免误以为是单日
+            if len(at_text) >= 16:
+                if prefix:
+                    at_text = at_text[11:16]   # 每天模式只显示 HH:MM
+                else:
+                    at_text = at_text[5:16]    # 一次模式显示 MM-dd HH:MM（用户反馈 3）
             text = (f"{prefix}{at_text} · {entry.get('config_id', '')}"
                     f"（{self._countdown(entry)}）")
             if entry.get("start_scheduler"):

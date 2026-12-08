@@ -166,9 +166,9 @@ class CardSelectionTest(unittest.TestCase):
 
     def test_menu_applies_to_all_selected(self):
         selection = self.view.selectionModel()
-        selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)
-        selection.select(self._index(1), QItemSelectionModel.SelectionFlag.Select)
-        items = _menu_items(self.view, 1)
+        selection.select(self._index(2), QItemSelectionModel.SelectionFlag.Select)
+        selection.select(self._index(3), QItemSelectionModel.SelectionFlag.Select)
+        items = _menu_items(self.view, 2)
         texts = [text for text, _enabled, _tip in items]
         self.assertIn("启动调度器", texts)
         # "已选 2 张" 的实际执行交给下面的批量动作测试
@@ -191,6 +191,52 @@ class CardSelectionTest(unittest.TestCase):
             self._index(0), QItemSelectionModel.SelectionFlag.Select)
         single = {text: enabled for text, enabled, _tip in _menu_items(self.view, 0)}
         self.assertTrue(single.get("重命名"), "单选时重命名应可用")
+
+    def test_idle_menu_only_has_start(self):
+        items = {text: enabled for text, enabled, _tip in _menu_items(self.view, 2)}
+        self.assertIn("启动调度器", items)
+        self.assertNotIn("暂停调度器", items, "未启动时只展示启动")
+
+    def test_running_menu_only_has_pause(self):
+        cards = self.view.model().cards()
+        cards[0].state = "running"
+        self.view.model().update_card(cards[0])
+        items = {text: enabled for text, enabled, _tip in _menu_items(self.view, 0)}
+        self.assertIn("暂停调度器", items)
+        self.assertNotIn("启动调度器", items, "运行中只展示暂停")
+
+    def test_open_log_disabled_for_multi_select(self):
+        selection = self.view.selectionModel()
+        selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)
+        selection.select(self._index(1), QItemSelectionModel.SelectionFlag.Select)
+        items = {text: (enabled, tip)
+                 for text, enabled, tip in _menu_items(self.view, 1)}
+        self.assertIn("日志打包…", items)
+        enabled, tip = items["日志打包…"]
+        self.assertFalse(enabled, "多选时日志打包必须置灰")
+        self.assertIn("多选", tip)
+
+    def test_open_log_package_is_single_only_at_app_layer(self):
+        called = []
+        self.window._http = object()
+        self.window._open_log_package_dialog = lambda cid: called.append(cid)
+        self.window._on_card_action(["Config_1", "Config_2"], "open_log")
+        self.assertEqual(called, [], "多选时应用层也必须拒绝日志打包")
+        self.window._on_card_action(["Config_1"], "open_log")
+        self.assertEqual(called, ["Config_1"])
+
+    def test_card_menu_item_height_is_compact(self):
+        from ui.resources.theme import px
+
+        menu = self.view.build_menu(self._index(0))
+        self.assertIsNotNone(menu)
+        menu.show()
+        QApplication.processEvents()
+        actions = [a for a in menu.actions() if not a.isSeparator()]
+        self.assertTrue(actions)
+        height = menu.actionGeometry(actions[0]).height()
+        self.assertLessEqual(height, px(30), "右键菜单项不能太高")
+        menu.close()
 
     def test_batch_start_runs_each_card(self):
         ids = [c.id for c in self.view.model().cards()[:3]]

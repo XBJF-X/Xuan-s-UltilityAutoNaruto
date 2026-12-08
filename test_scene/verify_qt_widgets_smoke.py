@@ -463,7 +463,7 @@ class _FakeSignal:  # noqa: D101 - 测试替身
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 冒烟")
 class SettingsPageTest(unittest.TestCase):
-    """设置页：表单由接口返回自动生成，只提交改动项。"""
+    """设置页：手写固定字段（2026-12-09 反馈 9），只提交改动项。"""
 
     @classmethod
     def setUpClass(cls):
@@ -484,8 +484,9 @@ class SettingsPageTest(unittest.TestCase):
     }
 
     def test_form_built_from_payload(self):
-        from PySide6.QtWidgets import QCheckBox, QLineEdit, QSpinBox, QComboBox
+        from PySide6.QtWidgets import QComboBox, QLineEdit, QSpinBox
         from ui.views.settings import SettingsPage
+        from ui.widgets.checkbox import CheckMark
 
         page = SettingsPage()
         try:
@@ -498,13 +499,14 @@ class SettingsPageTest(unittest.TestCase):
             self.assertEqual(kinds["OCR加速设备"], "choice")
             self.assertEqual(kinds["GithubPAT"], "text")
             self.assertEqual(kinds["OCR低内存模式"], "bool")
-            self.assertEqual(len(page._rows), 8, "每个设置项都要有一行")
+            self.assertEqual(len(page._rows), 15, "手写 spec 的固定字段数")
 
             widgets = {row.key: row.widget for row in page._rows}
-            self.assertIsInstance(widgets["自动更新"], QCheckBox)
+            self.assertIsInstance(widgets["自动更新"], CheckMark)
+            self.assertEqual(widgets["自动更新"].text(), "",
+                             "布尔项不再附带开启/关闭文字")
             self.assertIsInstance(widgets["每日截图上限"], QSpinBox)
             self.assertIsInstance(widgets["OCR加速设备"], QComboBox)
-            # 敏感键现在是「输入框 + 显示按钮」的容器（F1 掩码），输入框挂在 _edit 上
             pat_edit = widgets["GithubPAT"]._edit
             self.assertEqual(pat_edit.echoMode(), QLineEdit.EchoMode.Password,
                              "Token 不能明文显示")
@@ -568,7 +570,11 @@ class SettingsPageTest(unittest.TestCase):
                     self.assertFalse(combo.isEditable(), f"{key} 不应可手输")
                     items = [combo.itemText(i) for i in range(combo.count())]
                     self.assertTrue(items, f"{key} 下拉没有选项")
-                    if key in CHOICES:
+                    if key == "运行结束后行为":
+                        self.assertEqual(
+                            [combo.itemData(i) for i in range(combo.count())],
+                            ["none", "close_emulator", "close_program", "shutdown"])
+                    elif key in CHOICES:
                         for choice in CHOICES[key]:
                             self.assertIn(choice, items, f"{key} 缺少候选 {choice}")
             # 当前值不在候选里时也要能显示（不丢用户已有配置）
@@ -578,39 +584,25 @@ class SettingsPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_required_text_field_cannot_be_empty(self):
-        from PySide6.QtWidgets import QMessageBox
+    def test_unknown_keys_are_ignored(self):
         from ui.views.settings import SettingsPage
 
         page = SettingsPage()
-        captured = []
-        page.save_requested.connect(lambda items: captured.append(items))
         try:
-            # 构造一个"必填文本项"（路径/Token 之外的非空校验）
-            page.set_values({"助手设置": {"自定义必填": "x"}})
-            row = page._rows[0]
-            row.widget.setText("")
-            orig = QMessageBox.warning
-            QMessageBox.warning = staticmethod(lambda *a, **k: None)
-            try:
-                page._on_save()
-            finally:
-                QMessageBox.warning = orig
-            self.assertEqual(captured, [], "必填项为空时不能提交")
+            page.set_values({"助手设置": {"未知设置": "x"}})
+            self.assertNotIn("未知设置", {row.key for row in page._rows})
+            self.assertEqual(page.title.text(), "助手设置")
         finally:
             page.deleteLater()
 
-    def test_page_title_follows_section(self):
-        """页标题跟 section 走：只有一个 section 时就用它（不再写死"全局设置"）。"""
+    def test_page_title_is_fixed(self):
         from ui.views.settings import SettingsPage
 
         page = SettingsPage()
         try:
-            page.set_values({"助手设置": {"自动更新": "True"}})
-            self.assertEqual(page.title.text(), "助手设置")
             page.set_values({"助手设置": {"自动更新": "True"},
                              "其它设置": {"x": "1"}})
-            self.assertEqual(page.title.text(), "全局设置")
+            self.assertEqual(page.title.text(), "助手设置")
         finally:
             page.deleteLater()
 

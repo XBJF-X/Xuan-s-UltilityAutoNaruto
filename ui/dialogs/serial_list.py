@@ -10,14 +10,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
 from ui.widgets.common import text_button
+from ui.widgets.controls import DenseDialog
 
 
-class SerialListDialog(QDialog):
+class SerialListDialog(DenseDialog):
     """选择 adb 串口；「重启 ADB」也在这里（用户要求从配置页移进来）。"""
 
     chosen = Signal(str)

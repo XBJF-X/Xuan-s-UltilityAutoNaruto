@@ -12,7 +12,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QComboBox, QDoubleSpinBox, QLineEdit, QWidget,
+    QAbstractSpinBox, QComboBox, QDateTimeEdit, QDialog, QDoubleSpinBox,
+    QLineEdit, QTimeEdit, QWidget,
 )
 
 from ui.resources.theme import px
@@ -86,10 +87,22 @@ def dense_form(root: QWidget) -> QWidget:
         make_dense(combo)
     for spin in root.findChildren(QAbstractSpinBox):
         make_dense(spin)
+    for dt in root.findChildren(QDateTimeEdit):
+        make_dense(dt)
+    for tm in root.findChildren(QTimeEdit):
+        make_dense(tm)
     return root
+
+
+class DenseDialog(QDialog):
+    """对话框基类：显示后统一紧凑控件尺寸（普通输入框/下拉框/按钮）。"""
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        dense_form(self)
 
 
 __all__ = [
     "NoWheelComboBox", "NoWheelDoubleSpinBox", "ThresholdSpinBox",
-    "make_dense", "dense_form",
+    "make_dense", "dense_form", "DenseDialog",
 ]

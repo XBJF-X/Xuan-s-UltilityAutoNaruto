@@ -274,6 +274,22 @@ class ConfigPagePasswordTest(unittest.TestCase):
         self.assertFalse(page._password_masked)
         self.assertEqual(page.changes(), [], "只是显示，不算修改")
 
+    def test_reveal_then_hide_restores_masked_state(self):
+        from PySide6.QtWidgets import QLineEdit
+
+        http = self._FakeHttp()
+        page = self._page(http)
+        page._on_json("/api/configs/Config_1/setting/二级密码?reveal=true",
+                      {"value": "123456"})
+        self.assertEqual(page.password_reveal_btn.text(), "隐藏")
+        page._toggle_password()
+        self.assertEqual(page.password.text(), "")
+        self.assertEqual(page.password.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertTrue(page._password_masked)
+        self.assertFalse(page._password_revealed)
+        self.assertEqual(page.password_reveal_btn.text(), "显示")
+        self.assertEqual(page.changes(), [], "隐藏后的空值不能提交")
+
     def test_typed_password_is_saved(self):
         page = self._page()
         page.password.setText("654321")

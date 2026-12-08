@@ -80,7 +80,7 @@ ACCOUNT_ACTIONS = [
     ("rename", "重命名", "EditOutlined"),
     ("delete", "删除", "DeleteOutlined"),
     (None, None, None),
-    ("open_log", "打开日志目录", "FolderOpenOutlined"),
+    ("open_log", "日志打包…", "FolderOpenOutlined"),
 ]
 
 #: 右键菜单（任务预设模式）

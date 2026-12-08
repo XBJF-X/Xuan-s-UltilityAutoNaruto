@@ -20,12 +20,13 @@ from __future__ import annotations
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QTableView, QVBoxLayout, QWidget, QHeaderView,
+    QComboBox, QHBoxLayout, QLabel, QProgressBar, QTableView, QVBoxLayout, QWidget, QHeaderView,
 )
 
 from ui.api.client import HttpClient
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import text_button
+from ui.widgets.controls import DenseDialog
 from ui.widgets.table import SimpleTableModel
 
 BRANCHES = ["v18", "dev", "master"]
@@ -43,7 +44,7 @@ def branches_for(version: str) -> list[str]:
     return branches
 
 
-class UpdateDialog(QDialog):
+class UpdateDialog(DenseDialog):
     def __init__(self, http: HttpClient, current_version: str = "",
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
