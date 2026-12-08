@@ -1219,15 +1219,14 @@ v0.17.49 的"先停后建"只解决了"立即生效"的版本，没覆盖"延迟
 
 - **反馈弹窗**（生成反馈包）→ U1 ✅ 已实现（`ui/dialogs/feedback.py`：选项/打包/进度/打开目录）
 - 设置页其它 section（`setting.ini` 目前只有 `[助手设置]`，多 section 会自动出现）→ U2 ✅ 已用回归确认
-- 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）→ **U3 🔄 进行中**：
-  * **S2.1b 编辑已落地**（2026-12-08）：场景新增/改名/删除；元素字段编辑 + 换图（multipart）+ 删除；写回执刷新保持选中；HttpClient.post_file 单文件上传；写操作未对用户真实库执行（只读探针验证编辑控件取值正确）。
-  * **S2.1c 新增元素 + 场景底图已落地**（2026-12-08）：ui/dialogs/element_create.py 新增元素对话框（名称/类型/匹配/点击比例/可选图片），建元素后**两步**上传图片；场景底图更换（POST /scenes/{id}/base_image，成功后重新拉图）。
-  * **S2.1a 只读浏览已落地**（`ui/views/resource_page.py`）：场景列表+搜索、场景底图、
-    元素表（类型/匹配/阈值）、元素图与属性（符号/ROI/坐标/OCR 最低分）；
-    顶栏「场景资源」（`HubOutlined`）接线（之前该信号没连、按钮点了没反应），
-    `python -m ui.main --demo --page resource --screenshot` 可出样张；
-  * 只读不写，不会误改数据库；已用真实后端验证（200 场景 / 962 元素 / 首场景 39 元素 / 底图可加载）；
-  * 待做：S2.1 编辑（改名/换图/增删元素）、S2.2 场景编辑器、S2.2b 力导向图。
+- 资源管理/场景图/场景编辑器 Qt 化（M7，37~55 人日）→ **U3 ✅ 完成（2026-12-08）**：
+  * **S2.1d 资源管理器**对齐原前端（状态栏/批量刷新/分页元素表 8 列含操作/场景与元素全字段弹窗/跳转边管理；真实后端 200 场景/962 元素/324 边验证）；
+  * **S2.2a 场景编辑器骨架**（三栏/画布 fit·缩放·平移·拖入底图/元素树角标/场景名与识别/元素属性/图片·匹配·OCR/选中标注）；
+  * **S2.2b 画布交互**（ROI 框选/坐标点选/`RatioDialog` 点选弹窗·点后立即保存）；
+  * **S2.2b 力导向场景图**（`force_layout.py` d3-force 参数移植 + `scene_graph_canvas.py` 节点/边/拖拽/缩放/右键连接·断开·删除/双击进编辑器/未实现边标红/底图探测；真实后端 200 场景/324 边验证）；
+  * **S2.3 导航**：顶栏「场景资源」→ 场景资源图 → 双击进编辑器 / 工具栏进管理器；编辑器·管理器返回场景图。
+  * 验收基线 `docs/m7-resource-parity.md`（全部切片 ✅）。
+
 - **打包链路（M8）→ U4a ✅ 已修好并本机验证**：
   * `.venv-build` 装好 `PySide6-Essentials==6.12.1` + `shiboken6==6.12.1`（`requirements.txt` 同步去掉旧的 6.9.1/Addons 行）；
   * `build_release.py`：`_check_runtime_pyside` / `_prune_pyside6`（Qt 只留 Core/Gui/Widgets/Network/Svg + 平台/样式/图片/图标插件，省 112MB）/ `_verify_qt_runtime`（offscreen QApplication + SVG 图标）/ `_verify_runtime_source_paths`；
@@ -1235,7 +1234,7 @@ v0.17.49 的"先停后建"只解决了"立即生效"的版本，没覆盖"延迟
   * assemble 复制 `ui/` 源码 + `_check_release_ui`（release 内真实 `import ui.main`）；
   * 新增 `scripts/release_check.py`（36+ 项静态自检）与 `docs/release-checklist.md`。
   * 本机实测（2026-12-08）：runtime → launcher → assemble 全链 PASS；release 运行时 `import backend.main, ui.main` OK、`ui.main --demo` 能渲染界面、打包后端 `GET /openapi.json` 200。
-- **U4b 剩余（需用户决定）**：打正式安装包（本机未装 Inno Setup）+ 删 `frontend/`、vue 回退、SPA 中间件
+- **U4b（v18 Qt-only 收口）→ U4b-1/U4b-2 ✅**：Launcher 去 Vue/pywebview 回退、后端删 SPA 中间件/静态托管、构建/安装包不携带 frontend（`_check_release_no_frontend` 硬闸）、`frontend/` 停止跟踪（本地目录保留，删除方式待用户 Q3）；只剩"打正式安装包"随 R2（用户确认后执行，本机 Inno Setup 6 已装）
 - Todo 里 B5~B7：自动关闭模拟器+程序（T1 ✅）、预约启动（T2 ✅）、CPU/内存监控日志（System.log 已覆盖大半）
 
 ## 附录 A：设计 token（实测，来自现有前端源码统计）

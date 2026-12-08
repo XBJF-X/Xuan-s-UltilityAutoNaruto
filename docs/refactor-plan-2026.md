@@ -430,8 +430,7 @@ DeviceRuntime → PresetRunner → IdleNotifier → ActivationManager → ScanLo
 `inspect.getsource` 断言（`verify_touch_residue_fix.py:814`、`verify_task_scene_stuck_param.py:294`、
 `verify_recognizer_pruning.py:517`）改写为行为断言。
 
-**C. 阶段 5（前端数据层）**：`api/http.ts`（已有）+ `api/endpoints/*` + `stores/*` 目录化（⏳）；
-`Layout.vue`(1073 行) 拆 `useConfigs/useSchedulerControl/useTaskTree/useStartupChecks`（⏳）；
+**C. 阶段 5（前端数据层）**：~~`api/http.ts` + `api/endpoints/*` + `stores/*` 目录化~~ / ~~`Layout.vue` 拆 composables~~ —— **随 v18 Qt-only 作废**（frontend/ 已停止跟踪、不再维护）；
 接入 `abortAllInFlight()`（http.ts 已提供）到切配置（✅ §7.19-二）；
 快照唯一写入口 `schedulerStore.applySnapshot(configId, seq, payload)`（✅ §7.19-一）；
 「是否启用」收敛为单一写端点（✅ §7.19-三，含后端端点改为 `peek_scheduler`）。
@@ -515,8 +514,8 @@ DeviceRuntime → PresetRunner → IdleNotifier → ActivationManager → ScanLo
 | 4.4 | `activation_manager.py` | `toggle_task_activation` `_ensure_task_runnable` `_restore_all_temp_activations` `_restore_temp_activation` `_reject_manual_execute_outside_window`（4.4a）+ `_on_task_activate_request` `_schedule_task_activation` `_process_pending_activations` `_skip_expired_activation` + 持有 `_temp_activated_tasks`/`_pending_activate_tasks`（4.4b） | ✅ 分两次提交 |
 | 4.5 | `scan_loop.py` | `_start_scan_loop` `_scan_loop` `_report_loop_death` `scan` `_scan_once` + 持有 `_scanning`/`_scan_thread`（`_lock` 留在服务） | ✅ |
 | 4.6 | `freeze_handler.py` | `_on_watchdog_freeze` `_process_freeze_event` `_handle_scene_stuck` `_handle_game_frozen` `_handle_emulator_frozen` | ✅ |
-| 4.7 | `task_state_store.py` | `get_status` `get_tasks_status` `_update_task_status` `_push_snapshot` `_sync_task_state` + 持有 `SchedulerState`（订阅式 `on_change`）。注意 `state` 与三个回调（`on_status_change`/`on_task_state_change`/`on_snapshot`）被测试与 API 直接赋值/传参，须保留同名可写属性 | ⏳ |
-| 4.8（可选收尾） | — | 删除 20 个转发方法并把 14 个测试脚本改为针对协作者；实测 §4 提到的 3 处 `inspect.getsource` 断言中**只有 1 处针对本类**（`verify_touch_residue_fix.py:812-817`），另两处在 `watchdog_service.py` / `api/resource.py`；转发层存在时该断言无需改写 | ⏳ |
+| 4.7 ✅ | `task_state_store.py` | `get_status` `get_tasks_status` `_update_task_status` `_push_snapshot` `_sync_task_state` + 持有 `SchedulerState`（订阅式 `on_change`）。注意 `state` 与三个回调（`on_status_change`/`on_task_state_change`/`on_snapshot`）被测试与 API 直接赋值/传参，须保留同名可写属性 | ⏳ |
+| 4.8（可选收尾，暂不执行） | — | 删除 20 个转发方法并把 14 个测试脚本改为针对协作者；实测 §4 提到的 3 处 `inspect.getsource` 断言中**只有 1 处针对本类**（`verify_touch_residue_fix.py:812-817`），另两处在 `watchdog_service.py` / `api/resource.py`；转发层存在时该断言无需改写 | ⏭ 不执行（低收益；转发层保留不阻塞 v18） |
 
 **已落地的两条兼容手法（4.1~4.3 验证有效，后续步骤沿用）**
 1. **同名转发方法 + 同名 property**：搬走的方法在服务侧保留 3 行转发；搬走的状态
