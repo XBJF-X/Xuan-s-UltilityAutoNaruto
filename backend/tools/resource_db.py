@@ -3,6 +3,12 @@ import logging
 from pathlib import Path
 from typing import Optional, List
 
+# 必须先于 sqlalchemy：SQLAlchemy 导入期会调 platform.machine()，WMI 卡死的机器
+# 上会无限阻塞（详见 backend/core/wmi_compat.py）。
+from backend.core.wmi_compat import install_wmi_fallback
+
+install_wmi_fallback()
+
 from sqlalchemy import create_engine, exc, inspect, text
 from sqlalchemy.orm import defer, joinedload, selectinload
 from sqlmodel import SQLModel, Session, select

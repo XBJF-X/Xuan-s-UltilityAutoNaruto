@@ -18,6 +18,13 @@ from pathlib import Path
 _project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_project_root))
 
+# WMI 卡死兜底：SQLAlchemy 导入期会调 platform.machine()，WMI 服务卡死的机器上
+# 会无限阻塞（表现为"后端 60s 起不来"）。必须在导入 API 模块（间接导入 SQLAlchemy）
+# 之前安装。详见 backend/core/wmi_compat.py。
+from backend.core.wmi_compat import install_wmi_fallback  # noqa: E402
+
+install_wmi_fallback()
+
 # 必须在任何 adbutils / minidevice 导入之前固定 adb 路径：本机其他工具的 adb
 # 会与依赖库自带的 adb 争用同一个 adb server（5037），导致 MiniTouch 初始化时
 # socket 读不到内容。见 backend/runtime/adb_env.py。

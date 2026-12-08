@@ -321,7 +321,8 @@ def check_build_env(root: Path, skip: bool = False) -> list[Check]:
     try:
         result = subprocess.run(
             [str(venv_py), "-B", "-c",
-             "import PySide6, shiboken6, PyInstaller; print(PySide6.__version__)"],
+             "import backend.core.wmi_compat as _w; _w.install_wmi_fallback()\n"
+                "import PySide6, shiboken6, PyInstaller; print(PySide6.__version__)"],
             cwd=str(root), capture_output=True, text=True, timeout=60,
             encoding="utf-8", errors="ignore")
         out = (result.stdout or "").strip()

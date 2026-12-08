@@ -7,6 +7,11 @@ from typing import Optional, List, Dict
 from zoneinfo import ZoneInfo
 from functools import cached_property
 
+# 必须先于 sqlalchemy（导入期 platform.machine() 可能因 WMI 卡死阻塞）
+from backend.core.wmi_compat import install_wmi_fallback
+
+install_wmi_fallback()
+
 from sqlalchemy import Column, LargeBinary, UniqueConstraint
 from sqlmodel import SQLModel, Field, Relationship
 

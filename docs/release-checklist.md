@@ -131,6 +131,32 @@ type build\release\log\launcher.log
 | ⚠️ 已知限制 | 本机 VaultPlugin/LiteMonitor 等安全软件占用异常，PyInstaller 重建引导器时 `import PyInstaller` 挂起 >3min，故本次预演沿用了 **U4a 版引导器**（U4b-1 的 launcher Qt-only 改动未进包）。环境正常后需重跑一次：`build_release.py launcher assemble inno` |
 | 教训 | **改了 `launcher.py` 必须重跑 `launcher` 步骤**；`assemble` 只复用 `build/dist`，增量组装会沿用旧引导器 |
 
+## 4.3 排障：本机 WMI 卡死会导致"后端 60s 起不来"（2026-12-08）
+
+**现象**：`python launcher.py` 依赖检查/Qt 自检都通过，但日志停在后端启动，
+60 秒后报 `启动失败：后端在 60 秒内未就绪（端口 4199）`；`log/backend.log` 为 **0 字节**。
+
+**根因**：Windows WMI 查询被安全软件拖到无限阻塞（`wmic` 也会挂起）。Python 3.12
+`platform._win32_ver()` 优先走 `_wmi.exec_query`，SQLAlchemy 在
+`sqlalchemy/util/compat.py` 里调 `platform.machine()`，于是 `import sqlalchemy`
+直接卡死；后端连"开始写日志"都到不了。
+
+**代码侧兜底（已内置，v0.18.2）**：`backend/core/wmi_compat.py`
+把 `platform._wmi_query` 换成抛 `OSError`，platform 自动回退到
+`sys.getwindowsversion()` + `ver` 命令；在 `backend/main.py`、
+`backend/tools/resource_db.py`、`backend/tools/models.py` 的 SQLAlchemy 导入前安装
+（`XUAN_WMI_FALLBACK=0` 可关闭）。回归：`test_scene/verify_wmi_compat.py` 7 项。
+
+**本机根治（可选，需管理员/重启）**：
+```bat
+:: 管理员 PowerShell / cmd
+net stop winmgmt /y
+net start winmgmt
+:: 或直接重启电脑
+```
+若安全软件（VaultPlugin/LiteMonitor 等）仍拖住 WMI，建议在安全软件里加白
+`E:\PyProject\Xuan` 与其 Python/构建目录。
+
 ## 5. 回归批次与 `frontend/` 的关系（v18）
 
 > v18 起 `frontend/` **未跟踪**（`.gitignore` 忽略）、安装包不携带。回归批中仍有一批
