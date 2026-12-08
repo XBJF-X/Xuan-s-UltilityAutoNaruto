@@ -178,6 +178,28 @@ class ForceLayoutTest(unittest.TestCase):
         self.assertTrue(all(distance > 1.0 for distance in distances),
                         "节点不能堆在同一点")
 
+    def test_degree_link_distance_scales_with_degree(self):
+        from ui.widgets.force_layout import degree_link_distance, link_distance
+
+        base = link_distance(201)
+        leaf = degree_link_distance(201, 1, 1)
+        mid = degree_link_distance(201, 20, 5)
+        hub = degree_link_distance(201, 64, 2)
+        self.assertAlmostEqual(leaf, base, places=1,
+                               msg="低度数边用基础长度")
+        self.assertGreater(mid, leaf, "出入度大的节点，连线目标距离要更长")
+        self.assertGreater(hub, mid)
+        self.assertGreater(hub, base * 1.8,
+                           "hub 边要显著更长，线才有地方舒展（用户反馈）")
+
+    def test_hub_collision_padding_scales_with_degree(self):
+        from ui.widgets.force_layout import hub_collide_padding
+
+        self.assertEqual(hub_collide_padding(0), 0.0)
+        self.assertGreater(hub_collide_padding(10), hub_collide_padding(5))
+        self.assertEqual(hub_collide_padding(100), hub_collide_padding(1000),
+                         "碰撞留白有上限，避免单个超级 hub 撑爆画布")
+
     def test_link_weight_is_degree_normalized(self):
         from ui.widgets.force_layout import link_weight
 
