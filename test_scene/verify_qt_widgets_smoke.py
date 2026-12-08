@@ -680,7 +680,8 @@ class Round8LayoutTest(unittest.TestCase):
         from ui.app import build_app
         cls.app = build_app(["test"])
 
-    def test_queue_row_button_on_right(self):
+    def test_queue_row_has_no_inline_execute_button(self):
+        """用户 2026-12-08 要求：任务队列行内去掉「执行」按钮，只留右键菜单。"""
         from PySide6.QtCore import QRect
         from PySide6.QtGui import QFont
 
@@ -692,17 +693,40 @@ class Round8LayoutTest(unittest.TestCase):
         pill_font = QFont()
         pill_font.setPixelSize(12)
         geo = tl.layout_row(rect, "天地战场", -5, "waiting", True, font, pill_font)
-
-        button = geo["button_rect"]
-        self.assertEqual(button.width(), tl.RUN_W)
-        self.assertLessEqual(button.right(), rect.right() - tl.px(8),
-                             "按钮应贴右列，不越界")
-        self.assertGreater(button.left(), rect.width() // 2,
-                           "按钮在右半边（左列留给状态+名字）")
-        self.assertLessEqual(geo["pill_rect"].left(), tl.px(20),
-                             "状态 pill 在行首")
-        # 两行不重叠：第二行从标题行下方开始
+        self.assertNotIn("button_rect", geo, "行内不允许再画执行按钮")
+        self.assertLessEqual(geo["pill_rect"].left(), tl.px(20), "状态 pill 在行首")
+        self.assertGreater(geo["meta_rect"].width(), rect.width() * 0.8,
+                           "去掉按钮后第二行应占满整行")
         self.assertGreaterEqual(geo["meta_rect"].top(), geo["name_rect"].bottom())
+
+    def test_queue_execute_only_from_compact_context_menu(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QSignalSpy, QTest
+
+        from ui.widgets.task_list import TaskList, TaskModel, demo_tasks
+
+        view = TaskList()
+        model = TaskModel(demo_tasks())
+        view.setModel(model)
+        view.resize(320, 400)
+        view.show()
+        self.addCleanup(view.deleteLater)
+        QTest.qWait(10)
+
+        spy = QSignalSpy(view.execute_requested)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                         pos=QPoint(40, 20))
+        QTest.qWait(10)
+        self.assertEqual(spy.count(), 0,
+                         "左键点任务行不应执行任务（执行只保留右键菜单）")
+
+        menu = view.build_menu(model.index(0, 0))
+        self.assertEqual([a.text() for a in menu.actions()], ["执行"])
+        self.assertIn("padding: 2px", menu.styleSheet(),
+                      "右键菜单项高度要压低（用户反馈太胖）")
+        menu.actions()[0].trigger()
+        self.assertEqual(spy.count(), 1, "右键菜单「执行」仍可用")
+        menu.deleteLater()
 
     def test_detail_has_no_splitter_and_pages_cover_log_only(self):
         from PySide6.QtWidgets import QSplitter

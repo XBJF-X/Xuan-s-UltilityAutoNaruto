@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
-"""任务队列：只显示**已启用**任务的状态 + 立即执行 + 下次执行时间。
+"""任务队列：只显示**已启用**任务的状态 + 下次执行时间。
 
 职责划分（用户要求，M4.3）：
 * **任务树**（`ui/views/detail.py` 左栏）负责启用/禁用 + 点开任务配置；
-* **任务队列**（本文件）只显示已启用任务的状态与操作，不再切换启用状态。
+* **任务队列**（本文件）只显示已启用任务的状态，不再切换启用状态；
+* 执行入口只保留**右键菜单「执行」**（用户 2026-12-08 要求去掉行内执行按钮，
+  并压低菜单项高度）。
 
 行布局：
 
-    ┃ [001] 每日分享  执行中              立即执行
+    ┃ [001] 每日分享  执行中
     ┃ 下次执行: 2026-12-06 05:01:00
 
 * 状态 pill **跟主标题同一行、紧跟在任务名后面**，不占右侧独立一列；
-* 右侧只有一个常驻「立即执行」按钮（自绘 + 命中测试，避免一行一个 QWidget）。
+* 右键任务行弹出紧凑菜单（仅「执行」）。
 
 颜色与状态语义沿用原前端 `Dashboard.vue`：执行中=绿、就绪=黄、等待=灰、失败=红。
 """
@@ -36,10 +38,10 @@ ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
 
 ROW_H = px(64)
 BAR_W = px(3)
-RUN_W = px(60)               # 按钮改窄（文案「执行」）
-RUN_H = px(26)
 PILL_H = px(20)
-BUTTON_GAP = px(8)           # 名字列与右侧按钮之间的最小间隔
+#: 右键菜单项高度：比全局 QMenu 的 6px padding 更低，避免菜单"太胖"
+MENU_ITEM_STYLE = ("QMenu { padding: 2px; } "
+                   "QMenu::item { padding: 2px 24px 2px 10px; border-radius: 4px; }")
 
 #: 状态 → (pill 文案, 主色, 整行底色)
 STATUS_STYLE = {
@@ -63,9 +65,9 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
 
     布局（用户确认版）：
 
-        左列：``[状态] [优先级] 任务名``
+        单列：``[状态] [优先级] 任务名``
               ``下次执行: …``
-        右列：``[执行]``（竖居中，固定宽度）
+        （执行只走右键菜单，行内不再有按钮——用户 2026-12-08 要求）
     """
     pill_text, _color, _bg = pill_color_for(status, enabled)
     title_metrics = QFontMetrics(title_font)
@@ -77,11 +79,10 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
     y_title = rect.top() + px(8)
     pill_rect = QRect(x_text, y_title + (px(22) - PILL_H) // 2, pill_w, PILL_H)
 
-    # 右侧按钮固定（竖居中），左列的名字按剩余宽度 elide
-    button = QRect(rect.right() - RUN_W - px(10), rect.center().y() - RUN_H // 2,
-                   RUN_W, RUN_H)
+    # 无行内执行按钮：名字与第二行都占满整行宽度
     name_left = pill_rect.right() + px(8)
-    room = max(px(24), button.left() - BUTTON_GAP - (name_left + prefix_w))
+    right_pad = px(10)
+    room = max(px(24), rect.right() - right_pad - (name_left + prefix_w))
     shown = title_metrics.elidedText(name, Qt.TextElideMode.ElideRight, room)
     name_w = title_metrics.horizontalAdvance(shown)
 
@@ -91,10 +92,9 @@ def layout_row(rect: QRect, name: str, priority: int, status: str, enabled: bool
         "prefix": prefix, "prefix_rect": prefix_rect,
         "name_rect": name_rect, "shown": shown,
         "pill_rect": pill_rect, "pill_text": pill_text,
-        "button_rect": button,
-        # 第二行横跨整个左列（从状态 pill 左沿到按钮左侧）
+        # 第二行横跨整行（从状态 pill 左沿到行尾）
         "meta_rect": QRect(x_text, rect.top() + px(36),
-                           max(px(80), button.left() - BUTTON_GAP - x_text), px(18)),
+                           max(px(80), rect.right() - right_pad - x_text), px(18)),
     }
 
 
@@ -150,7 +150,6 @@ class TaskModel(QAbstractListModel):
 class TaskDelegate(QStyledItemDelegate):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.hover_run = -1          # 鼠标是否停在"立即执行"上
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         return QSize(0, ROW_H)
@@ -214,29 +213,16 @@ class TaskDelegate(QStyledItemDelegate):
                              f"下次执行: {next_run}", Qt.TextElideMode.ElideRight,
                              meta_rect.width()))
 
-        # ---- 右侧：执行（固定右列）----
-        button = geometry["button_rect"]
-        hot = self.hover_run == index.row()
-        painter.setBrush(QColor(COLORS["primary"] if hot else COLORS["card_bg"]))
-        painter.setPen(QPen(QColor(COLORS["primary"]), 1))
-        painter.drawRoundedRect(button, px(6), px(6))
-        btn_font = QFont(option.font)
-        btn_font.setPixelSize(px(12))
-        btn_font.setBold(True)
-        painter.setFont(btn_font)
-        painter.setPen(QPen(QColor("#ffffff" if hot else COLORS["primary"])))
-        painter.drawText(button, int(Qt.AlignmentFlag.AlignCenter), "执行")
         painter.restore()
 
 
 class TaskList(QListView):
-    """任务队列视图：每行右侧常驻「执行」，右键菜单也保留执行入口。"""
+    """任务队列视图：行内不再有「执行」按钮，右键菜单保留唯一执行入口。"""
 
     execute_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMouseTracking(True)
         self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -251,57 +237,22 @@ class TaskList(QListView):
     def _row_name(self, index) -> str:
         return str(index.data(Qt.ItemDataRole.DisplayRole) or "")
 
-    def _geometry(self, index):
-        """用与 delegate 完全相同的字体/算法算这一行的排版（命中测试必须一致）。"""
-        title_font = QFont(self.font())
-        title_font.setPixelSize(px(15))
-        title_font.setBold(True)
-        pill_font = QFont(self.font())
-        pill_font.setPixelSize(px(12))
-        pill_font.setBold(True)
-        return layout_row(
-            self.visualRect(index), self._row_name(index),
-            int(index.data(PRIORITY_ROLE) or 0),
-            str(index.data(STATUS_ROLE) or "waiting"),
-            bool(index.data(ENABLED_ROLE)), title_font, pill_font)
-
-    def _in_run_button(self, index, pos) -> bool:
-        return self._geometry(index)["button_rect"].contains(pos)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        index = self.indexAt(event.position().toPoint())
-        if index.isValid() and self._in_run_button(index, event.position().toPoint()):
-            self.execute_requested.emit(self._row_name(index))
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        index = self.indexAt(event.position().toPoint())
-        delegate = self._delegate()
-        hot = -1
-        if index.isValid() and self._in_run_button(index, event.position().toPoint()):
-            hot = index.row()
-        if hot != delegate.hover_run:
-            delegate.hover_run = hot
-            self.viewport().update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802
-        delegate = self._delegate()
-        if delegate.hover_run != -1:
-            delegate.hover_run = -1
-            self.viewport().update()
-        super().leaveEvent(event)
+    def build_menu(self, index) -> QMenu:
+        """构造任务行右键菜单（仅「执行」；菜单项压低到 ~25px 高）。"""
+        menu = QMenu(self)
+        menu.setStyleSheet(MENU_ITEM_STYLE)
+        act_run = menu.addAction("执行")
+        act_run.triggered.connect(
+            lambda _checked=False, name=self._row_name(index):
+            self.execute_requested.emit(name))
+        return menu
 
     def _show_menu(self, pos) -> None:
         index = self.indexAt(pos)
         if not index.isValid():
             return
-        menu = QMenu(self)
-        act_run = menu.addAction("执行")
-        chosen = menu.exec(self.viewport().mapToGlobal(pos))
-        if chosen is act_run:
-            self.execute_requested.emit(self._row_name(index))
+        menu = self.build_menu(index)
+        menu.exec(self.viewport().mapToGlobal(pos))
 
 
 def demo_tasks() -> list[TaskRow]:
