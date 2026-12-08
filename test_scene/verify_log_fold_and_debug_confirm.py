@@ -81,6 +81,13 @@ class LogFoldTest(unittest.TestCase):
         # 多行文本至少 3 行高
         h2 = view.view.sizeHintForIndex(view.proxy.index(1, 0)).height()
         self.assertGreaterEqual(h2, 60)
+        # 无空格长串也要能强制换行，不能横向裁掉
+        view.append("INFO", "A" * 400, 0.0)
+        view.show()
+        from PySide6.QtWidgets import QApplication
+        QApplication.processEvents()
+        h3 = view.view.sizeHintForIndex(view.proxy.index(2, 0)).height()
+        self.assertGreater(h3, 32, "无空格长日志也要自动换行显示完整（TextWrapAnywhere）")
 
     def test_clock_is_stable_when_ts_missing(self):
         from ui.widgets.log_view import LogRow

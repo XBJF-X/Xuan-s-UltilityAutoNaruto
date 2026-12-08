@@ -307,7 +307,8 @@ class LogDelegate(QStyledItemDelegate):
         width = self._message_width(option)
         bounds = metrics.boundingRect(
             QRect(0, 0, width, px(10000)),
-            int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap), message)
+            int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap
+                | Qt.TextFlag.TextWrapAnywhere), message)
         height = max(ROW_H, bounds.height() + px(6))
         return QSize(0, height)
 
@@ -357,7 +358,8 @@ class LogDelegate(QStyledItemDelegate):
                      self._message_width(option), max(ROW_H, rect.height() - px(6)))
         painter.drawText(body, int(Qt.AlignmentFlag.AlignLeft
                                    | Qt.AlignmentFlag.AlignTop
-                                   | Qt.TextFlag.TextWordWrap), message)
+                                   | Qt.TextFlag.TextWordWrap
+                                   | Qt.TextFlag.TextWrapAnywhere), message)
         painter.restore()
 
 
