@@ -750,11 +750,12 @@ class SceneEditorEntryTest(unittest.TestCase):
         self.assertIs(window.stack.currentWidget(), window.scene_editor)
         self.assertIn("主场景", window.scene_editor.title.text())
 
-    def test_editor_back_returns_home(self):
+    def test_editor_back_returns_graph(self):
+        """S2.3 起编辑器返回的是场景资源图（旧前端"← 返回场景图"）。"""
         window = self._window()
         window.open_scene_editor()
         window.scene_editor.back.emit()
-        self.assertIs(window.stack.currentWidget(), window._home)
+        self.assertIs(window.stack.currentWidget(), window.scene_graph)
 
     def test_editor_registered_in_stack(self):
         window = self._window()

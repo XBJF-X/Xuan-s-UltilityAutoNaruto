@@ -579,18 +579,18 @@ class ResourceEntryTest(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         return window
 
-    def test_topbar_graph_signal_opens_resource_page(self):
+    def test_topbar_graph_signal_opens_scene_graph(self):
+        """S2.3：顶栏「场景资源」先进场景资源图（旧前端入口），管理器从图里进入。"""
         window = self._window()
         window.topbar.graph.emit()
-        self.assertIs(window.stack.currentWidget(), window.resource_page)
-        self.assertEqual(window.resource_page.scene_list.count(), 3,
-                         "演示模式直接加载示例数据")
+        self.assertIs(window.stack.currentWidget(), window.scene_graph)
 
-    def test_back_returns_home(self):
+    def test_back_returns_graph(self):
+        """S2.3 起资源管理器从场景图进入、返回场景图。"""
         window = self._window()
         window.open_resource()
         window.resource_page.back.emit()
-        self.assertIs(window.stack.currentWidget(), window._home)
+        self.assertIs(window.stack.currentWidget(), window.scene_graph)
 
     def test_resource_page_registered_in_stack(self):
         window = self._window()

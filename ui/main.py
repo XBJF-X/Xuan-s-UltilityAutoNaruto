@@ -32,7 +32,7 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="使用 Qt offscreen 平台插件（无窗口）")
     parser.add_argument("--size", default="1380x860", help="窗口尺寸 宽x高")
     parser.add_argument("--page", default="home",
-                        choices=("home", "detail", "settings", "config", "task", "resource", "editor"),
+                        choices=("home", "detail", "settings", "config", "task", "resource", "editor", "graph"),
                         help="启动后直接打开的页面（截图/评审用）")
     parser.add_argument("--shot-delay", type=int, default=600,
                         help="截图前等待的毫秒数（连后端时要留时间加载配置）")
@@ -151,6 +151,15 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(delay, window.open_detail_demo)
     elif args.page == "settings":
         QTimer.singleShot(0 if args.demo else 1200, window.open_settings)
+    elif args.page == "graph":
+        # 场景资源图（M7 S2.2b）：演示模式加载示例节点/边并选中第一个节点
+        def _open_graph() -> None:
+            window.open_scene_graph()
+            if args.demo and window.scene_graph._nodes:
+                first_id = next(iter(window.scene_graph._nodes))
+                window.scene_graph.canvas.set_selected(first_id)
+
+        QTimer.singleShot(0 if args.demo else 1500, _open_graph)
     elif args.page == "resource":
         # 场景资源管理器（M7 S2.1d）：演示模式选第一个场景 + 展开跳转边，便于截图评审
         def _open_resource() -> None:

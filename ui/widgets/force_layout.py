@@ -1,0 +1,195 @@
+# -*- coding: utf-8 -*-
+"""场景资源图力导向布局（M7 S2.2b，对齐旧前端 ResourceGraph.vue 的 d3-force 参数）。
+
+旧前端参数（必须保持一致，见 ``docs/m7-resource-parity.md`` §2.2）：
+* 初始**环形分布**：半径 ``max(250, min(900, 节点数×80))``，随机种子 ``mulberry32(42)``；
+* 斥力 ``forceManyBody().strength(-800)``；连线 ``distance(280).strength(0.4)``；
+* 居中 ``forceCenter(0, 0)``；碰撞半径 ``max(width, height)/2 + 12``；
+* 约 **70 tick** 收敛（alpha 从 1 衰减到 0.02）。
+
+实现说明：Qt 侧不引入 d3；这里用 numpy 做向量化力导向（200 节点 70 tick 亚秒级），
+输出节点 ``x/y`` 后由 ``SceneGraphCanvas`` 负责渲染（fitView 在画布侧做）。
+"""
+from __future__ import annotations
+
+import math
+import random
+
+try:
+    import numpy as np
+except Exception:                                   # pragma: no cover - 理论不进入
+    np = None
+
+DEFAULT_ITERATIONS = 70
+DEFAULT_SEED = 42
+CHARGE = -800.0
+LINK_DISTANCE = 280.0
+LINK_STRENGTH = 0.4
+CENTER_STRENGTH = 0.01
+VELOCITY_DECAY = 0.4
+COLLIDE_PADDING = 12.0
+
+
+def _seed_ring(node_ids: list[str], nodes: dict[str, dict],
+               seed: int = DEFAULT_SEED) -> list[list[float]]:
+    """环形初始分布（半径与随机抖动同旧前端）。"""
+    count = len(node_ids)
+    radius = max(250.0, min(900.0, count * 80.0))
+    rand = random.Random(seed)
+    positions = []
+    for index in range(count):
+        angle = (index * 2 * math.pi) / count if count else 0.0
+        x = radius * math.cos(angle) + (rand.random() - 0.5) * 20
+        y = radius * math.sin(angle) + (rand.random() - 0.5) * 20
+        positions.append([x, y])
+    return positions
+
+
+def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
+                  links: list[tuple[int, int]], iterations: int,
+                  seed: int) -> list[list[float]]:
+    positions = np.array(_seed_ring(node_ids, nodes, seed), dtype=float)
+    count = len(node_ids)
+    velocities = np.zeros_like(positions)
+    radii = np.array([
+        max(float(nodes[sid].get("width") or 60.0),
+            float(nodes[sid].get("height") or 22.0)) / 2.0 + COLLIDE_PADDING
+        for sid in node_ids], dtype=float)
+    link_pairs = [(source, target) for source, target in links
+                  if source != target]
+    for step in range(max(1, iterations)):
+        # alpha：从 1 线性衰减到 alphaMin=0.02（与 d3 alphaDecay 目标一致）
+        alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))
+        # ---- 斥力（O(n²) 向量化）----
+        delta = positions[:, None, :] - positions[None, :, :]
+        distance_sq = (delta ** 2).sum(axis=2) + 1e-6
+        np.fill_diagonal(distance_sq, np.inf)
+        distance = np.sqrt(distance_sq)
+        repulsion = (-CHARGE) * delta / (distance_sq[:, :, None] * distance[:, :, None])
+        force = repulsion.sum(axis=1)
+        # ---- 连线弹簧 ----
+        for source, target in link_pairs:
+            vector = positions[target] - positions[source]
+            length = float(np.linalg.norm(vector)) or 1e-6
+            correction = (length - LINK_DISTANCE) / length * LINK_STRENGTH * 0.5
+            force[source] += vector * correction
+            force[target] -= vector * correction
+        # ---- 向心 + 碰撞拆分 ----
+        force -= positions * CENTER_STRENGTH
+        for i in range(count):
+            for j in range(i + 1, count):
+                vector = positions[j] - positions[i]
+                length = float(np.linalg.norm(vector)) or 1e-6
+                minimum = radii[i] + radii[j]
+                if length < minimum:
+                    push = (minimum - length) / length * 0.5
+                    force[i] -= vector * push
+                    force[j] += vector * push
+        # ---- 速度积分（速度衰减 0.4，等价 d3 velocityDecay）----
+        velocities = (velocities + force * alpha) * (1.0 - VELOCITY_DECAY)
+        positions = positions + velocities
+        if not np.all(np.isfinite(positions)):
+            positions = np.nan_to_num(positions, nan=0.0, posinf=5000.0,
+                                      neginf=-5000.0)
+        positions = np.clip(positions, -15000.0, 15000.0)
+    return [[float(x), float(y)] for x, y in positions]
+
+
+def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
+                 links: list[tuple[int, int]], iterations: int,
+                 seed: int) -> list[list[float]]:
+    """numpy 不可用时的纯 Python 兜底（同参数，速度较慢）。"""
+    positions = _seed_ring(node_ids, nodes, seed)
+    count = len(positions)
+    velocities = [[0.0, 0.0] for _ in range(count)]
+    radii = [
+        max(float(nodes[sid].get("width") or 60.0),
+            float(nodes[sid].get("height") or 22.0)) / 2.0 + COLLIDE_PADDING
+        for sid in node_ids]
+    for step in range(max(1, iterations)):
+        alpha = float(1.0 - (1.0 - 0.02) * (step / max(1, iterations - 1)))
+        forces = [[0.0, 0.0] for _ in range(count)]
+        for i in range(count):
+            for j in range(count):
+                if i == j:
+                    continue
+                dx = positions[i][0] - positions[j][0]
+                dy = positions[i][1] - positions[j][1]
+                distance_sq = dx * dx + dy * dy + 1e-6
+                scale = (-CHARGE) / (distance_sq * math.sqrt(distance_sq))
+                forces[i][0] += dx * scale
+                forces[i][1] += dy * scale
+        for source, target in links:
+            if source == target:
+                continue
+            dx = positions[target][0] - positions[source][0]
+            dy = positions[target][1] - positions[source][1]
+            length = math.hypot(dx, dy) or 1e-6
+            correction = (length - LINK_DISTANCE) / length * LINK_STRENGTH * 0.5
+            forces[source][0] += dx * correction
+            forces[source][1] += dy * correction
+            forces[target][0] -= dx * correction
+            forces[target][1] -= dy * correction
+        for i in range(count):
+            forces[i][0] -= positions[i][0] * CENTER_STRENGTH
+            forces[i][1] -= positions[i][1] * CENTER_STRENGTH
+            for j in range(i + 1, count):
+                dx = positions[j][0] - positions[i][0]
+                dy = positions[j][1] - positions[i][1]
+                length = math.hypot(dx, dy) or 1e-6
+                minimum = radii[i] + radii[j]
+                if length < minimum:
+                    push = (minimum - length) / length * 0.5
+                    forces[i][0] -= dx * push
+                    forces[i][1] -= dy * push
+                    forces[j][0] += dx * push
+                    forces[j][1] += dy * push
+        for i in range(count):
+            velocities[i][0] = (velocities[i][0] + forces[i][0] * alpha) * (1.0 - VELOCITY_DECAY)
+            velocities[i][1] = (velocities[i][1] + forces[i][1] * alpha) * (1.0 - VELOCITY_DECAY)
+            positions[i][0] += velocities[i][0]
+            positions[i][1] += velocities[i][1]
+            positions[i][0] = max(-15000.0, min(15000.0, positions[i][0]))
+            positions[i][1] = max(-15000.0, min(15000.0, positions[i][1]))
+    return positions
+
+
+def run_force_layout(nodes: dict[str, dict], edges: list[dict], *,
+                     iterations: int = DEFAULT_ITERATIONS,
+                     seed: int = DEFAULT_SEED) -> None:
+    """就地写入 ``nodes[...]["x"/"y"]``（dict 顺序即节点顺序，结果可复现）。
+
+    ``edges`` 项需含 ``source_scene_id`` / ``target_scene_id``（不存在的节点忽略）。
+    """
+    node_ids = list(nodes.keys())
+    if not node_ids:
+        return
+    index = {scene_id: position for position, scene_id in enumerate(node_ids)}
+    links: list[tuple[int, int]] = []
+    for edge in edges:
+        source = index.get(str(edge.get("source_scene_id", "")))
+        target = index.get(str(edge.get("target_scene_id", "")))
+        if source is not None and target is not None:
+            links.append((source, target))
+    if np is not None:
+        positions = _layout_numpy(node_ids, nodes, links, iterations, seed)
+    else:                                            # pragma: no cover
+        positions = _layout_pure(node_ids, nodes, links, iterations, seed)
+    for scene_id, (x, y) in zip(node_ids, positions):
+        nodes[scene_id]["x"] = x
+        nodes[scene_id]["y"] = y
+
+
+def node_width(name: str) -> float:
+    """节点宽度：``min(240, max(60, 名称字符数×14 + 12))``（旧前端公式）。"""
+    return max(60.0, min(240.0, len(name) * 14.0 + 12.0))
+
+
+def node_height() -> float:
+    return 22.0
+
+
+__all__ = ["run_force_layout", "node_width", "node_height",
+           "DEFAULT_ITERATIONS", "DEFAULT_SEED", "CHARGE", "LINK_DISTANCE",
+           "LINK_STRENGTH", "CENTER_STRENGTH", "VELOCITY_DECAY",
+           "COLLIDE_PADDING"]
