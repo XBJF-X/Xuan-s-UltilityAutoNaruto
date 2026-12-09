@@ -55,7 +55,12 @@ class ResourceGraphEndpointTest(unittest.TestCase):
                          "场景图接口不能带出元素字段（否则又变成 /full）")
         self.assertNotIn("elements", scene)
         edge = data["edges"][0]
-        self.assertEqual(set(edge), {"id", "source_scene_id", "target_scene_id"})
+        self.assertEqual(set(edge),
+                         {"id", "source_scene_id", "target_scene_id", "kind"})
+        self.assertEqual(edge["kind"], "nav")
+        self.assertEqual(data["edges"][1]["kind"], "jump",
+                         "没有 transition 的 DB 边是合法跳转边，不是错误")
+        self.assertIn("learned_edges", data)
 
     def test_symbol_and_base_image_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,7 +92,7 @@ class ResourceGraphEndpointTest(unittest.TestCase):
     def test_empty_db_returns_empty_payload(self):
         data = self._call({"scenes": [], "symbols": {}, "edges": []})
         self.assertEqual(data, {"scenes": [], "edges": [], "transitions": [
-            {"source": "主场景", "target": "任务集会所"}]})
+            {"source": "主场景", "target": "任务集会所"}], "learned_edges": []})
 
     def test_route_registered(self):
         from backend.main import app

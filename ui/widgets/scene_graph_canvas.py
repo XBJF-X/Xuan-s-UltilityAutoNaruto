@@ -41,8 +41,11 @@ NODE_COLORS = {
     "text": "#ffffff",
 }
 EDGE_COLORS = {
-    "implemented": "#696969",
-    "missing": "#e53935",
+    # 绿=导航边（DB 跳转边 + transition 已注册）；灰=跳转边（无导航实现）；
+    # 蓝=学习边（内存候选，未入库）；红不再表示“未实现/数据错误”。
+    "nav": "#2e7d32",
+    "jump": "#696969",
+    "learned": "#2080f0",
     "selected": "#f5c518",
 }
 
@@ -348,12 +351,13 @@ class SceneGraphCanvas(QWidget):
             return
         selected = (bool(self._selected)
                     and str(edge.get("source_scene_id", "")) == self._selected)
+        kind = str(edge.get("kind") or "")
+        if kind not in EDGE_COLORS:
+            kind = "nav" if edge.get("implemented") else "jump"
         if selected:
             color = EDGE_COLORS["selected"]
-        elif edge.get("implemented") is False:
-            color = EDGE_COLORS["missing"]
         else:
-            color = EDGE_COLORS["implemented"]
+            color = EDGE_COLORS[kind]
         edge_color = QColor(color)
         # 分级淡显：无焦点总览≈55；悬停/选中时关联边 230、其余 30
         alpha = self.edge_alpha(edge)
@@ -361,6 +365,8 @@ class SceneGraphCanvas(QWidget):
         focused = bool(self.focus_id()) and alpha >= 200
         width = 2.4 if focused else (2.6 if selected else 1.4)
         pen = QPen(edge_color, width)
+        if kind == "learned":
+            pen.setStyle(Qt.PenStyle.DashLine)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)

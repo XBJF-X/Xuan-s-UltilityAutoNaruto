@@ -33,6 +33,7 @@ from ui.views.demo_data import demo_resource_edges, demo_resource_payload
 LOG = logging.getLogger("SceneGraph")
 
 ROUTE_GRAPH = "/api/resource/graph"
+ROUTE_PENDING_APPLY = "/api/resource/scene-edges/pending/apply"
 #: 旧接口常量保留（其它工具/历史脚本可能 import）；本页不再使用
 ROUTE_FULL = "/api/resource/full"
 ROUTE_EDGES = "/api/resource/edges"
@@ -65,7 +66,8 @@ def _demo_data() -> tuple[dict, list[dict]]:
         target = str(edge.get("target_scene_id", ""))
         if source in nodes and target in nodes:
             item = {"id": edge.get("id", ""), "source_scene_id": source,
-                    "target_scene_id": target, "implemented": True}
+                    "target_scene_id": target, "kind": "nav",
+                    "implemented": True}
             edges.append(item)
             nodes[source]["edges"].append(item)
             nodes[target]["edges"].append(item)
@@ -87,6 +89,7 @@ class SceneGraphPage(QWidget):
         self._http = http
         self._scenes: list[dict] = []
         self._edges: list[dict] = []
+        self._learned_edges: list[dict] = []
         self._nodes: dict[str, dict] = {}
         self._transitions: set[str] = set()
         self._selected_id = ""
@@ -144,6 +147,11 @@ class SceneGraphPage(QWidget):
         make_dense(self.search_edit)
         self.search_edit.textChanged.connect(self._on_filter_changed)
         top.addWidget(self.search_edit, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.learned_btn = toolbar_button("应用学习边", "LinkOutlined")
+        self.learned_btn.setEnabled(False)
+        self.learned_btn.setToolTip("把本次运行识别兜底观察到的候选跳转写入资源库")
+        self.learned_btn.clicked.connect(self._on_apply_learned_edges)
+        top.addWidget(self.learned_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.create_btn = toolbar_button("新建场景节点", "AddOutlined", accent=True)
         self.create_btn.clicked.connect(self._on_create_scene)
         top.addWidget(self.create_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -193,6 +201,8 @@ class SceneGraphPage(QWidget):
             nodes, edges = _demo_data()
             self._nodes = nodes
             self._edges = edges
+            self._learned_edges = []
+            self.learned_btn.setEnabled(False)
             self._transitions = set()       # 演示：边全部视为已实现
             self._layout_cache = None
             self._render(force_layout=True)
@@ -212,6 +222,7 @@ class SceneGraphPage(QWidget):
         scenes = data.get("scenes") if isinstance(data, dict) else None
         edges = data.get("edges") if isinstance(data, dict) else None
         transitions = data.get("transitions") if isinstance(data, dict) else None
+        learned_edges = data.get("learned_edges") if isinstance(data, dict) else None
         if not isinstance(scenes, list):
             self._loading = False
             self.refresh_btn.setEnabled(True)
@@ -236,27 +247,57 @@ class SceneGraphPage(QWidget):
         self._scenes = list(scenes)
         self._nodes = nodes
         self._edges = []
+        self._transitions = {
+            f"{item.get('source')}->{item.get('target')}"
+            for item in transitions or [] if isinstance(item, dict)
+        }
         for edge in edges or []:
             source = str(edge.get("source_scene_id", ""))
             target = str(edge.get("target_scene_id", ""))
             if source not in nodes or target not in nodes:
                 continue
+            pair = (f"{self._scene_name(source)}->{self._scene_name(target)}")
+            kind = str(edge.get("kind") or "")
+            if kind not in ("nav", "jump", "learned"):
+                kind = "nav" if pair in self._transitions else "jump"
             self._edges.append({
                 "id": edge.get("id", ""),
                 "source_scene_id": source,
                 "target_scene_id": target,
+                "kind": kind,
+                "implemented": kind == "nav",
             })
-        self._transitions = {
-            f"{item.get('source')}->{item.get('target')}"
-            for item in transitions or [] if isinstance(item, dict)
+        # 学习边：内存候选（未入库），用蓝虚线展示；已入库的边不重复画。
+        name_to_id = {str(node.get("name")): sid for sid, node in nodes.items()}
+        existing_pairs = {
+            (str(edge["source_scene_id"]), str(edge["target_scene_id"]))
+            for edge in self._edges
         }
-        # 未实现跳转边标红：按「源场景名->目标场景名」对照 TransitionManager 注册表
-        for edge in self._edges:
-            edge["implemented"] = (
-                f"{self._scene_name(str(edge['source_scene_id']))}"
-                f"->{self._scene_name(str(edge['target_scene_id']))}"
-                in self._transitions)
+        for item in learned_edges or []:
+            if not isinstance(item, dict):
+                continue
+            source_name = str(item.get("source") or "")
+            target_name = str(item.get("target") or "")
+            source = name_to_id.get(source_name, "")
+            target = name_to_id.get(target_name, "")
+            if not source or not target:
+                continue
+            if (source, target) in existing_pairs:
+                continue
+            self._edges.append({
+                "id": "",
+                "source_scene_id": source,
+                "target_scene_id": target,
+                "kind": "learned",
+                "learned": True,
+                "source_name": source_name,
+                "target_name": target_name,
+                "implemented": False,
+            })
+            existing_pairs.add((source, target))
         # 注意：不清 layout_cache——刷新同一份数据时 _ensure_layout 会按 key 命中复用
+        self._learned_edges = list(learned_edges or [])
+        self.learned_btn.setEnabled(bool(self._learned_edges))
         self._loading = False
         self.refresh_btn.setEnabled(True)
         self._render(force_layout=False)
@@ -304,13 +345,25 @@ class SceneGraphPage(QWidget):
             if target is not None:
                 target["edges"].append(edge)
 
+    def _edge_counts_text(self) -> str:
+        """边分类计数：导航（绿）/跳转（灰）/学习（蓝虚线）。"""
+        counts = {"nav": 0, "jump": 0, "learned": 0}
+        for edge in self._edges:
+            kind = str(edge.get("kind") or "")
+            if kind not in counts:
+                kind = "nav" if edge.get("implemented") else "jump"
+            counts[kind] += 1
+        return (f"导航 {counts['nav']} / 跳转 {counts['jump']} / "
+                f"学习 {counts['learned']}")
+
     def _render(self, force_layout: bool = False) -> None:
         """重建节点边索引 → 布局（或缓存）→ 交给画布。"""
         self._rebuild_node_edges()
         self._ensure_layout(force=force_layout)
         self.canvas.set_data(self._nodes, self._edges)
         self.status_label.setText(
-            f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
+            f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边"
+            f"（{self._edge_counts_text()}）")
         set_prop(self.status_label, "tag", "success")
         self._apply_filter()
 
@@ -433,6 +486,26 @@ class SceneGraphPage(QWidget):
             "target_scene_id": target_id,
         })
 
+    def _on_apply_learned_edges(self) -> None:
+        """把当前内存学习边写入资源库（人工确认，不自动写）。"""
+        if not self._require_http():
+            return
+        if not self._learned_edges:
+            self.hint.setText("当前没有学习边")
+            return
+        answer = QMessageBox.question(
+            self, "应用学习边",
+            f"将 {len(self._learned_edges)} 条学习边写入资源库？\n"
+            "学习边来自识别兜底，可能包含误判，请确认后再写入。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        edges = [{"source": item.get("source"), "target": item.get("target")}
+                 for item in self._learned_edges if isinstance(item, dict)]
+        self.hint.setText(f"正在写入 {len(edges)} 条学习边…")
+        self._http.post(ROUTE_PENDING_APPLY, {"edges": edges})
+
     def _on_delete_scene(self, scene_id: str) -> None:
         if not self._require_http():
             return
@@ -471,6 +544,20 @@ class SceneGraphPage(QWidget):
         result = data if isinstance(data, dict) else {}
         if route.endswith("/resource/graph"):
             self._apply_graph(result)
+            return
+        # 学习边应用回执：成功后刷新图（边从蓝虚线变灰/绿）
+        if route.endswith("/scene-edges/pending/apply"):
+            if result.get("ok"):
+                applied = int(result.get("applied") or 0)
+                failed = int(result.get("failed") or 0)
+                remaining = int(result.get("remaining") or 0)
+                self.hint.setText(
+                    f"学习边已应用 {applied} 条"
+                    + (f"，失败 {failed} 条" if failed else "")
+                    + (f"，剩余 {remaining} 条" if remaining else ""))
+                self.refresh()
+            else:
+                self.hint.setText(f"应用学习边失败：{result.get('detail') or '未知原因'}")
             return
         # 新建场景回执：本地插入节点 + 重排（不再全量刷新）
         if "/resource/scenes" in route and "scene" in result:
@@ -519,13 +606,15 @@ class SceneGraphPage(QWidget):
                 action, source, target = self._pending_edge
                 self._pending_edge = ("", "", "")
                 if action == "connect":
+                    is_nav = (f"{self._scene_name(source)}"
+                              f"->{self._scene_name(target)}"
+                              in self._transitions)
                     self._edges.append({
                         "id": f"local-{source}-{target}",
                         "source_scene_id": source,
                         "target_scene_id": target,
-                        "implemented": (f"{self._scene_name(source)}"
-                                        f"->{self._scene_name(target)}"
-                                        in self._transitions),
+                        "kind": "nav" if is_nav else "jump",
+                        "implemented": is_nav,
                     })
                     self.hint.setText("连接已创建")
                 else:

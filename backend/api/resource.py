@@ -446,12 +446,43 @@ def get_resource_graph():
         }
         for scene_id, name in (rows.get("scenes") or [])
     ]
-    edges = [
-        {"id": edge_id, "source_scene_id": str(source), "target_scene_id": str(target)}
-        for edge_id, source, target in (rows.get("edges") or [])
-    ]
+    # 边语义：DB 跳转边 + TransitionManager 是否注册 = 导航边；否则是合法跳转边。
+    # 不再用红色“未实现”表示错误：导航只是叠加在跳转边上。
+    scene_names = {str(scene_id): str(name or scene_id)
+                   for scene_id, name in (rows.get("scenes") or [])}
+    transitions = _implemented_transitions()
+    transition_pairs = {
+        (str(item.get("source") or ""), str(item.get("target") or ""))
+        for item in transitions or [] if isinstance(item, dict)
+    }
+    edges = []
+    for edge_id, source, target in (rows.get("edges") or []):
+        source_id, target_id = str(source), str(target)
+        source_name = scene_names.get(source_id, source_id)
+        target_name = scene_names.get(target_id, target_id)
+        edges.append({
+            "id": edge_id,
+            "source_scene_id": source_id,
+            "target_scene_id": target_id,
+            "kind": ("nav" if (source_name, target_name) in transition_pairs
+                     else "jump"),
+        })
+
+    # 学习边：只在索引已构建时读取，不触发构建；它是内存候选，不是数据库表。
+    learned_edges: list[dict] = []
+    try:
+        index = _peek_scene_index()
+        if index is not None:
+            learned_edges = [
+                {"source": str(src), "target": str(dst)}
+                for src, dst in index.pending_edges()
+            ]
+    except Exception as e:
+        logger.debug("读取学习边失败（资源图按空处理）: %s", e)
+
     return {"scenes": scenes, "edges": edges,
-            "transitions": _implemented_transitions()}
+            "transitions": transitions,
+            "learned_edges": learned_edges}
 
 
 # ===== 场景内元素批量读取 =====
