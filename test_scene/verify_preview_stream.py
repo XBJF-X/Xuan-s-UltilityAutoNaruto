@@ -125,6 +125,27 @@ class CaptureGuardTest(unittest.TestCase):
         finally:
             sched_api._schedulers.pop("Config_x", None)
 
+    def test_capture_reason_not_running_and_no_device(self):
+        from backend.api import scheduler as sched_api
+
+        stream = PreviewStream()
+        self.assertEqual(stream._capture_ex("Config_none")[2], "not_running")
+        sched_api._schedulers["Config_starting"] = type(
+            "Fake", (), {"running": False, "device": object()})()
+        try:
+            self.assertEqual(stream._capture_ex("Config_starting")[2], "not_running")
+            sched_api._schedulers["Config_nodevice"] = type(
+                "Fake", (), {"running": True, "device": None})()
+            self.assertEqual(stream._capture_ex("Config_nodevice")[2], "no_device")
+            sched_api._schedulers["Config_badcap"] = type(
+                "Fake", (), {"running": True,
+                             "device": type("Dev", (), {
+                                 "screen_cap": staticmethod(lambda allow_reuse=True: None)})()})()
+            self.assertEqual(stream._capture_ex("Config_badcap")[2], "capture_failed")
+        finally:
+            for cid in ("Config_starting", "Config_nodevice", "Config_badcap"):
+                sched_api._schedulers.pop(cid, None)
+
     def test_gives_up_keeps_subscription_for_retry(self):
         manager = ws_module.ConnectionManager()
         ws = _FakeWs()

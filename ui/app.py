@@ -1194,12 +1194,13 @@ class MainWindow(QMainWindow):
             return {}
         if self._detail_cid:
             card = next((c for c in self._all_cards if c.id == self._detail_cid), None)
-            if card is not None and card.state in ("running", "starting"):
+            # starting 不订阅：后端 _capture 要求 running；提前订阅会连续失败退避。
+            if card is not None and card.state == "running":
                 return {self._detail_cid: 15}
             return {}
         wanted = {}
         for card in self._all_cards:
-            if card.state in ("running", "starting"):
+            if card.state == "running":
                 wanted[card.id] = 10
         return wanted
 

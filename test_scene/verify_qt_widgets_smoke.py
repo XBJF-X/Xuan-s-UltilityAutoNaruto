@@ -915,8 +915,11 @@ class Round9FeedbackTest(unittest.TestCase):
         window.show()          # 不可见时不该订阅（_video_wanted 会返回空）
         try:
             first, second = window._all_cards[0], window._all_cards[1]
-            first.state = "running"
+            first.state = "starting"
             second.state = "running"
+            self.assertEqual(window._video_wanted(), {second.id: 10},
+                             "starting 阶段不订阅实时画面（避免启动中退避）")
+            first.state = "running"
             window.stack.setCurrentWidget(window._home)
             home_map = window._video_wanted()
             self.assertEqual(home_map.get(first.id), 10, "卡片墙 10fps")

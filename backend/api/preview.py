@@ -225,27 +225,41 @@ class PreviewStream:
 
     # ---------------- 取帧 ----------------
     @staticmethod
-    def _capture(config_id: str):
-        """取一帧：优先用帧中枢里**刚截过**的那一帧，否则自己截一次。"""
+    def _capture_ex(config_id: str) -> tuple:
+        """取一帧并返回原因：``(frame, seq, reason)``。
+
+        reason:
+        * ``not_running``：调度器未运行（启动中/已停止）——不是取帧失败，不应退避；
+        * ``no_device``：调度器已运行但 device 还没建好——同样不应退避；
+        * ``capture_failed``：真正截图失败（设备/连接异常）——才累计失败。
+        """
         try:
             from backend.api.scheduler import peek_scheduler
             from backend.core.frame_hub import frame_hub
 
             sched = peek_scheduler(config_id)
             if sched is None or not getattr(sched, "running", False):
-                return None, 0
+                return None, 0, "not_running"
             device = getattr(sched, "device", None)
             if device is None:
-                return None, 0
+                return None, 0, "no_device"
             hit = frame_hub.take(config_id)
             if hit is not None:
-                return hit.frame, hit.seq
+                return hit.frame, hit.seq, ""
             frame = device.screen_cap(allow_reuse=False)
+            if frame is None:
+                return None, 0, "capture_failed"
             entry = frame_hub.latest(config_id, max_age=0.5)
-            return frame, (entry.seq if entry is not None else 0)
+            return frame, (entry.seq if entry is not None else 0), ""
         except Exception as e:
             logger.debug("实时画面取帧失败(%s): %s", config_id, e)
-            return None, 0
+            return None, 0, "capture_failed"
+
+    @staticmethod
+    def _capture(config_id: str):
+        """兼容旧调用：返回 ``(frame, seq)``。"""
+        frame, seq, _reason = PreviewStream._capture_ex(config_id)
+        return frame, seq
 
     def _lock_for(self, config_id: str) -> threading.Lock:
         with self._lock:
@@ -276,10 +290,15 @@ class PreviewStream:
                     self.frames_skipped += 1
                     continue
                 try:
-                    frame, seq = self._capture(config_id)
+                    frame, seq, reason = self._capture_ex(config_id)
                 finally:
                     lock.release()
                 if frame is None:
+                    # not_running / no_device 是“状态未就绪”，不是取帧失败：
+                    # 不累计 failures、不进入退避，等调度器状态/设备就绪后自然恢复。
+                    if reason in ("not_running", "no_device"):
+                        session.failures = 0
+                        continue
                     session.failures += 1
                     if session.failures >= MAX_FAILURES:
                         self._give_up(config_id, manager, "取不到画面（模拟器未连接？）")
