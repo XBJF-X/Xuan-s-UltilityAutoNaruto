@@ -20,7 +20,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
-from backend.core.config_model import Config  # noqa: E402
+from backend.core.config_model import Config, ConfigLoadState  # noqa: E402
 
 
 def _logger() -> logging.Logger:
@@ -54,8 +54,25 @@ class ConfigLoadSafetyTest(unittest.TestCase):
         after = self.path.read_text(encoding="utf-8")
         self.assertEqual(before, after, "读失败时不该写盘（会把用户配置清空）")
         self.assertFalse(cfg._load_ok)
+        self.assertIs(cfg.load_state, ConfigLoadState.INVALID)
         self.assertIn("任务", cfg.setting_dics, "应回落到默认配置（有任务表）")
         self.assertGreater(len(cfg.setting_dics.get("任务") or {}), 0)
+
+    def test_broken_config_recovers_from_backup(self):
+        broken = {"配置文件版本": "V3", "用户名": "坏用户", "任务": {"每日分享": {"执行参数": "oops"}}}
+        backup = {"配置文件版本": "V3", "用户名": "备份用户", "任务": {"每日分享": {"是否启用": False}}}
+        self.path.write_text(json.dumps(broken, ensure_ascii=False), encoding="utf-8")
+        backup_path = self.path.with_name(self.path.name + ".bak")
+        backup_path.write_text(json.dumps(backup, ensure_ascii=False), encoding="utf-8")
+
+        cfg = Config(parent_logger=_logger(), config_path=self.path)
+
+        self.assertTrue(cfg._load_ok)
+        self.assertIs(cfg.load_state, ConfigLoadState.RECOVERED)
+        self.assertEqual(cfg.get_config("用户名"), "备份用户")
+        self.assertTrue(backup_path.is_file(), "好备份不能被坏主文件覆盖")
+        restored = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(restored.get("用户名"), "备份用户", "恢复内容应写回主文件")
 
     def test_valid_config_still_writes(self):
         valid = {
@@ -69,6 +86,9 @@ class ConfigLoadSafetyTest(unittest.TestCase):
         self.assertFalse(cfg.tasks["每日分享"]["是否启用"], "用户值应被合并且保留")
         # 写盘后 json 仍可解析
         json.loads(self.path.read_text(encoding="utf-8"))
+        backup = self.path.with_name(self.path.name + ".bak")
+        self.assertTrue(backup.is_file(), "正常保存前应保留上一份有效配置")
+        json.loads(backup.read_text(encoding="utf-8"))
 
 
 class TaskParamPersistenceTest(unittest.TestCase):

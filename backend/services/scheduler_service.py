@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import cv2
 
 from backend.utils import get_real_path
-from backend.core.config_model import Config
+from backend.core.config_model import Config, ConfigLoadState
 from backend.core.scene_graph import SceneGraph
 from backend.core.scheduler.state import SchedulerStatus
 from backend.core.task_state import TaskStatus
@@ -1100,6 +1100,15 @@ class SchedulerService:
                             f"{required_tag}，请前往 Release 下载最新安装包更新"))
         except Exception:
             pass  # 版本检查异常不阻塞启动，避免误伤正常用户
+
+        # 配置损坏（主文件 + 备份都不可用）：禁止启动，避免默认配置掩盖用户数据问题
+        if getattr(self.config, "load_state", None) is ConfigLoadState.INVALID:
+            reason = str(getattr(self.config, "load_error", "") or "配置文件损坏")
+            self.logger.error("配置处于 INVALID 状态，禁止启动调度器：%s", reason)
+            self.state.fail_start(f"配置文件损坏：{reason}")
+            return StartOutcome(
+                ok=False, code=START_CODE_ENV_FAILED,
+                detail=f"配置文件损坏且无有效备份：{reason}")
 
         self.logger.info("正在启动调度器...")
         self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")

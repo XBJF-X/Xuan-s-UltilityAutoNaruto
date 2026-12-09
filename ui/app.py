@@ -943,6 +943,19 @@ class MainWindow(QMainWindow):
                 card.state, card.progress = old.state, old.progress
                 card.next_run, card.cover = old.next_run, old.cover
         self._all_cards = cards
+        # 配置损坏（批次 6）：显式提示；后端 start 会拒绝 INVALID 配置。
+        for cfg in configs or []:
+            if not isinstance(cfg, dict):
+                continue
+            if str(cfg.get("load_state") or "").lower() != "invalid":
+                continue
+            cid = str(cfg.get("id") or "")
+            error = str(cfg.get("load_error") or "配置文件损坏")
+            key = f"config-invalid:{error}"
+            if cid and self._notified_error.get(cid) != key:
+                self._notified_error[cid] = key
+                self.toast(f"{cid} 配置损坏：{error}", "error", 8000)
+                self._status(f"{cid}：配置损坏，禁止启动（{error}）")
         self._refresh_cards()
         for card in cards:
             self._request_state(card.id)

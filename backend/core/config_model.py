@@ -1,8 +1,10 @@
 """配置管理模型 - 从 utils/Base/Config.py 迁移，剥离 PySide6 依赖"""
 import copy
+import enum
 import json
 import logging
 import os
+import shutil
 import threading
 from pathlib import Path
 from typing import Dict, Any
@@ -11,6 +13,15 @@ from backend.utils import get_real_path
 
 # 写盘串行化：任务线程 / 扫描线程 / 事件循环三处都会写同一个 Config_N.json
 _CONFIG_WRITE_LOCK = threading.Lock()
+
+
+class ConfigLoadState(enum.Enum):
+    """配置文件加载状态（批次 6：不再静默默认值/静默跳过）。"""
+
+    OK = "ok"
+    MIGRATED = "migrated"
+    RECOVERED = "recovered"     # 主文件损坏，已从 .bak 恢复
+    INVALID = "invalid"         # 主文件与备份都不可用，禁止启动
 
 
 class Config:
@@ -28,6 +39,11 @@ class Config:
         self.tasks: Dict[str, Any] = {}
         #: 配置是否成功读入（False 时**绝不写盘**，避免用默认配置覆盖用户文件）
         self._load_ok = True
+        #: 批次 6：显式加载状态/错误/备份路径
+        self.load_state: ConfigLoadState = ConfigLoadState.OK
+        self.load_error: str = ""
+        self.backup_path: Path = self.config_path.with_name(
+            self.config_path.name + ".bak")
         self.load_and_merge_config()
         if self._load_ok:
             self.save_config_to_file()
@@ -265,11 +281,22 @@ class Config:
                 import traceback
 
                 self._load_ok = False
-                self.logger.error(f"加载用户配置失败，将使用默认配置: {str(e)}")
+                self.load_error = f"{type(e).__name__}: {e}"
+                self.logger.error(f"加载用户配置失败: {str(e)}")
                 self.logger.error(traceback.format_exc())
-                # 真正回落到默认配置（旧实现只打日志不赋值），但**不写盘**：
-                # 用户文件读失败时写回默认配置 = 静默清空用户配置。
-                self.setting_dics = copy.deepcopy(default_config)
+                # 先尝试最近一次成功写盘前的 .bak；有效则恢复，不静默丢配置。
+                if self._restore_from_backup(default_config):
+                    self._load_ok = True
+                    self.load_state = ConfigLoadState.RECOVERED
+                    self.logger.warning(
+                        "已从备份恢复配置：%s（主文件损坏，恢复内容将写回）",
+                        self.backup_path)
+                else:
+                    # 无有效备份：用默认配置但标记 INVALID，禁止启动且不写盘。
+                    self.load_state = ConfigLoadState.INVALID
+                    self.logger.error(
+                        "配置损坏且无有效备份，已标记 INVALID；不会用默认配置覆盖用户文件")
+                    self.setting_dics = copy.deepcopy(default_config)
         else:
             self.setting_dics = default_config
 
@@ -279,6 +306,36 @@ class Config:
         for key in self._PATH_KEYS:
             self.setting_dics.pop(key, None)
         self.logger.debug("配置合并完成")
+
+    def _restore_from_backup(self, default_config: dict) -> bool:
+        """尝试从 ``Config_N.json.bak`` 恢复；有效返回 True。"""
+        try:
+            if not self.backup_path.is_file():
+                return False
+            with open(self.backup_path, "r", encoding="utf-8") as f:
+                user_config = json.load(f)
+            if not isinstance(user_config, dict):
+                return False
+            if user_config.get("配置文件版本") != "V3":
+                return False
+            self.setting_dics = self._merge_v3_configs(user_config, default_config)
+            return True
+        except Exception as e:
+            self.logger.warning("从备份恢复配置失败: %s", e)
+            return False
+
+    def _backup_current_file(self) -> None:
+        """保存前把**当前有效**配置复制为 .bak；损坏文件绝不覆盖好备份。"""
+        try:
+            if not self.config_path.is_file():
+                return
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                current = json.load(f)
+            if not isinstance(current, dict) or current.get("配置文件版本") != "V3":
+                return
+            shutil.copy2(self.config_path, self.backup_path)
+        except Exception as e:
+            self.logger.debug("配置备份失败（继续原子写）: %s", e)
 
     def save_config_to_file(self) -> bool:
         """原子写回配置文件（tmp + os.replace），返回是否成功。
@@ -300,6 +357,7 @@ class Config:
                             return True
                 except OSError as e:
                     self.logger.debug(f"读取配置失败（将重写）: {e}")
+            self._backup_current_file()
             with _CONFIG_WRITE_LOCK:
                 with open(tmp_path, 'w', encoding='utf-8') as f:
                     f.write(new_content)

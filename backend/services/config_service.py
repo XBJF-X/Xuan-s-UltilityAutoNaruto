@@ -94,6 +94,9 @@ class ConfigService:
                         "username": cfg.get_config("用户名", item.stem),
                         "path": str(item),
                         "config_type": cfg.config_type,
+                        "load_state": getattr(
+                            getattr(cfg, "load_state", None), "value", "ok"),
+                        "load_error": str(getattr(cfg, "load_error", "") or ""),
                     })
                 except Exception as e:
                     self.logger.warning(f"加载配置 {item.name} 失败: {e}")
