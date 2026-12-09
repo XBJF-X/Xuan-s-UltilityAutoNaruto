@@ -14,6 +14,7 @@
 - `PassthroughModel` 的 extra 透传（任务快照的新增字段不被吞）；
 - 所有声明了 response_model 的 APIRoute 都是"可透传"类型（防回退）。
 """
+import json
 import logging
 import os
 import sys
@@ -35,6 +36,33 @@ _REQUIRED_SCHEMA_PATHS = {
     "/api/configs/": "get",
     "/api/configs/{config_id}": "get",
 }
+
+
+_SNAPSHOT_PATH = os.path.join(_PROJECT_ROOT, "docs", "openapi.snapshot.json")
+
+
+class OpenApiSnapshotTest(unittest.TestCase):
+    """OpenAPI 契约快照（2026-12 审阅 C1）：结构变更必须显式确认。
+
+    重新生成：
+        .venv\\Scripts\\python.exe -X utf8 -c "import json, backend.main as m;
+        open('docs/openapi.snapshot.json','w',encoding='utf-8').write(
+            json.dumps(m.app.openapi(), ensure_ascii=False, indent=2, sort_keys=True))"
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import backend.main as main_module
+        cls.spec = main_module.app.openapi()
+
+    def test_snapshot_exists_and_matches(self):
+        self.assertTrue(os.path.isfile(_SNAPSHOT_PATH),
+                        "缺少 docs/openapi.snapshot.json；按测试注释重新生成")
+        with open(_SNAPSHOT_PATH, encoding="utf-8") as f:
+            expected = json.load(f)
+        actual = json.loads(json.dumps(self.spec, sort_keys=True))
+        self.assertEqual(actual, expected,
+                         "OpenAPI 契约发生变化：确认变更后重新生成 docs/openapi.snapshot.json")
 
 
 class OpenApiContractTest(unittest.TestCase):

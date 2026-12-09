@@ -81,6 +81,38 @@ class LayeringRulesTest(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+#: 设计允许的 api → api 依赖（2026-12 架构审阅 C3）：新增第 7 对必须先登记理由
+ALLOWED_API_IMPORTS = {
+    ("backend.api.config", "backend.api.scheduler"),
+    ("backend.api.device", "backend.api.scheduler"),
+    ("backend.api.preview", "backend.api.scheduler"),
+    ("backend.api.preview", "backend.api.ws"),
+    ("backend.api.scheduler", "backend.api.device"),
+    ("backend.api.scheduler", "backend.api.ws"),
+}
+
+
+class ApiImportAllowlistTest(unittest.TestCase):
+    def test_only_allowlisted_api_to_api_imports(self):
+        offenders = []
+        seen = set()
+        for path in _py_files(_PROJECT_ROOT / "backend" / "api"):
+            source = path.stem
+            for mod in _imported_modules(path):
+                if not mod.startswith("backend.api."):
+                    continue
+                # 只看模块级 import：backend.api.schemas 不是模块间依赖
+                if mod in ("backend.api.schemas", "backend.api.utils") or mod.startswith("backend.api.utils."):
+                    continue
+                pair = (f"backend.api.{source}", mod)
+                seen.add(pair)
+                if pair not in ALLOWED_API_IMPORTS:
+                    offenders.append(f"{path.relative_to(_PROJECT_ROOT)} -> {mod}")
+        self.assertEqual(offenders, [],
+                         "api → api 新增依赖必须登记到 ALLOWED_API_IMPORTS 并写理由")
+        self.assertTrue(seen.issubset(ALLOWED_API_IMPORTS))
+
+
 class UtilsPackageTest(unittest.TestCase):
     """api/utils.py → 包的等价性"""
 
