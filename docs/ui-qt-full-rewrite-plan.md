@@ -375,6 +375,15 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.af 2026-12 架构审阅批 2D/2E（ConfigStore / pytest）
+
+* 新增 `ui/state/config_store.py`（纯 Python）：MainWindow 的 cards/snapshots/
+  config_tasks/config_detail 四个缓存统一由 store 持有，属性 setter 兼容旧代码；
+* 新增 `test_scene/verify_config_store.py`；
+* 新增 pytest 收集入口 `test_scene/test_verify_runner.py`：HEAVY 默认排除、
+  KNOWN_STALE 用 xfail(strict=False)，旧 `_run_verify_batch.py` 保留；
+* `requirements-dev.txt` 增加 pytest，根目录新增 `pytest.ini`。
+
 ### 9.ae 2026-12 架构审阅批 2A/2B/2C（并发 / 关闭 / 契约 / 配置）
 
 * 调度器：`RunToken` per-run 取消令牌（不改任务子类 `run()` 签名）、`PriorityQueue`
