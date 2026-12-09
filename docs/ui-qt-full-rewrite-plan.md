@@ -375,6 +375,16 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ae 2026-12 架构审阅批 2A/2B/2C（并发 / 关闭 / 契约 / 配置）
+
+* 调度器：`RunToken` per-run 取消令牌（不改任务子类 `run()` 签名）、`PriorityQueue`
+  内建 RLock、`ScanLoop` 非阻塞扫描锁。
+* launcher：`/api/admin/shutdown` + 临时 token 优雅关闭；`/api/ready` 就绪轮询。
+* 热更新：失败时用 `.update_backup` 自动还原本次覆盖文件，失败才提示手动回滚。
+* 契约：OpenAPI 快照 `docs/openapi.snapshot.json`；`api→api` 6 对依赖显式允许列表。
+* 配置：`ConfigService` 惰性单例、SQLite `user_version` 迁移、配置只读校验接口、
+  Task 元数据一致性测试。
+
 ### 9.ad 2026-12 架构审阅批 1（CI / DB / UI 回执 / 分层）
 
 * CI 删除 v18 已不存在的 `frontend` job 与 npm 安装；扩 ruff 到 ui/scripts，增加
