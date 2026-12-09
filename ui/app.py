@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from ui.api.client import DEFAULT_HOST, DEFAULT_PORT, HttpClient, WsClient
 from ui.api.thumbs import ThumbnailPoller
+from ui.state.config_store import ConfigStore
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
@@ -278,12 +279,13 @@ class MainWindow(QMainWindow):
                  sample: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.demo = demo
+        # 状态仓先于下面的 _all_cards/_snapshots 等赋值创建；属性 setter 转发到它
+        self._store = ConfigStore(make_demo_cards() if demo else [])
         self.setWindowTitle("Xuan 火影忍者日常助手")
         self.resize(px(1120), px(560))
         # 最小尺寸：宽到能放下 3 张卡片（约 1000px），高不再撑满屏幕
         self.setMinimumSize(px(800), px(520))
 
-        self._all_cards = make_demo_cards() if demo else []
         self._detail_cid = ""
         self._config_tasks: dict[str, dict] = {}
         self._config_detail: dict[str, dict] = {}
@@ -1746,6 +1748,40 @@ class MainWindow(QMainWindow):
         if self._ws is not None:
             self._ws.stop()
         super().closeEvent(event)
+
+
+    # ---- 状态仓兼容属性（B1：MainWindow 不再自己持有四份缓存）----
+    @property
+    def _all_cards(self):
+        return self._store.cards
+
+    @_all_cards.setter
+    def _all_cards(self, value):
+        self._store.set_cards(value)
+
+    @property
+    def _snapshots(self):
+        return self._store.snapshots
+
+    @_snapshots.setter
+    def _snapshots(self, value):
+        self._store.snapshots = value or {}
+
+    @property
+    def _config_tasks(self):
+        return self._store.config_tasks
+
+    @_config_tasks.setter
+    def _config_tasks(self, value):
+        self._store.config_tasks = value or {}
+
+    @property
+    def _config_detail(self):
+        return self._store.config_detail
+
+    @_config_detail.setter
+    def _config_detail(self, value):
+        self._store.config_detail = value or {}
 
 
 def build_app(argv: list[str] | None = None):

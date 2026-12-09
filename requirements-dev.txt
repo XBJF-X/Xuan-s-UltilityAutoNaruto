@@ -1,4 +1,4 @@
-# 开发/CI 专用依赖（**不会进入发行包**，用户无需安装）
+﻿# 开发/CI 专用依赖（**不会进入发行包**，用户无需安装）
 #
 # 发行包的 Python 运行时是整份拷贝 `.venv-build\Lib\site-packages`
 # （见 build/build_release.py），所以这里的东西**不要**装进 .venv-build，
@@ -9,3 +9,5 @@ ruff==0.17.1
 # 版本管理（VS Code 任务「更新小版本号 (patch)」= python -m commitizen bump）
 # 注意：CLI 入口是 `python -m commitizen`（不是 `python -m cz`）
 commitizen==4.8.3
+# 测试收集/报告框架（旧 runner 保留为兼容入口）
+pytest==8.4.2
