@@ -97,6 +97,16 @@ class SettingsKeysTest(unittest.TestCase):
                                             default=None))
         self.assertFalse(service.getboolean("助手设置", "运行结束自动关闭程序",
                                             default=None))
+        self.assertEqual(service.get("助手设置", "不存在的键", "fallback"),
+                         "fallback", "SettingsService.get 必须支持默认值")
+
+    def test_behavior_does_not_log_startup_warning(self):
+        """2026-12-09 现场：FinishActions 调 get 少传 default 导致启动首条 WARNING。"""
+        from backend.services.scheduler.finish_actions import FinishActions
+
+        with self.assertNoLogs("FinishActions", level="WARNING"):
+            behavior = FinishActions.behavior()
+        self.assertIn(behavior, ("none", "close_emulator", "close_program", "shutdown"))
 
 
 class FinishActionsTest(unittest.TestCase):

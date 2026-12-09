@@ -43,8 +43,11 @@ TICK = 1.0 / 30.0
 CARD_WIDTH = 320
 DETAIL_WIDTH = 640
 JPEG_QUALITY = 60
-#: 连续失败多少次后放弃该配置
+#: 连续失败多少次后进入页面重试退避
 MAX_FAILURES = 6
+#: 预览暂时取不到帧时的重试退避（秒）：不删除客户端订阅，调度器启动完成后自动恢复
+PREVIEW_RETRY_BASE = 1.0
+PREVIEW_RETRY_MAX = 5.0
 
 
 def _jpeg(frame, max_width: int) -> bytes | None:
@@ -77,6 +80,10 @@ class PreviewStream:
         self._last_sent: dict[str, float] = {}
         #: 每个配置"已经推出去的帧序号"，用于单调保护（绝不推更旧的帧）
         self._last_seq: dict[str, int] = {}
+        #: 暂时取不到帧的配置：退避到期时间 / 当前退避间隔 / 已打过日志
+        self._retry_after: dict[str, float] = {}
+        self._retry_delay: dict[str, float] = {}
+        self._gave_up: set[str] = set()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         #: 统计（运维/测试用）
@@ -142,12 +149,18 @@ class PreviewStream:
         while not self._stop.is_set():
             targets = manager.video_targets()
             if not targets:
-                # 没人看：清掉失败计数，睡眠打拍（不抓帧 = 零开销）
+                # 没人看：清掉失败/退避状态，睡眠打拍（不抓帧 = 零开销）
                 self._failures.clear()
+                self._retry_after.clear()
+                self._retry_delay.clear()
+                self._gave_up.clear()
                 self._stop.wait(0.2)
                 continue
             now = time.time()
             for config_id, fps in targets.items():
+                # 暂时取不到帧（调度器启动中/设备重连）：保持订阅，退避后继续试。
+                if now < self._retry_after.get(config_id, 0.0):
+                    continue
                 fps = max(1, min(int(fps or 10), 20))
                 interval = 1.0 / fps
                 if now - self._last_sent.get(config_id, 0.0) < interval:
@@ -167,6 +180,12 @@ class PreviewStream:
                         self._give_up(config_id, manager, "取不到画面（模拟器未连接？）")
                     continue
                 self._failures[config_id] = 0
+                # 从退避/放弃状态恢复：帧序号归零防止新会话 seq 被旧单调值拒绝
+                if config_id in self._gave_up:
+                    self._gave_up.discard(config_id)
+                    self._retry_after.pop(config_id, None)
+                    self._retry_delay.pop(config_id, None)
+                    logger.info("实时画面恢复（%s）", config_id)
                 # 单调保护：绝不把比已发过的更旧的帧推出去（否则 UI 会"闪回一帧"）
                 if seq and seq <= self._last_seq.get(config_id, 0):
                     self.frames_skipped += 1
@@ -200,17 +219,31 @@ class PreviewStream:
             self._stop.wait(TICK)
 
     def _give_up(self, config_id: str, manager, reason: str) -> None:
-        """连续失败：清掉订阅，避免无限刷日志（客户端下次订阅可重试）。"""
-        logger.info("实时画面停止（%s）：%s", config_id, reason)
+        """连续失败：保留客户端订阅，进入退避重试。
+
+        2026-12-09 现场：调度器启动期间取不到画面，旧实现把 ``state.video`` 删除；
+        但 Qt 客户端 ``_video_subs`` 仍认为已订阅，状态变 running 后不会重新发
+        ``video.subscribe``，于是「调度器已在跑任务但预览永远不更新」。
+        现在只退避、不删订阅；新会话帧序号归零，避免旧单调值把恢复后的帧全部丢弃。
+        """
+        if config_id not in self._gave_up:
+            logger.info("实时画面暂不可用（%s）：%s，保持订阅并退避重试",
+                        config_id, reason)
+            self._gave_up.add(config_id)
+        prev = float(self._retry_delay.get(config_id, 0.0) or 0.0)
+        delay = (PREVIEW_RETRY_BASE if prev <= 0
+                 else min(PREVIEW_RETRY_MAX, max(PREVIEW_RETRY_BASE, prev * 2)))
+        self._retry_delay[config_id] = delay
+        self._retry_after[config_id] = time.time() + delay
         self._failures.pop(config_id, None)
         self._last_sent.pop(config_id, None)
-        self._last_seq.pop(config_id, None)
-        for state in list(getattr(manager, "_connections", {}).values()):
-            state.video.pop(config_id, None)
+        # 调度器重启后 frame_hub 序号可能从头开始：清零避免单调保护永久丢帧
+        self._last_seq[config_id] = 0
 
 
 #: 进程级单例
 preview_stream = PreviewStream()
 
 
-__all__ = ["PreviewStream", "preview_stream", "CARD_WIDTH", "DETAIL_WIDTH"]
+__all__ = ["PreviewStream", "preview_stream", "CARD_WIDTH", "DETAIL_WIDTH",
+           "MAX_FAILURES", "PREVIEW_RETRY_BASE", "PREVIEW_RETRY_MAX"]

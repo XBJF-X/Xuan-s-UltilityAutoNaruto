@@ -111,8 +111,8 @@ class SettingsService:
             return self._local
         return get_settings()
 
-    def get(self, section: str, key: str) -> str:
-        return self._get_setting().get(section, key, "")
+    def get(self, section: str, key: str, default: str = "") -> str:
+        return self._get_setting().get(section, key, default)
 
     def getint(self, section: str, key: str, default: int = 0) -> int:
         return self._get_setting().getint(section, key, default)
