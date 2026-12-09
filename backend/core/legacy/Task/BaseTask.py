@@ -339,6 +339,8 @@ class BaseTask(DefaultTransitionHandlers):
         # 2 - 等待状态，等待就绪
         self.config = config
         self._execution_thread = None
+        #: 本次运行的独立取消令牌（TaskExecutor 注入；旧直接 run() 路径为 None）
+        self._run_token = None
         self.task_name = task_name
         self.logger: Logger = parent_logger.getChild(self.task_name)
         self.base_priority = config.get_task_base_config(
@@ -573,7 +575,8 @@ class BaseTask(DefaultTransitionHandlers):
         """
         启动新线程执行execute避免阻塞进程
         """
-        # 重置停止标志
+        # 重置共享停止标志（旧路径兼容）。新路径的取消由 self._run_token 独立判断，
+        # 因此"新任务 clear 掉共享 event"不会抹掉被抢占任务的停止请求。
         self.operationer.stop_event.clear()  # 重置停止标志
         # 保存线程对象以便后续停止
         self.last_run_time = datetime.datetime.now(self.tz_info)
@@ -591,10 +594,16 @@ class BaseTask(DefaultTransitionHandlers):
         """
         self.stop_reason = reason or ""
         self.logger.info(f"正在请求停止任务: {self.task_name}")
+        token = getattr(self, "_run_token", None)
+        if token is not None:
+            token.cancel()
         self.operationer.stop_event.set()
 
     def _should_stop(self):
-        """检查是否收到停止请求"""
+        """检查是否收到停止请求（per-run token 优先，兼容旧共享 event）。"""
+        token = getattr(self, "_run_token", None)
+        if token is not None and token.is_cancelled():
+            return True
         return self.operationer.stop_event.is_set()
 
     # ------------------------------------------------------------------ #

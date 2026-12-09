@@ -38,6 +38,8 @@ class ScanLoop:
         # 防重入标志：`scan()` 正在执行时再次进入直接返回（`activation_manager`
         # 会在任务完成回调里回调 `service.scan()`，靠此标志避免重入）
         self.scanning = False
+        # 非阻塞锁替代"if self.scanning"的检查-置位竞态（2026-12 架构审阅 A4）
+        self._scan_lock = threading.Lock()
         self.thread = None
 
     @staticmethod
@@ -123,23 +125,27 @@ class ScanLoop:
         if not service.running:
             return
         if self.scanning:
+            # 兼容既有测试/扩展点：显式置位 scanning 时视为已在扫描
             return
-
-        # v0.18：框架级错误请求停机 —— 在扫描线程里真正 stop()（stop 会 join 任务线程，
-        # 不能在任务线程里调）
-        take_stop = getattr(service, "_take_framework_stop_request", None)
-        stop_reason = take_stop() if callable(take_stop) else ""
-        if stop_reason:
-            self.logger.warning("按框架级错误停止调度器：%s", stop_reason)
-            service.stop(stop_reason)
+        # 非阻塞锁：多个线程（扫描线程 / 任务完成回调 / activation_manager）
+        # 同时进入时只有一个能拿到，旧 `if self.scanning` 存在检查-置位竞态。
+        if not self._scan_lock.acquire(blocking=False):
             return
-
-        # v0.18：卡死恢复进行中 —— 不启动新任务（救援流程正在占用设备）
-        if getattr(service, "recovery_in_progress", False):
-            return
-
         self.scanning = True
         try:
+            # v0.18：框架级错误请求停机 —— 在扫描线程里真正 stop()（stop 会 join
+            # 任务线程，不能在任务线程里调）
+            take_stop = getattr(service, "_take_framework_stop_request", None)
+            stop_reason = take_stop() if callable(take_stop) else ""
+            if stop_reason:
+                self.logger.warning("按框架级错误停止调度器：%s", stop_reason)
+                service.stop(stop_reason)
+                return
+
+            # v0.18：卡死恢复进行中 —— 不启动新任务（救援流程正在占用设备）
+            if getattr(service, "recovery_in_progress", False):
+                return
+
             if service.run_once:
                 self.scan_once()
                 return
@@ -147,6 +153,7 @@ class ScanLoop:
             self.execute(self.plan(now))
         finally:
             self.scanning = False
+            self._scan_lock.release()
 
     # ---------------- 决策与执行分离（阶段 4 收尾） ----------------
 

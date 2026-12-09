@@ -105,29 +105,41 @@ class PriorityQueue(Generic[T]):
     def __init__(self):
         self.heap: List[T] = []
         self.task_dic: Dict[str, T] = {}
+        # 写者横跨扫描线程、任务完成回调线程、activation_manager；旧实现无锁，
+        # heap.remove/heapify/heappush 并发时会抛 ValueError: list.remove(x)。
+        self._lock = threading.RLock()
 
     def enqueue(self, item: T):
-        heapq.heappush(self.heap, item)
-        self.task_dic[item.task_name] = item
+        with self._lock:
+            heapq.heappush(self.heap, item)
+            self.task_dic[item.task_name] = item
 
     def is_empty(self) -> bool:
-        return len(self.heap) == 0
+        with self._lock:
+            return len(self.heap) == 0
 
     def get_task(self, task_name: str) -> Optional[T]:
-        return self.task_dic.get(task_name)
+        with self._lock:
+            return self.task_dic.get(task_name)
 
     def update_task_status(self, task_name: str, new_status: int) -> bool:
-        if task_name not in self.task_dic:
-            return False
-        task = self.task_dic[task_name]
-        task.current_status = new_status
-        self.heap.remove(task)
-        heapq.heapify(self.heap)
-        heapq.heappush(self.heap, task)
-        return True
+        with self._lock:
+            if task_name not in self.task_dic:
+                return False
+            task = self.task_dic[task_name]
+            task.current_status = new_status
+            try:
+                self.heap.remove(task)
+            except ValueError:
+                # 已经被并发移出：不重复报错，按"已更新状态"处理
+                pass
+            heapq.heapify(self.heap)
+            heapq.heappush(self.heap, task)
+            return True
 
     def get_tasks_by_status(self, status: int) -> List[T]:
-        return [task for task in self.heap if task.current_status == status]
+        with self._lock:
+            return [task for task in self.heap if task.current_status == status]
 
 
 # ===== 设备就绪等待（start 的有界重试）=====

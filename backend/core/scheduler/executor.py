@@ -5,6 +5,37 @@
 任务完成信号仍由 BaseTask 的 callback 回到调度器（保持向后兼容）。
 """
 import inspect
+import itertools
+import threading
+
+
+class RunToken:
+    """单次任务运行的取消令牌（2026-12 架构审阅 A4）。
+
+    旧实现只有一个共享 ``Operationer.stop_event``：抢占任务 A 时 set，
+    下一 tick 启动任务 B 时 ``BaseTask.run()`` 又 clear 掉，A 的停止请求被抹掉。
+    每次运行独立 token 后，A 的取消不会被 B 的重置影响。
+    """
+
+    _ids = itertools.count(1)
+
+    def __init__(self, task_name: str = ""):
+        self.task_name = task_name
+        self.run_id = next(self._ids)
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def __repr__(self) -> str:
+        return f"RunToken({self.task_name!r}, id={self.run_id}, cancelled={self.cancelled})"
 
 
 def _request_stop(task, reason: str) -> None:
@@ -39,14 +70,25 @@ class TaskExecutor:
         self.watchdog = watchdog
 
     def start_task(self, task):
-        """启动任务：将超时监视器交给任务后开始执行线程。"""
+        """启动任务：将超时监视器交给任务后开始执行线程。
+
+        为本次运行创建独立 RunToken，放在任务对象上（不改 40 个任务子类的
+        ``run(self)`` 签名）；``BaseTask._should_stop()`` 会优先检查它。
+        """
+        token = RunToken(getattr(task, "task_name", "") or "")
+        task._run_token = token
         if self.watchdog is not None:
             try:
                 self.watchdog.attach_task(task)
             except Exception as e:
                 if self.logger:
                     self.logger.warning(f"watchdog attach 失败: {e}")
-        task.run()
+        try:
+            task.run()
+        except Exception:
+            # 启动阶段异常也要把 token 标记掉，避免旧 token 残留影响下一次
+            token.cancel()
+            raise
 
     def stop_task(self, task, reason: str = ""):
         """停止任务（抢占 / 调度器停止 / 卡死处理时调用）。
@@ -61,6 +103,13 @@ class TaskExecutor:
             except Exception as e:
                 if self.logger:
                     self.logger.warning(f"watchdog detach 失败: {e}")
+        token = getattr(task, "_run_token", None)
+        if token is not None:
+            try:
+                token.cancel()
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"取消任务 token 失败: {e}")
         _request_stop(task, reason)
 
     def finish_task(self, task):
@@ -71,3 +120,8 @@ class TaskExecutor:
             except Exception as e:
                 if self.logger:
                     self.logger.warning(f"watchdog detach 失败: {e}")
+        # 任务结束：清掉本次 token；旧对象可能没有该属性
+        try:
+            task._run_token = None
+        except Exception:
+            pass
