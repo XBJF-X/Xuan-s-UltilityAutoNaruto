@@ -1,9 +1,18 @@
+import enum
 import logging
 import threading
 from typing import Any
 
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Control import Control, ControlMode, resolve_control_mode
+
+
+class ControlState(enum.Enum):
+    """控制实例状态（v0.19：ready 由 state 派生）。"""
+
+    EMPTY = "empty"
+    NOT_READY = "not_ready"
+    READY = "ready"
 
 
 class ControlManager:
@@ -29,10 +38,19 @@ class ControlManager:
         self.release()
 
     @property
-    def ready(self):
-        """统一的就绪判断（对外接口）"""
+    def state(self) -> ControlState:
+        """当前控制状态（单一只读快照）。"""
         with self._control_lock:
-            return (self.current_control is not None) and self.current_control.ready
+            control = self.current_control
+            if control is None:
+                return ControlState.EMPTY
+            return (ControlState.READY if getattr(control, "ready", False)
+                    else ControlState.NOT_READY)
+
+    @property
+    def ready(self):
+        """统一的就绪判断（对外接口，派生自 state）。"""
+        return self.state is ControlState.READY
 
     def create_control_instance(self):
         """初始化控制实例（U2 已弃用，统一创建 MiniTouch）。"""

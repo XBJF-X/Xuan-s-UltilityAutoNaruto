@@ -23,6 +23,14 @@ from backend.core.legacy.Control.adb_bootstrap import ensure_adb_device
 
 # 设备端 minitouch 可执行文件路径（minidevice 的推送目标）
 _MINITOUCH_REMOTE_PATH = "/data/local/tmp/minitouch"
+
+
+class MiniTouchState(Enum):
+    """MiniTouch 状态（v0.19：ready 由 state 派生）。"""
+
+    RELEASED = "released"
+    NO_CORE = "no_core"
+    READY = "ready"
 # 返回 DIR / FILE / MISSING：用于识别「被其他程序误创建成目录」的情况
 _MINITOUCH_PATH_STATE_CMD = (
     f"if [ -d {_MINITOUCH_REMOTE_PATH} ]; then echo DIR; "
@@ -558,9 +566,18 @@ class MiniTouch(Control):
 
     # ==================== 实现Control抽象基类必须方法 ====================
     @property
+    def state(self) -> MiniTouchState:
+        """当前状态（单一只读快照）。"""
+        if self._released:
+            return MiniTouchState.RELEASED
+        if self._mt_core is None:
+            return MiniTouchState.NO_CORE
+        return MiniTouchState.READY
+
+    @property
     def ready(self) -> bool:
-        """Control约束：就绪状态"""
-        return not self._released and self._mt_core is not None
+        """Control约束：就绪状态（派生自 state）。"""
+        return self.state is MiniTouchState.READY
 
     @property
     def core(self):

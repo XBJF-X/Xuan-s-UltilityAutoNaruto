@@ -12,6 +12,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.core.legacy.Clicker import Clicker, ClickerState  # noqa: E402
+from backend.core.legacy.Control.ControlManager import (  # noqa: E402
+    ControlManager, ControlState,
+)
+from backend.core.legacy.Control.MiniTouch import MiniTouch, MiniTouchState  # noqa: E402
 from backend.core.legacy.Device import Device, DeviceHealth  # noqa: E402
 from backend.runtime import ocr_runtime as rt  # noqa: E402
 
@@ -27,6 +31,36 @@ class DeviceHealthTest(unittest.TestCase):
         self.assertIs(device.health, DeviceHealth.DEGRADED)
         device.init_error = "截图实例初始化异常"
         self.assertIs(device.health, DeviceHealth.LOST)
+
+
+class ControlStateTest(unittest.TestCase):
+    def test_control_state_derives_ready(self):
+        manager = object.__new__(ControlManager)
+        manager._control_lock = threading.RLock()
+        manager.current_control = None
+        self.assertIs(manager.state, ControlState.EMPTY)
+        self.assertFalse(manager.ready)
+        manager.current_control = type("C", (), {"ready": True})()
+        self.assertIs(manager.state, ControlState.READY)
+        self.assertTrue(manager.ready)
+        manager.current_control.ready = False
+        self.assertIs(manager.state, ControlState.NOT_READY)
+        self.assertFalse(manager.ready)
+
+
+class MiniTouchStateTest(unittest.TestCase):
+    def test_state_derives_ready(self):
+        touch = object.__new__(MiniTouch)
+        touch._released = False
+        touch._mt_core = object()
+        self.assertIs(touch.state, MiniTouchState.READY)
+        self.assertTrue(touch.ready)
+        touch._mt_core = None
+        self.assertIs(touch.state, MiniTouchState.NO_CORE)
+        self.assertFalse(touch.ready)
+        touch._released = True
+        self.assertIs(touch.state, MiniTouchState.RELEASED)
+        self.assertFalse(touch.ready)
 
 
 class ClickerStateTest(unittest.TestCase):

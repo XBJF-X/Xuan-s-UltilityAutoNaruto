@@ -61,18 +61,19 @@ class Device:
         self.logger.debug("Device初始化完成...")
 
     @property
-    def device_ready(self):
-        # print(self.control_manager.ready, self.screen_manager.ready)
+    def health(self) -> DeviceHealth:
+        """统一健康快照；device_ready 由它派生，避免两套判断。"""
+        if getattr(self, "init_error", ""):
+            return DeviceHealth.LOST
         if self.control_manager is None or self.screen_manager is None:
-            return False
-        return self.control_manager.ready and self.screen_manager.ready
+            return DeviceHealth.DEGRADED
+        if self.control_manager.ready and self.screen_manager.ready:
+            return DeviceHealth.READY
+        return DeviceHealth.DEGRADED
 
     @property
-    def health(self) -> DeviceHealth:
-        """统一健康判断（不改变现有 device_ready 语义，供新调用方使用）。"""
-        if self.init_error:
-            return DeviceHealth.LOST
-        return DeviceHealth.READY if self.device_ready else DeviceHealth.DEGRADED
+    def device_ready(self):
+        return self.health is DeviceHealth.READY
 
     @property
     def screen_size(self):
