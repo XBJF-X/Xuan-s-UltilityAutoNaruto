@@ -157,6 +157,7 @@ class MiniTouch(Control):
                 )
                 # 初始化握手成功 = 输入通道真实可用；清掉上一轮/上一次失败的串口健康状态
                 control_health.report_ok("init-handshake", serial=self.serial)
+                self._remember_serial_profile()
                 return
             except InvalidResolution:
                 # 分辨率不符属配置问题，重试无意义，直接由上层报错
@@ -206,7 +207,19 @@ class MiniTouch(Control):
                 "建议把「助手设置-串口」改成它，免得每次启动都探测）",
                 self.serial, resolved)
             self.serial = resolved
+            self._remember_serial_profile()
         _ = note
+
+    def _remember_serial_profile(self) -> None:
+        """把实际串口写入设备档案（失败不影响启动）。"""
+        try:
+            from backend.runtime.device_profiles import remember_serial
+            config_path = getattr(self.config, "config_path", None)
+            config_id = str(getattr(config_path, "stem", "") or "")
+            if config_id:
+                remember_serial(config_id, self.serial)
+        except Exception as e:
+            self.logger.debug("记录设备档案失败（忽略）: %s", e)
 
     @staticmethod
     def _shell_text(device, command: str) -> str:
