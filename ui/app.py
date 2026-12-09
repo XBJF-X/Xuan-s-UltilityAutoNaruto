@@ -1117,9 +1117,13 @@ class MainWindow(QMainWindow):
         elif stopping:
             card.state = "stopping"
             self._status(f"{cid}：{snap.get('stop_message') or '正在停止调度器…'}")
+        elif start_error:
+            # 启动失败优先于 running：后端若因历史 bug 残留 running=True，也不能把
+            # 启动失败显示成“空闲/执行中”（2026-12-10 现场）。
+            card.state = "error"
         elif running:
             card.state = "running"
-        elif start_error or failed:
+        elif failed:
             card.state = "error"
         elif cid in self._was_running:
             # 用户口径：暂停 = 未运行 = "未启动"，不再单独一个"已暂停"灰态

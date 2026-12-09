@@ -299,7 +299,9 @@ class StartOutcomeTest(unittest.TestCase):
         src = (_PROJECT_ROOT / "backend" / "services" / "scheduler_service.py").read_text(
             encoding="utf-8")
         self.assertIn("def start_with_outcome", src)
-        self.assertIn("return self.start_with_outcome().ok", src)
+        self.assertIn("outcome = self.start_with_outcome()", src)
+        self.assertIn("_mark_start_failed()", src,
+                      "start() 失败时必须收敛 running 快照，不能只改 self.running")
         self.assertTrue(hasattr(mod, "StartOutcome"))
         self.assertTrue(hasattr(mod, "DEVICE_READY_MAX_ATTEMPTS"))
 

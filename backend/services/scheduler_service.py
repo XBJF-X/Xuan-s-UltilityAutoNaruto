@@ -799,13 +799,34 @@ class SchedulerService:
     # 公开接口
     # ================================================================
 
+    def _mark_start_failed(self) -> None:
+        """启动失败/取消时把**两个状态源**同时收敛。
+
+        2026-12-10 现场：就绪门禁失败只置了 ``self.running=False``，没有清
+        ``TaskStateStore`` 的 running 快照；前端读到 running=True + 无当前任务，
+        于是显示“空闲”，暂停后又被旧快照拉回“空闲”。这里统一收敛。
+        """
+        self.running = False
+        try:
+            self.task_state_store.mark_running(False)
+            self.task_state_store.reset_tasks()
+        except Exception as e:
+            self.logger.debug("收敛启动失败状态失败（继续走生命周期收尾）: %s", e)
+
     def start(self) -> bool:
         """启动调度器（兼容旧调用：只关心成功/失败）。
 
         需要区分"正在启动中 / 版本被拦 / 设备未就绪 / 环境检测未通过"时用
         :meth:`start_with_outcome`（API 层据此返回 409 或带原因的 400）。
         """
-        return self.start_with_outcome().ok
+        outcome = self.start_with_outcome()
+        if not outcome.ok and not outcome.already_running:
+            self._mark_start_failed()
+            if outcome.code == START_CODE_CANCELLED:
+                self._finish_lifecycle("start")
+            else:
+                self._finish_lifecycle("start", error=outcome.detail or outcome.code)
+        return outcome.ok
 
     # ---------------------------------------------------------------- 异步启停
     def _set_phase(self, kind: str, phase: str, message: str = "",
@@ -833,6 +854,14 @@ class SchedulerService:
         """
         phase = f"{kind}:failed" if error else f"{kind}:done"
         message = f"{'启动' if kind == 'start' else '停止'}失败: {error}" if error else ""
+        if error:
+            # 直接 start()/stop() 路径可能没有前置 _set_phase，SchedulerState 的
+            # last_kind 还是空，收尾会把 start_error/stop_error 吞掉。先显式写一次
+            # 带 kind 的失败阶段，确保错误在最终快照里可见（不额外推送）。
+            try:
+                self.task_state_store.set_lifecycle(kind, phase, message, error)
+            except Exception:
+                pass
         try:
             self.task_state_store.set_lifecycle("", phase, message, error)
         except Exception:
@@ -886,15 +915,15 @@ class SchedulerService:
                 self._finish_lifecycle("start")
             elif outcome.code == START_CODE_CANCELLED:
                 # 启动中取消：按正常 start:done 收尾，不写错误条/不弹失败提示
-                self.running = False
+                self._mark_start_failed()
                 self._finish_lifecycle("start")
             else:
                 # 兜底：任何失败分支都不能让 running 保持 True（否则前端永远"启动中"）
-                self.running = False
+                self._mark_start_failed()
                 self._finish_lifecycle("start", error=outcome.detail or outcome.code)
         except Exception as e:                       # 线程内异常不能静默
             self.logger.error("后台启动线程异常: %s", e, exc_info=True)
-            self.running = False
+            self._mark_start_failed()
             self._finish_lifecycle("start", error=f"{type(e).__name__}: {e}")
         finally:
             with self._life_lock:
@@ -1120,12 +1149,12 @@ class SchedulerService:
             if cancelled:
                 # 用户在“启动中”点了取消：走正常停止收尾，不能算启动失败
                 self.logger.info("启动就绪等待被取消：%s", ready_msg)
-                self.running = False
+                self._mark_start_failed()
                 self._release_device()
                 return StartOutcome(ok=False, code=START_CODE_CANCELLED,
                                     detail=ready_msg)
             self.logger.error("启动就绪门禁未通过：%s", ready_msg)
-            self.running = False
+            self._mark_start_failed()
             self._release_device()
             return StartOutcome(ok=False, code=START_CODE_GAME_NOT_READY,
                                 detail=ready_msg)
