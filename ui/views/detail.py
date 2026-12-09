@@ -239,8 +239,13 @@ class DetailPage(QWidget):
         set_prop(self.status, "tag", tag)
         running = data.state in ("running", "starting")
         self._apply_toggle(running)
-        # starting / stopping 期间都禁用这个合并按钮，避免连点
-        self.btn_toggle.setEnabled(data.state not in ("starting", "stopping"))
+        # 2026-12-09：启动中允许点「取消启动」（之前 starting 也禁用，
+        # 导致启动就绪门禁最长 90s 期间用户完全暂停不了）；停止中仍禁用避免连点。
+        self.btn_toggle.setEnabled(data.state != "stopping")
+        if data.state == "starting":
+            self.btn_toggle.setToolTip("取消启动调度器")
+        elif data.state == "stopping":
+            self.btn_toggle.setToolTip("正在停止调度器…")
         # 进入卡片默认恢复"自动滚动"（用户反馈：日志面板默认应该自动滚动）
         self.logs.reset_follow()
         self.set_preview_state(data.state)

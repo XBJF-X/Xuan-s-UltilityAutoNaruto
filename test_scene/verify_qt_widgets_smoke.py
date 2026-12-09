@@ -199,6 +199,13 @@ class DetailPageTest(unittest.TestCase):
             page.set_card(CardData("Config_1", "玄不救非", "account", "idle"))
             self.assertFalse(page.is_running())
             self.assertIn("启动", page.btn_toggle.toolTip())
+            # 2026-12-09：启动中就绪门禁最长 90s，必须允许取消启动
+            start_card = CardData("Config_1", "玄不救非", "account", "starting")
+            page.set_card(start_card)
+            self.assertTrue(page.btn_toggle.isEnabled(), "启动中必须允许取消")
+            self.assertIn("取消", page.btn_toggle.toolTip())
+            page.set_card(CardData("Config_1", "玄不救非", "account", "stopping"))
+            self.assertFalse(page.btn_toggle.isEnabled(), "停止中仍禁用避免连点")
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
 
             page.load_tasks(demo_tasks_for("Config_1"))
