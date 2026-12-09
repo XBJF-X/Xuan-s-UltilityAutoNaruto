@@ -38,7 +38,7 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 import cv2
 import numpy as np
 
-from backend.core.control_health import control_health
+from backend.core.control_health import control_health, resolve_control_serial
 
 if TYPE_CHECKING:
     from backend.core.legacy.Config import Config
@@ -317,19 +317,9 @@ class TimeoutWatchdog:
 
         优先取**控制实例自己的 serial**：MuMu 端口被占自动 +1 时，实际串口与
         配置里的不同（`MiniTouch.serial` 会改成实际值），用配置值会查错桶。
+        解析逻辑与 recovery 共用 `resolve_control_serial`，避免两套口径。
         """
-        try:
-            manager = getattr(self.device, "control_manager", None)
-            control = manager.get_current_control() if manager is not None else None
-            serial = str(getattr(control, "serial", "") or "")
-            if serial:
-                return serial
-        except Exception:
-            pass
-        try:
-            return str(getattr(self.device, "serial", "") or "")
-        except Exception:
-            return ""
+        return resolve_control_serial(self.device)
 
     def suspend_remaining(self) -> float:
         return max(0.0, self._suspended_until - time.monotonic())

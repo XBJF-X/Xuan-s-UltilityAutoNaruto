@@ -1,5 +1,6 @@
 import datetime
 import functools
+import json
 import logging
 import threading
 import time
@@ -128,6 +129,7 @@ def handle_task_exceptions(func):
         started_at = time.perf_counter()
         self._reset_execute_log_state()
         self.logger.info(self._describe_execute_start())
+        self._log_execute_context()
         self.last_execute_error = None
         self.last_failure = None
         before_next_execute_ts = self.config.get_task_base_config(
@@ -555,6 +557,37 @@ class BaseTask(DefaultTransitionHandlers):
             parts.append("最长执行="
                          f"{_format_duration(self.task_max_duration.total_seconds())}")
         return " | ".join(parts)
+
+    def _log_execute_context(self) -> None:
+        """每次执行开始前打印任务执行参数/执行进度（DEBUG，便于排查分支与进度）。
+
+        只打印任务参数与进度，不打印账号密码/PAT 等配置；配置缺失/旧式测试桩
+        没有 ``get_task_config`` 时静默跳过，绝不因诊断日志影响任务执行。
+        """
+        getter = getattr(self.config, "get_task_config", None)
+        if not callable(getter):
+            return
+        try:
+            task_cfg = getter(self.task_name) or {}
+            if not isinstance(task_cfg, dict):
+                return
+            raw_params = task_cfg.get("执行参数") or {}
+            params = {}
+            if isinstance(raw_params, dict):
+                for key, spec in raw_params.items():
+                    params[key] = (spec.get("当前值")
+                                   if isinstance(spec, dict) else spec)
+            raw_progress = task_cfg.get("执行进度") or {}
+            progress = dict(raw_progress) if isinstance(raw_progress, dict) else {}
+            self.logger.debug(
+                "[执行上下文] 任务=%s | 执行参数=%s | 执行进度=%s",
+                self.task_name,
+                json.dumps(params, ensure_ascii=False, default=str),
+                json.dumps(progress, ensure_ascii=False, default=str),
+            )
+        except Exception as e:
+            # 诊断日志是"尽力而为"：读取失败不能影响任务执行
+            self.logger.debug("读取任务执行上下文失败（忽略）: %s", e)
 
     def _describe_next_execute(self) -> str:
         """下次执行时间文本（仅用于日志；读取失败降级为"未知"，不影响调度）。"""

@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.core.control_health import ControlHealthBus, control_health  # noqa: E402
+from backend.core.legacy.Device import Device  # noqa: E402
 from backend.services.watchdog_service import (  # noqa: E402
     FreezeLevel, TimeoutWatchdog, _level_name,
 )
@@ -131,6 +132,25 @@ class BusTest(unittest.TestCase):
         self.bus.reset("s1")
         self.assertTrue(self.bus.snapshot("s1").ok)
         self.assertFalse(self.bus.snapshot("s2").ok)
+
+    def test_global_ok_does_not_clear_serial_failure(self):
+        """无串口上报不能把某个串口的失败洗白（生产恢复读串口桶）。"""
+        self.bus.report_fail("A 断了", "click", serial="s1")
+        self.bus.report_ok("click")                 # 空串桶
+        self.assertFalse(self.bus.snapshot("s1").ok)
+        self.assertFalse(self.bus.snapshot().ok, "聚合读取也必须看到 s1 的失败")
+        self.assertTrue(self.bus.snapshot("s2").ok)
+
+    def test_snapshot_all_and_aggregate(self):
+        self.bus.report_fail("A", serial="s1")
+        self.bus.report_fail("B", serial="s2")
+        all_snaps = self.bus.snapshot_all()
+        self.assertEqual(set(all_snaps), {"s1", "s2"})
+        agg = self.bus.aggregate()
+        self.assertFalse(agg.ok)
+        self.assertIn("s1", agg.reason)
+        self.assertIn("s2", agg.reason)
+        self.assertEqual(agg.rebuilds, 0)
 
 
 class WatchdogControlTest(unittest.TestCase):
@@ -495,6 +515,76 @@ class StormSuppressionTest(unittest.TestCase):
         size_warns = [t for t in dev.logger.texts("WARNING") if "使用默认分辨率" in t]
         self.assertEqual(len(size_warns), 1,
                          f"坐标换算的告警也要边沿触发，实际 {len(size_warns)} 条")
+
+
+class SerialRecoveryRegressionTest(unittest.TestCase):
+    """恢复流程必须读设备串口桶，不能读空串桶/聚合桶误判。"""
+
+    def setUp(self):
+        control_health.reset()
+        self.addCleanup(control_health.reset)
+
+    def _event(self):
+        from backend.services.watchdog_service import FreezeEvent
+        return FreezeEvent(level=FreezeLevel.CONTROL_LOST, task_name="任务集会所",
+                           scene_name="主场景", static_seconds=0.0,
+                           detail="输入通道失效 6s：连接已断开")
+
+    def _service(self):
+        logger = _Logger()
+        service = _FakeService(logger)
+        device = object.__new__(Device)
+        device.serial = "emulator-5554"
+
+        class _Control:
+            serial = "emulator-5554"
+            ready = True
+
+        class _Manager:
+            ready = True
+
+            def get_current_control(self):
+                return _Control()
+
+        device.control_manager = _Manager()
+        service.device = device
+        return service
+
+    def test_global_ok_does_not_recover_serial_failure(self):
+        """旧 bug：恢复读空桶 → 全局 healthy 立即返回；现在必须等待串口桶。"""
+        from backend.services.scheduler import recovery as recovery_mod
+
+        service = self._service()
+        controller = recovery_mod.RecoveryController(service)
+        controller._probe_environment = lambda: recovery_mod.EnvironmentSnapshot(
+            screen_ok=True, control_ok=False, foreground="", foreground_query_failed=False,
+            detail="fake")
+        control_health.report_fail("A 断了", "click", serial="emulator-5554")
+        threading.Timer(0.1, lambda: control_health.report_ok("click")).start()
+        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
+        recovery_mod.CONTROL_RECOVER_TIMEOUT = 0.5
+        try:
+            self.assertFalse(controller._recover_control(self._event()))
+        finally:
+            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
+        self.assertFalse(control_health.snapshot("emulator-5554").ok)
+
+    def test_recovers_when_serial_bucket_flips_ok(self):
+        from backend.services.scheduler import recovery as recovery_mod
+
+        service = self._service()
+        controller = recovery_mod.RecoveryController(service)
+        control_health.report_fail("A 断了", "click", serial="emulator-5554")
+        threading.Timer(
+            0.15,
+            lambda: control_health.report_ok("rebuild-handshake", serial="emulator-5554"),
+        ).start()
+        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
+        recovery_mod.CONTROL_RECOVER_TIMEOUT = 2.0
+        try:
+            self.assertTrue(controller._recover_control(self._event()))
+        finally:
+            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
 
 
 if __name__ == "__main__":

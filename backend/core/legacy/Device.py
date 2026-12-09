@@ -1,6 +1,7 @@
 import enum
 import logging
 import time
+from dataclasses import dataclass
 
 from backend.core.frame_hub import frame_hub
 from backend.core.legacy.Config import Config
@@ -17,6 +18,18 @@ class DeviceHealth(enum.Enum):
     READY = "ready"          # 控制 + 截图都可用
     DEGRADED = "degraded"    # 初始化过，但当前控制/截图不可用
     LOST = "lost"            # 初始化失败（init_error 非空）
+
+
+@dataclass
+class ReconnectResult:
+    """`Device.reconnect()` 的结构化结果（bool 兼容入口之外的可诊断信息）。"""
+
+    ok: bool = False
+    screen_recreated: bool = False
+    control_reconnected: bool = False
+    capture_attempts: int = 0
+    control_ready: bool = False
+    error: str = ""
 
 
 class Device:
@@ -43,6 +56,8 @@ class Device:
         self.frame_sink = None
         # 初始化失败原因（供调度器 start_with_outcome 的错误提示使用）
         self.init_error = ""
+        # 最近一次 reconnect() 的结构化结果（bool 入口之外供恢复链诊断）
+        self.last_reconnect_result: ReconnectResult | None = None
         # "分辨率回退"告警的边沿标记（控制实例失效时避免高频刷屏）
         self._size_warned = False
         try:
@@ -205,33 +220,66 @@ class Device:
             return False
 
     def reconnect(self) -> bool:
-        """模拟器重启后重建截图/控制连接，并做一次可用性校验。
+        """模拟器重启后重建截图/控制连接，并做可用性校验。
+
+        恢复链专用：不是“启动就绪”的通用重试（启动由 DeviceReadiness 负责）。
+        本方法负责重建截图/控制组件，并用**新帧**连续校验 3 次；每次失败短退避，
+        3 次都失败才返回 False。
 
         Returns:
             bool: 截图连续成功 3 次且控制实例就绪才算重连成功。
         """
-        screen_ok = False
-        control_ok = False
+        result = ReconnectResult()
+        self.last_reconnect_result = result
+
         try:
-            screen_ok = bool(self.screen_manager.recreate())
+            result.screen_recreated = bool(self.screen_manager.recreate())
         except Exception as e:
-            self.logger.error(f"重建截图实例失败: {e}")
+            result.error = f"重建截图实例失败: {e}"
+            self.logger.error(result.error)
+
         try:
-            control_ok = bool(self.control_manager.reconnect())
+            result.control_reconnected = bool(self.control_manager.reconnect())
         except Exception as e:
-            self.logger.error(f"重建控制实例失败: {e}")
-        if not (screen_ok and control_ok):
-            self.logger.error("模拟器重连失败：截图=%s 控制=%s", screen_ok, control_ok)
+            result.error = f"重建控制实例失败: {e}"
+            self.logger.error(result.error)
+
+        if not (result.screen_recreated and result.control_reconnected):
+            if not result.error:
+                result.error = (f"截图重建={result.screen_recreated}，"
+                                f"控制重建={result.control_reconnected}")
+            self.logger.error("模拟器重连失败：截图=%s 控制=%s",
+                              result.screen_recreated, result.control_reconnected)
             return False
+
         for attempt in range(1, 4):
+            result.capture_attempts = attempt
             try:
-                if self.screen_cap() is None:
+                # 必须用新帧：默认 allow_reuse=True 可能复用 frame_hub 里重启前的旧帧
+                if self.screen_cap(allow_reuse=False) is None:
                     raise RuntimeError("截图为空")
             except Exception as e:
-                self.logger.warning(f"重连校验第 {attempt}/3 次截图失败: {e}")
-                return False
-        self.logger.info("模拟器重连完成（截图 3 次成功 + 控制实例就绪）")
-        return True
+                result.error = f"截图校验第 {attempt}/3 次失败: {e}"
+                self.logger.warning(result.error)
+                if attempt < 3:
+                    time.sleep(0.3)
+                continue
+            manager = getattr(self, "control_manager", None)
+            result.control_ready = bool(getattr(manager, "ready", False))
+            if not result.control_ready:
+                result.error = f"截图校验第 {attempt}/3 次通过，但控制实例未就绪"
+                self.logger.warning(result.error)
+                if attempt < 3:
+                    time.sleep(0.3)
+                continue
+            result.ok = True
+            result.error = ""
+            self.logger.info("模拟器重连完成（截图 %d 次成功 + 控制实例就绪）",
+                             attempt)
+            return True
+
+        self.logger.error("模拟器重连失败：%s", result.error or "截图/控制校验未通过")
+        return False
 
     def app_start(self):
         # 启动应用

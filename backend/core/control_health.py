@@ -21,6 +21,17 @@
 如果只存一份全局状态，A 的 minitouch 挂了会把 B 的任务也判成"输入通道失效"。
 因此按 ``serial`` 分桶（未给 serial 时落 ``""`` 桶，兼容单配置/测试）。
 
+## 读取语义（v0.19.1 修复）
+
+* ``snapshot(serial)``：**按串口**读取；生产路径必须传串口；
+* ``snapshot()`` / ``snapshot("")``：**聚合**所有桶（任一桶失败即失败），
+  仅用于兼容旧调用/诊断，不再把"空桶"当成"全局健康"；
+* ``snapshot_all()``：全部串口快照，供 API/日志展示。
+
+旧实现 ``snapshot()`` 读空串桶，而 MiniTouch 按串口写入 → 恢复流程永远看到
+"健康"，327 次 CONTROL_LOST 全部立即"恢复（重建 0 次）"。聚合语义保证
+空串读取至少不会漏掉真实失败。
+
 ## 语义
 
 * ``ok``：该串口最近一次操作成功（或从未失败过）；
@@ -134,14 +145,59 @@ class ControlHealthBus:
                 entry.streak = 0
 
     # ---------------- 读取 ----------------
-    def snapshot(self, serial: str = "") -> ControlHealth:
+    def snapshot(self, serial: str | None = None) -> ControlHealth:
+        """读取健康快照。
+
+        - ``serial`` 非空：只读该串口；
+        - ``serial`` 为 ``None``/空：聚合所有串口（任一失败即失败）。
+
+        生产路径（watchdog / recovery）应显式传串口；聚合只作为兼容与兜底。
+        """
+        key = str(serial or "")
+        if not key:
+            return self.aggregate()
         with self._lock:
-            entry = self._entries.get(str(serial or ""))
+            entry = self._entries.get(key)
             if entry is None:
                 # 没有该串口的记录：健康（"从没失败过"）
                 return ControlHealth(ok=True, reason="", since=time.monotonic(),
                                      streak=0, rebuilds=0)
             return entry.snapshot()
+
+    def snapshot_all(self) -> dict[str, ControlHealth]:
+        """所有串口的健康快照（串口 -> 快照）。"""
+        with self._lock:
+            entries = list(self._entries.items())
+        return {serial: entry.snapshot() for serial, entry in entries}
+
+    def aggregate(self) -> ControlHealth:
+        """聚合所有串口：任一桶失败即失败。
+
+        没有记录时视为健康（进程刚启动/单配置测试）。
+        """
+        with self._lock:
+            entries = list(self._entries.items())
+        if not entries:
+            return ControlHealth(ok=True, reason="", since=time.monotonic(),
+                                 streak=0, rebuilds=0)
+        total_rebuilds = sum(entry.rebuilds for _serial, entry in entries)
+        failing = [(serial, entry) for serial, entry in entries if not entry.ok]
+        if not failing:
+            return ControlHealth(ok=True, reason="", since=time.monotonic(),
+                                 streak=0, rebuilds=total_rebuilds)
+        # 以最早失败的时间作为聚合 since；原因带上串口，便于日志定位
+        first = min(failing, key=lambda item: item[1].since)[1]
+        reasons: list[str] = []
+        for serial, entry in failing:
+            reason = entry.reason or "输入通道不可用"
+            reasons.append(f"{serial or '默认'}: {reason}")
+        return ControlHealth(
+            ok=False,
+            reason="；".join(dict.fromkeys(reasons)),
+            since=first.since,
+            streak=max(entry.streak for _serial, entry in failing),
+            rebuilds=total_rebuilds,
+        )
 
     @property
     def ok(self) -> bool:
@@ -156,8 +212,29 @@ class ControlHealthBus:
         }
 
 
+def resolve_control_serial(device) -> str:
+    """解析设备当前控制通道的实际串口。
+
+    优先控制实例自己的 serial（MuMu 端口 +1 时配置值可能已过时），
+    回退 ``device.serial``。任何异常返回空串，由调用方决定聚合/失败。
+    """
+    try:
+        manager = getattr(device, "control_manager", None)
+        control = manager.get_current_control() if manager is not None else None
+        serial = str(getattr(control, "serial", "") or "")
+        if serial:
+            return serial
+    except Exception:
+        pass
+    try:
+        return str(getattr(device, "serial", "") or "")
+    except Exception:
+        return ""
+
+
 #: 进程级单例（MiniTouch 写、watchdog 读）
 control_health = ControlHealthBus()
 
 
-__all__ = ["ControlHealth", "ControlHealthBus", "control_health"]
+__all__ = ["ControlHealth", "ControlHealthBus", "control_health",
+           "resolve_control_serial"]

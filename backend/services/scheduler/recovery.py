@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from backend.core.control_health import control_health
+from backend.core.control_health import control_health, resolve_control_serial
 from backend.core.legacy.Exceptions import STOP_REASON_FROZEN, STOP_REASON_STUCK
 from backend.services.watchdog_service import FreezeLevel, _level_name
 
@@ -304,30 +304,44 @@ class RecoveryController:
         * **不重启游戏/模拟器**（那是画面恢复的手段，对输入通道无效且代价大）；
         * minitouch 自己有 3/6/12→30s 退避重建，这里只是"等它"；
         * 超过预算仍不可用 → 记 ERROR + 停调度器（不能点就等于跑不了）。
+
+        v0.19.1 修复：必须按**设备实际串口**读取健康总线。旧实现读空串桶，
+        空桶永远健康 → 恢复流程立即返回，327 次 CONTROL_LOST 全部"重建 0 次已恢复"。
         """
-        self.logger.warning("[恢复] 输入通道失效 → 已停止执行中的任务，等待 minitouch 自愈")
+        serial = resolve_control_serial(self.device)
+        serial_text = serial or "聚合"
+        self.logger.warning(
+            "[恢复] 输入通道失效 → 已停止执行中的任务，等待 minitouch 自愈"
+            "（串口=%s）", serial_text)
         deadline = time.monotonic() + CONTROL_RECOVER_TIMEOUT
+        snap = control_health.snapshot(serial)
         while time.monotonic() < deadline:
-            snap = control_health.snapshot()
-            if snap.ok:
-                self.logger.info("[恢复] 输入通道已恢复（重建 %d 次），任务将在下一轮扫描继续",
-                                 snap.rebuilds)
+            snap = control_health.snapshot(serial)
+            manager = getattr(self.device, "control_manager", None)
+            # 没有 device/manager 的测试桩：只按健康总线判断，保持兼容
+            control_ready = (True if manager is None
+                             else bool(getattr(manager, "ready", False)))
+            if snap.ok and control_ready:
+                self.logger.info(
+                    "[恢复] 输入通道已恢复（串口=%s，重建 %d 次），任务将在下一轮扫描继续",
+                    serial_text, snap.rebuilds)
                 return True
             if self._shutdown_pending():
                 return False
             time.sleep(1.0)
 
-        snap = control_health.snapshot()
         # 输入通道坏不代表模拟器一定坏：若截图也失败/设备未就绪，先尝试重启模拟器；
         # 若截图正常，则保持原语义（停调度器 + 通知），不为纯 MiniTouch 问题重启模拟器。
         env = self._probe_environment()
-        self.logger.info("[恢复] 输入通道恢复超时后环境检查：%s", env.detail)
+        self.logger.info("[恢复] 输入通道恢复超时后环境检查（串口=%s）：%s",
+                         serial_text, env.detail)
         if not env.screen_ok:
             self.logger.warning(
                 "[恢复] 输入通道不可用且截图失败，尝试重启模拟器")
             if self._restart_emulator():
                 return True
-        detail = (f"输入通道不可用（{snap.reason or 'minitouch 重建失败'}，"
+        detail = (f"输入通道不可用（串口={serial_text}，"
+                  f"{snap.reason or 'minitouch 重建失败'}，"
                   f"已等待 {CONTROL_RECOVER_TIMEOUT:.0f}s），已停止调度器。"
                   f"请检查模拟器/ADB 后重试")
         # `_fail()` 内已有"记录失败条 → 桌面通知 → 推送快照 → request_stop（停调度器）"，

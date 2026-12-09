@@ -59,7 +59,11 @@ class _FakeConfig:
         self.base = {"下次执行时间": 0}
         self.config_type = config_type
         self.execute_params = {}
+        self.task_cfg = {}
         self.settings = {"用户名": "verify_user", "错误自动截图": True}
+
+    def get_task_config(self, task_name):
+        return self.task_cfg
 
     def get_task_base_config(self, task_name, key, default=None):
         if key in self.base:
@@ -175,6 +179,29 @@ class ExecutionLogTest(unittest.TestCase):
         self.assertEqual(task.callback_calls, 1, "结束必须回调调度器")
         self.assertGreater(task.config.base["下次执行时间"], 0,
                            "完成后应写入下次执行时间")
+
+    def test_execute_context_debug_logs_params_and_progress(self):
+        """每次执行开始前 DEBUG 打印任务参数/进度，便于排查分支与进度。"""
+        cfg = _FakeConfig()
+        cfg.task_cfg = {
+            "执行参数": {
+                "购买次数": {"当前值": 3},
+                "是否扫荡": {"当前值": True},
+            },
+            "执行进度": {"当前次数": 1, "上次完成日期": "2026-12-09"},
+        }
+        task = _BodyTask(_raise(TaskCompleted("任务执行完成")), config=cfg)
+        with self.assertLogs("verify.task", level=logging.DEBUG) as cm:
+            task._execute()
+        logs = "\n".join(cm.output)
+        self.assertIn("[执行上下文]", logs)
+        self.assertIn("购买次数", logs)
+        self.assertIn("3", logs)
+        self.assertIn("是否扫荡", logs)
+        self.assertIn("当前次数", logs)
+        self.assertIn("上次完成日期", logs)
+        # 敏感配置不进入执行上下文
+        self.assertNotIn("verify_user", logs)
 
     def test_force_trigger_in_start_log(self):
         """立即执行/被激活：开始日志标注触发方式与"跳过窗口校验"（不再每轮重复）"""

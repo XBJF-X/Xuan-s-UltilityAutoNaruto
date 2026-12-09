@@ -155,6 +155,8 @@ class MiniTouch(Control):
                 self.logger.info(
                     f"MiniTouch 初始化成功 | 分辨率:{self.screen_size[0]}x{self.screen_size[1]},最大连接数:{self.max_contacts},最大压力:{self.max_pressure}"
                 )
+                # 初始化握手成功 = 输入通道真实可用；清掉上一轮/上一次失败的串口健康状态
+                control_health.report_ok("init-handshake", serial=self.serial)
                 return
             except InvalidResolution:
                 # 分辨率不符属配置问题，重试无意义，直接由上层报错
@@ -491,6 +493,9 @@ class MiniTouch(Control):
                 self._reconnect_streak = 0
                 self._last_reconnect_at = 0.0
                 control_health.report_rebuild(True, serial=self.serial)
+                # 重建 + 存活校验 + 二次握手都通过 = 输入通道已可用；
+                # 不能只记 rebuilds，否则恢复流程等不到 ok 证据。
+                control_health.report_ok("rebuild-handshake", serial=self.serial)
                 self.logger.info("MiniTouch 重建成功")
                 return True
             except Exception as e:
