@@ -490,6 +490,44 @@ def backup_for_hot_update(project_root: Path):
         return None
 
 
+def restore_hot_update_backup(project_root: Path, backup_dir: Path | None,
+                              planned_relpaths: list[str]) -> tuple[int, list[str]]:
+    """失败自动还原：只回滚本次更新清单里、且备份中存在的文件。
+
+    - 备份里没有的目标（本次新增文件）→ 删除，避免半新半旧；
+    - 备份里有的目标 → copy2 回原路径；
+    - 返回 (还原数, 失败列表)；调用方负责把失败信息写进错误状态。
+    """
+    if backup_dir is None:
+        return 0, ["没有 .update_backup（更新前备份失败）"]
+    restored = 0
+    failed: list[str] = []
+    for rel_text in planned_relpaths:
+        rel = Path(rel_text)
+        src = backup_dir / rel
+        dst = project_root / rel
+        try:
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                restored += 1
+            elif dst.is_file() and (rel.parts and rel.parts[0] == "backend"):
+                # 本次新增的 backend 文件：旧版本没有，回滚时删除
+                dst.unlink()
+                restored += 1
+        except Exception as e:
+            failed.append(f"{rel_text}（{type(e).__name__}: {e}）")
+    # database.db 走独立 .bak（不在 backend 备份里）；只有本次更新包含它才回滚
+    bak = project_root / "src" / "database.db.bak"
+    if "src/database.db" in planned_relpaths and bak.is_file():
+        try:
+            shutil.copy2(bak, project_root / "src" / "database.db")
+            restored += 1
+        except Exception as e:
+            failed.append(f"src/database.db（{type(e).__name__}: {e}）")
+    return restored, failed
+
+
 # ============================================================
 # 应用更新（后台线程 + 进度轮询）
 # ============================================================
@@ -882,7 +920,7 @@ def do_apply_update(target_sha: Optional[str] = None,
         verify_update_integrity(src_dir, pf, expected_sha=target)
 
         # ---- 2.4 热更新前备份 backend + frontend/dist（失败可回滚）----
-        backup_for_hot_update(project_root)
+        backup_dir = backup_for_hot_update(project_root)
 
         # ---- 2.5 释放数据库文件占用（Windows 下 SQLite 连接会锁定文件，覆盖前必须释放）----
         # 更新完成后提示用户重启程序；重启后 ResourceDBManager 会自动重建连接读取新库
@@ -921,6 +959,7 @@ def do_apply_update(target_sha: Optional[str] = None,
         copied = 0
         failed_files: list[str] = []
         expected_files: dict[str, str] = {}
+        replacement_started = bool(planned)
         for i, (rel, src_file) in enumerate(planned):
             dst = project_root / rel
             # 场景资源数据库覆盖前自动备份（保护用户本地编辑；同名 .bak 保留一份）
@@ -986,7 +1025,21 @@ def do_apply_update(target_sha: Optional[str] = None,
         )
     except Exception as e:
         logger.error("热更新失败: %s", e, exc_info=e)
-        set_update_status(phase="error", percent=0, running=False, message=f"更新失败：{e}", error=str(e))
+        restore_note = ""
+        if locals().get("replacement_started") and locals().get("backup_dir") is not None:
+            try:
+                restored, failed_restore = restore_hot_update_backup(
+                    project_root, backup_dir,
+                    [rel.as_posix() for rel, _ in locals().get("planned", [])])
+                if restored:
+                    restore_note = f"；已自动还原 {restored} 个文件"
+                if failed_restore:
+                    restore_note += f"；{len(failed_restore)} 个文件还原失败，请用回滚包手动恢复"
+            except Exception as restore_error:
+                logger.error("更新失败后自动还原异常: %s", restore_error, exc_info=restore_error)
+                restore_note = "；自动还原异常，请用回滚包手动恢复"
+        set_update_status(phase="error", percent=0, running=False,
+                          message=f"更新失败：{e}{restore_note}", error=str(e))
 
 
 def do_apply_release_update() -> None:
