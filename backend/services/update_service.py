@@ -98,19 +98,14 @@ PLATFORMS = {"github": PLATFORM_GITHUB, "gitee": PLATFORM_GITEE}
 # auto 时按此顺序尝试（github 优先；失败自动降级 gitee 兜底）
 AUTO_PLATFORM_ORDER = ("github", "gitee")
 
-# ===== 更新进度状态（前端轮询） =====
-UPDATE_STATUS: dict = {
-    "running": False,
-    "mode": "",            # update / rollback（前端据此切换文案）
-    "branch": "",          # 本次热更新拉取的分支（空 = 默认分支）
-    "target_sha": "",      # 本次操作的目标提交
-    "phase": "",          # downloading / extracting / replacing / writing-version / done / error
-    "percent": 0,
-    "message": "",
-    "error": "",
-    "output": None,       # 更新解压根目录
-}
-STATUS_LOCK = threading.Lock()
+# ===== 更新进度状态（前端轮询；v0.19 单一 UpdateState） =====
+# 兼容既有 `UPDATE_STATUS.update(...)` / `dict(UPDATE_STATUS)` / 对象身份断言；
+# 实际数据由 core.update_state.update_state 持有，回滚服务共用同一对象。
+from backend.core.update_state import (  # noqa: E402
+    STATUS_LOCK,
+    UPDATE_STATUS,
+    update_state,
+)
 
 # 更新链路必须校验 TLS 证书：旧实现全部 `verify=False`，而热更新会下载 zip →
 # 解压 → 覆盖 backend/ 与 frontend/dist → 写 restart 请求触发重启；关闭证书校验
@@ -120,15 +115,13 @@ UPDATE_VERIFY_TLS = True
 
 
 def set_update_status(**kwargs) -> None:
-    """更新更新进度状态（原 `_set_update_status`）"""
-    with STATUS_LOCK:
-        UPDATE_STATUS.update(kwargs)
+    """更新更新进度状态（唯一写入口；回滚服务也走同一对象）。"""
+    update_state.update(**kwargs)
 
 
 def update_status_snapshot() -> dict:
     """读取更新进度快照（`GET /update-status` 的逻辑）"""
-    with STATUS_LOCK:
-        return dict(UPDATE_STATUS)
+    return update_state.snapshot()
 
 
 def get_update_source() -> str:

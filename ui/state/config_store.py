@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from ui.state.config_ui_state import ConfigFieldView, ConfigUiState
+
 
 class ConfigStore:
     def __init__(self, cards: list | None = None) -> None:
@@ -13,6 +15,8 @@ class ConfigStore:
         self.snapshots: dict[str, dict] = {}
         self.config_tasks: dict[str, dict] = {}
         self.config_detail: dict[str, dict] = {}
+        #: v0.19：每配置的 UI 瞬态状态（启动链/轮询/运行时/帧序号…）
+        self.ui_states: dict[str, ConfigUiState] = {}
 
     # ---- 查询 ----
     def card(self, config_id: str):
@@ -23,6 +27,19 @@ class ConfigStore:
 
     def detail_for(self, config_id: str) -> dict:
         return self.config_detail.get(config_id) or {}
+
+    def ui_state(self, config_id: str, *, create: bool = True):
+        cid = str(config_id or "")
+        if not cid:
+            return None
+        state = self.ui_states.get(cid)
+        if state is None and create:
+            state = ConfigUiState()
+            self.ui_states[cid] = state
+        return state
+
+    def field_view(self, field: str) -> ConfigFieldView:
+        return ConfigFieldView(self, field)
 
     # ---- 写入 ----
     def set_cards(self, cards: list) -> None:

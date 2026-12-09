@@ -44,7 +44,19 @@ class ScanLoop:
 
     @staticmethod
     def _is_failed(service: Any, task_name: str) -> bool:
-        """任务是否在本次运行内被错误关闭（兼容不带 failure_store 的测试替身）。"""
+        """任务是否失败（TaskRuntimeState 是调度事实源；条幅库仅历史展示）。"""
+        try:
+            task = service.task_queue.get_task(task_name)
+        except Exception:
+            task = None
+        status = getattr(task, "status", None)
+        if status is not None:
+            try:
+                from backend.core.task_state import TaskStatus
+                if status is TaskStatus.FAILED:
+                    return True
+            except Exception:
+                pass
         store = getattr(service, "task_failure_store", None)
         if store is None:
             return False
@@ -102,16 +114,42 @@ class ScanLoop:
                 return
 
     def report_loop_death(self, loop_name: str) -> None:
-        """后台循环因致命异常退出时置停机并上报，避免"显示运行中却永不干活"。"""
+        """后台循环因致命异常退出时置停机并上报，避免"显示运行中却永不干活"。
+
+        状态必须走 SchedulerState 状态机（running/lifecycle 同一份快照），
+        并释放 OCR 活跃登记；否则循环死了，GET /status 仍显示 running=True，
+        OCR 资源也会永远不回收。
+        """
         service = self.service
-        service.running = False
+        error = f"{loop_name}异常退出，调度器已停止"
+        try:
+            state = getattr(service, "state", None)
+            if state is not None and hasattr(state, "fail_runtime"):
+                state.fail_runtime(error)
+            else:
+                # object.__new__ 构造的测试桩：保留旧行为
+                service.running = False
+            store = getattr(service, "task_state_store", None)
+            reset = getattr(store, "reset_tasks", None)
+            if callable(reset):
+                reset()
+            note = getattr(service, "_note_ocr_running", None)
+            if callable(note):
+                note(False)
+            push = getattr(service, "_push_snapshot", None)
+            if callable(push):
+                push()
+        except Exception as e:
+            self.logger.error("收敛 %s 异常退出状态失败: %s", loop_name, e,
+                              exc_info=True)
         self.logger.error("%s 已退出，调度器状态置为停止", loop_name)
         try:
             if service.on_status_change:
                 service.on_status_change({
                     "running": False,
+                    "status": "error",
                     "task_count": len(service.task_queue.heap),
-                    "error": f"{loop_name}异常退出，调度器已停止",
+                    "error": error,
                 })
         except Exception as e:
             # 上报失败不能再次抛出（否则异常会吞掉循环死亡的现场）

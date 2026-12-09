@@ -12,6 +12,7 @@
 线程、集中批量提交）。本类保持 ``update_coordinates`` / ``start`` / ``stop`` /
 ``wait_stopped`` / ``running`` 的原有语义，因此所有任务代码无需改动。
 """
+import enum
 import logging
 import threading
 import time
@@ -22,6 +23,13 @@ from backend.core.legacy.Control.clicker_engine import (
     ClickerSession,
     get_click_engine,
 )
+
+
+class ClickerState(enum.Enum):
+    """连点状态（v0.19：running 保留兼容，状态判断用枚举）。"""
+
+    IDLE = "idle"
+    RUNNING = "running"
 
 
 class Clicker:
@@ -63,6 +71,16 @@ class Clicker:
     def _current_session(self) -> Optional[ClickerSession]:
         with self._state_lock:
             return self._session
+
+    @property
+    def state(self) -> ClickerState:
+        """当前连点状态（running 的枚举化只读视图）。"""
+        if self.running:
+            return ClickerState.RUNNING
+        session = self._current_session()
+        if session is not None and getattr(session, "running", False):
+            return ClickerState.RUNNING
+        return ClickerState.IDLE
 
     # ------------------------- 对外 API -------------------------
     def start(self):

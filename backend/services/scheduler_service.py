@@ -15,6 +15,8 @@ import cv2
 from backend.utils import get_real_path
 from backend.core.config_model import Config
 from backend.core.scene_graph import SceneGraph
+from backend.core.scheduler.state import SchedulerStatus
+from backend.core.task_state import TaskStatus
 # 阶段 3.4：旁路日志 handler 走注册表（services 不再反向 import api.ws）
 from backend.runtime.log_sinks import get_handlers
 # 阶段 4.1：设备/连点引擎运行时协作者
@@ -122,12 +124,17 @@ class PriorityQueue(Generic[T]):
         with self._lock:
             return self.task_dic.get(task_name)
 
-    def update_task_status(self, task_name: str, new_status: int) -> bool:
+    def update_task_status(self, task_name: str, new_status) -> bool:
+        status = TaskStatus.from_value(new_status)
         with self._lock:
             if task_name not in self.task_dic:
                 return False
             task = self.task_dic[task_name]
-            task.current_status = new_status
+            if hasattr(task, "status"):
+                task.status = status
+            else:
+                # 旧测试桩/第三方任务对象：保留整数协议
+                task.current_status = int(status)
             try:
                 self.heap.remove(task)
             except ValueError:
@@ -137,9 +144,18 @@ class PriorityQueue(Generic[T]):
             heapq.heappush(self.heap, task)
             return True
 
-    def get_tasks_by_status(self, status: int) -> List[T]:
+    def get_tasks_by_status(self, status) -> List[T]:
+        wanted = TaskStatus.from_value(status)
         with self._lock:
-            return [task for task in self.heap if task.current_status == status]
+            result = []
+            for task in self.heap:
+                current = getattr(task, "status", None)
+                if isinstance(current, TaskStatus):
+                    if current is wanted:
+                        result.append(task)
+                elif getattr(task, "current_status", None) == int(wanted):
+                    result.append(task)
+            return result
 
 
 # ===== 设备就绪等待（start 的有界重试）=====
@@ -229,10 +245,12 @@ class SchedulerService:
         from backend.log_setup import bind_config_id
         bind_config_id(self.logger, config.config_path.stem)
         self.config = config
+        # v0.19：调度器状态唯一源（SchedulerState 状态机）。先建 TaskStateStore，
+        # 后续所有 running/lifecycle 读写都经它；不再有独立的 self.running 字段。
+        self._task_state_store_instance = TaskStateStore(self)
         # 场景图：可传入或为 None（为 None 时 _lazy_init 使用全局共享单例，
         # 避免每个配置重复解码全部元素图——场景图构建后只读，可安全共享）
         self.scene_graph = scene_graph
-        self.running = False
 
         self.on_status_change = on_status_change
         self.on_task_state_change = on_task_state_change
@@ -713,6 +731,27 @@ class SchedulerService:
         return self._collaborator("_task_failure_store_instance", TaskFailureStore)
 
     @property
+    def running(self) -> bool:
+        """是否在运行（派生自唯一状态机；外部只读）。
+
+        兼容旧测试/调用：setter 仍可用，但内部会走 SchedulerState 状态机，
+        不允许再出现"只改 running、不改生命周期"的双源写法。
+        """
+        store = self.__dict__.get("_task_state_store_instance")
+        if store is None:
+            return bool(self.__dict__.get("_running_compat", False))
+        return bool(store.state.get_status().get("running"))
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        store = self.__dict__.get("_task_state_store_instance")
+        if store is None:
+            # object.__new__ 构造的测试桩：保留兼容值，等真实 state 挂上后再迁移
+            self.__dict__["_running_compat"] = bool(value)
+            return
+        store.state.set_running(bool(value))
+
+    @property
     def state(self) -> "SchedulerState":
         """内存状态快照（阶段 4.7 起由 TaskStateStore 持有；既有读写不变）"""
         return self.task_state_store.state
@@ -799,6 +838,13 @@ class SchedulerService:
     # 公开接口
     # ================================================================
 
+    def _lifecycle_status(self) -> SchedulerStatus:
+        """取当前状态机的状态；兼容 object.__new__ 构造的测试桩（只有 running 属性）。"""
+        store = self.__dict__.get("_task_state_store_instance")
+        if store is not None:
+            return store.state.status
+        return SchedulerStatus.RUNNING if self.running else SchedulerStatus.IDLE
+
     def _mark_start_failed(self) -> None:
         """启动失败/取消时把**两个状态源**同时收敛。
 
@@ -806,12 +852,18 @@ class SchedulerService:
         ``TaskStateStore`` 的 running 快照；前端读到 running=True + 无当前任务，
         于是显示“空闲”，暂停后又被旧快照拉回“空闲”。这里统一收敛。
         """
-        self.running = False
         try:
+            # 兼容旧快照契约（running=False）；ERROR 状态由 _finish_lifecycle 保留，
+            # 不会被 set_running(False) 静默清掉。
             self.task_state_store.mark_running(False)
             self.task_state_store.reset_tasks()
         except Exception as e:
             self.logger.debug("收敛启动失败状态失败（继续走生命周期收尾）: %s", e)
+        # 门禁失败前已经登记了 OCR 活跃；失败后必须释放，否则 OCR 永不回收。
+        try:
+            self._note_ocr_running(False)
+        except Exception as e:
+            self.logger.debug("释放启动失败的 OCR 登记失败（继续收尾）: %s", e)
 
     def start(self) -> bool:
         """启动调度器（兼容旧调用：只关心成功/失败）。
@@ -915,6 +967,7 @@ class SchedulerService:
                 self._finish_lifecycle("start")
             elif outcome.code == START_CODE_CANCELLED:
                 # 启动中取消：按正常 start:done 收尾，不写错误条/不弹失败提示
+                self.state.cancel_start()
                 self._mark_start_failed()
                 self._finish_lifecycle("start")
             else:
@@ -974,9 +1027,17 @@ class SchedulerService:
         thread = self._stop_thread
         if thread is not None and thread.is_alive():
             self.logger.error("停止调度器超过 %.0fs 仍未完成，强制收敛状态", timeout)
-            self.running = False
-            self._finish_lifecycle(
-                "stop", error=f"停止超时（>{timeout:.0f}s），请查看日志或重启程序")
+            self.state.fail_stop(
+                f"停止超时（>{timeout:.0f}s），请查看日志或重启程序")
+            try:
+                self.task_state_store.reset_tasks()
+            except Exception as e:
+                self.logger.debug("停止超时清任务快照失败（忽略）: %s", e)
+            try:
+                self._note_ocr_running(False)
+            except Exception as e:
+                self.logger.debug("停止超时释放 OCR 登记失败（忽略）: %s", e)
+            self._push_snapshot()
 
     def _run_stop(self, reason: str) -> None:
         try:
@@ -984,8 +1045,13 @@ class SchedulerService:
             self._finish_lifecycle("stop")
         except Exception as e:
             self.logger.error("后台停止线程异常: %s", e, exc_info=True)
-            self.running = False
-            self._finish_lifecycle("stop", error=f"{type(e).__name__}: {e}")
+            self.state.fail_stop(f"{type(e).__name__}: {e}")
+            try:
+                self.task_state_store.reset_tasks()
+                self._note_ocr_running(False)
+            except Exception as inner:
+                self.logger.debug("停止异常收尾失败（忽略）: %s", inner)
+            self._push_snapshot()
         finally:
             with self._life_lock:
                 self._stop_thread = None
@@ -994,17 +1060,19 @@ class SchedulerService:
         with self._lock:
             cancel_event = getattr(self, "_start_cancel", None)
             if cancel_event is not None and cancel_event.is_set():
-                self.running = False
+                self.state.cancel_start()
                 return StartOutcome(ok=False, code=START_CODE_CANCELLED,
                                     detail="启动已被取消")
-            if self.running:
+            if self.running or (
+                    self.state.status is SchedulerStatus.STARTING
+                    and threading.current_thread() is not getattr(self, "_start_thread", None)):
                 # 已在启动/运行中：与"启动失败"是两件事。旧实现同样返回 False，
                 # 于是用户点第二下会看到"启动失败，请检查设备连接"——而调度器其实
                 # 正在初始化、随后会正常跑起来（"假报错"的来源之一）。
                 return StartOutcome(
                     ok=False, code=START_CODE_ALREADY_RUNNING,
                     detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
-            self.running = True
+            self.state.begin_start("start:prepare", "正在启动调度器…")
             # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
             self.task_failure_store.reset()
             self._framework_stop_reason = ""
@@ -1024,7 +1092,7 @@ class SchedulerService:
                 self.logger.error(
                     "当前版本 %s 低于本版本要求的最低版本 %s，依赖库不完整，禁止启动调度器。"
                     "请前往 Release 下载最新安装包更新。", local_version, required_tag)
-                self.running = False
+                self.state.fail_start("当前版本低于最低要求，依赖库不完整")
                 return StartOutcome(
                     ok=False, code=START_CODE_VERSION_BLOCKED,
                     detail=(f"当前版本 {local_version} 低于本版本要求的最低版本 "
@@ -1036,7 +1104,7 @@ class SchedulerService:
         self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")
         init_result = self._init_device_with_retry()
         if init_result is None:
-            self.running = False
+            self.state.fail_start("设备未就绪（已等待并重试）")
             return StartOutcome(
                 ok=False, code=START_CODE_DEVICE_NOT_READY,
                 detail=("设备未就绪（已等待并重试）：请确认模拟器已启动、"
@@ -1056,7 +1124,7 @@ class SchedulerService:
             for msg in env_msgs:
                 self.logger.error(msg)
             self.logger.error("环境检测未通过，调度器不启动。请先修正[助手设置]中的截图配置。")
-            self.running = False
+            self.state.fail_start("环境检测未通过：" + "；".join(str(m) for m in env_msgs))
             self._release_device()
             return StartOutcome(
                 ok=False, code=START_CODE_ENV_FAILED,
@@ -1132,11 +1200,9 @@ class SchedulerService:
                 "running": True,
                 "task_count": len(self.task_queue.heap)
             })
-        # 更新内存快照并推送（前端据此零轮询）——状态写入统一走 TaskStateStore（阶段 4.7）
-        self.task_state_store.mark_running(
-            True, len(self.task_queue.heap),
-            mode="once" if self.run_once else "persistent")
-        self._push_snapshot()
+        # 任务已装载但门禁尚未通过：保持 STARTING，不能提前显示 RUNNING/空闲。
+        self._set_phase("start", "start:gate",
+                        "正在等待火影进入可识别画面…")
 
         # 启动就绪门禁（用户第十二轮）：设备连上了 ≠ 游戏能操作。
         # 「一键启动」刚把火影拉起来时，画面通常还停在加载页/登录页，此时起任务
@@ -1145,19 +1211,31 @@ class SchedulerService:
         # 超预算就**不启动**（一键启动本来就在重启游戏，这里再重启只会打转）。
         ready_ok, ready_msg = self._ensure_game_ready()
         if not ready_ok:
-            cancelled = (not self.running) or ("取消" in ready_msg)
+            cancelled = (self._lifecycle_status() is SchedulerStatus.STOPPING
+                         or self._start_cancel.is_set()
+                         or ("取消" in ready_msg))
             if cancelled:
                 # 用户在“启动中”点了取消：走正常停止收尾，不能算启动失败
                 self.logger.info("启动就绪等待被取消：%s", ready_msg)
+                self.state.cancel_start()
                 self._mark_start_failed()
                 self._release_device()
                 return StartOutcome(ok=False, code=START_CODE_CANCELLED,
                                     detail=ready_msg)
             self.logger.error("启动就绪门禁未通过：%s", ready_msg)
+            self.state.fail_start(ready_msg)
             self._mark_start_failed()
             self._release_device()
             return StartOutcome(ok=False, code=START_CODE_GAME_NOT_READY,
                                 detail=ready_msg)
+
+        # 门禁通过：状态机进入 RUNNING，之后才允许前端显示运行/空闲。
+        task_count = len(self.task_queue.heap)
+        self.state.start_succeeded(
+            task_count, mode="once" if self.run_once else "persistent")
+        if self.on_status_change:
+            self.on_status_change({"running": True, "task_count": task_count})
+        self._push_snapshot()
 
         # 启动超时监视器（后台检测线程）
         if self.watchdog:
@@ -1262,7 +1340,11 @@ class SchedulerService:
         control_warned = False
         last_control_recover = 0.0
         while time.monotonic() < deadline:
-            if not self.running:          # 等待期间被要求停止（用户点了停止）
+            _status = getattr(getattr(self, "state", None), "status", None)
+            if _status is None:
+                _status = (SchedulerStatus.RUNNING if self.running
+                           else SchedulerStatus.IDLE)
+            if _status in (SchedulerStatus.STOPPING, SchedulerStatus.IDLE):
                 return False, "启动已被取消"
             now = time.monotonic()
             # 输入通道未就绪时主动重建（旧实现只是干等，Minitouch 一次失败后
@@ -1439,9 +1521,11 @@ class SchedulerService:
             if start_thread.is_alive():
                 self.logger.warning("启动线程仍在运行，继续执行停止流程（可能有竞争）")
         with self._lock:
-            if not self.running:
+            status = self.state.status
+            if status not in (SchedulerStatus.STARTING, SchedulerStatus.RUNNING,
+                              SchedulerStatus.STOPPING):
                 return False
-            self.running = False
+            self.state.begin_stop("stop:begin", reason or "正在停止调度器…")
             # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
             self._recovery_in_progress = False
         # 清空未处理的待激活任务登记（调度器已停止，无需再激活）
@@ -1808,8 +1892,11 @@ class SchedulerService:
         # 记一次“已执行完任务”，供账号配置模式的告一段落通知判定使用
         self._completed_count += 1
 
-        # 更新队列状态回等待(2)
-        self._update_task_status(task.task_name, 2)
+        # 更新队列状态：失败任务保持 FAILED（scan 必须继续跳过），其余回等待。
+        if getattr(task, "status", None) is TaskStatus.FAILED:
+            self._sync_task_state(task)
+        else:
+            self._update_task_status(task.task_name, 2)
 
         # 临时任务执行完自动关闭（临时预设不持久化启用状态，避免污染预设文件）
         if getattr(task, "is_temp", False):
@@ -1823,7 +1910,8 @@ class SchedulerService:
         if self.on_task_state_change:
             self.on_task_state_change({
                 "name": task.task_name,
-                "status": 2,
+                "status": int(getattr(task, "status", TaskStatus.WAITING)),
+                "status_name": getattr(getattr(task, "status", None), "name", "").lower(),
                 "action": "complete",
                 "error": getattr(task, "last_execute_error", None),
             })
@@ -1857,6 +1945,8 @@ class SchedulerService:
 
     def _close_failed_task(self, task, failure: dict) -> None:
         """任务级失败：本次运行内关闭该任务（内存标记，不写 `是否启用`）。"""
+        if hasattr(task, "mark_failed"):
+            task.mark_failed(failure, failure.get("reason", ""))
         entry = self.task_failure_store.record_task(
             task.task_name, failure.get("kind", ""), failure.get("label", ""),
             failure.get("reason", ""), failure.get("detail", ""))
@@ -1864,6 +1954,7 @@ class SchedulerService:
             "✖ 任务已关闭（本次运行）：%s | 类别=%s | 累计=%d 次 | 原因=%s",
             task.task_name, entry["label"], entry["count"], entry["reason"])
         self._system_sample(f"task-fail:{task.task_name}")
+        self._sync_task_state(task)
         if self.run_once:
             # 临时预设：只从本次待执行队列移除，不写预设文件（重启后自然恢复）
             try:
@@ -1875,6 +1966,9 @@ class SchedulerService:
 
     def _record_framework_failure(self, task, failure: dict) -> None:
         """框架级失败：系统条幅 + 桌面通知 + 请求停止调度器（不自动重启）。"""
+        if hasattr(task, "mark_failed"):
+            task.mark_failed(failure, failure.get("reason", ""))
+        self._sync_task_state(task)
         entry = self.task_failure_store.record_system(
             failure.get("kind", ""), failure.get("label", ""),
             failure.get("reason", ""), failure.get("detail", ""))

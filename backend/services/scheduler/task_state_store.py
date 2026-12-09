@@ -22,6 +22,7 @@ import logging
 from typing import Any, Callable, List, Optional
 
 from backend.core.scheduler.state import SchedulerState
+from backend.core.task_state import TaskStatus
 
 
 class TaskStateStore:
@@ -54,11 +55,18 @@ class TaskStateStore:
     # ---------------- 写（状态变更时同步快照） ----------------
 
     def sync_task_state(self, task) -> None:
-        """把任务对象的关键字段写入内存快照。"""
+        """把任务对象的关键字段写入内存快照（状态来自 TaskRuntimeState 单一源）。"""
         next_execute = getattr(task, "next_execute_time", None)
+        status = getattr(task, "status", None)
+        if not isinstance(status, TaskStatus):
+            status = TaskStatus.from_value(getattr(task, "current_status", 2))
+        failure = getattr(getattr(task, "_runtime_state", None), "failure", None)
         self.state.upsert_task(
             task.task_name,
-            status=getattr(task, "current_status", 2),
+            status=int(status),
+            status_name=status.name.lower(),
+            failed=status is TaskStatus.FAILED,
+            failure=failure,
             priority=getattr(task, "current_priority", 0),
             base_priority=getattr(task, "base_priority", 0),
             activated=bool(getattr(task, "is_activated", False)),

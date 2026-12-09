@@ -282,13 +282,73 @@
         "additionalProperties": true,
         "description": "与 `SchedulerState.get_status()` 同形状；未创建调度器时返回同样的\"未运行\"快照",
         "properties": {
+          "error": {
+            "default": "",
+            "title": "Error",
+            "type": "string"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
           "mode": {
             "default": "persistent",
             "title": "Mode",
             "type": "string"
           },
+          "phase": {
+            "default": "",
+            "title": "Phase",
+            "type": "string"
+          },
           "running": {
             "title": "Running",
+            "type": "boolean"
+          },
+          "start_error": {
+            "default": "",
+            "title": "Start Error",
+            "type": "string"
+          },
+          "start_message": {
+            "default": "",
+            "title": "Start Message",
+            "type": "string"
+          },
+          "start_phase": {
+            "default": "",
+            "title": "Start Phase",
+            "type": "string"
+          },
+          "starting": {
+            "default": false,
+            "title": "Starting",
+            "type": "boolean"
+          },
+          "status": {
+            "default": "idle",
+            "title": "Status",
+            "type": "string"
+          },
+          "stop_error": {
+            "default": "",
+            "title": "Stop Error",
+            "type": "string"
+          },
+          "stop_message": {
+            "default": "",
+            "title": "Stop Message",
+            "type": "string"
+          },
+          "stop_phase": {
+            "default": "",
+            "title": "Stop Phase",
+            "type": "string"
+          },
+          "stopping": {
+            "default": false,
+            "title": "Stopping",
             "type": "boolean"
           },
           "task_count": {
@@ -420,6 +480,23 @@
             "title": "Base Priority",
             "type": "integer"
           },
+          "failed": {
+            "default": false,
+            "title": "Failed",
+            "type": "boolean"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -444,6 +521,11 @@
             "default": 2,
             "title": "Status",
             "type": "integer"
+          },
+          "status_name": {
+            "default": "waiting",
+            "title": "Status Name",
+            "type": "string"
           }
         },
         "required": [

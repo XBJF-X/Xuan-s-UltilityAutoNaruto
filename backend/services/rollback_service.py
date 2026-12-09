@@ -45,59 +45,25 @@ DEFAULT_BRANCH = "v17"
 
 _SHA_SUFFIX_RE = re.compile(r"-(?P<sha>[0-9a-f]{7,40})$")
 
-_STATUS_LOCK = threading.Lock()
-_STATUS: dict = {
-    "running": False,
-    "mode": "rollback",
-    "target_sha": "",
-    "phase": "",
-    "percent": 0,
-    "message": "",
-    "error": "",
-    "output": None,
-}
-
-
 # ============================================================
-# 状态（优先复用 update_service 的字典，前端已有轮询）
+# 状态（v0.19：与更新共用唯一 UpdateState，不再双写）
 # ============================================================
 
-def _shared_status() -> tuple[Optional[dict], Optional[object]]:
-    """返回 update_service 的状态字典与写函数；该模块不可用时返回 (None, None)。"""
-    try:
-        from backend.services import update_service as us
-        return us.UPDATE_STATUS, us.set_update_status
-    except Exception as e:  # 更新链路被改坏/导入失败时，回滚仍要能跑
-        logger.debug("update_service 不可用，回滚使用独立状态: %s", e)
-        return None, None
+from backend.core.update_state import update_state as _update_state  # noqa: E402
 
 
 def _set_status(**kwargs) -> None:
-    """更新本模块状态，并尽量同步给 update_service（前端轮询 /update-status 可见）。"""
-    with _STATUS_LOCK:
-        _STATUS.update(kwargs)
-    _shared, setter = _shared_status()
-    if setter is not None:
-        try:
-            setter(**kwargs)
-        except Exception as e:
-            logger.debug("同步回滚状态到 update_service 失败: %s", e)
+    """更新回滚/更新共享状态（前端 /update-status 与 recovery 接口同一份）。"""
+    _update_state.update(**kwargs)
 
 
 def status_snapshot() -> dict:
-    """回滚进度快照（recovery 接口用；兼容 update_service 不可用的情况）。"""
-    shared, _ = _shared_status()
-    if shared is not None and shared.get("mode") == "rollback":
-        return dict(shared)
-    with _STATUS_LOCK:
-        return dict(_STATUS)
+    """回滚进度快照（recovery 接口用）。"""
+    return _update_state.snapshot()
 
 
 def _is_running() -> bool:
-    shared, _ = _shared_status()
-    with _STATUS_LOCK:
-        local = bool(_STATUS["running"])
-    return local or bool(shared and shared.get("running"))
+    return bool(_update_state.get("running"))
 
 
 # ============================================================

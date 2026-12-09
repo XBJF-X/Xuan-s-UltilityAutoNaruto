@@ -19,16 +19,25 @@ OCR 引擎（CPU +76~80MB、arena 最多 +257MB；DML 一次性 +113~298MB）一
 """
 from __future__ import annotations
 
+import enum
 import gc
 import logging
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger("ocr_runtime")
 
 GRACE_SECONDS = 30.0
+
+
+class OcrRuntimeStatus(enum.Enum):
+    """OCR 运行时是否仍被调度器/持有者占用（单一汇总状态）。"""
+
+    IDLE = "idle"
+    BUSY = "busy"
 
 _lock = threading.RLock()
 _owners: Dict[str, int] = {}
@@ -96,6 +105,23 @@ def has_running_scheduler() -> bool:
         return bool(_running_schedulers)
 
 
+def runtime_status() -> OcrRuntimeStatus:
+    """汇总状态：有运行中调度器或持有者即 BUSY。"""
+    with _lock:
+        busy = bool(_running_schedulers) or any(v > 0 for v in _owners.values())
+    return OcrRuntimeStatus.BUSY if busy else OcrRuntimeStatus.IDLE
+
+
+@contextmanager
+def scheduler_lease(config_id: str):
+    """调度器启动/停止的 OCR 活跃租约（异常路径也保证释放）。"""
+    note_scheduler(config_id, True)
+    try:
+        yield
+    finally:
+        note_scheduler(config_id, False)
+
+
 def snapshot() -> Dict[str, Any]:
     with _lock:
         owners = dict(_owners)
@@ -105,6 +131,8 @@ def snapshot() -> Dict[str, Any]:
         "owners": owners,
         "owners_total": sum(owners.values()),
         "running_schedulers": running,
+        "status": ("busy" if (running or any(v > 0 for v in owners.values()))
+                   else "idle"),
         "idle_seconds": None if idle_for is None else round(idle_for, 1),
         "grace_seconds": GRACE_SECONDS,
     }

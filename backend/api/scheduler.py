@@ -427,7 +427,7 @@ async def get_scheduler_status(config_id: str):
     if not cfg:
         raise HTTPException(status_code=404, detail="配置不存在")
     # 未创建调度器：返回与 SchedulerState.get_status() 同形状的"未运行"快照
-    return {"running": False, "task_count": 0,
+    return {"status": "idle", "running": False, "task_count": 0,
             "mode": "once" if cfg.config_type == "临时" else "persistent",
             # v0.18 M4：生命周期字段保持一致（前端读不到也不会出错，但形状要统一）
             "starting": False, "start_phase": "", "start_message": "", "start_error": "",

@@ -289,24 +289,10 @@ class MainWindow(QMainWindow):
         self._detail_cid = ""
         self._config_tasks: dict[str, dict] = {}
         self._config_detail: dict[str, dict] = {}
-        #: 一键启动链的阶段（终态 done/error 时停止轮询，防 409 刷屏）
-        self._launch_phase: dict[str, str] = {}
-        #: 曾运行过的配置（用来区分"已暂停"与"未启动"）
-        self._was_running: set[str] = set()
-        #: 已提示过的错误（避免每次快照都弹一次 toast）
-        self._notified_error: dict[str, str] = {}
-        #: 启动/停止期间的兜底轮询计数
-        self._lifecycle_polls: dict[str, int] = {}
-        #: 每个配置已应用的画面帧序号（丢弃更旧的帧，避免"闪回一帧"）
-        self._frame_seq: dict[str, int] = {}
+        # v0.19：启动链/生命周期轮询/运行时/帧序号等每配置瞬态状态统一放
+        # ConfigStore.ui_states；下面同名 property 返回字段视图，旧调用不变。
         #: 正在写盘的设置键（失败回滚用）
         self._pending_setting_key: str = ""
-        #: 截图请求来源：{config_id: 是否全局动作}
-        self._pending_shots: dict[str, bool] = {}
-        #: 最近一次查到的运行状态 {config_id: {emulator, game, serial, detail}}
-        self._runtime_state: dict[str, dict] = {}
-        #: 等待门禁结果再执行的启动动作 {config_id: action}
-        self._pending_run_action: dict[str, str] = {}
         #: 等待"显示明文"结果的敏感设置 {(section, key): True}
         self._settings_reveal_pending: dict[tuple[str, str], bool] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
@@ -316,7 +302,6 @@ class MainWindow(QMainWindow):
         self._exit_requested_reason = ""
         #: 截图超限提醒队列（事件型，一次一条地弹）
         self._limit_queue: list = []
-        self._limit_shown: set[str] = set()
         self._limit_dialog = None
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
@@ -1062,12 +1047,19 @@ class MainWindow(QMainWindow):
         tasks = snap.get("tasks") or []
         failed = {a.get("task_name") for a in (snap.get("alerts") or [])
                   if a.get("scope") == "task"}
-        status_map = {0: "running", 1: "ready", 2: "waiting"}
+        # 任务状态以 TaskRuntimeState 快照的 status_name 为准；alerts 仅兼容旧后端。
+        failed |= {str(t.get("name") or "") for t in tasks
+                   if t.get("failed") or str(t.get("status_name") or "") == "failed"}
+        status_map = {0: "running", 1: "ready", 2: "waiting", 3: "failed",
+                      4: "disabled"}
         cfg_tasks = self._config_tasks.get(config_id) or {}
         rows: list[TaskRow] = []
         for task in tasks:
             name = str(task.get("name") or "")
-            status = status_map.get(task.get("status"), "waiting")
+            status = (str(task.get("status_name") or "")
+                      or status_map.get(task.get("status"), "waiting"))
+            if status not in ("running", "ready", "waiting", "failed", "disabled"):
+                status = status_map.get(task.get("status"), "waiting")
             if name in failed:
                 status = "failed"
             enabled = bool(task.get("activated", True))
@@ -1102,24 +1094,29 @@ class MainWindow(QMainWindow):
         tasks = snap.get("tasks") or []
         failed = {a.get("task_name") for a in (snap.get("alerts") or [])
                   if a.get("scope") == "task"}
+        failed |= {str(t.get("name") or "") for t in tasks
+                   if t.get("failed") or str(t.get("status_name") or "") == "failed"}
         enabled = [t for t in tasks
-                   if t.get("activated", True) and t.get("name") not in failed]
+                   if t.get("activated", True) and t.get("name") not in failed
+                   and str(t.get("status_name") or "") != "disabled"]
         running = bool(snap.get("running"))
         starting = bool(snap.get("starting"))
         stopping = bool(snap.get("stopping"))
+        status_name = str(snap.get("status") or "")
         start_error = str(snap.get("start_error") or "")
         stop_error = str(snap.get("stop_error") or "")
+        generic_error = str(snap.get("error") or "")
 
-        # ---- 生命周期 → 卡片状态（异步启停带来的 starting / stopping 两态）----
-        if starting:
+        # ---- 生命周期 → 卡片状态（优先用后端 SchedulerStatus 枚举）----
+        if starting or status_name == "starting":
             card.state = "starting"
             self._status(f"{cid}：{snap.get('start_message') or '正在启动调度器…'}")
-        elif stopping:
+        elif stopping or status_name == "stopping":
             card.state = "stopping"
             self._status(f"{cid}：{snap.get('stop_message') or '正在停止调度器…'}")
-        elif start_error:
-            # 启动失败优先于 running：后端若因历史 bug 残留 running=True，也不能把
-            # 启动失败显示成“空闲/执行中”（2026-12-10 现场）。
+        elif status_name == "error" or start_error or stop_error or generic_error:
+            # 失败优先于 running：后端若因历史 bug 残留 running=True，也不能把
+            # 启动/运行失败显示成“空闲/执行中”（2026-12-10 现场）。
             card.state = "error"
         elif running:
             card.state = "running"
@@ -1136,7 +1133,7 @@ class MainWindow(QMainWindow):
         if not running and not stopping:
             # 停止后回到默认封面（不留最后一帧）
             card.cover = None
-        self._notify_lifecycle(cid, start_error, stop_error)
+        self._notify_lifecycle(cid, start_error or generic_error, stop_error)
         if not starting and not stopping:
             # 生命周期收敛：停掉兜底轮询，并给一次成功提示（只提示一次）
             if cid in self._lifecycle_polls:
@@ -1755,6 +1752,44 @@ class MainWindow(QMainWindow):
 
 
     # ---- 状态仓兼容属性（B1：MainWindow 不再自己持有四份缓存）----
+    # ---- v0.19：每配置 UI 瞬态状态（统一委托 ConfigStore.ui_states） ----
+
+    @property
+    def _launch_phase(self):
+        return self._store.field_view("launch_phase")
+
+    @property
+    def _was_running(self):
+        return self._store.field_view("was_running")
+
+    @property
+    def _notified_error(self):
+        return self._store.field_view("notified_error")
+
+    @property
+    def _lifecycle_polls(self):
+        return self._store.field_view("lifecycle_polls")
+
+    @property
+    def _frame_seq(self):
+        return self._store.field_view("frame_seq")
+
+    @property
+    def _pending_shots(self):
+        return self._store.field_view("pending_shot")
+
+    @property
+    def _runtime_state(self):
+        return self._store.field_view("runtime_state")
+
+    @property
+    def _pending_run_action(self):
+        return self._store.field_view("pending_run_action")
+
+    @property
+    def _limit_shown(self):
+        return self._store.field_view("limit_shown")
+
     @property
     def _all_cards(self):
         return self._store.cards

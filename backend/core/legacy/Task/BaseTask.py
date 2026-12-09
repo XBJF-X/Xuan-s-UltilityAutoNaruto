@@ -26,6 +26,7 @@ from backend.core.legacy.Exceptions import (
     STUCK_STOP_REASONS,
 )
 from backend.core.task_failure import build_failure
+from backend.core.task_state import TaskRuntimeState, TaskStatus
 from backend.core.legacy.Operationer import Operationer
 from backend.core.legacy.Task.default_transitions import DefaultTransitionHandlers
 from backend.core.legacy.Task.schedule import Daily, Schedule, ScheduleContext
@@ -333,10 +334,9 @@ class BaseTask(DefaultTransitionHandlers):
         # 任务信息
         self.create_time = datetime.datetime.now(self.tz_info)
         self.last_run_time = datetime.datetime.now(self.tz_info)
-        self.current_status = 2
-        # 0 - 正在执行
-        # 1 - 就绪状态，等待执行
-        # 2 - 等待状态，等待就绪
+        # v0.19：任务状态唯一源（TaskStatus 枚举 + 失败详情）；current_status
+        # 仅保留为旧整数协议兼容属性。
+        self._runtime_state = TaskRuntimeState()
         self.config = config
         self._execution_thread = None
         #: 本次运行的独立取消令牌（TaskExecutor 注入；旧直接 run() 路径为 None）
@@ -387,6 +387,50 @@ class BaseTask(DefaultTransitionHandlers):
         self.operationer:Operationer = operationer
         self.activate_another_task_func = activate_another_task_func
         self.callback = callback
+
+    # ---- v0.19：任务状态（唯一源） ----
+
+    def _ensure_runtime_state(self) -> TaskRuntimeState:
+        """兼容 object.__new__ 构造的测试桩：首次访问时懒建状态对象。"""
+        state = self.__dict__.get("_runtime_state")
+        if state is None:
+            state = TaskRuntimeState()
+            self.__dict__["_runtime_state"] = state
+        return state
+
+    @property
+    def status(self) -> TaskStatus:
+        """任务生命周期状态（枚举，唯一写入口经 status/current_status setter）。"""
+        return self._ensure_runtime_state().status
+
+    @status.setter
+    def status(self, value) -> None:
+        state = self._ensure_runtime_state()
+        status = TaskStatus.from_value(value)
+        state.status = status
+        if status is not TaskStatus.FAILED:
+            state.failure = None
+            state.last_error = ""
+
+    @property
+    def current_status(self) -> int:
+        """旧整数协议（0 执行 / 1 就绪 / 2 等待 / 3 失败 / 4 禁用）。"""
+        return int(self._ensure_runtime_state().status)
+
+    @current_status.setter
+    def current_status(self, value) -> None:
+        self.status = value
+
+    @property
+    def failed(self) -> bool:
+        return self._ensure_runtime_state().status is TaskStatus.FAILED
+
+    def mark_failed(self, failure=None, error: str = "") -> None:
+        """记录任务失败（调度器关闭该任务的事实源）。"""
+        self._ensure_runtime_state().mark_failed(failure, error)
+
+    def reset_runtime_status(self, status: TaskStatus = TaskStatus.WAITING) -> None:
+        self._ensure_runtime_state().reset(status)
 
     def __lt__(self, other):
         """
@@ -537,6 +581,7 @@ class BaseTask(DefaultTransitionHandlers):
         failure = build_failure(exc, self.transition_return)
         if failure:
             self.last_failure = failure
+            self.mark_failed(failure, str(exc))
 
     def _log_execute_error(self, title: str, exc: BaseException,
                            screenshot_saved: bool = False, extra: str = "",

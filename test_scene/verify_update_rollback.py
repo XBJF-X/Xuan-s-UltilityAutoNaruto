@@ -188,9 +188,6 @@ class RollbackTest(unittest.TestCase):
             patcher.stop()
         us.UPDATE_STATUS.clear()
         us.UPDATE_STATUS.update(self.saved_status)
-        rb._STATUS.update({"running": False, "mode": "rollback", "target_sha": "",
-                           "phase": "", "percent": 0, "message": "", "error": "",
-                           "output": None})
         self._tmp.cleanup()
 
     def test_offline_rollback_restores_files_and_version(self):

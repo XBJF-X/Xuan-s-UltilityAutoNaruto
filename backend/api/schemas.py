@@ -56,16 +56,31 @@ class OkResponse(PassthroughModel):
 class SchedulerStatus(PassthroughModel):
     """与 `SchedulerState.get_status()` 同形状；未创建调度器时返回同样的"未运行"快照"""
 
+    status: str = "idle"              # idle/starting/running/stopping/error（v0.19）
     running: bool
     task_count: int = 0
     mode: str = "persistent"          # persistent / once
+    starting: bool = False
+    stopping: bool = False
+    phase: str = ""
+    message: str = ""
+    error: str = ""
+    start_phase: str = ""
+    start_message: str = ""
+    start_error: str = ""
+    stop_phase: str = ""
+    stop_message: str = ""
+    stop_error: str = ""
 
 
 class TaskRuntimeItem(PassthroughModel):
     """调度器任务快照项（`SchedulerState._tasks` 的值；前端 Dashboard 直接消费）"""
 
     name: str
-    status: int = 2                   # 2=等待 1=就绪 0=执行
+    status: int = 2                   # 0=执行 1=就绪 2=等待 3=失败 4=禁用（旧协议）
+    status_name: str = "waiting"      # TaskStatus 枚举名（新前端优先使用）
+    failed: bool = False
+    failure: Optional[Dict[str, Any]] = None
     priority: int = 0
     base_priority: int = 0
     activated: bool = True

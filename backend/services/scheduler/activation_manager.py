@@ -20,6 +20,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
+from backend.core.task_state import TaskStatus
 from backend.services.scheduler.constants import SOURCE_ACTIVATION
 
 
@@ -45,7 +46,10 @@ class ActivationManager:
         return getattr(self.service, "config", None)
 
     def _is_failed(self, task_name: str) -> bool:
-        """任务是否在本次运行内被错误关闭（v0.18，见 TaskFailureStore）。"""
+        """任务是否失败（TaskRuntimeState 是事实源；条幅库仅历史展示）。"""
+        task = self.service.task_queue.get_task(task_name)
+        if task is not None and getattr(task, "status", None) is TaskStatus.FAILED:
+            return True
         store = getattr(self.service, "task_failure_store", None)
         try:
             return bool(store is not None and store.is_failed(task_name))
@@ -100,7 +104,8 @@ class ActivationManager:
             return
         self.config.set_task_base_config(task_name, "是否启用", False)
         task.force_execute_now = False
-        if getattr(task, "current_status", 2) != 2:
+        if getattr(task, "status", TaskStatus.WAITING) is not TaskStatus.FAILED \
+                and getattr(task, "current_status", 2) != 2:
             # 兜底：避免任务停留在就绪队列导致后续仍被扫描到
             service._update_task_status(task_name, 2)
         service._sync_task_state(task)
@@ -132,7 +137,8 @@ class ActivationManager:
             task = service.task_queue.get_task(task_name)
             if task is not None:
                 task.force_execute_now = False
-                if getattr(task, "current_status", 2) != 2:
+                if getattr(task, "status", TaskStatus.WAITING) is not TaskStatus.FAILED \
+                        and getattr(task, "current_status", 2) != 2:
                     service._update_task_status(task_name, 2)
                 service._sync_task_state(task)
             restored.append(task_name)
@@ -152,11 +158,15 @@ class ActivationManager:
                 service.task_failure_store.clear(task_name)
             except Exception as e:
                 self.logger.warning("清除任务错误条幅失败（继续启用）: %s", e)
+            task = service.task_queue.get_task(task_name)
+            if task is not None and hasattr(task, "reset_runtime_status"):
+                task.reset_runtime_status(TaskStatus.WAITING)
+                service._sync_task_state(task)
         # 用户手动设置优先：清除临时启用登记，避免任务结束后又被恢复为未激活
         self.temp_activated_tasks.pop(task_name, None)
         temp_task = service.task_queue.get_task(task_name)
         if temp_task:
-            if not state and temp_task.current_status == 0:
+            if not state and getattr(temp_task, "status", None) is TaskStatus.RUNNING:
                 service.executor.stop_task(temp_task)
                 service._update_task_status(task_name, 2)
             self.logger.info(f"任务 {task_name} {'已启用' if state else '已禁用'}")

@@ -1,3 +1,4 @@
+import enum
 import logging
 import time
 
@@ -8,6 +9,14 @@ from backend.core.legacy.Screen.ScreenManager import ScreenManager
 
 #: 控制通道不可用时每次点击的主动降速（秒）：防止上层搜索循环空转刷屏
 _CONTROL_UNAVAILABLE_SLEEP = 0.4
+
+
+class DeviceHealth(enum.Enum):
+    """设备健康快照（v0.19：门禁/看门狗/UI 共用的只读判断）。"""
+
+    READY = "ready"          # 控制 + 截图都可用
+    DEGRADED = "degraded"    # 初始化过，但当前控制/截图不可用
+    LOST = "lost"            # 初始化失败（init_error 非空）
 
 
 class Device:
@@ -57,6 +66,13 @@ class Device:
         if self.control_manager is None or self.screen_manager is None:
             return False
         return self.control_manager.ready and self.screen_manager.ready
+
+    @property
+    def health(self) -> DeviceHealth:
+        """统一健康判断（不改变现有 device_ready 语义，供新调用方使用）。"""
+        if self.init_error:
+            return DeviceHealth.LOST
+        return DeviceHealth.READY if self.device_ready else DeviceHealth.DEGRADED
 
     @property
     def screen_size(self):

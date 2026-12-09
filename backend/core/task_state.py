@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+"""任务运行状态（唯一状态源）。
+
+v0.19 状态一致性重构：任务状态从散落的 ``current_status: int`` 收敛为
+``TaskStatus`` 枚举；``BaseTask`` 持有 ``TaskRuntimeState``，队列/快照/UI
+只读同一份状态。``current_status`` 仅作为旧整数协议兼容属性保留。
+
+失败状态（FAILED）与任务级错误条幅（TaskFailureStore）分离：
+- TaskRuntimeState.status 是调度事实（scan 必须跳过 FAILED）；
+- TaskFailureStore 只是用户可见的历史条幅，不再承担调度过滤。
+"""
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass
+from typing import Any, Optional
+
+
+class TaskStatus(enum.IntEnum):
+    """任务生命周期状态。
+
+    数值沿用旧协议：0=执行 1=就绪 2=等待；新增 3=失败 4=禁用。
+    """
+
+    RUNNING = 0
+    READY = 1
+    WAITING = 2
+    FAILED = 3
+    DISABLED = 4
+
+    @classmethod
+    def from_value(cls, value: Any) -> "TaskStatus":
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(int(value))
+        except (TypeError, ValueError):
+            return cls.WAITING
+
+    @property
+    def is_failed(self) -> bool:
+        return self is TaskStatus.FAILED
+
+
+@dataclass
+class TaskRuntimeState:
+    """单个任务的运行时状态（status + 失败详情）。"""
+
+    status: TaskStatus = TaskStatus.WAITING
+    failure: Optional[dict] = None
+    last_error: str = ""
+
+    def mark_failed(self, failure: Optional[dict] = None,
+                    error: str = "") -> None:
+        self.status = TaskStatus.FAILED
+        self.failure = failure
+        self.last_error = str(error or "")
+
+    def reset(self, status: TaskStatus = TaskStatus.WAITING) -> None:
+        self.status = status
+        self.failure = None
+        self.last_error = ""
+
+    def snapshot_fields(self) -> dict:
+        return {
+            "status": int(self.status),
+            "status_name": self.status.name.lower(),
+            "failed": self.status is TaskStatus.FAILED,
+        }
+
+
+__all__ = ["TaskStatus", "TaskRuntimeState"]

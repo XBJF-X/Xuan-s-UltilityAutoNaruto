@@ -34,6 +34,32 @@ class ConfigStoreTest(unittest.TestCase):
         store.set_cards([_Card("C1"), _Card("C2")])
         self.assertEqual([c.id for c in store.cards], ["C1", "C2"])
 
+    def test_ui_state_field_views(self):
+        store = ConfigStore([_Card("C1")])
+        launch = store.field_view("launch_phase")
+        launch["C1"] = "running"
+        self.assertEqual(launch["C1"], "running")
+        self.assertIn("C1", launch)
+        launch.pop("C1")
+        self.assertNotIn("C1", launch)
+
+        was = store.field_view("was_running")
+        was.add("C1")
+        self.assertIn("C1", was)
+        self.assertTrue(store.ui_state("C1").was_running)
+        was.discard("C1")
+        self.assertNotIn("C1", was)
+
+        runtime = store.field_view("runtime_state")
+        runtime["C1"] = {"emulator": True, "game": True}
+        self.assertTrue(runtime["C1"]["game"])
+        self.assertEqual(runtime.get("missing"), None)
+
+        polls = store.field_view("lifecycle_polls")
+        polls["C1"] = 0
+        self.assertIn("C1", polls, "显式写入 0 也必须表示存在")
+        self.assertEqual(polls.pop("C1"), 0)
+
 
 class MainWindowStoreTest(unittest.TestCase):
     def test_mainwindow_uses_store_for_four_caches(self):
@@ -50,6 +76,16 @@ class MainWindowStoreTest(unittest.TestCase):
             self.assertIs(win._snapshots, win._store.snapshots)
             self.assertIs(win._config_tasks, win._store.config_tasks)
             self.assertIs(win._config_detail, win._store.config_detail)
+            # v0.19：每配置 UI 瞬态状态统一进 ConfigStore.ui_states
+            card = win._all_cards[0]
+            win._launch_phase[card.id] = "running"
+            win._runtime_state[card.id] = {"emulator": True}
+            win._was_running.add(card.id)
+            win._limit_shown.add(card.id)
+            self.assertEqual(win._store.ui_state(card.id).launch_phase, "running")
+            self.assertEqual(win._store.ui_state(card.id).runtime_state["emulator"], True)
+            self.assertTrue(win._store.ui_state(card.id).was_running)
+            self.assertTrue(win._store.ui_state(card.id).limit_shown)
         finally:
             win.close()
             win.deleteLater()

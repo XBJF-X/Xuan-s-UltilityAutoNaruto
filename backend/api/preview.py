@@ -34,6 +34,8 @@ import base64
 import logging
 import threading
 import time
+from collections.abc import MutableMapping
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
@@ -70,25 +72,139 @@ def _jpeg(frame, max_width: int) -> bytes | None:
         return None
 
 
+@dataclass
+class PreviewSession:
+    """单个配置的实时画面会话（v0.19：每配置一个状态对象，不再 6 个并行字典）。"""
+
+    failures: int = 0
+    last_sent: float = 0.0
+    last_seq: int = 0
+    retry_after: float = 0.0
+    retry_delay: float = 0.0
+    gave_up: bool = False
+
+
+class _SessionFieldView(MutableMapping):
+    """把 PreviewStream._sessions 的一个字段暴露成旧 dict/set 视图（兼容测试）。"""
+
+    def __init__(self, stream: "PreviewStream", field: str, default) -> None:
+        self._stream = stream
+        self._field = field
+        self._default = default
+
+    def _session(self, config_id, create=True):
+        return self._stream._session(str(config_id), create=create)
+
+    def __getitem__(self, config_id):
+        sess = self._session(config_id, create=False)
+        if sess is None:
+            return self._default
+        return getattr(sess, self._field)
+
+    def __setitem__(self, config_id, value):
+        setattr(self._session(config_id), self._field, value)
+
+    def __delitem__(self, config_id):
+        sess = self._session(config_id, create=False)
+        if sess is None:
+            raise KeyError(config_id)
+        setattr(sess, self._field, self._default)
+
+    def __iter__(self):
+        for cid, sess in list(self._stream._sessions.items()):
+            if getattr(sess, self._field) != self._default:
+                yield cid
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def __contains__(self, config_id):
+        sess = self._session(config_id, create=False)
+        return sess is not None and getattr(sess, self._field) != self._default
+
+    def get(self, config_id, default=None):
+        sess = self._session(config_id, create=False)
+        if sess is None:
+            return default
+        return getattr(sess, self._field)
+
+    def pop(self, config_id, default=None):
+        sess = self._session(config_id, create=False)
+        if sess is None:
+            return default
+        value = getattr(sess, self._field)
+        setattr(sess, self._field, self._default)
+        return value
+
+    def clear(self):
+        for sess in list(self._stream._sessions.values()):
+            setattr(sess, self._field, self._default)
+
+    # set 风格（_gave_up）
+    def add(self, config_id):
+        self[config_id] = True
+
+    def discard(self, config_id):
+        sess = self._session(config_id, create=False)
+        if sess is not None:
+            setattr(sess, self._field, self._default)
+
+    def remove(self, config_id):
+        if config_id not in self:
+            raise KeyError(config_id)
+        self.discard(config_id)
+
+
 class PreviewStream:
-    """按订阅推送实时画面（进程级单例）。"""
+    """按订阅推送实时画面（进程级单例；每配置一个 PreviewSession）。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._capture_locks: dict[str, threading.Lock] = {}
-        self._failures: dict[str, int] = {}
-        self._last_sent: dict[str, float] = {}
-        #: 每个配置"已经推出去的帧序号"，用于单调保护（绝不推更旧的帧）
-        self._last_seq: dict[str, int] = {}
-        #: 暂时取不到帧的配置：退避到期时间 / 当前退避间隔 / 已打过日志
-        self._retry_after: dict[str, float] = {}
-        self._retry_delay: dict[str, float] = {}
-        self._gave_up: set[str] = set()
+        self._sessions: dict[str, PreviewSession] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         #: 统计（运维/测试用）
         self.frames_sent = 0
         self.frames_skipped = 0
+
+    # ---------------- 兼容视图（旧测试/外部直接读字段） ----------------
+    @property
+    def _failures(self):
+        return _SessionFieldView(self, "failures", 0)
+
+    @property
+    def _last_sent(self):
+        return _SessionFieldView(self, "last_sent", 0.0)
+
+    @property
+    def _last_seq(self):
+        return _SessionFieldView(self, "last_seq", 0)
+
+    @property
+    def _retry_after(self):
+        return _SessionFieldView(self, "retry_after", 0.0)
+
+    @property
+    def _retry_delay(self):
+        return _SessionFieldView(self, "retry_delay", 0.0)
+
+    @property
+    def _gave_up(self):
+        return _SessionFieldView(self, "gave_up", False)
+
+    def _session(self, config_id: str, *, create: bool = True) -> PreviewSession | None:
+        cid = str(config_id or "")
+        with self._lock:
+            session = self._sessions.get(cid)
+            if session is None and create:
+                session = PreviewSession()
+                self._sessions[cid] = session
+            return session
+
+    def _clear_sessions(self) -> None:
+        with self._lock:
+            self._sessions.clear()
 
     # ---------------- 生命周期 ----------------
     def start(self) -> None:
@@ -110,11 +226,7 @@ class PreviewStream:
     # ---------------- 取帧 ----------------
     @staticmethod
     def _capture(config_id: str):
-        """取一帧：优先用帧中枢里**刚截过**的那一帧（识别线程刚截完就是同一帧），
-        否则自己截一次（``allow_reuse=False``：推送必须是新画面，不复用旧帧）。
-
-        返回 ``(frame, seq)``；拿不到返回 ``(None, 0)``。
-        """
+        """取一帧：优先用帧中枢里**刚截过**的那一帧，否则自己截一次。"""
         try:
             from backend.api.scheduler import peek_scheduler
             from backend.core.frame_hub import frame_hub
@@ -125,11 +237,9 @@ class PreviewStream:
             device = getattr(sched, "device", None)
             if device is None:
                 return None, 0
-            # 1) 帧中枢兜底：30ms 内别人刚截过 → 直接用，seq 也一致
             hit = frame_hub.take(config_id)
             if hit is not None:
                 return hit.frame, hit.seq
-            # 2) 自己截（必须新帧，否则画面会停在同一个 seq 上）
             frame = device.screen_cap(allow_reuse=False)
             entry = frame_hub.latest(config_id, max_age=0.5)
             return frame, (entry.seq if entry is not None else 0)
@@ -149,67 +259,58 @@ class PreviewStream:
         while not self._stop.is_set():
             targets = manager.video_targets()
             if not targets:
-                # 没人看：清掉失败/退避状态，睡眠打拍（不抓帧 = 零开销）
-                self._failures.clear()
-                self._retry_after.clear()
-                self._retry_delay.clear()
-                self._gave_up.clear()
+                self._clear_sessions()
                 self._stop.wait(0.2)
                 continue
             now = time.time()
             for config_id, fps in targets.items():
-                # 暂时取不到帧（调度器启动中/设备重连）：保持订阅，退避后继续试。
-                if now < self._retry_after.get(config_id, 0.0):
+                session = self._session(config_id)
+                if now < session.retry_after:
                     continue
                 fps = max(1, min(int(fps or 10), 20))
                 interval = 1.0 / fps
-                if now - self._last_sent.get(config_id, 0.0) < interval:
+                if now - session.last_sent < interval:
                     continue
                 lock = self._lock_for(config_id)
                 if not lock.acquire(blocking=False):
-                    self.frames_skipped += 1        # 上一帧还没取完，跳过
+                    self.frames_skipped += 1
                     continue
                 try:
                     frame, seq = self._capture(config_id)
                 finally:
                     lock.release()
                 if frame is None:
-                    failures = self._failures.get(config_id, 0) + 1
-                    self._failures[config_id] = failures
-                    if failures >= MAX_FAILURES:
+                    session.failures += 1
+                    if session.failures >= MAX_FAILURES:
                         self._give_up(config_id, manager, "取不到画面（模拟器未连接？）")
                     continue
-                self._failures[config_id] = 0
-                # 从退避/放弃状态恢复：帧序号归零防止新会话 seq 被旧单调值拒绝
-                if config_id in self._gave_up:
-                    self._gave_up.discard(config_id)
-                    self._retry_after.pop(config_id, None)
-                    self._retry_delay.pop(config_id, None)
+                session.failures = 0
+                if session.gave_up:
+                    session.gave_up = False
+                    session.retry_after = 0.0
+                    session.retry_delay = 0.0
                     logger.info("实时画面恢复（%s）", config_id)
-                # 单调保护：绝不把比已发过的更旧的帧推出去（否则 UI 会"闪回一帧"）
-                if seq and seq <= self._last_seq.get(config_id, 0):
+                if seq and seq <= session.last_seq:
                     self.frames_skipped += 1
                     continue
                 width = DETAIL_WIDTH if fps >= 15 else CARD_WIDTH
                 data = _jpeg(frame, width)
                 if data is None:
                     continue
-                self._last_sent[config_id] = time.time()
+                session.last_sent = time.time()
                 if seq:
-                    self._last_seq[config_id] = seq
+                    session.last_seq = seq
                 payload = {
                     "config_id": config_id,
                     "fps": fps,
                     "seq": seq,
-                    "ts": int(self._last_sent[config_id] * 1000),
+                    "ts": int(session.last_sent * 1000),
                     "data": base64.b64encode(data).decode("ascii"),
                 }
                 loop = _get_main_loop_or_none()
                 if loop is None:
                     continue
                 try:
-                    # 必须 run_coroutine_threadsafe：manager.broadcast_video 是协程，
-                    # call_soon_threadsafe 只会造出一个没人 await 的 coroutine。
                     asyncio.run_coroutine_threadsafe(
                         manager.broadcast_video(config_id, payload), loop)
                 except RuntimeError as e:
@@ -219,26 +320,21 @@ class PreviewStream:
             self._stop.wait(TICK)
 
     def _give_up(self, config_id: str, manager, reason: str) -> None:
-        """连续失败：保留客户端订阅，进入退避重试。
-
-        2026-12-09 现场：调度器启动期间取不到画面，旧实现把 ``state.video`` 删除；
-        但 Qt 客户端 ``_video_subs`` 仍认为已订阅，状态变 running 后不会重新发
-        ``video.subscribe``，于是「调度器已在跑任务但预览永远不更新」。
-        现在只退避、不删订阅；新会话帧序号归零，避免旧单调值把恢复后的帧全部丢弃。
-        """
-        if config_id not in self._gave_up:
+        """连续失败：保留客户端订阅，进入退避重试（会话状态只改一个对象）。"""
+        session = self._session(config_id)
+        if not session.gave_up:
             logger.info("实时画面暂不可用（%s）：%s，保持订阅并退避重试",
                         config_id, reason)
-            self._gave_up.add(config_id)
-        prev = float(self._retry_delay.get(config_id, 0.0) or 0.0)
+            session.gave_up = True
+        prev = float(session.retry_delay or 0.0)
         delay = (PREVIEW_RETRY_BASE if prev <= 0
                  else min(PREVIEW_RETRY_MAX, max(PREVIEW_RETRY_BASE, prev * 2)))
-        self._retry_delay[config_id] = delay
-        self._retry_after[config_id] = time.time() + delay
-        self._failures.pop(config_id, None)
-        self._last_sent.pop(config_id, None)
+        session.retry_delay = delay
+        session.retry_after = time.time() + delay
+        session.failures = 0
+        session.last_sent = 0.0
         # 调度器重启后 frame_hub 序号可能从头开始：清零避免单调保护永久丢帧
-        self._last_seq[config_id] = 0
+        session.last_seq = 0
 
 
 #: 进程级单例

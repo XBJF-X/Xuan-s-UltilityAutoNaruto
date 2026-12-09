@@ -24,6 +24,8 @@ DML 的 device / D3D12 堆绑在进程上，进程内无论怎么 destroy 都只
 """
 from __future__ import annotations
 
+import enum
+
 import logging
 import os
 import queue
@@ -43,6 +45,16 @@ SWITCH_TTL_SECONDS = 5.0
 START_TIMEOUT = 30.0          # 冷启动含模型加载（实测 0.64s，留足余量）
 CALL_TIMEOUT = 10.0           # 单次推理上限（< watchdog 阈值）
 MAX_START_FAILURES = 3        # S2：连续 3 次启动失败即熔断
+
+
+class OcrWorkerState(enum.Enum):
+    """OCR 子进程生命周期（唯一状态值；对外仍以字符串 state 兼容）。"""
+
+    OFF = "off"
+    STARTING = "starting"
+    ALIVE = "alive"
+    RESTARTING = "restarting"
+    CIRCUIT_OPEN = "circuit_open"
 WORKER_STDERR_FILE = "ocr_worker.stderr.log"
 
 _switch_cache: Tuple[float, str] = (0.0, "auto")
@@ -129,7 +141,7 @@ class OcrWorkerClient:
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen] = None
         self._conn = None
-        self._state = "off"
+        self._state_enum = OcrWorkerState.OFF
         self._start_failures = 0
         self._circuit = False
         self._last_error = ""
@@ -201,13 +213,17 @@ class OcrWorkerClient:
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
-            return {"state": self._state, "pid": self._pid,
+            return {"state": self.state, "pid": self._pid,
                     "circuit": self._circuit, "start_failures": self._start_failures,
                     "last_error": self._last_error}
 
     @property
+    def state_enum(self) -> OcrWorkerState:
+        return self._state_enum
+
+    @property
     def state(self) -> str:
-        return self._state
+        return self._state_enum.value
 
     # ---------------- 启动/连接 ----------------
 
@@ -271,7 +287,7 @@ class OcrWorkerClient:
                 self._proc = proc
                 self._conn = conn
                 self._pid = int(handshake.get("pid") or proc.pid)
-                self._state = "alive"
+                self._state_enum = OcrWorkerState.ALIVE
                 self._start_failures = 0
                 from backend.runtime import runtime_stats
                 runtime_stats.note_worker("alive", self._pid)
@@ -291,7 +307,7 @@ class OcrWorkerClient:
                     proc.kill()
                 except Exception:
                     pass
-                self._state = "off"
+                self._state_enum = OcrWorkerState.OFF
         # 全部候选都失败 → 计数（S2 熔断）
         self._note_start_failure()
         if stderr_target is not None:
@@ -306,7 +322,7 @@ class OcrWorkerClient:
         self._start_failures += 1
         if self._start_failures >= MAX_START_FAILURES and not self._circuit:
             self._circuit = True
-            self._state = "circuit_open"
+            self._state_enum = OcrWorkerState.CIRCUIT_OPEN
             try:
                 from backend.runtime import runtime_stats
                 runtime_stats.note_worker("circuit_open")
@@ -316,7 +332,7 @@ class OcrWorkerClient:
                 "OCR 子进程连续 %d 次启动失败，已熔断（本进程内不再尝试，"
                 "一律走进程内推理；重启程序可重试）", self._start_failures)
         else:
-            self._state = "restarting"
+            self._state_enum = OcrWorkerState.RESTARTING
 
     @staticmethod
     def _read_handshake(proc: subprocess.Popen) -> Dict[str, Any]:
@@ -390,7 +406,8 @@ class OcrWorkerClient:
         proc, conn = self._proc, self._conn
         self._proc, self._conn, self._pid = None, None, 0
         if proc is None:
-            self._state = "circuit_open" if self._circuit else "off"
+            self._state_enum = (OcrWorkerState.CIRCUIT_OPEN if self._circuit
+                            else OcrWorkerState.OFF)
             return False
         if graceful and conn is not None:
             try:
@@ -417,9 +434,10 @@ class OcrWorkerClient:
                 proc.stdout.close()
             except Exception:
                 pass
-        self._state = "circuit_open" if self._circuit else "off"
+        self._state_enum = (OcrWorkerState.CIRCUIT_OPEN if self._circuit
+                            else OcrWorkerState.OFF)
         from backend.runtime import runtime_stats
-        runtime_stats.note_worker(self._state)
+        runtime_stats.note_worker(self.state)
         if not killed:
             logger.info("OCR 子进程已退出（pid=%s）", proc.pid)
         return True

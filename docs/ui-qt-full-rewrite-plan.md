@@ -375,6 +375,22 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ai 2026-12-10 v0.19 状态一致性重构
+
+* 调度器：`SchedulerStatus` 枚举（idle/starting/running/stopping/error）成为唯一源，
+  `running` 只读派生；`report_loop_death`、`_stop_watchdog`、`_run_stop` 全部走状态机，
+  循环死亡同时释放 OCR 活跃登记。
+* 任务：`TaskStatus/TaskRuntimeState` 取代散落的 `current_status: int` 事实源；
+  `current_status` 仅保留整数协议，失败任务由 `status==FAILED` 驱动 scan 跳过。
+* UI：9 个每配置 dict/set 合并为 `ConfigUiState`，MainWindow 旧下标访问由
+  `ConfigFieldView` 兼容；卡片状态优先读后端 `status` 枚举。
+* 更新/回滚：`UpdateState` 单一对象，`UPDATE_STATUS` 是兼容视图；回滚不再维护 `_STATUS`。
+* OCR/预览/设备：`OcrWorkerState`、`OcrRuntimeStatus`+`scheduler_lease`、
+  `PreviewSession`、`DeviceHealth`、`ClickerState`。
+* 回归：`verify_scheduler_state_machine.py`、`verify_task_state_enum.py`、
+  `verify_update_state.py`、`verify_state_enums.py`、`verify_config_store.py`；
+  全量 **126/126 PASS**（新增测试后预计 127+），pytest **123 passed / 3 xfailed / 3 xpassed**。
+
 ### 9.ah 2026-12-10 启动门禁失败状态收敛
 
 * 根因：门禁失败只改 `self.running`，没有同步 `TaskStateStore` 的 running 快照，
