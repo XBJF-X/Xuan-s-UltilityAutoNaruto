@@ -375,6 +375,15 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ah 2026-12-10 启动门禁失败状态收敛
+
+* 根因：门禁失败只改 `self.running`，没有同步 `TaskStateStore` 的 running 快照，
+  卡片显示“空闲”；暂停后旧快照又覆盖回来。
+* 修复：`SchedulerService._mark_start_failed()` 同时清 running 快照/任务表；
+  `_finish_lifecycle` 失败路径显式写 kind，直接 `start()` 也能保留 start_error；
+  UI `_apply_snapshot` 中 start_error 优先于 running（任务级 alerts 不覆盖运行态）。
+* 回归：`test_scene/verify_start_failure_state.py`。
+
 ### 9.ag 2026-12 架构审阅批 3 部分（pyproject / 文档 / ADR）
 
 * 新增 `pyproject.toml`（dev extras：ruff/pytest/commitizen），发行包仍以
