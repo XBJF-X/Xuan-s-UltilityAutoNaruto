@@ -27,6 +27,14 @@ class PassthroughModel(BaseModel):
 class HealthResponse(PassthroughModel):
     status: str
     version: str = ""
+    failed_modules: List[str] = Field(default_factory=list)
+
+
+class ReadyResponse(PassthroughModel):
+    status: str
+    version: str = ""
+    db_ok: bool = False
+    failed_modules: List[str] = Field(default_factory=list)
 
 
 class VersionResponse(PassthroughModel):

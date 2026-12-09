@@ -5,12 +5,14 @@ Xuan Backend - FastAPI 服务入口
 开发阶段可直接通过 `uvicorn backend.main:app` 运行。
 """
 import atexit
+import hmac
+import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
 import traceback
-import logging
 from datetime import datetime
 from pathlib import Path
 
@@ -38,7 +40,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from backend.api.schemas import HealthResponse
+from backend.api.schemas import HealthResponse, ReadyResponse
 
 # 逐个导入 API 路由模块并容错：任一模块因依赖缺失（如热更新后缺少新版安装包中的依赖）
 # 导入失败时，跳过该模块并记录，保证应用仍能启动（前端界面可显示、检查更新可用）。
@@ -434,10 +436,92 @@ for _mod_name, _prefix, _tag in _API_ROUTERS_SPEC:
 # 注：v0.18 起 Qt 是唯一界面，后端不再托管前端静态文件 / SPA 回退中间件
 
 
+def _client_version() -> str:
+    try:
+        from backend.core.version_info import read_client_version
+        return read_client_version()
+    except Exception:
+        return ""
+
+
+def _ready_payload() -> dict:
+    """就绪快照：DB 可读 + 关键 API 模块齐全（C2 readiness）。"""
+    failed = _module_registry.failed_modules()
+    db_ok = False
+    try:
+        from backend.tools.resource_db import ResourceDBManager
+        inst = ResourceDBManager._instance
+        engine = getattr(inst, "engine", None)
+        if engine is not None:
+            from sqlalchemy import text
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            db_ok = True
+    except Exception:
+        db_ok = False
+    return {
+        "status": "ok" if db_ok and not failed else "degraded",
+        "version": _client_version(),
+        "db_ok": db_ok,
+        "failed_modules": failed,
+    }
+
+
 @app.get("/api/health", response_model=HealthResponse)
 async def health_check():
-    """健康检查"""
-    return {"status": "ok", "version": "2.0.0"}
+    """健康检查（liveness）：进程活着即 ok；版本取 _version.py。"""
+    return {
+        "status": "ok",
+        "version": _client_version(),
+        "failed_modules": _module_registry.failed_modules(),
+    }
+
+
+@app.get("/api/ready", response_model=ReadyResponse)
+async def readiness_check():
+    """就绪检查：DB 可读 + 关键模块齐全；launcher 用它判断后端可服务。"""
+    return _ready_payload()
+
+
+def _shutdown_token_ok(token: str) -> bool:
+    """校验 launcher 注入的临时关闭 token（仅 127.0.0.1 使用）。"""
+    expected = os.environ.get("XUAN_SHUTDOWN_TOKEN", "")
+    return bool(expected) and hmac.compare_digest(str(token or ""), expected)
+
+
+def _request_graceful_exit() -> None:
+    """请求 uvicorn 走正常退出（让 lifespan 清理段执行）。
+
+    不在请求线程里直接 raise SystemExit：uvicorn 的 SIGINT 处理器会走
+    shutdown 流程（停止接收请求 → 执行 lifespan 退出段）。测试可注入
+    ``app.state.shutdown_callback`` 避免真的给测试进程发信号。
+    """
+    app.state.shutdown_requested = True
+    callback = getattr(app.state, "shutdown_callback", None)
+    if callable(callback):
+        callback()
+        return
+
+    def _raise() -> None:
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except Exception as e:
+            logging.getLogger("Shutdown").warning("请求优雅退出失败: %s", e)
+
+    # 先让 HTTP 响应发出去，再发信号
+    threading.Timer(0.2, _raise).start()
+
+
+@app.post("/api/admin/shutdown")
+async def admin_shutdown(request: Request, payload: dict | None = None):
+    """launcher 专用优雅关闭端点（只接受本机 + 临时 token）。"""
+    client_host = getattr(getattr(request, "client", None), "host", "")
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        raise StarletteHTTPException(status_code=403, detail="仅允许本机关闭")
+    if not _shutdown_token_ok(str((payload or {}).get("token") or "")):
+        raise StarletteHTTPException(status_code=403, detail="关闭令牌无效")
+    _request_graceful_exit()
+    return {"ok": True, "message": "正在优雅关闭"}
 
 
 if __name__ == "__main__":

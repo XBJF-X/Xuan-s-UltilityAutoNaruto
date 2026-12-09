@@ -21,6 +21,7 @@ Xuan 引导器（Release 打包入口）
 import json
 import logging
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -461,7 +462,63 @@ def ensure_single_instance(base_dir: str, interactive: bool = True,
     LOG.info("当前进程 PID=%d", os.getpid())
 
 
-def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str):
+def _graceful_stop_backend(proc, port: int, shutdown_token: str, log_file,
+                           timeout: float = 8.0) -> None:
+    """先请求后端优雅退出（lifespan 清理），超时才 terminate/kill。"""
+    if proc is None:
+        return
+    if shutdown_token and proc.poll() is None:
+        try:
+            import requests
+
+            requests.post(
+                f"http://127.0.0.1:{int(port)}/api/admin/shutdown",
+                json={"token": shutdown_token}, timeout=3.0)
+            LOG.info("已请求后端优雅关闭（port=%d）", port)
+        except Exception as e:
+            LOG.warning("请求后端优雅关闭失败（将回退 terminate）: %s", e)
+    try:
+        proc.wait(timeout=timeout)
+        LOG.info("后端已优雅退出")
+    except subprocess.TimeoutExpired:
+        LOG.warning("后端在 %.1fs 内未退出，执行 terminate", timeout)
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    try:
+        log_file.close()
+    except Exception:
+        pass
+
+
+def wait_ready(port: int, timeout: float = BACKEND_TIMEOUT,
+               proc: subprocess.Popen | None = None) -> bool:
+    """轮询 /api/ready：端口通 + DB/关键模块就绪，替代裸 TCP connect。"""
+    deadline = time.time() + timeout
+    import requests
+
+    while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            LOG.error("后端进程提前退出 (returncode=%s)", proc.poll())
+            return False
+        try:
+            resp = requests.get(f"http://127.0.0.1:{int(port)}/api/ready", timeout=1.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if str(data.get("status") or "") in ("ok", "degraded"):
+                    if data.get("failed_modules"):
+                        LOG.warning("后端就绪但部分模块导入失败: %s", data["failed_modules"])
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
+                  shutdown_token: str = ""):
     """隐藏窗口启动后端子进程，自动选择空闲端口，将 stdout/stderr 重定向到日志文件。"""
     used_port = find_available_port(DEFAULT_PORT)
     if used_port is None:
@@ -668,14 +725,16 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, f"启动失败：Qt UI 不可用（{qt_error}）")
     LOG.info("UI 后端: %s", ui_mode)
 
-    # 启动后端
-    proc, log_file, used_port = start_backend(base_dir, py_exe, internal, log_dir)
+    # 启动后端（临时关闭 token 只传给后端子进程；launcher 退出时用它请求优雅关闭）
+    shutdown_token = secrets.token_urlsafe(24)
+    proc, log_file, used_port = start_backend(
+        base_dir, py_exe, internal, log_dir, shutdown_token=shutdown_token)
     if proc is None:
         _remove_pid_file(base_dir)
         return _finish(1, "启动失败：无法启动后端进程")
 
     # 等待端口就绪（后端进程提前退出时立即失败，避免干等满超时）
-    if not wait_port(used_port, timeout=BACKEND_TIMEOUT, proc=proc):
+    if not wait_ready(used_port, timeout=BACKEND_TIMEOUT, proc=proc):
         LOG.error("后端在 %s 秒内未能就绪 (端口 %d)，请查看 %s 获取详细错误",
                   BACKEND_TIMEOUT, used_port, os.path.join(log_dir, "backend.log"))
         proc.terminate()
@@ -724,13 +783,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
     exit_code = ui_handle.wait()
     LOG.info("Qt UI 已退出 (exit=%s)", exit_code)
 
-    # 窗口关闭后清理后端
-    proc.terminate()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    log_file.close()
+    # 窗口关闭后清理后端：优先走 /api/admin/shutdown，让 lifespan 释放设备/DB/adb
+    _graceful_stop_backend(proc, used_port, shutdown_token, log_file)
     _remove_pid_file(base_dir)
 
     # 程序退出时清理 adb server（issue #4：避免退出后残留 adb 进程）
