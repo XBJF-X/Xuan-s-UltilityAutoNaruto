@@ -172,8 +172,10 @@ class RecoverRenderAnomalyTest(unittest.TestCase):
         self.assertTrue(task._recover_render_anomaly(exc))
         self.assertEqual(operationer.restart_calls, 1)
         self.assertEqual(watchdog.calls[0], ("suspend", "渲染异常"))
-        self.assertIn(("resume", "渲染异常"), watchdog.calls,
-                      "重启结束（含异常）必须解冻监视器")
+        self.assertIn(("wait", 180.0), watchdog.calls,
+                      "重启后应等待可操作画面；解冻由 wait_recognizable 负责")
+        self.assertNotIn(("resume", "渲染异常"), watchdog.calls,
+                         "hold 模式下不能退出上下文立即解冻")
 
         self.assertFalse(task._recover_render_anomaly(exc),
                          "本次运行第二次必须拒绝，交给失败分级关闭任务")

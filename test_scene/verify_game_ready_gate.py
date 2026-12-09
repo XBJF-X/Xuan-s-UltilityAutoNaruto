@@ -6,7 +6,7 @@
 等"可识别且非登录页"的画面，登录页会自动点「开始游戏」；超预算则**不启动**
 （一键启动本来就在重启游戏，再重启只会打转）。
 
-这里用假 device/operationer 驱动，不连真设备、不真的等 90 秒。
+这里用假 device/operationer 驱动，不连真设备、不真的等 180 秒。
 """
 
 from __future__ import annotations
@@ -104,7 +104,6 @@ def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
     svc._read_scene_name = lambda: (svc._scenes.pop(0) if svc._scenes else "")
     svc._click_login_start = lambda: (svc._clicks.append(1), True)[1]
     svc._control_ready = lambda: svc.device.control_manager.ready
-    svc._tap_center = lambda: (svc.device.taps.append(("center", 1)), True)[1]
     svc._ensure_game_ready = svc_mod.SchedulerService._ensure_game_ready.__get__(svc)
     return svc
 
@@ -112,21 +111,19 @@ def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
 class GameReadyGateTest(unittest.TestCase):
     def setUp(self):
         self._saved = (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
-                       svc_mod.GAME_LOGIN_CLICK_INTERVAL, svc_mod.GAME_UNKNOWN_TAP_AFTER,
-                       svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT,
+                       svc_mod.GAME_LOGIN_CLICK_INTERVAL,
+                       svc_mod.GAME_LOGIN_CLICK_LIMIT,
                        svc_mod.GAME_CONTROL_RECOVER_INTERVAL)
         svc_mod.GAME_READY_INTERVAL = 0.0
         svc_mod.GAME_READY_CONFIRM = 2
         svc_mod.GAME_LOGIN_CLICK_INTERVAL = 0.0
-        svc_mod.GAME_UNKNOWN_TAP_AFTER = 0.0
         svc_mod.GAME_LOGIN_CLICK_LIMIT = 5
-        svc_mod.GAME_UNKNOWN_TAP_LIMIT = 3
         svc_mod.GAME_CONTROL_RECOVER_INTERVAL = 0.0
 
     def tearDown(self):
         (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
-         svc_mod.GAME_LOGIN_CLICK_INTERVAL, svc_mod.GAME_UNKNOWN_TAP_AFTER,
-         svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT,
+         svc_mod.GAME_LOGIN_CLICK_INTERVAL,
+         svc_mod.GAME_LOGIN_CLICK_LIMIT,
          svc_mod.GAME_CONTROL_RECOVER_INTERVAL) = self._saved
 
     def test_login_page_clicked_then_ready(self):
@@ -171,15 +168,15 @@ class GameReadyGateTest(unittest.TestCase):
         ok, _ = svc._ensure_game_ready()
         self.assertFalse(ok, "未知场景不能算就绪")
 
-    def test_taps_center_to_advance_splash(self):
-        """长时间未识别（启动动画/公告）时点一次中央推进（现场:干等 70s）。"""
+    def test_unknown_scene_does_not_tap_center(self):
+        """未知画面只等待，不再点屏幕中央（2026-12 用户确认：盲点没有可靠语义）。"""
         svc = _make_service(["未知场景", "未知场景", "登录界面-开始游戏",
                              "主场景", "主场景"], timeout=5.0)
         ok, msg = svc._ensure_game_ready()
         self.assertTrue(ok, msg)
-        self.assertGreaterEqual(len(svc.device.taps), 1, "未识别画面应点中央推进")
-        self.assertLessEqual(len(svc.device.taps), svc_mod.GAME_UNKNOWN_TAP_LIMIT,
-                             "点中央也要有上限")
+        self.assertEqual(svc.device.taps, [], "未知画面不能点屏幕中央")
+        self.assertFalse(hasattr(svc_mod, "GAME_UNKNOWN_TAP_LIMIT"),
+                         "中央点击常量应删除")
 
     def test_login_click_waits_for_control(self):
         """输入通道没就绪时不要浪费点击次数（现场:连点 3 次全丢在空中）。"""

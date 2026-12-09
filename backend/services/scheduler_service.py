@@ -184,7 +184,8 @@ START_CODE_CANCELLED = "cancelled"
 
 # ---- 启动就绪门禁（用户第十二轮）----
 #: 等"可操作画面"的总预算（秒）：一键启动刚拉起游戏时，登录/加载通常 20~40s
-GAME_READY_TIMEOUT = 90.0
+#: 2026-12 用户确认：90s → 180s；不再用“点屏幕中央”打发未知画面。
+GAME_READY_TIMEOUT = 180.0
 #: 轮询间隔（秒）
 GAME_READY_INTERVAL = 1.5
 #: 同一已知场景连续多少帧才算稳定（防过渡动画/偶发误判）
@@ -196,10 +197,6 @@ GAME_LOGIN_SCENE_PREFIX = "登录界面"
 GAME_LOGIN_CLICK_LIMIT = 5
 #: 两次「开始游戏」之间至少间隔多久（输入通道不稳时别连点浪费机会）
 GAME_LOGIN_CLICK_INTERVAL = 4.0
-#: 画面持续未识别多久后点一次屏幕中央（打发启动动画/公告/点击继续）
-GAME_UNKNOWN_TAP_AFTER = 10.0
-#: 一次门禁里最多点几次中央
-GAME_UNKNOWN_TAP_LIMIT = 3
 #: 启动门禁等待期间，输入通道未就绪时主动重建控制实例的间隔（秒）
 GAME_CONTROL_RECOVER_INTERVAL = 3.0
 
@@ -1300,20 +1297,6 @@ class SchedulerService:
             self.logger.warning("点击「开始游戏」失败: %s", e)
             return False
 
-    def _tap_center(self) -> bool:
-        """点屏幕中央：用于打发"启动动画/公告/点击继续"这类未识别画面。
-
-        现场（2026-12-07 19:38）：一键启动后游戏停在启动动画/公告页，画面识别为
-        「未知场景」，门禁只是干等 70 秒才等到登录页。人在这里会随手点一下，
-        所以我们也在"长时间未识别"时点一次中央（登录页/主场景上点中央是无害的）。
-        """
-        try:
-            width, height = self.device.screen_size
-            return bool(self.device.click(int(width) // 2, int(height) // 2))
-        except Exception as e:
-            self.logger.warning("点击屏幕中央失败: %s", e)
-            return False
-
     def _ensure_game_ready(self) -> tuple[bool, str]:
         """起任务前确认火影已到"可操作画面"。
 
@@ -1321,9 +1304,10 @@ class SchedulerService:
 
         * 识别到**已知场景**、且**不是登录页**、且连续 ``GAME_READY_CONFIRM`` 帧相同 → 就绪；
         * 识别到登录页 → 自动点「开始游戏」（用户第十二轮确认要自动点），继续等；
-        * 长时间未识别（启动动画/公告）→ 点一次屏幕中央推进（最多 ``GAME_UNKNOWN_TAP_LIMIT`` 次）；
+        * 长时间未识别（启动动画/公告）→ 只等待，**不点屏幕中央**
+          （2026-12 用户确认：盲点没有可靠语义，删除）；
         * 输入通道不可用时不消耗点击次数，等它恢复；
-        * 总预算 ``GAME_READY_TIMEOUT`` 用尽 → 失败（**不重启火影**）。
+        * 总预算 ``GAME_READY_TIMEOUT``（180s）用尽 → 失败（**不重启火影**）。
 
         Returns:
             (是否就绪, 失败原因)
@@ -1339,8 +1323,6 @@ class SchedulerService:
         last_name = ""
         confirm = 0
         clicked = 0
-        taps = 0
-        waited_unknown_since = start_at
         last_login_click_at = 0.0
         announced = False
         control_warned = False
@@ -1369,7 +1351,6 @@ class SchedulerService:
             if name and name.startswith(GAME_LOGIN_SCENE_PREFIX):
                 confirm = 0
                 last_name = name
-                waited_unknown_since = now
                 if not self._control_ready():
                     # 输入通道正在重建：等它，别把 3 次机会浪费在"点了没反应"上
                     if not control_warned:
@@ -1390,7 +1371,6 @@ class SchedulerService:
             if name and is_known_scene(name):
                 confirm = confirm + 1 if name == last_name else 1
                 last_name = name
-                waited_unknown_since = now
                 if confirm >= GAME_READY_CONFIRM:
                     self.logger.info("火影画面已就绪：%s（连续 %d 帧）", name, confirm)
                     return True, ""
@@ -1401,19 +1381,11 @@ class SchedulerService:
                     announced = True
                     self.logger.info("等待火影进入可识别画面（当前：%s）",
                                      name or "无法识别/截图失败")
-                # 长时间未识别：点一下屏幕中央推进（启动动画/公告/点击继续）
-                if (taps < GAME_UNKNOWN_TAP_LIMIT
-                        and now - waited_unknown_since >= GAME_UNKNOWN_TAP_AFTER
-                        and self._control_ready()):
-                    taps += 1
-                    waited_unknown_since = now
-                    self.logger.info("画面长时间未识别（%s），点击屏幕中央推进 (%d/%d)",
-                                     name or "无法识别", taps, GAME_UNKNOWN_TAP_LIMIT)
-                    self._tap_center()
+                # 未知画面只等待，不点击：盲点没有可靠语义（2026-12 用户确认）
             time.sleep(GAME_READY_INTERVAL)
         return False, (f"火影未进入可识别画面（等待 {int(timeout)}s，"
                        f"最后画面：{last_name or '无法识别'}，"
-                       f"已点「开始游戏」{clicked} 次、点中央 {taps} 次）："
+                       f"已点「开始游戏」{clicked} 次）："
                        f"请确认火影已登录并停在主场景后重试")
 
     # ----------------------------------------------------------------

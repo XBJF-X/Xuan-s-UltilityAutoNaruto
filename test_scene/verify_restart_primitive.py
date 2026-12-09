@@ -52,19 +52,28 @@ def _task(watchdog=None):
 
 
 class ExpectRestartTest(unittest.TestCase):
-    def test_suspend_and_resume(self):
+    def test_suspend_and_hold_until_playable(self):
+        """默认 hold：退出上下文不立即 resume，等看门狗看到可操作场景/超时。"""
         watchdog = _FakeWatchdog()
         task = _task(watchdog)
         with task.expect_restart("版本更新"):
             self.assertEqual(watchdog.calls, [("suspend", "版本更新")])
-        self.assertEqual(watchdog.calls,
-                         [("suspend", "版本更新"), ("resume", "版本更新")])
+        self.assertEqual(watchdog.calls, [("suspend", "版本更新")],
+                         "版本更新重启后必须保持冻结，不能点击返回就解冻")
 
-    def test_resume_even_if_block_raises(self):
+    def test_legacy_exit_resume_opt_in(self):
+        watchdog = _FakeWatchdog()
+        task = _task(watchdog)
+        with task.expect_restart("重启", hold_until_recognized=False):
+            pass
+        self.assertEqual(watchdog.calls,
+                         [("suspend", "重启"), ("resume", "重启")])
+
+    def test_resume_even_if_block_raises_legacy_mode(self):
         watchdog = _FakeWatchdog()
         task = _task(watchdog)
         with self.assertRaises(RuntimeError):
-            with task.expect_restart("重启"):
+            with task.expect_restart("重启", hold_until_recognized=False):
                 raise RuntimeError("boom")
         self.assertEqual(watchdog.calls[-1], ("resume", "重启"))
 

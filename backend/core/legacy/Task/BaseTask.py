@@ -688,8 +688,9 @@ class BaseTask(DefaultTransitionHandlers):
     #          冷启动原语（重启游戏/模拟器期间冻结监视器，避免误判）          #
     # ------------------------------------------------------------------ #
     @contextmanager
-    def expect_restart(self, reason: str = "restart"):
-        """声明"接下来要重启游戏/模拟器"：期间冻结监视器，结束后恢复计时。
+    def expect_restart(self, reason: str = "restart", *,
+                       hold_until_recognized: bool = True):
+        """声明"接下来要重启游戏/模拟器"：期间冻结监视器。
 
         典型用法（游戏版本更新弹窗 → 点"重启游戏"）::
 
@@ -697,14 +698,19 @@ class BaseTask(DefaultTransitionHandlers):
                 self.click_and_wait("重启游戏")
 
         为什么需要：重启期间画面会长时间不变、场景也可能识别不出来；不冻结就会被
-        当成卡死再触发一轮恢复（甚至重启模拟器）。监视器看到第一个可识别画面会自动
-        解冻，这里退出上下文也会兜底恢复。
+        当成卡死再触发一轮恢复（甚至重启模拟器）。
+
+        ``hold_until_recognized=True``（默认）：退出上下文**不立即解冻**，
+        由看门狗在连续 2 帧**可操作场景**后解冻，或 ``T_SUSPEND_MAX=300s`` 兜底；
+        版本更新/渲染异常重启必须保持冻结到真正回到可操作画面。
+        ``False`` 保留旧的“退出即恢复”语义（仅兼容特殊场景/测试）。
         """
         self.suspend_watchdog(reason)
         try:
             yield
         finally:
-            self.resume_watchdog(reason)
+            if not hold_until_recognized:
+                self.resume_watchdog(reason)
 
     def suspend_watchdog(self, reason: str = "restart") -> None:
         """冻结监视器（无监视器/旧式实现时静默跳过，不影响任务）。"""
