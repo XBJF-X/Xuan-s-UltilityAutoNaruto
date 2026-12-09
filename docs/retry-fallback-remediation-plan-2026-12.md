@@ -580,10 +580,10 @@ def _log_execute_context(self) -> None:
 - 主文件损坏优先从 `.bak` 恢复；无有效备份标记 INVALID、禁止启动、不写盘；
 - 保存前把当前有效文件备份 `.bak`；API 配置列表返回 `load_state/load_error`；UI 对 INVALID 提示；
 - 测试：扩展 `verify_config_load_safety`（备份恢复、正常保存生成 `.bak`）。
-- **未完成**：`setting.ini` 的同等状态/备份尚未落地（下一轮补）。
+- `setting.ini` 同等处理：`SettingLoadState`、`.bak` 恢复、INVALID 拒绝写盘；新增 `verify_settings_load_safety`。
 
 ### 回归结果
 
-- `python -X utf8 test_scene/_run_verify_batch.py`：**130/130 PASS**；
-- `python -m pytest -q`：**127 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
+- `python -X utf8 test_scene/_run_verify_batch.py`：**131/131 PASS**；
+- `python -m pytest -q`：**128 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
 - 未执行 `git push`，未 bump 版本；`src/database.db` 用户改动未提交。
