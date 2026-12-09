@@ -60,6 +60,20 @@ jobs:
           XUAN_THEME_MODE: light
         run: python -X utf8 test_scene/verify_qt_widgets_smoke.py
 
+      - name: pytest 收集（HEAVY 默认排除，KNOWN_STALE xfail）
+        env:
+          QT_QPA_PLATFORM: offscreen
+          XUAN_THEME_MODE: light
+        run: python -m pytest -q --junitxml=log/pytest.xml
+
+      - name: 上传 pytest 报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-junit
+          path: log/pytest.xml
+          if-no-files-found: ignore
+
       - name: 关键模块导入
         run: |
           python -c "import backend.main; print('backend.main import OK')"
