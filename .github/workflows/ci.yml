@@ -5,6 +5,9 @@ on:
     branches: ["*"]
   pull_request:
   workflow_dispatch:
+  schedule:
+    # 每周一 02:00 UTC 跑一次：长期红（依赖/环境漂移）不会因为没人 push 而一直没人发现
+    - cron: "0 2 * * 1"
 
 jobs:
   backend:
@@ -16,17 +19,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      # 回归脚本里有 3 个 TS 用例（node --experimental-strip-types 直跑），
-      # 其中 verify_log_dedupe.ts 会 import frontend/src/api/ws/index.ts → vue，
-      # 必须安装前端依赖；Node 需 >= 22.6 才支持 --experimental-strip-types。
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: 安装前端依赖（TS 回归需要 vue）
-        run: npm install
-        working-directory: frontend
 
       # _version.py 被 .gitignore 忽略：运行时的版本接口与回归脚本都依赖它
       - name: 生成版本文件（_version.py）
@@ -51,39 +43,24 @@ jobs:
       - name: 静态检查（ruff）
         # 只开正确性规则（见根目录 ruff.toml）：未定义名/未使用导入/重复定义/
         # 重复字典键/裸 except/可变默认参数。compileall 查不出函数体内的 NameError。
-        run: python -m ruff check backend
+        run: python -m ruff check backend ui scripts
 
       - name: 编译检查（compileall）
         run: python -m compileall -q backend
 
       - name: 回归脚本（快速集）
+        env:
+          QT_QPA_PLATFORM: offscreen
+          XUAN_THEME_MODE: light
         run: python -X utf8 test_scene/_run_verify_batch.py
+
+      - name: Qt 冒烟（offscreen）
+        env:
+          QT_QPA_PLATFORM: offscreen
+          XUAN_THEME_MODE: light
+        run: python -X utf8 test_scene/verify_qt_widgets_smoke.py
 
       - name: 关键模块导入
         run: |
           python -c "import backend.main; print('backend.main import OK')"
           python -c "import backend.services.scheduler_service; print('scheduler import OK')"
-
-  frontend:
-    name: 前端（类型检查 + 构建）
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: 安装依赖
-        run: |
-          corepack enable
-          pnpm install --frozen-lockfile || npm install
-
-      - name: 类型检查（api / types / stores 白名单）
-        run: npx tsc -p tsconfig.typecheck.json
-
-      - name: 构建（产物 frontend/dist 由热更新分发，这里只验证可构建）
-        run: npx vite build

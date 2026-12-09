@@ -24,7 +24,6 @@ import difflib
 import glob
 import hashlib
 import json
-import os
 import re
 import sys
 import time
@@ -252,7 +251,7 @@ def _run_rec_only_mode(args, images, engines) -> int:
             for e in engines:
                 try:
                     res = e.model.text_recognizer([crop])
-                except Exception as exc:  # 单行识别失败记空串，继续统计
+                except Exception:  # 单行识别失败记空串，继续统计
                     res = [("", 0.0)]
                 text, score = (res[0] if res else ("", 0.0))
                 row["variants"][e.name] = {"text": str(text), "score": round(float(score), 3)}
