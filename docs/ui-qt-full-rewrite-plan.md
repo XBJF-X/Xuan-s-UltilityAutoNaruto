@@ -375,6 +375,18 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ad 2026-12 架构审阅批 1（CI / DB / UI 回执 / 分层）
+
+* CI 删除 v18 已不存在的 `frontend` job 与 npm 安装；扩 ruff 到 ui/scripts，增加
+  Qt offscreen 冒烟与每周定时任务。
+* `ResourceDBManager.dispose_engine()` 统一 main / update / rollback 三处释放。
+* `HttpClient.json_tagged` 请求票据（旧 `json_ready` 保留）；`MainWindow._on_parsed`
+  改为 handler 注册表并接通 `screenshot_limit`；场景图删除回执必须由
+  `_deleting_scene` 标记，改名/换底图不再误删节点。
+* 补 `test_scene/verify_qt_layering.py`，把“ui 不得 import backend / 网络出口只在
+  client.py”变成 AST 断言；用户提示文案显式允许。
+* 删 `TASK_NAME_CN2EN_MAP` 死代码与 `pywebview` / `pythonnet` 死依赖。
+
 ### 9.ac 2026-12-09 第九轮现场（启动首条 WARNING / 预览不更新）
 
 * `SettingsService.get` 增加 `default` 参数，`FinishActions.behavior` 不再在启动首条
