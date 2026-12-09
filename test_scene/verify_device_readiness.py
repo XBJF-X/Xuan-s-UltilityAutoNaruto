@@ -1,0 +1,135 @@
+# -*- coding: utf-8 -*-
+"""验证 DeviceReadiness 状态机（批次 2）。
+
+覆盖：成功进入 READY、阶段快照、失败重试/释放、控制未就绪、截图失败、
+依赖模块缺失不重试。全部离线，不碰设备。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, _PROJECT_ROOT)
+
+from backend.services.scheduler import device_readiness as mod  # noqa: E402
+from backend.services.scheduler.device_readiness import (  # noqa: E402
+    DeviceReadiness,
+    DeviceReadinessState,
+)
+
+
+class _Logger:
+    def __init__(self):
+        self.records = []
+
+    def _add(self, level, msg, *args):
+        try:
+            text = msg % args if args else msg
+        except Exception:
+            text = str(msg)
+        self.records.append((level, text))
+
+    def info(self, msg, *args):
+        self._add("INFO", msg, *args)
+
+    def warning(self, msg, *args):
+        self._add("WARNING", msg, *args)
+
+    def error(self, msg, *args):
+        self._add("ERROR", msg, *args)
+
+    def debug(self, msg, *args):
+        self._add("DEBUG", msg, *args)
+
+
+class _Device:
+    def __init__(self, *, ready=True, control_ready=True, frame=object(),
+                 init_error=""):
+        self.device_ready = ready
+        self.init_error = init_error
+        self.control_manager = SimpleNamespace(ready=control_ready)
+        self._frame = frame
+
+    def screen_cap(self, allow_reuse=True):
+        self.last_allow_reuse = allow_reuse
+        return self._frame
+
+
+class _Service:
+    def __init__(self, device=None, *, init_raises=None):
+        self.logger = _Logger()
+        self.device = device
+        self.init_raises = init_raises
+        self.lazy_calls = 0
+        self.release_calls = 0
+        self.modules = ("TASK_TYPE_MAP", "BaseTask", "TaskType")
+
+    def _lazy_init(self):
+        self.lazy_calls += 1
+        if self.init_raises is not None:
+            raise self.init_raises
+        return self.modules
+
+    def _release_device(self):
+        self.release_calls += 1
+        self.device = None
+
+
+class DeviceReadinessTest(unittest.TestCase):
+    def test_success_reaches_ready(self):
+        device = _Device()
+        service = _Service(device)
+        readiness = DeviceReadiness(service)
+        self.assertEqual(readiness.ensure_ready(), service.modules)
+        self.assertIs(readiness.state, DeviceReadinessState.READY)
+        snap = readiness.snapshot()
+        self.assertEqual(snap["state"], "ready")
+        self.assertEqual(snap["stage"], "ready")
+        self.assertEqual(snap["attempt"], 1)
+        self.assertEqual(snap["error"], "")
+        self.assertEqual(service.lazy_calls, 1)
+        self.assertIs(device.last_allow_reuse, False,
+                      "启动截图校验必须用新帧")
+
+    def test_control_not_ready_fails_after_retries_and_releases(self):
+        device = _Device(control_ready=False)
+        service = _Service(device)
+        readiness = DeviceReadiness(service)
+        with mock.patch.object(mod, "DEVICE_READY_RETRY_INTERVAL", 0.0), \
+                mock.patch.object(mod, "DEVICE_READY_TIMEOUT", 0.2):
+            self.assertIsNone(readiness.ensure_ready())
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertGreaterEqual(service.release_calls, 1)
+        self.assertIn("控制实例未就绪", readiness.snapshot()["error"])
+
+    def test_screen_empty_fails(self):
+        device = _Device(frame=None)
+        service = _Service(device)
+        readiness = DeviceReadiness(service)
+        with mock.patch.object(mod, "DEVICE_READY_RETRY_INTERVAL", 0.0), \
+                mock.patch.object(mod, "DEVICE_READY_TIMEOUT", 0.2):
+            self.assertIsNone(readiness.ensure_ready())
+        self.assertIn("截图为空", readiness.snapshot()["error"])
+
+    def test_dependency_missing_fails_fast_without_retry(self):
+        service = _Service(init_raises=ModuleNotFoundError("minidevice"))
+        readiness = DeviceReadiness(service)
+        self.assertIsNone(readiness.ensure_ready())
+        self.assertEqual(service.lazy_calls, 1, "依赖缺失属永久错误，不应重试")
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertIn("依赖模块缺失", readiness.snapshot()["error"])
+
+    def test_reset_returns_idle(self):
+        readiness = DeviceReadiness(_Service(_Device()))
+        self.assertIs(readiness.ensure_ready(), readiness._modules)
+        readiness.reset()
+        self.assertIs(readiness.state, DeviceReadinessState.IDLE)
+        self.assertEqual(readiness.snapshot()["stage"], "")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

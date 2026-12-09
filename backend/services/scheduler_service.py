@@ -21,6 +21,14 @@ from backend.core.task_state import TaskStatus
 from backend.runtime.log_sinks import get_handlers
 # 阶段 4.1：设备/连点引擎运行时协作者
 from backend.services.scheduler.device_runtime import DeviceRuntime
+# 批次 2：设备就绪状态机（原 _init_device_with_retry 的重试/阶段/快照收口）
+from backend.services.scheduler.device_readiness import (  # noqa: F401
+    DeviceReadiness,
+    DEVICE_READY_FAST_FAIL_SECONDS,
+    DEVICE_READY_MAX_ATTEMPTS,
+    DEVICE_READY_RETRY_INTERVAL,
+    DEVICE_READY_TIMEOUT,
+)
 # 阶段 4.2：临时预设运行器
 from backend.services.scheduler.preset_runner import PresetRunner
 # 阶段 4.3：桌面通知（空闲/预设完成）
@@ -158,17 +166,8 @@ class PriorityQueue(Generic[T]):
             return result
 
 
-# ===== 设备就绪等待（start 的有界重试）=====
-# 程序退出会 adb kill-server，下次启动第一次点「启动调度器」时 adb 还在冷启动
-# （实测 3.0~5.5s），旧实现在 `device.device_ready == False` 上直接 400，用户只能
-# 等几秒再点一次——这就是"第一次启动必失败、过一会又正常"的假报错。
-DEVICE_READY_MAX_ATTEMPTS = 3
-DEVICE_READY_RETRY_INTERVAL = 3.0
-# 硬预算：无论多少次尝试，超过这个总时长就放弃
-DEVICE_READY_TIMEOUT = 60.0
-# "快失败"判据：单次 `_lazy_init` 用时超过它说明已经把该等的都等过了
-# （MiniTouch 内部有 15+6+6s 的等待+重试），再重试只是让用户多等，直接失败。
-DEVICE_READY_FAST_FAIL_SECONDS = 10.0
+# 设备就绪常量/状态机见 backend/services/scheduler/device_readiness.py
+# （DEVICE_READY_* 由上方 import 保持模块级兼容）。
 
 # StartOutcome 的原因码（前端/日志据此区分"正在启动中"与"真失败"）
 START_CODE_STARTED = "started"
@@ -701,6 +700,11 @@ class SchedulerService:
         return self._collaborator("_device_runtime_instance", DeviceRuntime)
 
     @property
+    def device_readiness(self) -> DeviceReadiness:
+        """设备就绪状态机（批次 2）：阶段/重试/快照的唯一 owner。"""
+        return self._collaborator("_device_readiness_instance", DeviceReadiness)
+
+    @property
     def preset_runner(self) -> PresetRunner:
         """临时预设运行器（阶段 4.2）"""
         return self._collaborator("_preset_runner_instance", PresetRunner)
@@ -1104,10 +1108,12 @@ class SchedulerService:
         self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")
         init_result = self._init_device_with_retry()
         if init_result is None:
-            self.state.fail_start("设备未就绪（已等待并重试）")
+            snap = self.device_readiness.snapshot()
+            reason = str(snap.get("error") or "设备未就绪")
+            self.state.fail_start(f"设备未就绪（{reason}）")
             return StartOutcome(
                 ok=False, code=START_CODE_DEVICE_NOT_READY,
-                detail=("设备未就绪（已等待并重试）：请确认模拟器已启动、"
+                detail=(f"设备未就绪（{reason}）：请确认模拟器已启动、"
                         "[助手设置] 中的串口与截图模式正确（详见日志）"))
         TASK_TYPE_MAP, BaseTask, TaskType = init_result
 
@@ -1414,77 +1420,21 @@ class SchedulerService:
     # 设备初始化（含就绪等待与有界重试）
     # ----------------------------------------------------------------
     def _init_device_with_retry(self):
-        """初始化设备；未就绪时在有界预算内重试。
-
-        为什么需要重试（现场证据见 docs/optimization-plan-memory-ocr-adb.md §3）：
-        - 程序退出会 `adb kill-server`，下次首次访问 adb 要付 3.0~5.5s 冷启动；
-          adb 没扫到设备时 `Device.device_ready` 为 False（`ScreenManager`/`MiniTouch`
-          的初始化也会因此**快速**失败）；
-        - 旧实现在这里直接 `return False` → API 400 "启动失败，请检查设备连接"，
-          用户等几秒再点一次就正常了（"假报错"）。
-
-        策略（避免把用户的等待时间拖长）：
-        - 最多 ``DEVICE_READY_MAX_ATTEMPTS`` 次、总时长不超过 ``DEVICE_READY_TIMEOUT``；
-        - 若单次初始化已经花掉 ``DEVICE_READY_FAST_FAIL_SECONDS`` 以上（说明 MiniTouch
-          内部 15+6+6s 的等待重试都试过了，是真连不上），不再重试，立即报错；
-        - 依赖模块缺失（热更新缺依赖库）属永久性错误，不重试。
+        """初始化设备；委托 `DeviceReadiness`（阶段/重试/快照唯一 owner）。
 
         Returns:
             ``(TASK_TYPE_MAP, BaseTask, TaskType)``；失败返回 None。
         """
-        deadline = time.monotonic() + max(0.0, float(DEVICE_READY_TIMEOUT))
-        last_error = ""
-        attempt = 0
-        while True:
-            attempt += 1
-            started = time.monotonic()
-            modules = None
-            try:
-                modules = self._lazy_init()
-            except (ModuleNotFoundError, ImportError) as e:
-                # 热更新只替换代码、不携带依赖库：重试无意义，给出明确指引后失败
-                self.logger.error(f"设备初始化失败: {e}")
-                self.logger.error(
-                    "检测到依赖模块缺失（%s）：热更新只替换代码、不携带依赖库。"
-                    "请前往 GitHub Release 下载最新安装包更新后再启动调度器。", e)
-                return None
-            except Exception as e:
-                import traceback
-                self.logger.error(f"设备初始化失败: {e}\n{traceback.format_exc()}")
-                last_error = f"{type(e).__name__}: {e}"
-
-            if modules is not None and self.device is not None \
-                    and self.device.device_ready:
-                if attempt > 1:
-                    self.logger.info("设备已就绪（第 %d 次尝试成功）", attempt)
-                return modules
-
-            if modules is not None and self.device is not None:
-                # Device 现在会把初始化异常记在 init_error 上（如"截图模式配置非法"）
-                init_error = str(getattr(self.device, "init_error", "") or "")
-                last_error = init_error or "设备未就绪（device_ready=False）"
-
-            attempt_cost = time.monotonic() - started
-            remaining = deadline - time.monotonic()
-            can_retry = (
-                attempt < DEVICE_READY_MAX_ATTEMPTS
-                and remaining > 0
-                and attempt_cost < DEVICE_READY_FAST_FAIL_SECONDS
-            )
-            if not can_retry:
-                self.logger.error(
-                    "设备未就绪，请检查[助手设置]中串口和截图模式方案设置（已尝试 %d 次）",
-                    attempt)
-                return None
-
-            wait = min(DEVICE_READY_RETRY_INTERVAL, remaining)
-            self.logger.warning(
-                "设备未就绪（%s），%.1fs 后重试初始化（第 %d/%d 次，剩余 %.0fs）",
-                last_error, wait, attempt, DEVICE_READY_MAX_ATTEMPTS, remaining)
-            # 上一轮的半初始化实例必须先释放：否则 MiniTouch/截图实例会在设备端
-            # 累积 minitouch 进程与 adb forward
-            self._release_device()
-            time.sleep(wait)
+        modules = self.device_readiness.ensure_ready()
+        if modules is not None:
+            return modules
+        # 兼容既有测试/日志：把 Device.init_error 带进错误上下文
+        init_error = str(getattr(self.device, "init_error", "") or "")
+        snap = self.device_readiness.snapshot()
+        detail = str(snap.get("error") or init_error or "设备未就绪")
+        self.logger.error("设备未就绪（%s），请检查[助手设置]中串口和截图模式方案设置",
+                          detail)
+        return None
 
     def _release_device(self) -> None:
         """释放当前设备/控制/截图/监视器引用（失败重试与退出共用）。"""
@@ -1511,6 +1461,10 @@ class SchedulerService:
                     release()
                 except Exception as e:
                     self.logger.debug(f"释放 {name} 失败（忽略）: {e}")
+        # 设备释放后回到 IDLE；下一次 ensure_ready 会重新进入阶段
+        readiness = self.__dict__.get("_device_readiness_instance")
+        if readiness is not None:
+            readiness.reset()
 
     def stop(self, reason: str = "") -> bool:
         # 启动线程还在跑就先等它收尾（最长 2s）：设备初始化不可中断，等不到也只告警

@@ -112,6 +112,13 @@ class TaskStateStore:
         它不放进 `SchedulerState`（状态真相）而在这里拼装，避免状态类持有失败语义。
         """
         snapshot = self.state.get_snapshot()
+        # 批次 2：设备就绪阶段（UI/日志可据此显示“卡在连接/控制/截图”）
+        try:
+            readiness = getattr(self.service, "device_readiness", None)
+            snapshot["device"] = readiness.snapshot() if readiness is not None else {}
+        except Exception as e:
+            self.logger.debug("读取设备就绪快照失败（忽略）: %s", e)
+            snapshot["device"] = {}
         snapshot["alerts"] = self._alerts()
         # 运行结束自动关闭程序：非空表示"请前端退出"（Todo B5）
         try:
