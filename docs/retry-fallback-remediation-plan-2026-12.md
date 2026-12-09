@@ -551,7 +551,7 @@ def _log_execute_context(self) -> None:
 - 新增 `backend/services/scheduler/device_readiness.py`：IDLE/DEVICE/CONTROL/SCREEN/READY/FAILED 阶段、单 owner、失败释放、快照；
 - `SchedulerService._init_device_with_retry()` 委托 readiness；`scheduler.snapshot` 增加 `device` 字段；
 - 测试：新增 `verify_device_readiness`；`verify_adb_ready_retry` 全绿。
-- **未完成**：`device_profiles.json` 数据资源未落地（本轮先保留现有串口自动修正逻辑）。
+- 设备档案：`src/device_profiles.json` + `backend/runtime/device_profiles.py`；`MiniTouch` 实际串口解析后持久化，`Device` 在配置串口为空时读取；新增 `verify_device_profiles`。
 
 ### 批次 3：启动门禁 + 看门狗场景冻结
 
@@ -584,6 +584,6 @@ def _log_execute_context(self) -> None:
 
 ### 回归结果
 
-- `python -X utf8 test_scene/_run_verify_batch.py`：**131/131 PASS**；
-- `python -m pytest -q`：**128 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
+- `python -X utf8 test_scene/_run_verify_batch.py`：**132/132 PASS**；
+- `python -m pytest -q`：**129 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
 - 未执行 `git push`，未 bump 版本；`src/database.db` 用户改动未提交。
