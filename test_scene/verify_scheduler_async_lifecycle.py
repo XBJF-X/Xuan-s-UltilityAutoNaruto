@@ -123,6 +123,32 @@ class AsyncStartTest(unittest.TestCase):
         status = store.state.get_status()
         self.assertFalse(status["starting"], "线程结束后必须收敛，不能一直显示启动中")
 
+    def test_stop_before_running_is_accepted_as_cancel(self):
+        svc, store = _fake_service()
+        from backend.services.scheduler_service import START_CODE_CANCELLED
+
+        gate = threading.Event()
+
+        def _start():
+            gate.wait(3)
+            return StartOutcome(ok=False, code=START_CODE_CANCELLED,
+                                detail="启动已被取消")
+
+        svc.start_with_outcome = _start
+        svc.stop = lambda reason="": setattr(svc, "running", False)
+        self.assertTrue(svc.start_async().ok)
+        stop_out = svc.stop_async("用户取消启动")
+        self.assertTrue(stop_out.ok, "running 尚未置位时也必须受理取消")
+        gate.set()
+        start_thread = svc._start_thread
+        start_thread.join(3)
+        stop_thread = svc._stop_thread
+        if stop_thread is not None:
+            stop_thread.join(3)
+        status = store.state.get_status()
+        self.assertFalse(status["starting"])
+        self.assertFalse(status["stopping"])
+
     def test_second_start_is_idempotent(self):
         svc, _store = _fake_service()
         gate = threading.Event()
@@ -134,6 +160,21 @@ class AsyncStartTest(unittest.TestCase):
         self.assertTrue(second.already_running)
         gate.set()
         thread.join(3)
+
+    def test_cancelled_start_is_not_reported_as_failure(self):
+        svc, store = _fake_service()
+        from backend.services.scheduler_service import START_CODE_CANCELLED
+
+        svc.start_with_outcome = lambda: StartOutcome(
+            ok=False, code=START_CODE_CANCELLED, detail="启动已被取消")
+        self.assertTrue(svc.start_async().ok)
+        thread = svc._start_thread
+        thread.join(3)
+        status = store.state.get_status()
+        self.assertFalse(status["starting"])
+        self.assertFalse(svc.running)
+        self.assertEqual(status["start_error"], "",
+                         "用户取消不能写成启动失败")
 
     def test_failure_converges_with_error(self):
         svc, store = _fake_service()

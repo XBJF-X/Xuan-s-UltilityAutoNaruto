@@ -323,13 +323,16 @@ class MiniTouchBackoffTest(unittest.TestCase):
             calls.append(1)
             raise RuntimeError("still dead")
 
+        import backend.core.legacy.Control.MiniTouch as mt_mod
+
         mt._build_core = boom
         mt._stop_core = lambda core, context="": None
         mt._lift_contacts_on = lambda core: True
-        self.assertFalse(mt._reconnect())          # 第 1 次：真的去重建（失败）
-        self.assertEqual(len(calls), 1)
+        self.assertFalse(mt._reconnect())          # 第 1 次：内部多次握手重试后失败
+        self.assertEqual(len(calls), mt_mod._REBUILD_ATTEMPTS)
         self.assertFalse(mt._reconnect())          # 冷却期内：直接跳过
-        self.assertEqual(len(calls), 1, "冷却期内不得再次 kill/重建设备端进程")
+        self.assertEqual(len(calls), mt_mod._REBUILD_ATTEMPTS,
+                         "冷却期内不得再次 kill/重建设备端进程")
 
     def test_rebuild_requires_liveness(self):
         mt = self._minitouch()

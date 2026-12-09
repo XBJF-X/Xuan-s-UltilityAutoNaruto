@@ -152,6 +152,8 @@ START_CODE_ENV_FAILED = "env_failed"
 START_CODE_PRESET_EMPTY = "preset_empty"
 #: 火影没到"可操作画面"（登录页/加载页/黑屏），不启动（用户第十二轮：门禁不重启火影）
 START_CODE_GAME_NOT_READY = "game_not_ready"
+#: 启动就绪门禁等待期间被用户取消（不是失败，UI 不应显示错误条）
+START_CODE_CANCELLED = "cancelled"
 
 # ---- 启动就绪门禁（用户第十二轮）----
 #: 等"可操作画面"的总预算（秒）：一键启动刚拉起游戏时，登录/加载通常 20~40s
@@ -171,6 +173,8 @@ GAME_LOGIN_CLICK_INTERVAL = 4.0
 GAME_UNKNOWN_TAP_AFTER = 10.0
 #: 一次门禁里最多点几次中央
 GAME_UNKNOWN_TAP_LIMIT = 3
+#: 启动门禁等待期间，输入通道未就绪时主动重建控制实例的间隔（秒）
+GAME_CONTROL_RECOVER_INTERVAL = 3.0
 
 
 @dataclass
@@ -246,6 +250,9 @@ class SchedulerService:
         self._life_lock = threading.Lock()
         self._start_thread: Optional[threading.Thread] = None
         self._stop_thread: Optional[threading.Thread] = None
+        # 启动线程尚未进入 start_with_outcome 时（running 还是 False）用户点取消：
+        # 用事件让启动线程在入口/门禁尽早退出，不能因为 not_running 直接忽略。
+        self._start_cancel = threading.Event()
 
         # 临时预设（配置类型=临时）：只执行一遍、按顺序执行，跑完自动关闭调度器
         self.run_once = (config.config_type == "临时")
@@ -847,6 +854,9 @@ class SchedulerService:
             # 会让后台线程立刻判定"已在运行中"→ 每次启动都假失败（用户反馈的第 3 条：
             # 模拟器已启动时点一键启动，直接报"调度器正在启动或已在运行中"）。
             # 防重复靠 `_start_thread` 存活判断，不靠 running。
+            cancel_event = getattr(self, "_start_cancel", None)
+            if cancel_event is not None:
+                cancel_event.clear()
             self._set_phase("start", "start:prepare", "正在准备启动…")
             self._start_thread = threading.Thread(
                 target=self._run_start, name=f"start-{id(self)}", daemon=True)
@@ -861,6 +871,10 @@ class SchedulerService:
                 self._finish_lifecycle("start")
             elif outcome.code == START_CODE_ALREADY_RUNNING:
                 # 竞争落败（另一个入口已启动成功）：不算失败，保持 running 不动
+                self._finish_lifecycle("start")
+            elif outcome.code == START_CODE_CANCELLED:
+                # 启动中取消：按正常 start:done 收尾，不写错误条/不弹失败提示
+                self.running = False
                 self._finish_lifecycle("start")
             else:
                 # 兜底：任何失败分支都不能让 running 保持 True（否则前端永远"启动中"）
@@ -880,7 +894,21 @@ class SchedulerService:
             if self._stop_thread is not None and self._stop_thread.is_alive():
                 return StartOutcome(ok=True, code="already_stopping",
                                     detail="正在停止中")
+            start_thread = self._start_thread
             if not self.running:
+                if start_thread is not None and start_thread.is_alive():
+                    # 启动线程还在初始化（running 尚未置 True）：置取消标记，
+                    # 让 start_with_outcome 入口/门禁尽早退出，然后走停止收尾。
+                    cancel_event = getattr(self, "_start_cancel", None)
+                    if cancel_event is not None:
+                        cancel_event.set()
+                    self._set_phase("stop", "stop:begin", "正在取消启动…")
+                    self._stop_thread = threading.Thread(
+                        target=self._run_stop, args=(reason or "用户取消启动",),
+                        name=f"stop-{id(self)}", daemon=True)
+                    self._stop_thread.start()
+                    return StartOutcome(ok=True, code="accepted",
+                                        detail="已请求取消启动")
                 return StartOutcome(ok=False, code="not_running",
                                     detail="调度器未在运行")
             self._set_phase("stop", "stop:begin", "正在停止调度器…")
@@ -923,6 +951,11 @@ class SchedulerService:
 
     def start_with_outcome(self) -> StartOutcome:
         with self._lock:
+            cancel_event = getattr(self, "_start_cancel", None)
+            if cancel_event is not None and cancel_event.is_set():
+                self.running = False
+                return StartOutcome(ok=False, code=START_CODE_CANCELLED,
+                                    detail="启动已被取消")
             if self.running:
                 # 已在启动/运行中：与"启动失败"是两件事。旧实现同样返回 False，
                 # 于是用户点第二下会看到"启动失败，请检查设备连接"——而调度器其实
@@ -1071,6 +1104,14 @@ class SchedulerService:
         # 超预算就**不启动**（一键启动本来就在重启游戏，这里再重启只会打转）。
         ready_ok, ready_msg = self._ensure_game_ready()
         if not ready_ok:
+            cancelled = (not self.running) or ("取消" in ready_msg)
+            if cancelled:
+                # 用户在“启动中”点了取消：走正常停止收尾，不能算启动失败
+                self.logger.info("启动就绪等待被取消：%s", ready_msg)
+                self.running = False
+                self._release_device()
+                return StartOutcome(ok=False, code=START_CODE_CANCELLED,
+                                    detail=ready_msg)
             self.logger.error("启动就绪门禁未通过：%s", ready_msg)
             self.running = False
             self._release_device()
@@ -1178,10 +1219,23 @@ class SchedulerService:
         last_login_click_at = 0.0
         announced = False
         control_warned = False
+        last_control_recover = 0.0
         while time.monotonic() < deadline:
             if not self.running:          # 等待期间被要求停止（用户点了停止）
                 return False, "启动已被取消"
             now = time.monotonic()
+            # 输入通道未就绪时主动重建（旧实现只是干等，Minitouch 一次失败后
+            # 门禁剩余时间永远不会恢复，最后 90s 超时——2026-12-09 现场）。
+            if not self._control_ready() and now - last_control_recover >= GAME_CONTROL_RECOVER_INTERVAL:
+                last_control_recover = now
+                manager = getattr(self.device, "control_manager", None)
+                recover = getattr(manager, "recover_control", None)
+                if callable(recover):
+                    self.logger.warning("启动门禁：输入通道未就绪，主动重建控制实例…")
+                    try:
+                        recover()
+                    except Exception as e:
+                        self.logger.warning("启动门禁：主动重建控制实例异常: %s", e)
             name = self._read_scene_name()
             if name and name.startswith(GAME_LOGIN_SCENE_PREFIX):
                 confirm = 0

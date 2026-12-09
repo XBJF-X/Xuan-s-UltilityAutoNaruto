@@ -32,24 +32,52 @@ def _capture_frame(config_id: str, cfg=None):
         if cfg is None:
             return None
     frame = None
+    scheduler_active = False
     try:
-        # 若调度器已启动，直接复用其 device 截图，避免重复建立截图连接
+        # 若调度器已启动/正在启动，直接复用其 device 截图，避免重复建立截图/控制连接。
+        # 2026-12-09 现场：预约启动时调度器正在初始化，卡片预览/缩略图轮询走这里
+        # 创建临时 Device（含 ControlManager→MiniTouch），临时实例的 release 会把调度器
+        # 刚建好的设备端 minitouch 杀掉，随后就是 10053 + “MiniTouch 重建失败”。
+        # 因此**启动中/停止中/运行中一律不允许创建临时设备**：取不到帧就返回 None，
+        # 让预览下一拍再试；设备实例必须由调度器独享。
         from backend.api.scheduler import peek_scheduler
         sched = peek_scheduler(config_id)
-        if (sched is not None and getattr(sched, "running", False)
-                and sched.device is not None):
-            frame = sched.device.screen_cap()
+        if sched is not None:
+            try:
+                status = sched.get_status()
+            except Exception:
+                status = {}
+            scheduler_active = bool(
+                status.get("running") or status.get("starting") or status.get("stopping")
+                or getattr(sched, "running", False))
+            device = getattr(sched, "device", None)
+            if device is not None:
+                try:
+                    frame = device.screen_cap()
+                except Exception as e:
+                    logger.debug("从调度器取截图失败(%s): %s", config_id, e)
+        if scheduler_active and frame is None:
+            return None
+        if frame is None:
+            # 一键启动/预约启动链路正在拉起模拟器/火影时，同样禁止临时设备：
+            # 此时调度器可能还没创建，但马上会启动并需要独占 MiniTouch。
+            try:
+                launch = _launch_snapshot(config_id)
+                if str(launch.get("phase") or "") in ("starting", "emulator", "adb", "game"):
+                    return None
+            except Exception:
+                pass
     except Exception as e:
-        logger.warning(f"从调度器取截图失败，回退到独立截图: {e}")
+        logger.debug("调度器截图路径异常（按无帧处理）: %s", e)
         frame = None
 
-    # 未启动调度器（或调度器截图失败）时，临时实例化 Device 取出截图。
+    # 无调度器或调度器已完全停止时，才允许临时实例化 Device 取出截图。
     # Device 会同时创建 ControlManager 与 ScreenManager，部分截图模式（如
     # MuMu/LD/ADB）依赖 ControlManager 建立连接并保证初始化，单独创建
     # ScreenManager 会导致 screencap() 返回 None，进而让接口报 500。
     # 使用 backend.core.legacy.Device（已剥离 V1 utils/Base 依赖），
     # 与 scheduler_service._lazy_init 的实例化方式保持一致。
-    if frame is None:
+    if frame is None and not scheduler_active:
         from backend.core.legacy.Device import Device
 
         device = None

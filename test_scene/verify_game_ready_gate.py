@@ -60,7 +60,8 @@ class _Config:
         return self._d.get(key, default)
 
 
-def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True):
+def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
+                  auto_recover=False):
     """构造一个只跑 `_ensure_game_ready` 的服务实例（绕过 __init__ 的重活）。"""
 
     class _Svc:
@@ -69,6 +70,13 @@ def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True):
     class _ControlManager:
         def __init__(self):
             self.ready = control_ready
+            self.recover_calls = 0
+
+        def recover_control(self):
+            self.recover_calls += 1
+            if auto_recover:
+                self.ready = True
+            return self.ready
 
     class _Device:
         def __init__(self):
@@ -105,18 +113,21 @@ class GameReadyGateTest(unittest.TestCase):
     def setUp(self):
         self._saved = (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
                        svc_mod.GAME_LOGIN_CLICK_INTERVAL, svc_mod.GAME_UNKNOWN_TAP_AFTER,
-                       svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT)
+                       svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT,
+                       svc_mod.GAME_CONTROL_RECOVER_INTERVAL)
         svc_mod.GAME_READY_INTERVAL = 0.0
         svc_mod.GAME_READY_CONFIRM = 2
         svc_mod.GAME_LOGIN_CLICK_INTERVAL = 0.0
         svc_mod.GAME_UNKNOWN_TAP_AFTER = 0.0
         svc_mod.GAME_LOGIN_CLICK_LIMIT = 5
         svc_mod.GAME_UNKNOWN_TAP_LIMIT = 3
+        svc_mod.GAME_CONTROL_RECOVER_INTERVAL = 0.0
 
     def tearDown(self):
         (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
          svc_mod.GAME_LOGIN_CLICK_INTERVAL, svc_mod.GAME_UNKNOWN_TAP_AFTER,
-         svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT) = self._saved
+         svc_mod.GAME_LOGIN_CLICK_LIMIT, svc_mod.GAME_UNKNOWN_TAP_LIMIT,
+         svc_mod.GAME_CONTROL_RECOVER_INTERVAL) = self._saved
 
     def test_login_page_clicked_then_ready(self):
         svc = _make_service(["登录界面-开始游戏", "主场景", "主场景"])
@@ -181,6 +192,16 @@ class GameReadyGateTest(unittest.TestCase):
         ok2, msg2 = svc2._ensure_game_ready()
         self.assertTrue(ok2, msg2)
         self.assertEqual(len(svc2._clicks), 1, "通道就绪后应立即点一次")
+
+    def test_gate_actively_recovers_control(self):
+        """输入通道失效时门禁不能干等：要主动请求重建，恢复后立即点登录。"""
+        svc = _make_service(["登录界面-开始游戏", "登录界面-开始游戏",
+                             "主场景", "主场景"], timeout=5.0,
+                            control_ready=False, auto_recover=True)
+        ok, msg = svc._ensure_game_ready()
+        self.assertTrue(ok, msg)
+        self.assertGreaterEqual(svc.device.control_manager.recover_calls, 1)
+        self.assertGreaterEqual(len(svc._clicks), 1)
 
     def test_login_clicks_are_spaced(self):
         """两次「开始游戏」之间要留间隔，避免把 5 次机会在 2 秒内点完。"""

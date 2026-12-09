@@ -110,7 +110,10 @@ class ControlManager:
 
     def release(self):
         """释放当前实例"""
-        with self._control_lock:
+        lock = getattr(self, "_control_lock", None)
+        if lock is None:
+            return
+        with lock:
             control = self.current_control
             self.current_control = None
         if control:
@@ -132,6 +135,23 @@ class ControlManager:
         if not ready:
             self.logger.error("控制实例重连失败（模拟器可能尚未就绪）")
         return ready
+
+    def recover_control(self) -> bool:
+        """启动就绪门禁期间主动恢复控制实例（用户 2026-12-09 反馈）。
+
+        优先让现有 MiniTouch 做“忽略冷却”的重建（只关本地 socket，避免重复
+        kill 设备端进程）；没有可用实例时退回 ``reconnect()``。
+        """
+        control = self.get_current_control()
+        recover = getattr(control, "recover_now", None)
+        if callable(recover):
+            try:
+                if recover():
+                    return True
+            except Exception as e:
+                self.logger.warning("主动重建控制实例失败: %s", e)
+        # 当前实例已经释放/无法自行恢复：退回“先释放再新建”。
+        return self.reconnect()
 
     def get_current_control(self):
         with self._control_lock:

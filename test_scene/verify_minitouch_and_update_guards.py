@@ -102,6 +102,56 @@ class MiniTouchPathTest(unittest.TestCase):
         self.assertIn("无法识别的路径状态", str(ctx.exception))
 
 
+@unittest.skipIf(mt_module is None,
+                 f"缺少 minidevice（{_MT_IMPORT_ERROR}）：MiniTouch 恢复用例无法导入被测模块")
+class MiniTouchRecoveryTest(unittest.TestCase):
+    def test_recover_now_forces_reconnect(self):
+        mt = object.__new__(mt_module.MiniTouch)
+        calls = []
+        mt._reconnect = lambda force=False: (calls.append(force), True)[1]
+        self.assertTrue(mt.recover_now())
+        self.assertEqual(calls, [True], "主动恢复必须忽略冷却")
+
+    def test_wait_adb_device_helper_exists(self):
+        self.assertTrue(callable(getattr(mt_module.MiniTouch, "_wait_adb_device", None)))
+
+
+class ControlManagerRecoverTest(unittest.TestCase):
+    def test_prefers_existing_control_recover_now(self):
+        from backend.core.legacy.Control.ControlManager import ControlManager
+
+        manager = object.__new__(ControlManager)
+        manager.logger = logging.getLogger("test.control.recover")
+        calls = []
+
+        class _Control:
+            def recover_now(self):
+                calls.append("recover")
+                return True
+
+        manager.get_current_control = lambda: _Control()
+        manager.reconnect = lambda: calls.append("reconnect") or False
+        self.assertTrue(manager.recover_control())
+        self.assertEqual(calls, ["recover"])
+
+    def test_falls_back_to_reconnect(self):
+        from backend.core.legacy.Control.ControlManager import ControlManager
+
+        manager = object.__new__(ControlManager)
+        manager.logger = logging.getLogger("test.control.recover")
+        calls = []
+
+        class _Control:
+            def recover_now(self):
+                calls.append("recover")
+                return False
+
+        manager.get_current_control = lambda: _Control()
+        manager.reconnect = lambda: (calls.append("reconnect") or True)
+        self.assertTrue(manager.recover_control())
+        self.assertEqual(calls, ["recover", "reconnect"])
+
+
 class RuntimeCommitTest(unittest.TestCase):
     def test_git_head_wins_over_build_snapshot(self):
         build = {"commit": "9f747da4", "build_time": "", "branch": "v17"}
