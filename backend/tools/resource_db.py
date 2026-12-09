@@ -9,7 +9,7 @@ from backend.core.wmi_compat import install_wmi_fallback
 
 install_wmi_fallback()
 
-from sqlalchemy import create_engine, exc, inspect, text
+from sqlalchemy import create_engine, exc, inspect
 from sqlalchemy.orm import defer, joinedload, selectinload
 from sqlmodel import SQLModel, Session, select
 
@@ -65,32 +65,38 @@ class ResourceDBManager:
             raise
         return True
 
+    #: SQLite 迁移版本（PRAGMA user_version）；新迁移只追加，不重排
+    MIGRATIONS = (
+        (1, "element.ocr_min_score"),
+        (2, "element.gray/mask 废弃（保留列，不再读写）"),
+    )
+
     @staticmethod
     def _migrate_schema(engine):
-        """SQLite 增量迁移：create_all 不会为已存在的表添加新列，这里手动补齐。
+        """SQLite 增量迁移：按 ``PRAGMA user_version`` 依次执行。
 
-        当前迁移项：
-        - element.ocr_min_score：新模型新增字段，旧库缺失导致查询报错。
+        旧实现用 inspect 逐列判断、没有版本号；这里登记 001/002，重复启动幂等。
+        gray/mask 不再 DROP COLUMN（回滚到旧版本时旧代码仍能读到列），只标记废弃。
         """
         try:
             inspector = inspect(engine)
             if "element" not in inspector.get_table_names():
                 return
+            with engine.connect() as conn:
+                current = int(conn.exec_driver_sql("PRAGMA user_version").scalar() or 0)
             columns = {c["name"] for c in inspector.get_columns("element")}
-            if "ocr_min_score" not in columns:
+            if current < 1 and "ocr_min_score" not in columns:
                 with engine.begin() as conn:
-                    conn.execute(text("ALTER TABLE element ADD COLUMN ocr_min_score FLOAT"))
-                logging.getLogger("ResourceDBManager").info("迁移: element 表已添加 ocr_min_score 列")
-            # 灰度图/掩码已废弃（仅存 bgra，运行时推导），旧库残留列尝试移除（SQLite 3.35+ 支持 DROP COLUMN）
-            for old_col in ("gray", "mask"):
-                if old_col in columns:
-                    try:
-                        with engine.begin() as conn:
-                            conn.execute(text(f"ALTER TABLE element DROP COLUMN {old_col}"))
-                        logging.getLogger("ResourceDBManager").info(f"迁移: element 表已移除废弃列 {old_col}")
-                    except Exception:
-                        logging.getLogger("ResourceDBManager").warning(
-                            f"迁移: 无法移除废弃列 {old_col}（旧库可能不支持 DROP COLUMN，忽略）")
+                    conn.exec_driver_sql("ALTER TABLE element ADD COLUMN ocr_min_score FLOAT")
+                logging.getLogger("ResourceDBManager").info(
+                    "迁移: element 表已添加 ocr_min_score 列")
+            # 002：gray/mask 标记废弃；保留列，避免回滚旧版本读不到
+            target = max(version for version, _ in ResourceDBManager.MIGRATIONS)
+            if current < target:
+                with engine.begin() as conn:
+                    conn.exec_driver_sql(f"PRAGMA user_version = {int(target)}")
+                logging.getLogger("ResourceDBManager").info(
+                    "迁移: element 表结构版本 %d -> %d", current, target)
         except Exception:
             logging.getLogger("ResourceDBManager").exception("执行数据库增量迁移失败")
 

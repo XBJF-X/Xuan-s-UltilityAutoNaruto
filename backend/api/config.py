@@ -56,6 +56,16 @@ async def get_default_tasks():
     return config_service.get_task_schema()
 
 
+@router.get("/{config_id}/validate")
+async def validate_config(config_id: str):
+    """只读校验：报告 DefaultConfig 里有、用户配置缺失的键（不阻断加载）。"""
+    issues = config_service.validate_config(config_id)
+    if issues is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    return {"ok": True, "config_id": config_id, "issues": issues,
+            "issue_count": len(issues)}
+
+
 @router.get("/{config_id}", response_model=ConfigDetail)
 async def get_config(config_id: str):
     """配置详情：``setting_dics`` 里的敏感字段（``二级密码``）**已掩码**。

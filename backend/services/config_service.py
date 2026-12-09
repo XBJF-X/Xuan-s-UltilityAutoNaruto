@@ -323,6 +323,14 @@ class ConfigService:
         cfg.logger.debug(f"已更新配置 {config_id} 的任务执行顺序: {ordered_task_names}")
         return True
 
+    def validate_config(self, config_id: str) -> list[str] | None:
+        """只读校验用户配置结构；配置不存在返回 None。"""
+        cfg = self.get_config(config_id)
+        if cfg is None:
+            return None
+        from backend.core.config_validation import validate_config as _validate
+        return _validate(cfg.setting_dics)
+
     def rename_config(self, config_id: str, new_username: str) -> bool:
         cfg = self.get_config(config_id)
         if not cfg:
@@ -338,6 +346,21 @@ class ConfigService:
         return True
 
 
-# ===== 模块级单例 =====
-# 所有 API 模块共享同一个 ConfigService 实例，确保 Config 对象在内存中唯一
-shared_config_service = ConfigService()
+# ===== 模块级单例（惰性） =====
+# 直接 import 本模块不应创建 config/ 目录、清理旧文件或迁移用户 JSON。
+# 需要实例时调用 get_config_service()；旧名 shared_config_service 通过模块
+# __getattr__ 兼容，API 模块的 `from ... import shared_config_service` 仍可用。
+_config_service: ConfigService | None = None
+
+
+def get_config_service() -> ConfigService:
+    global _config_service
+    if _config_service is None:
+        _config_service = ConfigService()
+    return _config_service
+
+
+def __getattr__(name: str):
+    if name == "shared_config_service":
+        return get_config_service()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
