@@ -389,7 +389,7 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
   `PreviewSession`、`DeviceHealth`、`ClickerState`。
 * 回归：`verify_scheduler_state_machine.py`、`verify_task_state_enum.py`、
   `verify_update_state.py`、`verify_state_enums.py`、`verify_config_store.py`；
-  全量 **127/127 PASS**，pytest **123 passed / 3 xfailed / 3 xpassed**。
+  全量 **127/127 PASS**，pytest **124 passed / 3 xfailed / 3 xpassed**。
 
 ### 9.ah 2026-12-10 启动门禁失败状态收敛
 
