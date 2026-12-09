@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xuan"
+version = "0.18.2"
+description = "Xuan 火影忍者日常助手（Qt + FastAPI）"
+requires-python = ">=3.10"
+# 运行时依赖仍以 requirements.txt / backend/requirements.txt 为发行包真源；
+# 这里只声明开发期工具，避免改变 build/build_release.py 的 .venv-build 流程。
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "ruff==0.17.1",
+    "pytest==8.4.2",
+    "commitizen==4.8.3",
+]
+
+[tool.setuptools]
+packages = []
