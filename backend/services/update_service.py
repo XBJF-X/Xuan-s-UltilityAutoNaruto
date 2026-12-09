@@ -888,9 +888,7 @@ def do_apply_update(target_sha: Optional[str] = None,
         # 更新完成后提示用户重启程序；重启后 ResourceDBManager 会自动重建连接读取新库
         try:
             from backend.tools.resource_db import ResourceDBManager
-            _db_inst = ResourceDBManager._instance
-            if _db_inst is not None and getattr(_db_inst, "engine", None) is not None:
-                _db_inst.engine.dispose()
+            if ResourceDBManager.dispose_engine():
                 logger.info("已释放 ResourceDBManager 数据库连接，准备覆盖 src/database.db")
         except Exception as e:
             logger.warning(f"释放数据库连接失败（继续执行更新）：{e}")

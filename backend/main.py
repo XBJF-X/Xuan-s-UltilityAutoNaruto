@@ -281,9 +281,7 @@ def _dispose_resource_db():
     """
     try:
         from backend.tools.resource_db import ResourceDBManager
-        engine = getattr(ResourceDBManager, "engine", None)
-        if engine is not None:
-            engine.dispose()
+        if ResourceDBManager.dispose_engine():
             logging.getLogger("Shutdown").info("资源库数据库引擎已释放")
     except Exception as e:
         logging.getLogger("Shutdown").warning("释放资源库引擎失败: %s", e)

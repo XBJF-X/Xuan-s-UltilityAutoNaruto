@@ -150,9 +150,7 @@ def _release_database(project_root: Path) -> None:
     """Windows 下 SQLite 连接会锁文件，覆盖 src/database.db 前先释放。"""
     try:
         from backend.tools.resource_db import ResourceDBManager
-        inst = ResourceDBManager._instance
-        if inst is not None and getattr(inst, "engine", None) is not None:
-            inst.engine.dispose()
+        if ResourceDBManager.dispose_engine():
             logger.info("已释放 ResourceDBManager 数据库连接（回滚前）")
     except Exception as e:
         logger.warning("释放数据库连接失败（继续回滚）：%s", e)

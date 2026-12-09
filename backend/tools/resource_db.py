@@ -47,6 +47,24 @@ class ResourceDBManager:
         self.engine = create_engine(self.sqlite_url, connect_args=self.connect_args)
         self.create_db_and_tables()
 
+    @classmethod
+    def dispose_engine(cls) -> bool:
+        """释放全局 SQLAlchemy 引擎（单一出口，幂等）。
+
+        旧调用点有的取实例属性、有的取类属性；类属性那条永远为 None（空操作）。
+        这里统一处理 ``_instance is None`` / 重复调用，返回是否真的执行了 dispose。
+        """
+        inst = cls._instance
+        engine = getattr(inst, "engine", None)
+        if engine is None:
+            return False
+        try:
+            engine.dispose()
+        except Exception:
+            # 释放失败必须让调用方看见（main/更新流程会记录 warning），不能静默
+            raise
+        return True
+
     @staticmethod
     def _migrate_schema(engine):
         """SQLite 增量迁移：create_all 不会为已存在的表添加新列，这里手动补齐。
