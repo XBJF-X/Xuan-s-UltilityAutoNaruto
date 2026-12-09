@@ -488,9 +488,11 @@ class SceneGraphPage(QWidget):
                 self._render(force_layout=True)
             self.hint.setText(f"场景「{name}」已创建")
             return
-        # 删除场景回执：本地移除节点与关联边（不再全量刷新）
-        if "/resource/scenes" in route and result.get("ok"):
-            scene_id = self._deleting_scene or self._selected_id
+        # 删除场景回执：本地移除节点与关联边（不再全量刷新）。
+        # 必须由 _deleting_scene 明确标记；旧实现用 _selected_id 兜底，会把
+        # PUT 改名 / POST 换底图的 {"ok": True} 回执误当删除，导致节点消失。
+        if self._deleting_scene and "/resource/scenes" in route and result.get("ok"):
+            scene_id = self._deleting_scene
             self._deleting_scene = ""
             if scene_id and scene_id in self._nodes:
                 del self._nodes[scene_id]
@@ -546,6 +548,9 @@ class SceneGraphPage(QWidget):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
+        # 删除失败后必须清掉标记，否则下一次无关的 {"ok": True} 回执
+        # 仍会被误判成删除回执。
+        self._deleting_scene = ""
         if route.endswith("/resource/graph"):
             self._loading = False
             self.refresh_btn.setEnabled(True)

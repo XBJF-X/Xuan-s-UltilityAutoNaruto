@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QTableView, QVBoxLayout, QWidget,
 )
 
-from ui.api.client import DEFAULT_PORT, HttpClient, WsClient
+from ui.api.client import DEFAULT_HOST, DEFAULT_PORT, HttpClient, WsClient
 from ui.api.thumbs import ThumbnailPoller
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
@@ -319,6 +319,14 @@ class MainWindow(QMainWindow):
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
         self._thumbs: ThumbnailPoller | None = None
+        #: WS 消息类型 → handler 注册表（未知类型计数上报，不再静默忽略）
+        self._ws_handlers = {
+            "hello": self._on_ws_hello,
+            "scheduler_snapshot": self._on_ws_snapshot,
+            "status": self._on_ws_snapshot,
+            "screenshot_limit": self._on_ws_screenshot_limit,
+        }
+        self._unknown_ws_types: dict[str, int] = {}
 
         root = QWidget()
         root.setObjectName("PageRoot")
@@ -457,7 +465,7 @@ class MainWindow(QMainWindow):
             self._ws.parsed.connect(self._on_parsed)
             self._ws.video_frame.connect(self._on_video_frame)
             self._ws.start()
-            self._status(f"正在连接 127.0.0.1:{port} …")
+            self._status(f"正在连接 {DEFAULT_HOST}:{port} …")
             QTimer.singleShot(0, self._load_configs)
         else:
             self._snapshots = {}
@@ -1574,16 +1582,33 @@ class MainWindow(QMainWindow):
                         ["—", level, message], max_rows=800)
         elif kind == "message":
             msg = frame.get("message") or {}
-            mtype = msg.get("type")
-            if mtype == "hello":
-                self._status(f"已连接后端，协议 v{msg.get('protocol')}")
-            elif mtype in ("scheduler_snapshot", "status"):
-                payload = msg.get("data") or {}
-                if isinstance(payload, dict):
-                    payload.setdefault("config_id", msg.get("config_id") or "")
-                    self._apply_snapshot(payload)
+            mtype = str(msg.get("type") or "")
+            handler = self._ws_handlers.get(mtype)
+            if handler is not None:
+                handler(msg)
+                return
+            self._unknown_ws_types[mtype] = self._unknown_ws_types.get(mtype, 0) + 1
+            logging.getLogger("UI").debug(
+                "忽略未注册的 WS 消息类型 %r（累计 %d 次）",
+                mtype, self._unknown_ws_types[mtype])
         else:
             print(f"[ws] 忽略未知帧：{frame.get('type')}")
+
+    def _on_ws_hello(self, msg: dict) -> None:
+        self._status(f"已连接后端，协议 v{msg.get('protocol')}")
+
+    def _on_ws_snapshot(self, msg: dict) -> None:
+        payload = msg.get("data") or {}
+        if isinstance(payload, dict):
+            payload.setdefault("config_id", msg.get("config_id") or "")
+            self._apply_snapshot(payload)
+
+    def _on_ws_screenshot_limit(self, msg: dict) -> None:
+        payload = msg.get("data") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload.setdefault("config_id", msg.get("config_id") or "")
+        self._on_screenshot_limit(payload)
 
     #: 文案里出现这些词就按 WARNING 记日志（否则 INFO）
     _WARN_WORDS = ("失败", "异常", "错误", "断开", "超时", "无法", "未就绪", "取消")

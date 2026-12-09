@@ -4,7 +4,8 @@
 分层约束（由 ``test_scene/verify_qt_layering.py`` 守护）：
 
 * ``ui/`` 下任何模块**不得** import ``backend.*``（UI 只能走 HTTP/WS）；
-* **只有本文件**允许出现 ``127.0.0.1`` / ``ws://`` 字面量。
+* **网络出口**只允许本文件出现 ``127.0.0.1`` / ``ws://``；用户提示文案里的
+  示例串（如 ``config_page.py`` 的串口格式说明）由测试显式登记，不算网络出口。
 
 协议事实（与 ``frontend/src/api/ws/protocol.ts`` 对齐，后端零改动）：
 
@@ -125,7 +126,10 @@ class _HttpJob(QRunnable):
 class HttpClient(QObject):
     """轻量 HTTP 客户端：所有请求在线程池里跑，结果用信号回主线程。"""
 
-    json_ready = Signal(str, object)   # path, data
+    json_ready = Signal(str, object)   # path, data（兼容旧调用点）
+    #: path, tag, data。tag 为调用方自定义的关联键（如 "scene.delete"），
+    #: 让页面不必再靠 path 子串猜"这条回执是不是我的"（2026-12 架构审阅 A3）。
+    json_tagged = Signal(str, str, object)
     bytes_ready = Signal(str, bytes)   # path, 原始字节（缩略图用）
     failed = Signal(str, str)          # path, message
 
@@ -138,25 +142,27 @@ class HttpClient(QObject):
     def set_port(self, port: int) -> None:
         self._port = port
 
-    def get(self, path: str, timeout: float = 5.0) -> None:
-        self._request("GET", path, None, timeout)
+    def get(self, path: str, timeout: float = 5.0, tag: str = "") -> None:
+        self._request("GET", path, None, timeout, tag=tag)
 
-    def post(self, path: str, payload: dict | None = None, timeout: float = 15.0) -> None:
-        self._request("POST", path, payload, timeout)
+    def post(self, path: str, payload: dict | None = None, timeout: float = 15.0,
+             tag: str = "") -> None:
+        self._request("POST", path, payload, timeout, tag=tag)
 
-    def put(self, path: str, payload: dict | None = None, timeout: float = 15.0) -> None:
-        self._request("PUT", path, payload, timeout)
+    def put(self, path: str, payload: dict | None = None, timeout: float = 15.0,
+            tag: str = "") -> None:
+        self._request("PUT", path, payload, timeout, tag=tag)
 
-    def delete(self, path: str, timeout: float = 15.0) -> None:
-        self._request("DELETE", path, None, timeout)
+    def delete(self, path: str, timeout: float = 15.0, tag: str = "") -> None:
+        self._request("DELETE", path, None, timeout, tag=tag)
 
     def delete_body(self, path: str, payload: dict | None = None,
-                    timeout: float = 15.0) -> None:
+                    timeout: float = 15.0, tag: str = "") -> None:
         """带请求体的 DELETE（资源库跳转边删除接口把 source/target 放 body）。"""
-        self._request("DELETE", path, payload, timeout)
+        self._request("DELETE", path, payload, timeout, tag=tag)
 
     def post_file(self, path: str, file_path: str, *, field: str = "file",
-                  timeout: float = 60.0) -> None:
+                  timeout: float = 60.0, tag: str = "") -> None:
         """multipart 上传单个文件（资源库换图用），成功后按 JSON 回调。
 
         表情/图片接口（`POST /api/resource/elements/{id}/image`）收的是
@@ -178,6 +184,7 @@ class HttpClient(QObject):
 
         def ok(data):
             self.json_ready.emit(path, data)
+            self.json_tagged.emit(path, tag, data)
 
         def err(exc):
             self.failed.emit(path, str(exc))
@@ -204,7 +211,7 @@ class HttpClient(QObject):
         self._pool.start(_HttpJob(call, ok, err))
 
     def _request(self, method: str, path: str, payload: dict | None,
-                 timeout: float) -> None:
+                 timeout: float, tag: str = "") -> None:
         import requests
 
         url = base_url(self._port) + path
@@ -218,6 +225,7 @@ class HttpClient(QObject):
 
         def ok(data):
             self.json_ready.emit(path, data)
+            self.json_tagged.emit(path, tag, data)
 
         def err(exc):
             self.failed.emit(path, str(exc))

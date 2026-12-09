@@ -809,7 +809,8 @@ class SceneEditorPage(QWidget):
             self.hint.setText("未指定场景")
             return
         self.hint.setText("正在上传场景底图…")
-        self._http.post_file(f"{ROUTE_SCENES}/{self._scene_id}/base_image", path)
+        self._http.post_file(f"{ROUTE_SCENES}/{self._scene_id}/base_image", path,
+                             tag="scene.base_image")
 
     # ---------------------------------------------------------------- 元素操作
     def _on_add_element(self) -> None:

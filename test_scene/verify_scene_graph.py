@@ -96,7 +96,7 @@ class _FakeHttp:
     def delete_body(self, path, payload=None, timeout=None):
         self.calls.append(("DELETE_BODY", path, payload))
 
-    def post_file(self, path, file_path, field="file", timeout=None):
+    def post_file(self, path, file_path, field="file", timeout=None, tag=""):
         self.calls.append(("POST_FILE", path, file_path))
 
     def get_bytes(self, path, timeout=None):
