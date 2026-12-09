@@ -375,6 +375,14 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ac 2026-12-09 第九轮现场（启动首条 WARNING / 预览不更新）
+
+* `SettingsService.get` 增加 `default` 参数，`FinishActions.behavior` 不再在启动首条
+  日志报 `takes 3 positional arguments but 4 were given`。
+* `PreviewStream._give_up` 不再删客户端订阅：启动阶段取不到帧时保留订阅并按 1/2/4/5s
+  退避重试，调度器进入 running 后自动恢复推帧；成功时清退避状态并重置 `_last_seq`。
+* 日志由“实时画面停止”改为“暂不可用，保持订阅并退避重试”。
+
 ### 9.ab 2026-12-09 第八轮现场（拿饭_QQ 预约启动 / minitouch）
 
 * 调度器启动/预约启动期间，缩略图/预览不得创建临时 Device（会 release 掉调度器的
