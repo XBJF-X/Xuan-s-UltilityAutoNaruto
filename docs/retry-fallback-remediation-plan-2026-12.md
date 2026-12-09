@@ -1,8 +1,8 @@
-# 兜底 / 重试机制修复计划（讨论稿 v2）
+# 兜底 / 重试机制修复计划（已实施 v3）
 
 **日期**：2026-12-10  
 **前置审查**：[`docs/retry-fallback-review-2026-12.md`](retry-fallback-review-2026-12.md)  
-**状态**：讨论稿，未改产品代码。
+**状态**：批次 1~6 已实施（见文末“实施记录”）；元素查找/更新/OCR/GPU 按共识不改。
 
 ---
 
@@ -532,3 +532,58 @@ def _log_execute_context(self) -> None:
 4. **D7（解冻语义确认）**：是否把 `expect_restart` 从“上下文退出立即解冻”改成“保持冻结直到连续 2 帧可操作场景 / 兜底超时”？推荐改，否则版本更新点击后实际重启期间仍可能被 `UNRECOGNIZED` 误判。
 
 确认后从批次 1 开始实现。
+
+---
+
+## 实施记录（2026-12-10）
+
+### 批次 1：控制通道 + Device.reconnect + 任务上下文日志
+
+- `ControlHealthBus`：`snapshot(serial)` 串口读取；无参/空串改为聚合；新增 `snapshot_all()/aggregate()`；
+- `RecoveryController._recover_control()`：按设备实际串口等待，恢复必须有 `ok + control_manager.ready` 证据；
+- `MiniTouch` 初始化/重建握手成功后 `report_ok`；
+- `Device.reconnect()`：拆分重建/校验，3 次新帧校验，新增 `last_reconnect_result`；
+- `BaseTask` 执行开始 DEBUG 打印 `[执行上下文] 任务/执行参数/执行进度`；
+- 测试：`verify_control_health_watchdog` 增串口恢复用例，新增 `verify_device_reconnect`，扩展 `verify_task_execution_logging`。
+
+### 批次 2：DeviceReadiness
+
+- 新增 `backend/services/scheduler/device_readiness.py`：IDLE/DEVICE/CONTROL/SCREEN/READY/FAILED 阶段、单 owner、失败释放、快照；
+- `SchedulerService._init_device_with_retry()` 委托 readiness；`scheduler.snapshot` 增加 `device` 字段；
+- 测试：新增 `verify_device_readiness`；`verify_adb_ready_retry` 全绿。
+- **未完成**：`device_profiles.json` 数据资源未落地（本轮先保留现有串口自动修正逻辑）。
+
+### 批次 3：启动门禁 + 看门狗场景冻结
+
+- 启动门禁 90s→180s；删除点屏幕中央 3 次及 `_tap_center`/`GAME_UNKNOWN_TAP_*`；
+- 看门狗新增 `SceneCategory`（LOGIN/UPDATE/LOADING/MAINTENANCE）与场景 hold：这些页面跳过 `UNRECOGNIZED`/`PICTURE_FROZEN`，保留控制/截图失败检测；
+- `expect_restart` 默认 `hold_until_recognized=True`：版本更新/渲染异常重启后保持冻结，直到连续 2 帧**可操作场景**或 300s 兜底；
+- 测试：新增 `verify_watchdog_scene_hold`；更新 `verify_game_ready_gate`、`verify_restart_primitive`、`verify_render_anomaly`。
+
+### 批次 4：场景图边语义
+
+- `/api/resource/graph`：边增加 `kind=nav/jump`，新增 `learned_edges`（只读内存候选，不触发索引构建）；
+- UI：绿=导航边、灰=跳转边、蓝虚线=学习边；不再有红色“未实现/数据错误”；
+- 新增“应用学习边”按钮（人工确认后写库，成功后刷新）；
+- 测试：更新 `verify_resource_graph_endpoint`；`verify_scene_graph` 全绿。
+
+### 批次 5：预览取帧时机
+
+- UI `_video_wanted()` 删除 `starting`，只在 running 订阅；
+- `PreviewStream` 新增 `_capture_ex()` 区分 `not_running/no_device/capture_failed`；前两者不计失败、不退避；
+- 保留生命周期/启动链轮询，不新增 `video.available`；
+- 测试：扩展 `verify_preview_stream`、`verify_qt_widgets_smoke`。
+
+### 批次 6：配置损坏
+
+- `ConfigLoadState`：OK/MIGRATED/RECOVERED/INVALID；`Config.load_state/load_error/backup_path`；
+- 主文件损坏优先从 `.bak` 恢复；无有效备份标记 INVALID、禁止启动、不写盘；
+- 保存前把当前有效文件备份 `.bak`；API 配置列表返回 `load_state/load_error`；UI 对 INVALID 提示；
+- 测试：扩展 `verify_config_load_safety`（备份恢复、正常保存生成 `.bak`）。
+- **未完成**：`setting.ini` 的同等状态/备份尚未落地（下一轮补）。
+
+### 回归结果
+
+- `python -X utf8 test_scene/_run_verify_batch.py`：**130/130 PASS**；
+- `python -m pytest -q`：**127 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
+- 未执行 `git push`，未 bump 版本；`src/database.db` 用户改动未提交。
