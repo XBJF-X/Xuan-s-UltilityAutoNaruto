@@ -375,6 +375,16 @@ D1 完整力导向 ｜ D2 焦点/可见性分级 ｜ D3 一次性并在 v0.18 �
 * **场景图**：度归一化弹簧 + hub 碰撞留白 + 连线分级淡显/悬停聚焦；实测中心集中度
   0.40→0.279、重叠对 723→535。
 
+### 9.ag 2026-12 架构审阅批 3 部分（pyproject / 文档 / ADR）
+
+* 新增 `pyproject.toml`（dev extras：ruff/pytest/commitizen），发行包仍以
+  requirements.txt / backend/requirements.txt 为真源；
+* `memory-bank/techContext.md` 更新为 PySide6 Qt-only，删除 pywebview/Vue 开发命令；
+* 新增 `docs/adr/0001-qt-only.md`、`0002-hot-update.md`、`0003-config-keys.md`、
+  `0004-ocr-isolation.md`；
+* 新增 `verify_docs_guard.py`：ADR 引用的 `verify_*.py` 必须存在、techContext 保持 Qt-only；
+* CI 增加 `pytest -q --junitxml=log/pytest.xml` 与 artifact 上传。
+
 ### 9.af 2026-12 架构审阅批 2D/2E（ConfigStore / pytest）
 
 * 新增 `ui/state/config_store.py`（纯 Python）：MainWindow 的 cards/snapshots/
