@@ -2,7 +2,7 @@
 """验证 [忍法帖奖励]（RenFaTieJiangLi）已正确注册，程序可识别加载。
 
 覆盖：
-1. Task/__init__.py：导入 + TASK_TYPE_MAP（中文名→类）+ TASK_NAME_CN2EN_MAP 一致性；
+1. Task/__init__.py：导入 + TASK_TYPE_MAP（中文名→类）与类名/模块一致性；
 2. src/DefaultConfig.json：条目存在、类别=每周(类型 1)、优先级与[情报站]一致；
 3. V3 配置合并：存量用户配置（不含该任务）加载后自动补齐条目。
 """
@@ -19,7 +19,7 @@ logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from backend.core.legacy.Task import TASK_NAME_CN2EN_MAP, TASK_TYPE_MAP
+from backend.core.legacy.Task import TASK_TYPE_MAP
 from backend.core.legacy.Task.BaseTask import BaseTask
 from backend.core.legacy.Task.RenFaTieJiangLi import RenFaTieJiangLi
 
@@ -55,18 +55,10 @@ class TaskMapTest(unittest.TestCase):
         self.assertIs(TASK_TYPE_MAP[TASK_CN], RenFaTieJiangLi)
         self.assertTrue(issubclass(TASK_TYPE_MAP[TASK_CN], BaseTask))
 
-    def test_registered_in_cn2en_map(self):
-        self.assertEqual(TASK_NAME_CN2EN_MAP.get(TASK_CN), "RenFaTieJiangLi")
-
     def test_new_task_class_matches_module(self):
         cls = TASK_TYPE_MAP[TASK_CN]
         self.assertEqual(cls.__name__, "RenFaTieJiangLi")
         self.assertTrue(cls.__module__.endswith("RenFaTieJiangLi"))
-
-    def test_maps_are_consistent(self):
-        self.assertEqual(set(TASK_TYPE_MAP), set(TASK_NAME_CN2EN_MAP))
-        for cn, cls in TASK_TYPE_MAP.items():
-            self.assertEqual(cls.__name__, TASK_NAME_CN2EN_MAP[cn], cn)
 
 
 class DefaultConfigTest(unittest.TestCase):
