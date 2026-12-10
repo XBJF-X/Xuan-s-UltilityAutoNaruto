@@ -88,20 +88,10 @@ class Config:
 
     # 安装路径相关键已迁移至 setting.ini [助手设置] 段
     _PATH_KEYS = ("MuMu安装路径", "雷电安装路径")
-    # 全局布尔键：已迁移至 setting.ini [助手设置]，全局生效（不按配置隔离）
-    _GLOBAL_BOOL_KEYS = ("错误自动截图",)
 
     def get_config(self, key: str, empty=None) -> Any:
         if empty is None:
             empty = {}
-        if key in self._GLOBAL_BOOL_KEYS:
-            # 全局键统一从 setting.ini [助手设置] 读取，不读 config JSON
-            try:
-                from backend.core.settings_store import SettingsService
-                return SettingsService().getboolean("助手设置", key, default=bool(empty))
-            except Exception as e:
-                self.logger.warning(f"读取 setting.ini 中 {key} 失败: {e}")
-                return empty
         if key in self._PATH_KEYS:
             # 安装路径只从 setting.ini [助手设置] 读取，不读 config JSON
             # （参数迁移后旧 JSON 参数不再支持，避免残留旧路径覆盖设置中的新路径）
@@ -115,15 +105,6 @@ class Config:
         return self.setting_dics.get(key, empty)
 
     def set_config(self, key: str, value: Any):
-        if key in self._GLOBAL_BOOL_KEYS:
-            # 全局布尔键：只写 setting.ini，不落 config JSON
-            try:
-                from backend.core.settings_store import SettingsService
-                SettingsService().set("助手设置", key, bool(value))
-            except Exception as e:
-                self.logger.warning(f"写入 setting.ini 中 {key} 失败: {e}")
-            self.logger.debug(f"设置全局 {key} 为 {bool(value)}")
-            return
         if key in self._PATH_KEYS:
             # 安装路径只写 setting.ini [助手设置]，不落 config JSON
             try:
@@ -305,7 +286,21 @@ class Config:
         # 避免旧 JSON 残留参数回写或经 setting_dics 被其他消费方读到
         for key in self._PATH_KEYS:
             self.setting_dics.pop(key, None)
+        # 配置项准入原则：只保留 DefaultConfig.json 声明的顶层键。
+        # 旧版本/手工写入的隐藏键（如「启动就绪等待秒」「自动更新」「错误自动截图」）
+        # 一律从内存和下一次写盘中清除，代码不得再读到未注册参数。
+        self._prune_unregistered_keys(default_config)
         self.logger.debug("配置合并完成")
+
+    def _prune_unregistered_keys(self, default_config: dict) -> None:
+        """删除 DefaultConfig 未声明的顶层键（防止历史残留继续影响运行）。"""
+        allowed = set(default_config)
+        removed = [key for key in self.setting_dics if key not in allowed]
+        for key in removed:
+            self.setting_dics.pop(key, None)
+        if removed:
+            self.logger.warning(
+                "已移除未在 DefaultConfig.json 声明的配置项：%s", "、".join(removed))
 
     def _restore_from_backup(self, default_config: dict) -> bool:
         """尝试从 ``Config_N.json.bak`` 恢复；有效返回 True。"""

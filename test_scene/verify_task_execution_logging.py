@@ -60,7 +60,7 @@ class _FakeConfig:
         self.config_type = config_type
         self.execute_params = {}
         self.task_cfg = {}
-        self.settings = {"用户名": "verify_user", "错误自动截图": True}
+        self.settings = {"用户名": "verify_user"}
 
     def get_task_config(self, task_name):
         return self.task_cfg

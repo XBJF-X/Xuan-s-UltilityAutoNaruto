@@ -20,7 +20,9 @@ from typing import Any
 
 from backend.core.control_health import control_health, resolve_control_serial
 from backend.core.legacy.Exceptions import STOP_REASON_FROZEN, STOP_REASON_STUCK
-from backend.services.watchdog_service import FreezeLevel, _level_name
+from backend.services.watchdog_service import (
+    FreezeLevel, WATCHDOG_PROBE_WAIT_SECONDS, _level_name,
+)
 
 # 重启游戏后等回前台的上限
 GAME_FRONT_TIMEOUT = 120.0
@@ -388,8 +390,7 @@ class RecoveryController:
         except Exception as e:
             self.logger.warning("[脱困] 动作执行失败: %s", e)
             return False
-        time.sleep(float(self.service.config.get_config(
-            "超时检测-探针等待秒", 3) or 3))
+        time.sleep(float(WATCHDOG_PROBE_WAIT_SECONDS))
         after = watchdog.capture_small() if watchdog is not None else None
         if watchdog is not None and watchdog.changed(before, after):
             return True

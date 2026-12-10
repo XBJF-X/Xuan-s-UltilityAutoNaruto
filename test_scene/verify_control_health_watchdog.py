@@ -63,12 +63,10 @@ class _Logger:
 
 
 class _Config:
-    def __init__(self, overrides=None):
-        self._d = {"超时检测-启用": True, "超时检测-检测间隔秒": 5}
-        self._d.update(overrides or {})
+    """看门狗已不读配置；保留最小替身只为构造签名兼容。"""
 
     def get_config(self, key, default=None):
-        return self._d.get(key, default)
+        return default
 
 
 class _Task:
@@ -156,11 +154,25 @@ class BusTest(unittest.TestCase):
 class WatchdogControlTest(unittest.TestCase):
     """watchdog 是否在正确条件下产生 CONTROL_LOST。"""
 
-    def _watchdog(self, events, overrides=None):
+    def test_watchdog_does_not_read_config(self):
+        """2026-12-11 用户原则：看门狗判定参数是代码常量，不得再从 Config 读取。"""
+        import inspect
+
+        src = inspect.getsource(TimeoutWatchdog)
+        self.assertNotIn("get_config", src)
+        self.assertNotIn("超时检测-", src)
+
+    def _watchdog(self, events, grace=None):
+        from backend.services import watchdog_service as wd_mod
+
         logger = _Logger()
-        wd = TimeoutWatchdog(_Config(overrides), device=None, operationer=None,
+        saved = wd_mod.WATCHDOG_CONTROL_LOST_GRACE_SECONDS
+        if grace is not None:
+            wd_mod.WATCHDOG_CONTROL_LOST_GRACE_SECONDS = grace
+            self.addCleanup(
+                setattr, wd_mod, "WATCHDOG_CONTROL_LOST_GRACE_SECONDS", saved)
+        wd = TimeoutWatchdog(_Config(), device=None, operationer=None,
                              logger=logger, on_freeze=events.append)
-        wd._cfg_override = True
         return wd, logger
 
     def setUp(self):
@@ -169,7 +181,7 @@ class WatchdogControlTest(unittest.TestCase):
 
     def test_emits_control_lost_after_grace(self):
         events = []
-        wd, logger = self._watchdog(events, {"超时检测-控制失效宽限秒": 0})
+        wd, logger = self._watchdog(events, grace=0)
         wd.attach_task(_Task())
         control_health.report_fail("控制实例未就绪", "click")
         wd._check_once()
@@ -179,14 +191,14 @@ class WatchdogControlTest(unittest.TestCase):
 
     def test_no_event_without_task(self):
         events = []
-        wd, _ = self._watchdog(events, {"超时检测-控制失效宽限秒": 0})
+        wd, _ = self._watchdog(events, grace=0)
         control_health.report_fail("x")
         wd._check_once()                       # 没 attach_task → 空闲，不打扰
         self.assertEqual(events, [])
 
     def test_no_event_when_suspended(self):
         events = []
-        wd, _ = self._watchdog(events, {"超时检测-控制失效宽限秒": 0})
+        wd, _ = self._watchdog(events, grace=0)
         wd.attach_task(_Task())
         wd.suspend("game-restart")
         control_health.report_fail("x")
@@ -195,7 +207,7 @@ class WatchdogControlTest(unittest.TestCase):
 
     def test_no_event_before_grace(self):
         events = []
-        wd, _ = self._watchdog(events, {"超时检测-控制失效宽限秒": 60})
+        wd, _ = self._watchdog(events, grace=60)
         wd.attach_task(_Task())
         control_health.report_fail("x")
         wd._check_once()

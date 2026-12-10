@@ -114,6 +114,67 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_task_order_only_for_temporary_preset(self):
+        payload = dict(_PAYLOAD)
+        payload["config_type"] = "临时"
+        payload["tasks"] = {
+            "任务A": {"是否启用": True, "基础优先级": 5},
+            "任务B": {"是否启用": True, "基础优先级": 1},
+            "任务D": {"是否启用": False, "基础优先级": 0},
+        }
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"任务执行顺序": []})
+        page = self._make(payload)
+        try:
+            names = [page.order_list.item(i).text()
+                     for i in range(page.order_list.count())]
+            self.assertEqual(names, ["任务B", "任务A"],
+                             "默认按基础优先级，未启用任务不显示")
+            # 持久配置不显示预设顺序
+            persistent = self._make()
+            try:
+                self.assertFalse(hasattr(persistent, "order_list"))
+                self.assertNotIn("__task_order__",
+                                 [k for k, _ in persistent.changes()])
+            finally:
+                persistent.deleteLater()
+        finally:
+            page.deleteLater()
+
+    def test_task_order_save_uses_task_order_api(self):
+        payload = dict(_PAYLOAD)
+        payload["config_type"] = "临时"
+        payload["tasks"] = {
+            "任务A": {"是否启用": True, "基础优先级": 5},
+            "任务B": {"是否启用": True, "基础优先级": 1},
+        }
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"任务执行顺序": []})
+
+        class _Http:
+            def __init__(self):
+                self.calls = []
+
+            def put(self, path, data, **_kwargs):
+                self.calls.append((path, data))
+
+        http = _Http()
+        from ui.views.config_page import ConfigSettingsPage
+        page = ConfigSettingsPage("Config_1", payload, None)
+        page._http = http
+        try:
+            # 默认 B,A → 用户拖成 A,B
+            item = page.order_list.takeItem(1)
+            page.order_list.insertItem(0, item)
+            changes = dict(page.changes())
+            self.assertEqual(changes["__task_order__"], ["任务A", "任务B"])
+            page._on_save()
+            self.assertTrue(any(path.endswith("/task-order")
+                                and data.get("tasks") == ["任务A", "任务B"]
+                                for path, data in http.calls))
+        finally:
+            page.deleteLater()
+
     def test_switch_mode_hides_irrelevant_index_in_changes(self):
         """切到 LD 时，MuMu 索引的改动不该被提交。"""
         page = self._make()

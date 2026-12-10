@@ -111,7 +111,7 @@ class _TransitionManager:
 class _FakeConfig:
     def __init__(self):
         self.base = {"下次执行时间": 0}
-        self.settings = {"错误自动截图": False}
+        self.settings = {}
 
     def get_task_base_config(self, task_name, key, default=None):
         return self.base.get(key, default)

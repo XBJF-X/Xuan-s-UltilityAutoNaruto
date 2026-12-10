@@ -200,14 +200,16 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
         self.assertIsNone(sched.death_reported)
 
     def test_illegal_watchdog_interval_does_not_kill_loop(self):
-        """超时监视器：检测间隔非法时降级默认值，不终止线程"""
-        from backend.services.watchdog_service import TimeoutWatchdog
+        """超时监视器：代码常量异常时降级默认值，不终止线程（配置不能再覆盖）。"""
+        from backend.services import watchdog_service as wd_mod
 
-        dog = object.__new__(TimeoutWatchdog)
+        dog = object.__new__(wd_mod.TimeoutWatchdog)
         dog.logger = logging.getLogger("verify_watchdog_loop")
         dog._running = True
         dog._lock = __import__("threading").Lock()
-        dog.config = self._FakeConfig({"超时检测-检测间隔秒": "not-a-number"})
+        saved = wd_mod.WATCHDOG_INTERVAL_SECONDS
+        wd_mod.WATCHDOG_INTERVAL_SECONDS = "not-a-number"
+        self.addCleanup(setattr, wd_mod, "WATCHDOG_INTERVAL_SECONDS", saved)
 
         def check_once():
             dog._running = False       # 一轮后退出

@@ -257,7 +257,7 @@ class HandwrittenSettingsTest(unittest.TestCase):
         self.assertIn("GithubPAT", keys)
         self.assertIn("运行结束后行为", keys)
         self.assertNotIn("未知设置项", keys, "手写 spec 之外的键不能自动出现")
-        self.assertEqual(len(page._rows), 15)
+        self.assertEqual(len(page._rows), 14)
 
     def test_missing_values_fall_back_to_defaults(self):
         page = self._page()

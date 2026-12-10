@@ -439,7 +439,7 @@ class ServiceIntegrationTest(unittest.TestCase):
         self.dir = Path(self.tmp.name).resolve()
         self.ini = self.dir / "setting.ini"
         self.ini.write_text(
-            "[助手设置]\r\n每日截图上限 = 100\r\n错误自动截图 = True\r\n",
+            "[助手设置]\r\n每日截图上限 = 100\r\n",
             encoding="utf-8")
         self.setting = Setting(parent_logger=logging.getLogger(LOG),
                                setting_path=self.ini)
@@ -563,7 +563,7 @@ class ServiceIntegrationTest(unittest.TestCase):
         self._set_device([_img(7)])
         self.sched._save_screenshot("任务A")
         self.assertEqual(self._count_files(), 0, "开关关闭时不得写盘")
-        # 错误截图由「错误自动截图」控制，与「保存截图」独立
+        # 错误截图始终保存，与「保存截图」独立（用户不可关闭）
         self._set_device([_img(7)])
         self.sched._save_screenshot("任务A", "StepFailed")
         self.assertEqual(self._count_files(), 1)

@@ -584,8 +584,8 @@ def _log_execute_context(self) -> None:
 
 ### 回归结果
 
-- `python -X utf8 test_scene/_run_verify_batch.py`：**132/132 PASS**；
-- `python -m pytest -q`：**129 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
+- `python -X utf8 test_scene/_run_verify_batch.py`：**133/133 PASS**；
+- `python -m pytest -q`：**130 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
 - 未执行 `git push`，未 bump 版本；`src/database.db` 用户改动未提交。
 
 ### 2026-12-11 串口策略调整（替代设备档案）

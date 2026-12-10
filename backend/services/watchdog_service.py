@@ -8,7 +8,7 @@
    且（画面最近 `STATIC_RECENT`（30s）无明显变化 **或** 未知已超过 `T_UNKNOWN_HARD`（180s））。
    后半个条件避免把"长加载动画/过场"当成卡死。
 3. **画面停滞（PICTURE_FROZEN）**：全局判定（与场景无关）。画面帧差无变化 ≥
-   `超时检测-画面静止秒数`（默认 60s）→ 探针点击（X_探针1/2、返回）→ 仍静止才告警。
+   `WATCHDOG_STATIC_SECONDS`（固定 60s）→ 探针点击（X_探针1/2、返回）→ 仍静止才告警。
 4. **冷启动冻结（SUSPENDED）**：重启游戏/模拟器期间不判任何事故；看到第一个可识别画面
    （连续 `SUSPEND_CONFIRM_FRAMES` 帧）自动解冻；`T_SUSPEND_MAX`（300s）兜底解冻。
    冻结能力开放给任务（`BaseTask.expect_restart`），"游戏版本更新 → 点重启游戏"也能用。
@@ -17,13 +17,7 @@
 事故处置（脱困 → 重启游戏 → 启停模拟器 → 通知用户）不在本模块：由
 `services/scheduler/recovery.py` 的 `RecoveryController` 负责。
 
-配置项（Config.get_config，缺省用默认值）：
-    超时检测-启用            bool  默认 True
-    超时检测-检测间隔秒      int   默认 5
-    超时检测-画面静止秒数    int   默认 60
-    超时检测-静止阈值        float 默认 1.0
-    超时检测-探针等待秒      int   默认 3
-    超时检测-截图失败上限    int   默认 3
+固定判定参数：全部为代码常量（WATCHDOG_*），不读取 Config。
 """
 from __future__ import annotations
 
@@ -40,6 +34,15 @@ import cv2
 import numpy as np
 
 from backend.core.control_health import control_health, resolve_control_serial
+
+# 看门狗固定参数（2026-12-11 用户原则：不是用户参数，禁止从 Config 读取）。
+WATCHDOG_ENABLED = True
+WATCHDOG_INTERVAL_SECONDS = 5.0
+WATCHDOG_STATIC_SECONDS = 60.0
+WATCHDOG_STATIC_THRESHOLD = 1.0
+WATCHDOG_PROBE_WAIT_SECONDS = 3.0
+WATCHDOG_SCREENSHOT_FAIL_LIMIT = 3
+WATCHDOG_CONTROL_LOST_GRACE_SECONDS = 5.0
 
 if TYPE_CHECKING:
     from backend.core.legacy.Config import Config
@@ -188,15 +191,8 @@ class TimeoutWatchdog:
         self._warned_keys: set = set()
 
     # ================================================================
-    # 配置读取（每次检测时读取，支持运行时调整）
+    # 固定判定参数（仅代码常量，不读 Config）
     # ================================================================
-
-    def _cfg(self, key: str, default):
-        try:
-            value = self.config.get_config(key, default)
-            return default if value is None else value
-        except Exception:
-            return default
 
     def _warn_once(self, key: str, message: str):
         with self._lock:
@@ -206,22 +202,12 @@ class TimeoutWatchdog:
         self.logger.warning(message)
 
     def static_threshold(self) -> float:
-        """画面静止判定阈值（配置非法时告警一次并回退 60s）。"""
-        raw = self._cfg("超时检测-画面静止秒数", 60)
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            self._warn_once(
-                "static-threshold-invalid",
-                f"配置项[超时检测-画面静止秒数]取值非法（{raw!r}），已回退默认 60 秒")
-            return 60.0
+        """画面静止判定阈值（固定 60s，代码常量）。"""
+        return WATCHDOG_STATIC_SECONDS
 
     def probe_wait(self) -> float:
-        raw = self._cfg("超时检测-探针等待秒", 3)
-        try:
-            return max(1.0, float(raw))
-        except (TypeError, ValueError):
-            return 3.0
+        """探针等待秒数（固定 3s，代码常量）。"""
+        return WATCHDOG_PROBE_WAIT_SECONDS
 
     # ================================================================
     # 生命周期
@@ -231,7 +217,7 @@ class TimeoutWatchdog:
         """启动后台检测线程（幂等）"""
         if self._running:
             return
-        if not self._cfg("超时检测-启用", True):
+        if not WATCHDOG_ENABLED:
             self.logger.info("超时监视器已在配置中禁用")
             return
         self._running = True
@@ -498,7 +484,7 @@ class TimeoutWatchdog:
         while self._running:
             try:
                 self._check_once()
-                interval = max(1.0, float(self._cfg("超时检测-检测间隔秒", 5)))
+                interval = max(1.0, float(WATCHDOG_INTERVAL_SECONDS))
             except (TypeError, ValueError) as e:
                 self.logger.warning("检测间隔配置非法（%s），本轮按默认 5 秒处理", e)
                 interval = 5.0
@@ -534,7 +520,7 @@ class TimeoutWatchdog:
         control = control_health.snapshot(self._control_serial())
         if not control.ok:
             # 注意不能用 `x or 5`：配置成 0 表示"不宽限"，`0 or 5` 会把它变回 5。
-            raw_grace = self._cfg("超时检测-控制失效宽限秒", 5)
+            raw_grace = WATCHDOG_CONTROL_LOST_GRACE_SECONDS
             try:
                 grace = max(0.0, float(raw_grace))
             except (TypeError, ValueError):
@@ -549,7 +535,7 @@ class TimeoutWatchdog:
         frame = self._capture_frame()
         if frame is None:
             self._capture_fail_count += 1
-            fail_limit = int(self._cfg("超时检测-截图失败上限", 3))
+            fail_limit = int(WATCHDOG_SCREENSHOT_FAIL_LIMIT)
             self.logger.warning(f"截图失败 ({self._capture_fail_count}/{fail_limit})")
             if self._capture_fail_count >= fail_limit:
                 self._raise(FreezeLevel.EMULATOR_FROZEN,
@@ -648,10 +634,10 @@ class TimeoutWatchdog:
         if before is None or after is None:
             return False
         return self._frame_diff(after, before) > float(
-            self._cfg("超时检测-静止阈值", 1.0))
+            WATCHDOG_STATIC_THRESHOLD)
 
     def _update_static_state(self, small: np.ndarray, now: float) -> float:
-        threshold = float(self._cfg("超时检测-静止阈值", 1.0))
+        threshold = float(WATCHDOG_STATIC_THRESHOLD)
         with self._lock:
             if self._last_frame is None:
                 self._last_frame = small
@@ -680,7 +666,7 @@ class TimeoutWatchdog:
         if frame is None:
             return True
         small = self._normalize_frame(frame)
-        threshold = float(self._cfg("超时检测-静止阈值", 1.0))
+        threshold = float(WATCHDOG_STATIC_THRESHOLD)
         if self._frame_diff(small, reference) <= threshold:
             return True
         # 探针点击后画面有变化：误报，重置静止计时

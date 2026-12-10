@@ -41,17 +41,26 @@ class PresetRunner:
         self.preset_total = 0
 
     def init_pending(self) -> None:
-        """生成按序待执行任务列表（按 任务执行顺序 过滤已启用，顺序缺失的任务排到末尾）"""
+        """生成按序待执行任务列表。
+
+        有配置顺序时按其过滤；无顺序时按「基础优先级, 名称」排序作为默认值；
+        顺序里没列出的启用任务按同样规则补到末尾。
+        """
         order = self.config.get_config("任务执行顺序", []) or []
+
+        def _priority(task_name: str) -> tuple:
+            info = self.config.tasks.get(task_name) or {}
+            try:
+                priority = int(info.get("基础优先级") or 0)
+            except (TypeError, ValueError):
+                priority = 0
+            return priority, task_name
+
         enabled = [task for task, info in self.config.tasks.items()
                    if info.get("是否启用", False)]
-        if order:
-            pending = [task for task in order if task in enabled]
-            for task in enabled:
-                if task not in pending:
-                    pending.append(task)
-        else:
-            pending = list(enabled)
+        enabled_sorted = sorted(enabled, key=_priority)
+        pending = [task for task in order if task in enabled_sorted]
+        pending.extend(task for task in enabled_sorted if task not in pending)
         self.pending_tasks = pending
         self.preset_total = len(pending)
         self.logger.info(f"预设待执行任务（按顺序）: {' -> '.join(pending) or '无'}")

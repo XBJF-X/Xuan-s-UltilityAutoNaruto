@@ -436,7 +436,8 @@ class SchedulerService:
         """
         def _save_screenshot(task_name: str, reason: str = ""):
             """保存当前设备截图到 log/<用户名>/<日期>/screenshot/<任务名>/ 目录。
-            reason 非空表示错误/超时/卡死自动截图，由"错误自动截图"开关控制（与"保存截图"开关独立）。
+            reason 非空表示错误/超时/卡死自动截图，**始终保存**（用户不可关闭）；
+            与"保存截图"开关独立。
 
             保存成功后会：
             - 按 [助手设置] 每日截图上限 清理当天最早的自动截图（用户手动截图不参与，见
@@ -445,12 +446,9 @@ class SchedulerService:
             - 跳过与上一张**完全相同**的画面（默认截图路径），减少静止画面期间的磁盘写入。
             """
             try:
-                if reason:
-                    if not self.config.get_config("错误自动截图", True):
-                        return
-                else:
-                    if not self.config.get_config("保存截图", 0):
-                        return
+                if not reason and not self.config.get_config("保存截图", 0):
+                    # 普通自动截图受「保存截图」开关控制；错误/超时/卡死截图始终保存。
+                    return
                 if self.device is None:
                     self.logger.warning("设备不存在")
                     return

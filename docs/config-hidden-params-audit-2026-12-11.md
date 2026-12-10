@@ -1,69 +1,78 @@
-# 配置项“代码常量下放 Config”审计（2026-12-11）
+# 配置项“代码常量下放 Config”审计与整改（2026-12-11）
 
-## 结论
+## 整改后结论
 
-`Config.get_config()` 目前读取的**顶层配置键共 28 个**：
+`Config.get_config()` 读取的顶层配置键共 **20 个**，全部满足：
 
-- **16 个**在 `src/DefaultConfig.json` 中有正式 schema；
-- **12 个**不在 `DefaultConfig.json`，属于“代码里有默认值、但用户配置 JSON 可覆盖”的隐藏参数；
-- 另有 **1 个** `自动更新` 只残留在旧配置 JSON 中，代码已不从 `Config.get_config()` 读取（它属于全局 `setting.ini`）。
+- 在 `src/DefaultConfig.json` 中有正式 schema；或
+- 属于已迁移到 `src/DefaultSetting.ini` 的全局设置（`MuMu安装路径`、`雷电安装路径`）。
 
-其中 **7 个 `超时检测-*` 与 1 个 `启动就绪等待秒` 是典型的“代码常量下放 Config”**。`启动就绪等待秒` 已从代码读取中移除；`超时检测-*` 仍是隐藏可调参数。
+**当前没有任何“DefaultConfig/DefaultSetting 里没有、代码却读取”的隐藏键。**
 
-> 统计口径：`backend/**/*.py`、`ui/**/*.py` 中 `Config.get_config()` 的字面量键，加上 `WatchdogService._cfg()` 的间接键。未把任务执行的嵌套参数（`任务 -> 执行参数`）算入顶层配置键。
+验证方式：AST 扫描 `backend/**/*.py`、`ui/**/*.py` 的 `Config.get_config()` 字面量键，与 `DefaultConfig.json` / `DefaultSetting.ini` 求差集；结果为 0 个 HIDDEN。
 
-## 12 个不在 DefaultConfig 的配置键
+当前 20 个读取键：
 
-| # | 配置键 | 代码默认值 | 读取位置 | 性质 | 用户配置现状 |
-|---|---|---|---|---|---|
-| 1 | `超时检测-启用` | `True` | `watchdog_service.py:234` | 隐藏调参 | 无 |
-| 2 | `超时检测-检测间隔秒` | `5` | `watchdog_service.py:501` | 隐藏调参 | 无 |
-| 3 | `超时检测-画面静止秒数` | `60` | `watchdog_service.py:210` | 隐藏调参 | 无 |
-| 4 | `超时检测-静止阈值` | `1.0` | `watchdog_service.py:651/654/683` | 隐藏调参 | 无 |
-| 5 | `超时检测-探针等待秒` | `3` | `watchdog_service.py:220`、`recovery.py:392` | 隐藏调参 | 无 |
-| 6 | `超时检测-截图失败上限` | `3` | `watchdog_service.py:552` | 隐藏调参 | 无 |
-| 7 | `超时检测-控制失效宽限秒` | `5` | `watchdog_service.py:537` | 隐藏调参 | 无 |
-| 8 | `保存截图` | `0` | `scheduler_service.py:452`、`ui/app.py`、`ui/views/detail.py` | 有 UI 开关的每配置项，但无 Default schema | 所有配置都有 `0` |
-| 9 | `任务执行顺序` | `[]` | `preset_runner.py:45`、`config_service.py:273/320` | 临时预设内部元数据 | `Config_6=[]` |
-| 10 | `MuMu安装路径` | `""` | `config_model.py:90`（转全局 setting.ini）、多处 | 已迁移到全局 `setting.ini` | 旧 JSON 无残留 |
-| 11 | `雷电安装路径` | `""` | `config_model.py:90`（转全局 setting.ini）、多处 | 已迁移到全局 `setting.ini` | 旧 JSON 无残留 |
-| 12 | `错误自动截图` | `True` | `config_model.py:92`（转全局 setting.ini）、`scheduler_service.py:449`、`BaseTask.py:1280` | 已迁移到全局 `setting.ini` | 旧 JSON 残留 |
+```text
+MuMu安装路径(DefaultSetting)  MuMu实例索引  MuMu操作应用包名  串口  二级密码
+任务执行顺序  保存截图  截图模式  扫描间隔  控制模式  模拟器分辨率  模拟器类型
+用户名  窗口标题  窗口类名  调试模式  配置类型  键位  雷电安装路径(DefaultSetting)  雷电实例索引
+```
 
-> `启动就绪等待秒` 已从代码读取中移除，不再计入这 12 个；它只作为 `Config_1.json` 的旧残留存在（见下表）。
+## 整改内容
 
-## 旧配置 JSON 的残留键
+### 1. 看门狗 7 个隐藏调参 → 代码常量
 
-| 残留键 | 文件 | 代码是否读取 | 处理建议 |
-|---|---|---|---|
-| `启动就绪等待秒` | `Config_1.json` | 已移除读取 | 可清理；现在不再生效 |
-| `保存截图` | 所有配置 | 是（每配置 UI 开关） | 补进 DefaultConfig schema 或明确文档 |
-| `任务执行顺序` | `Config_6.json` | 是（临时预设内部） | 保留但标记为内部元数据 |
-| `错误自动截图` | 4~6 个配置 | 转读 `setting.ini` | 旧 JSON 残留，可迁移清理 |
-| `自动更新` | Config_1~3 | 否（全局 setting.ini UI） | 旧 JSON 残留，可清理 |
+以下键不再从 Config 读取：
 
-## 建议筛选
+- `超时检测-启用`
+- `超时检测-检测间隔秒`
+- `超时检测-画面静止秒数`
+- `超时检测-静止阈值`
+- `超时检测-探针等待秒`
+- `超时检测-截图失败上限`
+- `超时检测-控制失效宽限秒`
 
-### 必须处理
+改为 `backend/services/watchdog_service.py` 的 `WATCHDOG_*` 常量；`recovery.py` 的探针等待也复用同一个常量。
 
-1. `启动就绪等待秒`
-   - 已从代码读取移除，固定 180s；
-   - Config_1 残留值不会再覆盖；
-   - 可把 Config_1 里的该键删除，避免以后误读。
+### 2. `保存截图` → 每配置级正式字段
 
-### 需要决策的隐藏调参（7 个）
+已加入 `src/DefaultConfig.json`，默认 `0`（关闭）。代码仍从当前配置读取，日志面板开关照常写回。
 
-`超时检测-启用 / 检测间隔秒 / 画面静止秒数 / 静止阈值 / 探针等待秒 / 截图失败上限 / 控制失效宽限秒`
+### 3. `任务执行顺序` → 每配置级正式字段，仅临时预设可改
 
-二选一：
+- 已加入 `src/DefaultConfig.json`，默认 `[]`；
+- `PresetRunner` 在顺序为空时按「基础优先级, 名称」生成默认顺序；
+- 只有 `config_type=临时` 的任务预设配置页显示拖拽排序；
+- `PUT /api/configs/{id}/task-order` 仅接受临时预设，且只保存启用任务、去重；
+- 通用 `PUT /setting` 拒绝写 `任务执行顺序`。
 
-- **保留可调**：加入 `src/DefaultConfig.json`（明确类型/默认值/范围）并增加设置 UI；
-- **不对外**：删除 `WatchdogService._cfg()` 的读取，改为模块常量（当前用户配置里都没有这些键，风险低）。
+### 4. `错误自动截图` → 彻底移除
 
-### 可保留但应补 schema/文档
+错误/超时/异常截图现在**始终保存**，用户不可关闭：
 
-- `保存截图`：每配置开关，建议纳入 DefaultConfig 的默认字段；
-- `任务执行顺序`：临时预设内部字段，不建议当作用户参数展示。
+- 从 `DefaultSetting.ini`、设置 UI、`Config._GLOBAL_BOOL_KEYS`、`ConfigService`、`SchedulerService`、`BaseTask` 全部移除；
+- 错误截图与普通「保存截图」开关独立。
 
-### 迁清残留
+### 5. `自动更新` → 只留在 DefaultSetting.ini
 
-- `错误自动截图`、`自动更新`、安装路径：都已是 `setting.ini` 全局项；配置文件里的旧键应迁移/清理，避免“看起来能改但实际不读”。
+配置 JSON 中的旧残留由 `Config._prune_unregistered_keys()` 自动清理；旧配置也由同一机制删除 `启动就绪等待秒`、安装路径、错误截图等未注册键。
+
+### 6. `启动就绪等待秒` → 彻底移除读取
+
+启动门禁固定 `GAME_READY_TIMEOUT=180s`；该键不再被代码读取，`Config_1.json` 中的 `5` 会由配置加载清理。
+
+## 历史（整改前）隐藏键存档
+
+整改前共有 12 个不在 DefaultConfig 的键：7 个 `超时检测-*`、`保存截图`、`任务执行顺序`、`MuMu安装路径`、`雷电安装路径`、`错误自动截图`。现已全部按上面的原则处理完毕。
+
+## 回归
+
+- 全量批处理：**133/133 PASS**
+- `pytest -q`：130 passed, 8 deselected, 3 xfailed, 3 xpassed
+- 新增/更新测试：
+  - `verify_task_order.py`：默认按基础优先级、显式顺序、仅临时预设可写；
+  - `verify_config_load_safety.py`：未注册键清理；
+  - `verify_control_health_watchdog.py`：看门狗不得含 `get_config`；
+  - `verify_config_page.py`：任务预设顺序面板与 task-order API；
+  - `verify_qt_widgets_smoke.py` / `verify_settings_masking.py`：设置项数量随移除更新。

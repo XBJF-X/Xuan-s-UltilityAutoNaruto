@@ -909,6 +909,10 @@ class MainWindow(QMainWindow):
             if isinstance(data, list):
                 self._apply_configs(data)
             return
+        if path.endswith("/task-order"):
+            # 预设执行顺序保存回执：不是配置详情，不能按 Config_N 解析。
+            self._status("预设执行顺序已保存")
+            return
         if path.startswith("/api/configs/") and isinstance(data, dict):
             self._on_config_detail(path.rsplit("/", 1)[-1], data)
             return

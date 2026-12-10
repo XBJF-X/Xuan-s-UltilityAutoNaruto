@@ -506,7 +506,7 @@ class SettingsPageTest(unittest.TestCase):
             self.assertEqual(kinds["OCR加速设备"], "choice")
             self.assertEqual(kinds["GithubPAT"], "text")
             self.assertEqual(kinds["OCR低内存模式"], "bool")
-            self.assertEqual(len(page._rows), 15, "手写 spec 的固定字段数")
+            self.assertEqual(len(page._rows), 14, "手写 spec 的固定字段数")
 
             widgets = {row.key: row.widget for row in page._rows}
             self.assertIsInstance(widgets["自动更新"], CheckMark)

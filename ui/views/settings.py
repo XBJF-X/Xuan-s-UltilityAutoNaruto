@@ -64,7 +64,6 @@ HINTS: dict[str, str] = {
     "OCR低内存模式": "开启后 OCR 常驻内存更小，速度略慢",
     "OCR子进程": "auto=按低内存模式自动决定；on/off 强制开关",
     "启动提示": "程序启动时弹出使用引导弹窗",
-    "错误自动截图": "任务错误/超时/异常时自动保存截图",
     "运行结束后行为": "预设跑完或账号配置告一段落后执行的动作；非“无”会先停止调度器",
 }
 
@@ -125,8 +124,6 @@ SECTIONS: tuple[SectionSpec, ...] = (
     )),
     SectionSpec("程序行为", (
         FieldSpec("启动提示", "启动提示", "bool", "True", hint=HINTS["启动提示"]),
-        FieldSpec("错误自动截图", "错误自动截图", "bool", "True",
-                  hint=HINTS["错误自动截图"]),
         FieldSpec("运行结束后行为", "运行结束后行为", "choice", "none",
                   choices=tuple(BEHAVIOR_LABELS), hint=HINTS["运行结束后行为"]),
     )),

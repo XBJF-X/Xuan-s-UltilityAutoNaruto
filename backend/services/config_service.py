@@ -205,9 +205,6 @@ class ConfigService:
         setting_dics = copy.deepcopy(cfg.setting_dics)
         for key in ("MuMu安装路径", "雷电安装路径"):
             setting_dics[key] = cfg.get_config(key) or ""
-        # 全局键（错误自动截图等已迁移至 setting.ini）：不显示在单配置中，避免前端在配置详情回写
-        for key in ("错误自动截图",):
-            setting_dics.pop(key, None)
         if not reveal_secrets:
             setting_dics = mask_secret_settings(setting_dics)
         return {
@@ -228,6 +225,10 @@ class ConfigService:
     def set_config_value(self, config_id: str, key: str, value: Any) -> bool:
         cfg = self.get_config(config_id)
         if not cfg:
+            return False
+        # 任务执行顺序只能走专用 task-order 接口（且仅临时预设可写），
+        # 防止通用设置接口把它当成普通配置项写入。
+        if key == "任务执行顺序":
             return False
         cfg.set_config(key, value)
         return True
@@ -317,13 +318,22 @@ class ConfigService:
         return new_id
 
     def set_task_order(self, config_id: str, ordered_task_names: list[str]) -> bool:
-        """按顺序保存任务执行顺序（临时预设使用）"""
+        """按顺序保存任务执行顺序（仅临时预设；账号配置不允许改）。"""
         cfg = self.get_config(config_id)
-        if not cfg:
+        if not cfg or cfg.config_type != "临时":
             return False
-        cfg.setting_dics["任务执行顺序"] = ordered_task_names
+        # 只接受配置中真实启用过的任务名，顺序去重后保存；未列出的任务运行时按
+        # 基础优先级补到末尾，避免旧顺序/名称残留造成脏数据。
+        enabled = {name for name, info in cfg.tasks.items()
+                   if info.get("是否启用", False)}
+        order = []
+        for name in ordered_task_names or []:
+            name = str(name)
+            if name in enabled and name not in order:
+                order.append(name)
+        cfg.setting_dics["任务执行顺序"] = order
         cfg.save_config_to_file()
-        cfg.logger.debug(f"已更新配置 {config_id} 的任务执行顺序: {ordered_task_names}")
+        cfg.logger.debug(f"已更新配置 {config_id} 的任务执行顺序: {order}")
         return True
 
     def validate_config(self, config_id: str) -> list[str] | None:

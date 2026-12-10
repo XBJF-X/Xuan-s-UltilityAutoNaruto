@@ -316,7 +316,8 @@ source, ignore_window)`：
   场景日志仅在切换时输出 INFO；多窗口的 `[StartLine]`/`[DeadLine]` 提示每次执行只输出一次
   （`BaseTask._log_once`）。
 - **错误截图**：`_auto_screenshot(reason)` 把原因（`SCREENSHOT_REASON_*` 常量）透传给截图回调，
-  写入 `log/<用户名>/<日期>/screenshot/<任务名>/<时间>_<原因>.png`，并受"错误自动截图"开关控制。
+  写入 `log/<用户名>/<日期>/screenshot/<任务名>/<时间>_<原因>.png`；错误截图**始终保存**，
+  用户不可关闭（与普通「保存截图」开关独立）。
 - **出错位置**：错误日志的 `位置=` 来自场景处理函数的源码位置（`_record_transition_source`），
   取代了旧的 `sys.settrace` 方案（不再为整个执行线程开启 tracing）。
 - **traceback**：仅"未捕获异常"附带（业务异常由任务主动抛出、消息明确，不需要）。
@@ -372,9 +373,9 @@ source, ignore_window)`：
 - 监视器只判三类事故：
   - **无法识别（UNRECOGNIZED）**：`未知场景` / `未知含X场景` 连续 60s，且（画面最近 30s
     静止 **或** 未知已超过 180s）。后者避免把长加载动画当成卡死；
-  - **画面停滞（PICTURE_FROZEN）**：帧差无变化 ≥「超时检测-画面静止秒数」（默认 60s）
+  - **画面停滞（PICTURE_FROZEN）**：帧差无变化 ≥ `WATCHDOG_STATIC_SECONDS`（固定 60s）
     → 探针点击（X_探针1/2、返回）→ 仍静止才告警；
-  - **模拟器冻结（EMULATOR_FROZEN）**：截图连续失败达到「超时检测-截图失败上限」。
+  - **模拟器冻结（EMULATOR_FROZEN）**：截图连续失败达到 `WATCHDOG_SCREENSHOT_FAIL_LIMIT`（固定 3）。
 - 告警后调度器**先停止当前任务**（`STOP_REASON_STUCK` / `STOP_REASON_FROZEN`），再在
   独立线程里按固定升级链恢复：
   1. **L1 脱困**：X-普通/X-广告 模板 → 固定坐标 X → 返回；每一步都做"动作 → 等待 →

@@ -31,6 +31,21 @@ def _logger() -> logging.Logger:
     return logger
 
 
+class ConfigSchemaFilesTest(unittest.TestCase):
+    def test_user_params_are_declared_in_default_files(self):
+        default = json.loads((_PROJECT_ROOT / "src" / "DefaultConfig.json")
+                             .read_text(encoding="utf-8"))
+        self.assertIn("保存截图", default)
+        self.assertEqual(default["保存截图"], 0)
+        self.assertIn("任务执行顺序", default)
+        self.assertEqual(default["任务执行顺序"], [])
+        # 错误自动截图不再允许用户关闭：默认设置和 UI 都不应再声明
+        default_setting = (_PROJECT_ROOT / "src" / "DefaultSetting.ini").read_text(
+            encoding="utf-8")
+        self.assertNotIn("错误自动截图", default_setting)
+        self.assertNotIn("超时检测-", default_setting)
+
+
 class ConfigLoadSafetyTest(unittest.TestCase):
     """读失败时：用默认配置兜底，但**绝不**覆盖用户文件。"""
 
@@ -57,6 +72,29 @@ class ConfigLoadSafetyTest(unittest.TestCase):
         self.assertIs(cfg.load_state, ConfigLoadState.INVALID)
         self.assertIn("任务", cfg.setting_dics, "应回落到默认配置（有任务表）")
         self.assertGreater(len(cfg.setting_dics.get("任务") or {}), 0)
+
+    def test_unregistered_top_level_keys_are_pruned(self):
+        """DefaultConfig 未声明的旧键不能继续留在内存/磁盘（含启动等待秒）。"""
+        payload = {
+            "配置文件版本": "V3",
+            "用户名": "测试用户",
+            "任务": {},
+            "保存截图": 0,
+            "任务执行顺序": [],
+            "启动就绪等待秒": 5,
+            "自动更新": False,
+            "错误自动截图": True,
+            "未知旧参数": 123,
+        }
+        self.path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        cfg = Config(parent_logger=_logger(), config_path=self.path)
+        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数"):
+            self.assertNotIn(key, cfg.setting_dics, f"未注册键 {key} 必须清除")
+        disk = json.loads(self.path.read_text(encoding="utf-8"))
+        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数"):
+            self.assertNotIn(key, disk)
+        self.assertIn("保存截图", cfg.setting_dics)
+        self.assertIn("任务执行顺序", cfg.setting_dics)
 
     def test_broken_config_recovers_from_backup(self):
         broken = {"配置文件版本": "V3", "用户名": "坏用户", "任务": {"每日分享": {"执行参数": "oops"}}}
