@@ -4,8 +4,9 @@
 判定复用已有的两个"运行结束"通知点（预设跑完 / 账号任务告一段落），避免再来一套口径：
 * `IdleNotifier.notify_preset_finished()` / `notify_account_idle()` 现在**返回是否真的通知了**，
   服务侧只有在这两个返回 True 时才执行动作（不会每次扫描都触发）；
-* 动作 = 先停调度器（非阻塞 + 等停稳）→ 再关模拟器 → 最后把 `exit_requested` 写进快照，
-  由 Qt 前端负责关窗，launcher 收尾（后端不 os._exit，避免日志/设备未释放）。
+* 动作 = 先停调度器（非阻塞 + `wait_stop_done()` 等真正收尾）→ 再关模拟器 → 最后把
+  `exit_requested` 写进快照，由 Qt 前端负责关窗，launcher 收尾（后端不 os._exit，
+  避免日志/设备未释放）。
 """
 
 from __future__ import annotations
@@ -70,17 +71,24 @@ class _Device:
 class _Service:
     """FinishActions 的最小宿主。"""
 
-    def __init__(self, *, running=False, device=None):
+    def __init__(self, *, running=False, device=None, stop_done_result=True):
         self.logger = _Logger()
         self.running = running
         self.device = device
         self.stop_requests = []
         self.exit_requests = []
         self.order = []
+        self.stop_done_result = stop_done_result
+        self.stop_done_calls = 0
 
     def request_stop(self, reason):
         self.order.append("request_stop")
         self.stop_requests.append(reason)
+
+    def wait_stop_done(self):
+        """正式停止完成 API：真实 SchedulerService 由 stop() 收尾后返回。"""
+        self.stop_done_calls += 1
+        return self.stop_done_result
 
     def request_exit(self, reason):
         self.order.append("request_exit")
@@ -159,40 +167,25 @@ class FinishActionsTest(unittest.TestCase):
         self.assertTrue(any("关机命令执行失败" in t
                             for t in service.logger.texts("ERROR")))
 
-    def test_waits_for_scheduler_stop(self):
-        from backend.services.scheduler import finish_actions as fa
-
+    def test_waits_for_scheduler_stop_done(self):
         service = _Service(running=True)
-
-        def _stop(reason):
-            service.order.append("request_stop")
-            service.running = False
-
-        service.request_stop = _stop
         actions = self._actions(service, "close_program")
-        old = fa.STOP_POLL_INTERVAL
-        fa.STOP_POLL_INTERVAL = 0.01
-        try:
-            self.assertTrue(actions.after_run_finished("任务告一段落"))
-        finally:
-            fa.STOP_POLL_INTERVAL = old
+        self.assertTrue(actions.after_run_finished("任务告一段落"))
+        self.assertEqual(service.stop_done_calls, 1,
+                         "必须先调用正式 wait_stop_done()")
         self.assertEqual(service.order, ["request_stop", "request_exit"],
                          "必须先等调度器停稳，再请求退出")
 
-    def test_wait_timeout_still_proceeds(self):
-        from backend.services.scheduler import finish_actions as fa
-
-        service = _Service(running=True)          # 永远不停止
-        actions = self._actions(service, "close_program")
-        old_timeout, old_poll = fa.STOP_WAIT_TIMEOUT, fa.STOP_POLL_INTERVAL
-        fa.STOP_WAIT_TIMEOUT, fa.STOP_POLL_INTERVAL = 0.05, 0.01
-        try:
-            actions.after_run_finished("任务告一段落")
-        finally:
-            fa.STOP_WAIT_TIMEOUT, fa.STOP_POLL_INTERVAL = old_timeout, old_poll
-        self.assertTrue(any("超时" in t for t in service.logger.texts("WARNING")))
-        self.assertEqual(service.exit_requests, ["任务告一段落"],
-                         "等不到停止也要继续退出，不能半路放弃")
+    def test_stop_failure_blocks_destructive_action(self):
+        """停止失败/异常时不能关模拟器/退出/关机（设备可能还在释放）。"""
+        service = _Service(running=True, device=_Device(), stop_done_result=False)
+        actions = self._actions(service, "close_emulator")
+        self.assertTrue(actions.after_run_finished("任务告一段落"))
+        self.assertEqual(service.exit_requests, [])
+        self.assertEqual(service.device.calls, [],
+                         "停止未正常完成时不能关模拟器")
+        self.assertTrue(any("停止未正常完成" in t
+                            for t in service.logger.texts("ERROR")))
 
     def test_emulator_failure_is_logged_not_raised(self):
         device = _Device(ok=False)

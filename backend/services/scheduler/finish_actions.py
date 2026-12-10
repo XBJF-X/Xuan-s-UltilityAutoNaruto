@@ -25,13 +25,7 @@ import logging
 import os
 import subprocess
 import threading
-import time
 from typing import Any, Callable
-
-#: 等调度器完全停止的上限（秒）：超过就照常执行动作，不等了
-STOP_WAIT_TIMEOUT = 30.0
-#: 轮询调度器是否已停的间隔
-STOP_POLL_INTERVAL = 0.2
 
 BEHAVIOR_NONE = "none"
 BEHAVIOR_CLOSE_EMULATOR = "close_emulator"
@@ -115,7 +109,12 @@ class FinishActions:
     def _run(self, reason: str, behavior: str) -> None:
         try:
             self.service.request_stop(reason)
-            self._wait_stopped()
+            if not self._wait_stopped():
+                # 停止失败/异常时不执行关模拟器/退出/关机等破坏性动作：
+                # 设备可能仍在释放、日志可能还没 flush，继续动作会和 stop() 竞争。
+                self.logger.error(
+                    "调度器停止未正常完成，已取消运行结束动作（%s）", reason)
+                return
             if behavior == BEHAVIOR_CLOSE_EMULATOR:
                 self._close_emulator(reason)
             elif behavior == BEHAVIOR_CLOSE_PROGRAM:
@@ -130,24 +129,24 @@ class FinishActions:
         except Exception as e:                     # 后台线程顶层兜底：绝不静默
             self.logger.error("运行结束自动动作异常（%s）: %s", reason, e, exc_info=True)
 
-    def _wait_stopped(self) -> None:
+    def _wait_stopped(self) -> bool:
+        """等待调度器真正收尾（不是只看 running/固定 30s）。
+
+        正式 API 是 ``SchedulerService.wait_stop_done()``：它由 stop() 在设备/
+        控制/截图释放、残留触点清理完成后 set 事件。没有该 API 的旧测试桩/旧实例
+        只做一次安全判断：仍 running 就拒绝执行破坏性动作。
+        """
         try:
-            running = getattr(self.service, "running", False)
-            if not running:
-                return
-        except Exception:
-            return
-        deadline = time.monotonic() + STOP_WAIT_TIMEOUT
-        while time.monotonic() < deadline:
-            try:
-                if not getattr(self.service, "running", False):
-                    self.logger.debug("调度器已停止，继续执行运行结束动作")
-                    return
-            except Exception:
-                return
-            time.sleep(STOP_POLL_INTERVAL)
-        self.logger.warning("等待调度器停止超时（%.0fs），继续执行运行结束动作",
-                            STOP_WAIT_TIMEOUT)
+            wait_done = getattr(self.service, "wait_stop_done", None)
+            if callable(wait_done):
+                ok = bool(wait_done())
+                if ok:
+                    self.logger.debug("调度器已真正停止，继续执行运行结束动作")
+                return ok
+            return not bool(getattr(self.service, "running", False))
+        except Exception as e:
+            self.logger.error("等待调度器停止失败: %s", e)
+            return False
 
     def _close_emulator(self, reason: str) -> bool:
         device = getattr(self.service, "device", None)
@@ -187,5 +186,4 @@ class FinishActions:
 
 
 __all__ = ["FinishActions", "BEHAVIOR_NONE", "BEHAVIOR_CLOSE_EMULATOR",
-           "BEHAVIOR_CLOSE_PROGRAM", "BEHAVIOR_SHUTDOWN", "BEHAVIORS",
-           "STOP_WAIT_TIMEOUT", "STOP_POLL_INTERVAL"]
+           "BEHAVIOR_CLOSE_PROGRAM", "BEHAVIOR_SHUTDOWN", "BEHAVIORS"]

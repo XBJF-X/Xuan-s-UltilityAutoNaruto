@@ -212,17 +212,27 @@ ADB_WAIT → CORE_START → HANDSHAKE → ALIVE_CHECK → SETTLE_CHECK → READY
 - 控制健康总线 `control_health` 已能表达状态，可作为 READY/FAILED 的单一判据；
 - 冷却退避保留，但不要用“次数到了就失败”作为最终结论。
 
-### P1-4 运行结束动作等待停止：`FinishActions._wait_stopped`
+### P1-4 运行结束动作等待停止：`FinishActions._wait_stopped`（已修复）
 
 文件：[`backend/services/scheduler/finish_actions.py`](../backend/services/scheduler/finish_actions.py:133)
 
-现状：`STOP_WAIT_TIMEOUT = 30.0`，等待 `service.running` 变 False 后执行关机/关模拟器。
+原现状：`STOP_WAIT_TIMEOUT = 30.0`，等待 `service.running` 变 False 后执行关机/关模拟器。
 
-建议：
+关键问题（不只是 30s 不够）：
 
-- 使用停止流程的状态/事件（P1-1 同一套阶段）；
-- 收到 `STOPPED` 事件后立即执行结束动作；
-- 线程异常/用户强制退出才走失败路径，不按 30s 判定。
+- `running` 是 `SchedulerStatus` 派生值，进入 `STOPPING` 时已经是 False；
+- `stop()` 真正收尾还包括 `stop:clicker / stop:threads / stop:release / stop:stale`；
+- 原逻辑可能在设备释放/残留清理完成前就关模拟器、退出程序或关机。
+
+已修复：
+
+- `SchedulerService` 新增正式 API `wait_stop_done() -> bool`；
+- `request_stop()` 清零停止完成事件；
+- `stop()` 真正收尾后 `_mark_stop_done()` 置位；异常时记录错误并置位；
+- `FinishActions` 不再轮询 `running`、不再有 30s 超时；停止失败时**取消**关模拟器/退出/关机，避免和 stop() 竞争；
+- 新增回归 `verify_stop_done_api.py`、更新 `verify_run_finished_actions.py`。
+
+剩余：`_stop_watchdog`（P1-1）仍是 30s 的 UI 生命周期兜底，可继续按停止阶段状态化。
 
 ### P1-5 旧设备等待代码：`DeviceRuntime.wait_device_ready`（已删除）
 

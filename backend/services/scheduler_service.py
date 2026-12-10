@@ -306,6 +306,10 @@ class SchedulerService:
         # 框架级错误请求停止：由任务/救援线程置位，扫描线程消费后真正 stop()
         # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
         self._framework_stop_reason = ""
+        # 停止完成事件：request_stop() 清零，stop() 真正收尾（含设备释放/残留清理）后置位。
+        # FinishActions 等“停止完成”而不是轮询 running（STOPPING 时 running 已为 False）。
+        self._stop_done_event = threading.Event()
+        self._stop_done_error = ""
         # 运行结束自动关闭程序：置为非空后随快照发给前端，前端据此退出
         self._exit_requested = ""
         # v0.18：卡死恢复进行中（扫描循环暂停启动新任务，避免和救援动作抢设备）
@@ -1043,6 +1047,7 @@ class SchedulerService:
         except Exception as e:
             self.logger.error("后台停止线程异常: %s", e, exc_info=True)
             self.state.fail_stop(f"{type(e).__name__}: {e}")
+            self._mark_stop_done(f"{type(e).__name__}: {e}")
             try:
                 self.task_state_store.reset_tasks()
                 self._note_ocr_running(False)
@@ -1054,6 +1059,8 @@ class SchedulerService:
                 self._stop_thread = None
 
     def start_with_outcome(self) -> StartOutcome:
+        # 新一轮运行开始：停止完成事件回到“未完成”，避免复用上一次 stop:done。
+        self._reset_stop_done()
         with self._lock:
             cancel_event = getattr(self, "_start_cancel", None)
             if cancel_event is not None and cancel_event.is_set():
@@ -1481,6 +1488,8 @@ class SchedulerService:
             readiness.reset()
 
     def stop(self, reason: str = "") -> bool:
+        # 开始停止周期：清空“停止完成”事件，等真正收尾后再 set。
+        self._reset_stop_done()
         # 启动线程还在跑就先等它收尾（最长 2s）：设备初始化不可中断，等不到也只告警
         start_thread = self._start_thread
         if start_thread is not None and start_thread.is_alive() \
@@ -1490,12 +1499,19 @@ class SchedulerService:
                 self.logger.warning("启动线程仍在运行，继续执行停止流程（可能有竞争）")
         with self._lock:
             status = self.state.status
-            if status not in (SchedulerStatus.STARTING, SchedulerStatus.RUNNING,
-                              SchedulerStatus.STOPPING):
-                return False
-            self.state.begin_stop("stop:begin", reason or "正在停止调度器…")
-            # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
-            self._recovery_in_progress = False
+            already_stopped = status not in (
+                SchedulerStatus.STARTING, SchedulerStatus.RUNNING,
+                SchedulerStatus.STOPPING)
+            if not already_stopped:
+                self.state.begin_stop("stop:begin", reason or "正在停止调度器…")
+                # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
+                self._recovery_in_progress = False
+        if already_stopped:
+            # 已经停过（IDLE/ERROR）→ 视为停止完成；STOPPING 说明另一个停止
+            # 流程正在进行，由它负责最终 set 事件。
+            if status is not SchedulerStatus.STOPPING:
+                self._mark_stop_done("")
+            return False
         # 清空未处理的待激活任务登记（调度器已停止，无需再激活）
         self._pending_activate_tasks.clear()
         # 临时启用的任务必须在停机时**恢复原状态**：登记项 `False` 表示"原本未激活"，
@@ -1596,6 +1612,8 @@ class SchedulerService:
         # 写入了 stop:* 阶段），前端卡片会永远停在"停止中"。
         # 因此 stop() 自己负责把生命周期收敛为 stop:done（_run_stop 再调一次也幂等）。
         self._finish_lifecycle("stop")
+        # 正式停止完成：设备/控制/截图已释放，残留触点已清理，UI 生命周期已收尾。
+        self._mark_stop_done("")
         # 内存优化：显式释放任务执行相关引用，便于 GC 回收任务对象与设备连接
         # （共享 SceneGraph / OnnxOcr 为全局单例，保留复用；截图接口已判空 sched.device）
         self.task_queue = PriorityQueue()
@@ -1953,14 +1971,53 @@ class SchedulerService:
         self.request_stop(f"框架级错误：{entry['label']}")
         self._push_snapshot()
 
+    # ----------------------------------------------------------------
+    # 停止完成事件（正式 API）
+    # ----------------------------------------------------------------
+
+    def _reset_stop_done(self) -> None:
+        """开始新一轮停止周期：清空完成事件与错误。"""
+        with self._lock:
+            self._stop_done_error = ""
+            event = getattr(self, "_stop_done_event", None)
+            if event is not None:
+                event.clear()
+
+    def _mark_stop_done(self, error: str = "") -> None:
+        """停止真正收尾完成：记录错误并唤醒所有 wait_stop_done() 等待者。"""
+        with self._lock:
+            self._stop_done_error = str(error or "")
+            event = getattr(self, "_stop_done_event", None)
+            if event is not None:
+                event.set()
+
+    def wait_stop_done(self) -> bool:
+        """等待停止流程真正收尾（设备释放/残留清理完成），返回是否正常停止。
+
+        与 ``running`` 的区别：``running`` 在进入 ``STOPPING`` 时就已经是 False，
+        不能代表 stop() 的清理工作完成。本方法只应在调用 ``request_stop()`` 之后
+        使用；不设 wall-clock 超时，由停止流程的完成/失败事件唤醒。
+
+        Returns:
+            True=正常完成；False=停止过程中出现异常（错误见日志/stop_error）。
+        """
+        event = getattr(self, "_stop_done_event", None)
+        if event is None:
+            # object.__new__ 测试桩/旧实例兼容：没有事件时退回 running 语义
+            return not bool(getattr(self, "running", False))
+        event.wait()
+        return not bool(getattr(self, "_stop_done_error", ""))
+
     def request_stop(self, reason: str) -> None:
         """请求停止调度器（非阻塞）。
 
         `stop()` 会 join 任务线程，在任务/救援线程里直接调会等自己；因此这里只置标记，
         由扫描线程在下一轮 `scan()` 开头消费并真正 `stop()`。
+        同时清零 ``stop_done`` 事件，供 ``wait_stop_done()`` 等待真正收尾。
         """
         with self._lock:
             self._framework_stop_reason = str(reason or "框架级错误")
+        self._reset_stop_done()
         self.logger.warning("已请求停止调度器：%s", reason)
 
     def _take_framework_stop_request(self) -> str:
