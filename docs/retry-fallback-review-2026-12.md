@@ -462,7 +462,7 @@ for attempt in range(1, 4):
 
 收益：替代 `_ensure_game_ready` 的固定点中央/固定 90s。
 
-### 5.2 设备档案数据（P0）
+### 5.2 设备档案数据（P0，2026-12-11 已撤销）
 
 `src/device_profiles.json`：
 
@@ -475,6 +475,8 @@ for attempt in range(1, 4):
 
 - 成功解析的 `实际串口` 持久化，避免每次 `port+1` 猜测；
 - 供 `EmulatorController`、`adb_keeper`、`precheck`、`launch chain` 共用。
+
+> **2026-12-11 决策撤销**：用户确认串口是实时解析的，不落盘“上次串口”；已删除该数据资源。改为空串口/格式错误/格式正确但设备不存在三类明确提示。
 
 ### 5.3 场景候选/缺边数据（P1）
 

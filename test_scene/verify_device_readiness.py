@@ -59,9 +59,18 @@ class _Device:
         return self._frame
 
 
+class _Config:
+    def __init__(self, serial="emulator-5560"):
+        self.serial = serial
+
+    def get_config(self, key, default=None):
+        return self.serial if key == "串口" else default
+
+
 class _Service:
-    def __init__(self, device=None, *, init_raises=None):
+    def __init__(self, device=None, *, init_raises=None, serial="emulator-5560"):
         self.logger = _Logger()
+        self.config = _Config(serial)
         self.device = device
         self.init_raises = init_raises
         self.lazy_calls = 0
@@ -122,6 +131,22 @@ class DeviceReadinessTest(unittest.TestCase):
         self.assertEqual(service.lazy_calls, 1, "依赖缺失属永久错误，不应重试")
         self.assertIs(readiness.state, DeviceReadinessState.FAILED)
         self.assertIn("依赖模块缺失", readiness.snapshot()["error"])
+
+    def test_empty_serial_fails_fast_with_actionable_message(self):
+        service = _Service(_Device(), serial="")
+        readiness = DeviceReadiness(service)
+        self.assertIsNone(readiness.ensure_ready())
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertEqual(service.lazy_calls, 0, "串口为空不应尝试连设备")
+        self.assertIn("未填写串口", readiness.snapshot()["error"])
+
+    def test_invalid_serial_format_fails_fast(self):
+        service = _Service(_Device(), serial="emulator-abc")
+        readiness = DeviceReadiness(service)
+        self.assertIsNone(readiness.ensure_ready())
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertEqual(service.lazy_calls, 0)
+        self.assertIn("格式不正确", readiness.snapshot()["error"])
 
     def test_reset_returns_idle(self):
         readiness = DeviceReadiness(_Service(_Device()))

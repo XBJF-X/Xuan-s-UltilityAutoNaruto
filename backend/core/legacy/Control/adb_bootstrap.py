@@ -31,6 +31,52 @@ _IP_PORT_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}:\d+$")
 # 本机模拟器串口：emulator-5560（adb server 扫描本机端口自动发现）
 # 或已手动 adb connect 的 127.0.0.1:5561
 _LOCAL_EMULATOR_RE = re.compile(r"^emulator-\d+$|^127\.0\.0\.1:\d+$")
+# 通用 adb 串口（USB 设备常用纯字母数字序列号；不含 : . - 等分隔符，
+# 避免把 emulator_xxx / 127.0.0.1（缺端口）误判成合法 USB 序列号）
+_USB_SERIAL_RE = re.compile(r"^[A-Za-z0-9]{3,64}$")
+
+
+def validate_serial_format(serial) -> tuple[bool, str]:
+    """校验串口“填写格式”（不查询 adb），返回 ``(是否合法, 提示)``。
+
+    区分三类问题：
+    * 未填写；
+    * 已填写但格式不符合本项目支持的形式；
+    * 格式合法（后续再查询 adb 判断设备是否存在）。
+    """
+    text = normalize_serial(serial)
+    if not text:
+        return False, ("未填写串口：请在[助手设置]中填写模拟器的 adb 串口"
+                       "（如 emulator-5560 或 127.0.0.1:5555）")
+    if (_LOCAL_EMULATOR_RE.match(text) or _IP_PORT_RE.match(text)
+            or _USB_SERIAL_RE.match(text)):
+        return True, ""
+    return False, (
+        f"串口格式不正确：{text}；应填写 emulator-数字、IP:端口"
+        f"（如 127.0.0.1:5555）或 USB 设备序列号（不能含空格/中文）")
+
+
+def describe_serial_problem(serial, states: dict | None = None) -> str:
+    """给“格式合法但连不上”的串口生成可操作提示（不抛异常）。"""
+    text = normalize_serial(serial)
+    ok, hint = validate_serial_format(text)
+    if not ok:
+        return hint
+    if states is None:
+        try:
+            states = adb_device_states()
+        except Exception as e:
+            return (f"无法查询 adb 设备列表（{e}）；请确认 adb 可用、"
+                    f"模拟器已启动后重试")
+    state = states.get(text)
+    if state == "device":
+        return ""
+    if state:
+        return (f"串口 {text} 格式正确，但当前 adb 状态为 {state}；"
+                f"请确认模拟器已允许 USB 调试/已授权后重试")
+    online = "、".join(f"{s}({st})" for s, st in states.items()) or "无"
+    return (f"串口 {text} 格式正确，但设备不存在（当前 adb 设备：{online}）；"
+            f"请确认模拟器已启动、端口填写正确（MuMu 端口被占时可尝试 +1）")
 
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_POLL_INTERVAL = 0.5
@@ -155,7 +201,11 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
     serial = normalize_serial(serial)
     log = logger or logging.getLogger(__name__)
     if not serial:
-        log.warning("ADB 就绪等待跳过：串口为空")
+        log.error("ADB 就绪等待失败：未填写串口（请在[助手设置]中填写模拟器 adb 串口）")
+        return False
+    format_ok, format_hint = validate_serial_format(serial)
+    if not format_ok:
+        log.error("ADB 就绪等待失败：%s", format_hint)
         return False
 
     from backend.runtime.adb_env import ensure_bundled_adb
@@ -207,8 +257,8 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
 
     elapsed = time.monotonic() - start
     detail = "、".join(f"{s}({st})" for s, st in states.items()) or "无"
+    problem = describe_serial_problem(serial, states)
     log.error(
-        f"ADB 设备 {serial} 在 {elapsed:.1f}s 内未就绪（当前 adb 设备：{detail}）。"
-        "请确认模拟器已启动，且「助手设置-串口」与模拟器 adb 端口一致。"
-    )
+        "ADB 设备 %s 在 %.1fs 内未就绪（当前 adb 设备：%s）。%s",
+        serial, elapsed, detail, problem or "请确认模拟器已启动且串口正确。")
     return False

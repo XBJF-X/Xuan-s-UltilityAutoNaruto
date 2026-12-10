@@ -45,13 +45,6 @@ class Device:
             self.serial = str(config.get_config("串口", "") or "").strip().replace("：", ":")
         except Exception:
             self.serial = ""
-        # 设备档案兜底：配置没填串口时用上次实际解析到的值（数据资源，不猜端口）
-        if not self.serial and self.config_id:
-            try:
-                from backend.runtime.device_profiles import get_profile
-                self.serial = str(get_profile(self.config_id).get("serial") or "")
-            except Exception as e:
-                self.logger.debug("读取设备档案失败（忽略）: %s", e)
         # 两个子管理器都**先置 None**：任何一边构造抛异常时，device_ready / screen_cap
         # 必须能安全判空。旧实现只 `self.logger.error(e)`，属性根本没被赋值 →
         # `device.device_ready` 属性访问抛 AttributeError → /scheduler/start 变 500，

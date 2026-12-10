@@ -20,6 +20,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -230,7 +231,7 @@ class MiniTouchInitRetryTest(unittest.TestCase):
 
     def _fake_ensure(self, serial, logger=None, timeout=None, poll_interval=None):
         self.ensure_calls.append((serial, timeout))
-        return False  # 覆盖真实等待，只验证调用参数
+        return True  # 覆盖真实等待；adb 未就绪的失败由单独用例覆盖
 
     def _install_core(self, fail_times=0, size=(1600, 900)):
         """前 fail_times 次构造抛 `device 'xxx' not found`，之后成功。"""
@@ -261,6 +262,16 @@ class MiniTouchInitRetryTest(unittest.TestCase):
             mt_module.MiniTouch(_FakeConfig(), self.logger)
         self.assertIn("not found", str(ctx.exception))
         self.assertEqual(len(self.ensure_calls), mt_module._INIT_ATTEMPTS)
+
+    def test_adb_not_ready_raises_with_actionable_message(self):
+        mt_module.ensure_adb_device = lambda *a, **k: False
+        self._install_core(fail_times=0)
+        with mock.patch.object(adb_bootstrap, "describe_serial_problem",
+                               return_value="串口格式正确但设备不存在"):
+            with self.assertRaises(RuntimeError) as ctx:
+                mt_module.MiniTouch(_FakeConfig(), self.logger)
+        self.assertIn("等待 adb 设备就绪", str(ctx.exception))
+        self.assertIn("设备不存在", str(ctx.exception))
 
     def test_invalid_resolution_not_retried(self):
         self._install_core(fail_times=0, size=(1600, 1000))

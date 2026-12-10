@@ -1,7 +1,6 @@
 """调度器管理 API 路由 - 延迟初始化，接入 WebSocket 状态推送"""
 import asyncio
 import logging
-import re
 import time
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
@@ -39,9 +38,6 @@ _PRECHECK_ADB_TIMEOUT = 5.0
 _main_loop: asyncio.AbstractEventLoop | None = None
 
 _logger = logging.getLogger("SchedulerAPI")
-
-# 串口格式：127.0.0.1:xxxxx 或 emulator-xxxx
-_SERIAL_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}:\d+$|^emulator-\d+$", re.IGNORECASE)
 
 # 优雅停机预算（秒）：程序退出时等待各调度器停止并收尾的总时长
 SHUTDOWN_TIMEOUT = 5.0
@@ -187,13 +183,10 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
 
     serial = str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
-    if not serial:
-        errors.append("未配置串口（请在助手设置中填写或选择串口）")
-        return errors, warnings
-
-    if not _SERIAL_RE.match(serial):
-        errors.append(
-            f"串口格式不正确：{serial}（应为 127.0.0.1:5555 或 emulator-5554 形式）")
+    from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
+    format_ok, format_hint = validate_serial_format(serial)
+    if not format_ok:
+        errors.append(format_hint)
         return errors, warnings
 
     # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
@@ -238,7 +231,9 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
             _logger.debug(f"adb 就绪等待失败（继续按当前设备列表判断）: {e}")
         serials = get_adb_serials()
         if serial not in serials:
-            msg = f"串口 {serial} 未在 adb 设备列表中发现（当前已连接：{', '.join(serials) or '无'}）"
+            from backend.core.legacy.Control.adb_bootstrap import describe_serial_problem
+            msg = describe_serial_problem(
+                serial, {s: "device" for s in serials})
             mode = cfg.get_config("截图模式", 2)
             # MuMu 端口被占会自动 +1：配置里的偶数端口不在线、而 +1 在线时，
             # 启动阶段会自动改用 +1（Todo：「偶数端口自动+1尝试」）。

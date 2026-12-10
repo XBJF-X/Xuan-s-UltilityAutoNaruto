@@ -90,6 +90,10 @@ class MiniTouchInitError(RuntimeError):
         )
 
 
+class InvalidSerialError(RuntimeError):
+    """串口未填写/格式错误：永久性配置错误，不参与重试。"""
+
+
 
 class MiniTouch(Control):
     """
@@ -107,10 +111,14 @@ class MiniTouch(Control):
         self._reconnect_streak = 0
         self._last_reconnect_at = 0.0
         try:
-            self.serial = serial or config.get_config("串口")
-            self.serial = self.serial.replace("：", ":")
-            if not self.serial:
-                raise RuntimeError("设备序列号不能为空")
+            from backend.core.legacy.Control.adb_bootstrap import (
+                validate_serial_format as _validate_serial_format,
+            )
+            self.serial = str(serial or config.get_config("串口") or "")
+            self.serial = self.serial.strip().replace("：", ":")
+            _format_ok, _format_hint = _validate_serial_format(self.serial)
+            if not _format_ok:
+                raise InvalidSerialError(_format_hint)
 
             self._init_device()
 
@@ -127,6 +135,15 @@ class MiniTouch(Control):
         `device 'xxx' not found`、端口转发失败等都属于瞬态错误；这里先等待目标
         串口在 adb 设备列表中就绪，再对整体初始化做有限重试。
         """
+        from backend.core.legacy.Control.adb_bootstrap import (
+            describe_serial_problem,
+            validate_serial_format,
+        )
+
+        format_ok, format_hint = validate_serial_format(self.serial)
+        if not format_ok:
+            raise InvalidSerialError(format_hint)
+
         last_error: Exception | None = None
         for attempt in range(1, _INIT_ATTEMPTS + 1):
             wait_timeout = _INIT_WAIT_TIMEOUTS[
@@ -134,7 +151,10 @@ class MiniTouch(Control):
             # MuMu 端口被占会自动 +1：配置里留着的偶数端口连不上、而 +1 在线时自动改用
             # （Todo：[预约启动]/串口 里那条"偶数端口自动+1尝试"）。
             self._resolve_serial_if_needed()
-            ensure_adb_device(self.serial, self.logger, timeout=wait_timeout)
+            if not ensure_adb_device(self.serial, self.logger, timeout=wait_timeout):
+                raise MiniTouchInitError(
+                    "等待 adb 设备就绪", self.serial,
+                    RuntimeError(describe_serial_problem(self.serial)))
             step = "检查/清理设备端 minitouch 路径"
             try:
                 # 关键前置检查：/data/local/tmp/minitouch 被其他程序误创建成
@@ -157,7 +177,6 @@ class MiniTouch(Control):
                 )
                 # 初始化握手成功 = 输入通道真实可用；清掉上一轮/上一次失败的串口健康状态
                 control_health.report_ok("init-handshake", serial=self.serial)
-                self._remember_serial_profile()
                 return
             except InvalidResolution:
                 # 分辨率不符属配置问题，重试无意义，直接由上层报错
@@ -207,19 +226,7 @@ class MiniTouch(Control):
                 "建议把「助手设置-串口」改成它，免得每次启动都探测）",
                 self.serial, resolved)
             self.serial = resolved
-            self._remember_serial_profile()
         _ = note
-
-    def _remember_serial_profile(self) -> None:
-        """把实际串口写入设备档案（失败不影响启动）。"""
-        try:
-            from backend.runtime.device_profiles import remember_serial
-            config_path = getattr(self.config, "config_path", None)
-            config_id = str(getattr(config_path, "stem", "") or "")
-            if config_id:
-                remember_serial(config_id, self.serial)
-        except Exception as e:
-            self.logger.debug("记录设备档案失败（忽略）: %s", e)
 
     @staticmethod
     def _shell_text(device, command: str) -> str:

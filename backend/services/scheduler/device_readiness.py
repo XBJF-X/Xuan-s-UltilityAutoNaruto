@@ -119,6 +119,26 @@ class DeviceReadiness:
         deadline = started + max(0.0, float(DEVICE_READY_TIMEOUT))
         last_error = ""
         attempt = 0
+        # 串口填写问题属于永久配置错误：不进入 3 次重试，直接给出可操作提示。
+        serial = ""
+        try:
+            config = getattr(self.service, "config", None)
+            if config is not None:
+                serial = str(config.get_config("串口", "") or "")
+        except Exception as e:
+            self.logger.debug("读取配置串口失败（交给后续设备初始化报错）: %s", e)
+        try:
+            from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
+            format_ok, format_hint = validate_serial_format(serial)
+        except Exception as e:
+            format_ok, format_hint = True, ""
+            self.logger.debug("串口格式校验不可用（跳过）: %s", e)
+        if not format_ok:
+            self.logger.error("设备就绪失败：%s", format_hint)
+            self._set(DeviceReadinessState.FAILED, stage="serial",
+                      message="串口配置不正确", attempt=0,
+                      elapsed=0.0, deadline=deadline, error=format_hint)
+            return None
         try:
             while True:
                 attempt += 1

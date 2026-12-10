@@ -262,6 +262,19 @@ class PrecheckClassificationTest(unittest.TestCase):
         errors, _ = self._precheck(["emulator-5556"])
         self.assertTrue(errors, "列表里有别的设备却缺目标串口 → 这是配置问题，必须拦")
         self.assertIn("emulator-5560", errors[0])
+        self.assertIn("格式正确", errors[0])
+        self.assertIn("设备不存在", errors[0])
+
+    def test_empty_serial_is_fill_serial_error(self):
+        errors, _ = self._precheck([], serial="")
+        self.assertTrue(errors)
+        self.assertIn("未填写串口", errors[0])
+
+    def test_invalid_serial_format_is_distinct_error(self):
+        errors, _ = self._precheck([], serial="emulator-abc")
+        self.assertTrue(errors)
+        self.assertIn("格式不正确", errors[0])
+        self.assertNotIn("设备不存在", errors[0])
 
     def test_mumu_ld_mode_downgrades_to_warning(self):
         for mode in (3, 4):

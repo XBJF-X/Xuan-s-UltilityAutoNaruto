@@ -116,7 +116,7 @@
    - `DeviceRuntime.wait_device_ready()` 等待 readiness；
    - MiniTouch 初始化可先保留内部单层重试，调度器层重试删除；后续再抽 `init_once()`。
 4. 快照增加 `device`：`{"state","stage","message","elapsed","deadline"}`，UI 显示“正在连接模拟器（控制通道）”。
-5. 数据资源 `src/device_profiles.json`：模拟器类型/实例/实际串口/端口；成功解析后持久化，避免每次猜 `port+1`。
+5. **不做设备档案持久化**（2026-12-11 用户确认删除）：串口始终实时解析；新增串口校验，区分“未填写 / 格式错误 / 格式正确但设备不存在”，分别提示。
 
 #### 测试
 
@@ -482,7 +482,7 @@ def _log_execute_context(self) -> None:
 
 | 资源 | 路径 | 用途 | 批次 |
 |---|---|---|---|
-| 设备档案 | `src/device_profiles.json` | 模拟器类型/实例/实际串口/端口 | P0 |
+| 串口校验 | 无新增数据文件 | 未填写/格式错误/设备不存在分别提示；串口实时解析 | P0 |
 | 配置备份 | `config/*.json.bak` | 损坏恢复 | P1 |
 | 场景边类型/学习边 | `/api/resource/graph` 返回字段 | 资源图展示 | P1 |
 
@@ -495,7 +495,7 @@ def _log_execute_context(self) -> None:
 | 批次 | 内容 | 依赖 |
 |---|---|---|
 | 1 | 控制通道串口/恢复修复 + `Device.reconnect` 修复 + 任务执行上下文 DEBUG 日志 | 无 |
-| 2 | `DeviceReadiness` + 设备档案 | 批次 1 |
+| 2 | `DeviceReadiness` + 串口校验（不做设备档案持久化） | 批次 1 |
 | 3 | 启动门禁 180s、去中央点击；看门狗场景分类自动冻结 + 任务主动冻结（`expect_restart`）保留并修正解冻条件 | 批次 2 |
 | 4 | 场景图边语义：绿/灰/蓝虚线，学习边加入；不引入红色 | 无（不改识别） |
 | 5 | 预览取帧时机修复（starting 不订阅、not_running/no_device 不退避）；保留生命周期/启动链轮询 | 批次 2 |
@@ -551,7 +551,7 @@ def _log_execute_context(self) -> None:
 - 新增 `backend/services/scheduler/device_readiness.py`：IDLE/DEVICE/CONTROL/SCREEN/READY/FAILED 阶段、单 owner、失败释放、快照；
 - `SchedulerService._init_device_with_retry()` 委托 readiness；`scheduler.snapshot` 增加 `device` 字段；
 - 测试：新增 `verify_device_readiness`；`verify_adb_ready_retry` 全绿。
-- 设备档案：`src/device_profiles.json` + `backend/runtime/device_profiles.py`；`MiniTouch` 实际串口解析后持久化，`Device` 在配置串口为空时读取；新增 `verify_device_profiles`。
+- ~~设备档案持久化~~（2026-12-11 用户确认删除）：串口始终实时解析，不落盘“上次串口”；新增 `validate_serial_format/describe_serial_problem`，区分未填写、格式错误、格式正确但设备不存在。测试：`verify_serial_validation`，并在 `verify_device_readiness` 增加空/非法串口快速失败用例。
 
 ### 批次 3：启动门禁 + 看门狗场景冻结
 
@@ -587,3 +587,13 @@ def _log_execute_context(self) -> None:
 - `python -X utf8 test_scene/_run_verify_batch.py`：**132/132 PASS**；
 - `python -m pytest -q`：**129 passed, 8 deselected, 3 xfailed, 3 xpassed**（约 5 分钟）；
 - 未执行 `git push`，未 bump 版本；`src/database.db` 用户改动未提交。
+
+### 2026-12-11 串口策略调整（替代设备档案）
+
+- 用户确认：串口是实时解析的，不应把“上次串口”持久化成隐性兜底；已删除 `src/device_profiles.json`、`backend/runtime/device_profiles.py`、`verify_device_profiles.py`。
+- 新增 `validate_serial_format()` / `describe_serial_problem()`：
+  - 未填写 → 提示去[助手设置]填写；
+  - 格式错误 → 提示应为 `emulator-数字`、`IP:端口` 或 USB 序列号；
+  - 格式正确但设备不存在 → 提示检查模拟器启动/端口/adb 状态（列出当前 adb 设备）。
+- `DeviceReadiness` 对空/非法串口直接 FAILED（不进入 3 次重试）；`MiniTouch`/`ensure_adb_device` 同样区分；API 预检对三类错误分别返回。
+- 测试：新增 `verify_serial_validation`，扩展 `verify_adb_ready_retry`、`verify_device_readiness`、`verify_adb_bootstrap`。
