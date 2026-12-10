@@ -118,6 +118,12 @@ class TaskStateStore:
             snapshot["device"] = readiness.snapshot() if readiness is not None else {}
         except Exception as e:
             self.logger.debug("读取设备就绪快照失败（忽略）: %s", e)
+        try:
+            recovery = getattr(self.service, "recovery_controller", None)
+            snapshot["recovery"] = (
+                recovery.recovery_state() if recovery is not None else {})
+        except Exception as e:
+            self.logger.debug("读取恢复状态快照失败（忽略）: %s", e)
             snapshot["device"] = {}
         snapshot["alerts"] = self._alerts()
         # 运行结束自动关闭程序：非空表示"请前端退出"（Todo B5）

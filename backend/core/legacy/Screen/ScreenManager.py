@@ -115,3 +115,10 @@ class ScreenManager:
         self.release()
         self.current_screen = self.create_screen_instance()
         return bool(self.current_screen and self.current_screen.ready)
+
+    def emulator_state(self):
+        """当前截图后端对应的模拟器运行时状态。"""
+        if self.current_screen is None:
+            from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
+            return EmulatorRuntimeState(supported=False, detail="没有截图实例")
+        return self.current_screen.emulator_state()

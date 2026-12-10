@@ -4,6 +4,8 @@
 **前置审查**：[`docs/retry-fallback-review-2026-12.md`](retry-fallback-review-2026-12.md)  
 **状态**：批次 1~6 已实施（见文末“实施记录”）；元素查找/更新/OCR/GPU 按共识不改。
 
+> **2026-12-11 后续**：本文的“启动门禁 180s”和恢复链 L2/L3 固定等待已被 [`docs/recovery-state-machine-plan-2026-12.md`](recovery-state-machine-plan-2026-12.md) 取代；历史段落保留作背景。
+
 ---
 
 ## 0. 共识、调整与不做清单

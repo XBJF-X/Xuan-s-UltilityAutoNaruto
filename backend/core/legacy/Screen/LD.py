@@ -9,6 +9,7 @@ import numpy as np
 
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Screen import Screen
+from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
 
 # 定义 Windows API 函数
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -361,6 +362,36 @@ class LD(Screen):
         except Exception as e:
             self.logger.error(f"ldconsole {action} 执行失败: {e}")
             return False
+
+    def emulator_state(self) -> EmulatorRuntimeState:
+        """用 ldconsole list2 的 sysboot/playerpid/topWnd 判断实例状态。"""
+        try:
+            emu_list = self._get_emu_list()
+            target = next(
+                (emu for emu in emu_list
+                 if emu.index == int(self.config.get_config("雷电实例索引", 0))),
+                None,
+            )
+            if target is None:
+                return EmulatorRuntimeState(
+                    supported=True, present=False, booted=False,
+                    window_ready=False, detail="实例不在 ldconsole 列表中")
+            # 雷电停止后 playerpid 可能是 0 或 0xFFFFFFFF（DWORD 无效值），都算未运行
+            pid = int(target.playerpid)
+            present = pid not in (0, 0xFFFFFFFF)
+            return EmulatorRuntimeState(
+                supported=True,
+                present=present,
+                booted=bool(target.sysboot),
+                window_ready=bool(target.topWnd) and present,
+                detail=(f"playerpid={target.playerpid}, "
+                        f"sysboot={bool(target.sysboot)}, "
+                        f"topWnd={bool(target.topWnd)}"),
+            )
+        except Exception as e:
+            self.logger.debug("查询 LD 模拟器状态失败: %s", e)
+            return EmulatorRuntimeState(
+                supported=True, detail=f"状态查询失败: {e}")
 
     def stop_emulator(self) -> bool:
         """按实例序号关闭雷电模拟器（v0.18 卡死恢复 L3 使用）。"""

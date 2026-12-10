@@ -414,6 +414,25 @@ class TimeoutWatchdog:
             return False
         return self._is_playable_scene(self._recognize(frame))
 
+    def read_scene_name(self) -> str:
+        """读当前场景名（供启动/恢复状态机使用）；截图失败返回空串。"""
+        frame = self._capture_frame()
+        if frame is None:
+            return ""
+        try:
+            return self._recognize(frame)
+        except Exception as e:
+            self.logger.debug("读取当前场景失败: %s", e)
+            return ""
+
+    def is_login_scene(self, name: str | None = None) -> bool:
+        name = self.read_scene_name() if name is None else str(name or "")
+        return bool(name and name.startswith("登录界面"))
+
+    def is_playable_scene(self, name: str | None = None) -> bool:
+        name = self.read_scene_name() if name is None else str(name or "")
+        return bool(name and self._is_playable_scene(name))
+
     def wait_recognizable(self, timeout: float = 180.0,
                           confirm_frames: int = SUSPEND_CONFIRM_FRAMES) -> bool:
         """等待第一个**可操作**画面（解冻后返回 True；超时解冻并返回 False）。

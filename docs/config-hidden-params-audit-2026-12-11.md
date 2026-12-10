@@ -60,7 +60,7 @@ MuMu安装路径(DefaultSetting)  MuMu实例索引  MuMu操作应用包名  串�
 
 ### 6. `启动就绪等待秒` → 彻底移除读取
 
-启动门禁固定 `GAME_READY_TIMEOUT=180s`；该键不再被代码读取，`Config_1.json` 中的 `5` 会由配置加载清理。
+启动门禁已改为状态机（2026-12-11，见 `docs/recovery-state-machine-plan-2026-12.md`）：不再使用 `GAME_READY_TIMEOUT=180s` 固定预算，只按“游戏前台/登录页/可操作画面”状态推进。该键不再被代码读取，`Config_1.json` 中的 `5` 会由配置加载清理。
 
 ## 历史（整改前）隐藏键存档
 

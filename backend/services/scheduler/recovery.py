@@ -23,16 +23,14 @@ from backend.core.legacy.Exceptions import STOP_REASON_FROZEN, STOP_REASON_STUCK
 from backend.services.watchdog_service import (
     FreezeLevel, WATCHDOG_PROBE_WAIT_SECONDS, _level_name,
 )
+from backend.services.scheduler.recovery_state import (
+    RecoveryBudgetExceeded, RecoveryCancelled, RecoveryStateMachine,
+)
 
-# 重启游戏后等回前台的上限
-GAME_FRONT_TIMEOUT = 120.0
-# 重启游戏/模拟器后等"可识别场景"的上限
-T_RECOVER = 180.0
+# 恢复链总体预算（用户确认：不允许超过 10 分钟；超时停止调度器）
+RECOVERY_TOTAL_BUDGET = 600.0
 # 输入通道失效后等 minitouch 自愈的预算（它有 3/6/12→30s 退避重建）
 CONTROL_RECOVER_TIMEOUT = 30.0
-# 等模拟器进程退出/设备就绪
-EMU_STOP_TIMEOUT = 60.0
-DEVICE_READY_TIMEOUT = 120.0
 # 连续恢复失败达到该次数（且每次都"画面有响应"、从未触发重启）→ 判 XUAN 自身问题
 RECOVERY_STREAK_LIMIT = 3
 
@@ -61,6 +59,7 @@ class RecoveryController:
         self._responsive_streak = 0  # 其中"画面始终有响应"的次数
         self._restart_issued = 0    # 触发过 L2/L3 的次数（用于区分游戏/模拟器问题）
         self._last_result = ""
+        self._state_machine: RecoveryStateMachine | None = None
 
     # ---------------- 依赖读取 ----------------
 
@@ -79,6 +78,32 @@ class RecoveryController:
     @property
     def operationer(self):
         return getattr(self.service, "operationer", None)
+
+    def recovery_state(self) -> dict:
+        """当前恢复状态机快照（供 scheduler.snapshot/UI 展示）。
+
+        恢复结束后不再把最后一次的 ready/failed 当成“当前恢复中”状态；
+        失败原因由 stop_error 展示，避免 UI 永远挂着“恢复完成”。
+        """
+        machine = self._state_machine
+        if machine is not None:
+            snap = machine.snapshot()
+            in_progress = False
+            try:
+                in_progress = bool(self.service.recovery_in_progress)
+            except Exception:
+                in_progress = False
+            if snap.get("state") in ("ready", "failed", "cancelled") and not in_progress:
+                return {
+                    "state": "idle", "detail": "", "attempt": snap.get("attempt", 0),
+                    "elapsed": snap.get("elapsed", 0.0),
+                    "budget": RECOVERY_TOTAL_BUDGET,
+                }
+            return snap
+        return {
+            "state": "idle", "detail": "", "attempt": 0,
+            "elapsed": 0.0, "budget": RECOVERY_TOTAL_BUDGET,
+        }
 
     # ---------------- 环境探测（未知场景恢复前置） ----------------
 
@@ -171,6 +196,8 @@ class RecoveryController:
             "[恢复] 开始处理 [%s] 任务=%s 场景=%s 详情=%s",
             _level_name(event.level), getattr(event, "task_name", ""),
             getattr(event, "scene_name", ""), getattr(event, "detail", ""))
+        self._state_machine = RecoveryStateMachine(
+            self, budget_seconds=RECOVERY_TOTAL_BUDGET)
         try:
             self._stop_running_tasks(event)
             recovered = self._recover(event)
@@ -185,6 +212,19 @@ class RecoveryController:
             else:
                 self._last_result = "failed"
             return recovered
+        except RecoveryBudgetExceeded as e:
+            self.logger.error("[恢复] 总体恢复超时：%s", e)
+            if self._state_machine is not None:
+                self._state_machine.mark_failed(str(e))
+            self._fail(f"恢复总时长超过 {RECOVERY_TOTAL_BUDGET / 60:.0f} 分钟：{e}")
+            self._last_result = "timeout"
+            return False
+        except RecoveryCancelled as e:
+            self.logger.warning("[恢复] 恢复被取消：%s", e)
+            if self._state_machine is not None:
+                self._state_machine.mark_cancelled(str(e))
+            self._last_result = "cancelled"
+            return False
         except Exception as e:
             # 恢复流程自身异常：记录后按 L4 处理（绝不静默）
             self.logger.error("[恢复] 恢复流程异常: %s", e, exc_info=True)
@@ -198,6 +238,11 @@ class RecoveryController:
                     watchdog.notify_recovery_done(event.level)
                 except Exception as e:
                     self.logger.warning("[恢复] 通知监视器失败: %s", e)
+            # 恢复结束后推一次快照，让 UI 从“恢复中”切回正常生命周期。
+            try:
+                self.service._push_snapshot()
+            except Exception as e:
+                self.logger.debug("[恢复] 推送恢复结束快照失败: %s", e)
             self.logger.info("[恢复] 处理结束（结果=%s）", self._last_result)
 
     # ---------------- 停止任务 ----------------
@@ -427,115 +472,41 @@ class RecoveryController:
 
     # ---------------- L2 重启游戏 ----------------
 
+    def _machine(self) -> RecoveryStateMachine:
+        if self._state_machine is None:
+            self._state_machine = RecoveryStateMachine(
+                self, budget_seconds=RECOVERY_TOTAL_BUDGET)
+        return self._state_machine
+
     def _restart_game(self) -> bool:
         self._restart_issued += 1
-        self.logger.warning("[恢复] L2 重启游戏")
+        self.logger.warning("[恢复] L2 重启游戏（状态机）")
         watchdog = self.watchdog
         if watchdog is not None:
             watchdog.suspend("game-restart")
-        try:
-            with self.operationer.ignoring_stop():
-                self.operationer.app_restart()
-        except Exception as e:
-            self.logger.error("[恢复] 重启游戏失败: %s", e)
-            return False
-        if not self._wait_front(GAME_FRONT_TIMEOUT):
-            self.logger.warning("[恢复] 重启后游戏未回到前台")
-        recovered = bool(watchdog is not None
-                         and watchdog.wait_recognizable(T_RECOVER))
-        if recovered:
-            self.logger.info("[恢复] 重启游戏后画面已恢复")
-        return recovered
-
-    def _wait_front(self, timeout: float) -> bool:
-        """等游戏回到前台（用包名比较，兼容 dict/元组两种 current_app 返回）。"""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                if self.device.current_app_package == self.device.package_name:
-                    return True
-            except Exception as e:
-                self.logger.debug("[恢复] 查询前台应用失败: %s", e)
-            time.sleep(5.0)
-        return False
+        return self._machine().restart_game()
 
     # ---------------- L3 启停模拟器 ----------------
 
     def _restart_emulator(self) -> bool:
         self._restart_issued += 1
-        self.logger.warning("[恢复] L3 启停模拟器")
+        self.logger.warning("[恢复] L3 启停模拟器（状态机）")
         watchdog = self.watchdog
         if watchdog is not None:
             watchdog.suspend("emulator-restart")
-        stopped = False
-        try:
-            with self.operationer.ignoring_stop():
-                stopped = bool(self.device.stop_emulator())
-        except Exception as e:
-            self.logger.error("[恢复] 关闭模拟器失败: %s", e)
-        if stopped:
-            self._wait_device_gone(EMU_STOP_TIMEOUT)
-            try:
-                with self.operationer.ignoring_stop():
-                    started = bool(self.device.start_emulator())
-            except Exception as e:
-                self.logger.error("[恢复] 启动模拟器失败: %s", e)
-                started = False
-            if not started:
-                self.logger.error("[恢复] 模拟器启动指令失败")
-                return False
-        else:
-            # 其它模拟器：没有单独关闭能力，退化为 adb reboot
-            self.logger.warning("[恢复] 当前模拟器不支持按实例关闭，改用 adb 重启")
-            try:
-                with self.operationer.ignoring_stop():
-                    if not self.device.restart_emulator():
-                        return False
-            except Exception as e:
-                self.logger.error("[恢复] adb 重启模拟器失败: %s", e)
-                return False
-        self._wait_device_ready(DEVICE_READY_TIMEOUT)
-        try:
-            if not self.device.reconnect():
-                self.logger.error("[恢复] 模拟器重连失败")
-                return False
-            with self.operationer.ignoring_stop():
-                self.operationer.app_start()
-        except Exception as e:
-            self.logger.error("[恢复] 模拟器重连/启动游戏失败: %s", e)
-            return False
-        recovered = bool(watchdog is not None
-                         and watchdog.wait_recognizable(T_RECOVER))
-        if recovered:
-            self.logger.info("[恢复] 模拟器重启后画面已恢复")
-        return recovered
-
-    def _wait_device_gone(self, timeout: float) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.device.screen_cap() is None:
-                return
-            time.sleep(2.0)
-        self.logger.warning("[恢复] 等待模拟器退出超时（%.0fs）", timeout)
-
-    def _wait_device_ready(self, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                if self.device.screen_cap() is not None:
-                    return True
-            except Exception as e:
-                self.logger.debug("[恢复] 等待设备就绪: %s", e)
-            time.sleep(2.0)
-        self.logger.warning("[恢复] 等待设备就绪超时（%.0fs）", timeout)
-        return False
+        return self._machine().restart_emulator()
 
     # ---------------- L4 通知用户 ----------------
 
     def _fail(self, reason: str) -> None:
         self.logger.error("[恢复] %s", reason)
         try:
-            self.service.failure_store.record_system(
+            store = getattr(self.service, "task_failure_store", None)
+            if store is None:
+                store = getattr(self.service, "failure_store", None)
+            if store is None:
+                raise AttributeError("服务没有失败条幅存储")
+            store.record_system(
                 "system", "自动恢复失败", reason, self._last_result)
         except Exception as e:
             self.logger.warning("[恢复] 记录系统条幅失败: %s", e)
@@ -551,6 +522,6 @@ class RecoveryController:
 
 
 __all__ = [
-    "RecoveryController", "RECOVERY_STREAK_LIMIT",
-    "GAME_FRONT_TIMEOUT", "T_RECOVER", "EMU_STOP_TIMEOUT", "DEVICE_READY_TIMEOUT",
+    "RecoveryController", "RECOVERY_STREAK_LIMIT", "RECOVERY_TOTAL_BUDGET",
+    "CONTROL_RECOVER_TIMEOUT",
 ]

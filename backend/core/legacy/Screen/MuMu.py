@@ -7,6 +7,7 @@ import numpy as np
 
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Screen import Screen
+from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
 
 
 class MuMu(Screen):
@@ -286,6 +287,57 @@ class MuMu(Screen):
         except Exception as e:
             self.logger.error(f"MuMuManager {action} 执行失败: {e}")
             return False
+
+    def emulator_state(self) -> EmulatorRuntimeState:
+        """MuMuManager info 状态；解析不到时用 adb boot_completed 回退。"""
+        import json
+        import subprocess
+
+        manager = self._manager_path()
+        index = self.config.get_config("MuMu实例索引", 0)
+        if not manager:
+            return EmulatorRuntimeState(
+                supported=False, present=bool(self.ready),
+                booted=bool(self.ready), window_ready=bool(self.ready),
+                detail="未找到 MuMuManager.exe")
+        try:
+            result = subprocess.run(
+                [str(manager), "info", "-v", str(index)],
+                capture_output=True, text=True, timeout=30)
+            raw = (result.stdout or "").strip()
+            data = {}
+            try:
+                data = json.loads(raw) if raw else {}
+            except Exception:
+                data = {}
+            if isinstance(data, dict) and data:
+                # MuMuManager 不同版本字段名不完全一致，按语义取候选键。
+                present = bool(
+                    data.get("is_process_started")
+                    or data.get("is_started")
+                    or data.get("player_state") in (1, "running", "started")
+                    or data.get("running"))
+                booted = bool(
+                    data.get("is_android_started")
+                    or data.get("is_booted")
+                    or data.get("booted")
+                    or data.get("android_started"))
+                return EmulatorRuntimeState(
+                    supported=True, present=present, booted=booted,
+                    window_ready=present,
+                    detail=f"MuMuManager info: {raw[:200]}")
+        except Exception as e:
+            self.logger.debug("查询 MuMuManager 状态失败: %s", e)
+
+        booted = self.adb_boot_completed()
+        if booted is None:
+            return EmulatorRuntimeState(
+                supported=False, present=bool(self.ready),
+                booted=bool(self.ready), window_ready=bool(self.ready),
+                detail="MuMuManager/adb 状态均不可用")
+        return EmulatorRuntimeState(
+            supported=True, present=bool(booted), booted=bool(booted),
+            window_ready=bool(booted), detail="adb boot_completed 回退")
 
     def stop_emulator(self) -> bool:
         """按实例序号关闭 MuMu 模拟器（v0.18 卡死恢复 L3 使用）。"""

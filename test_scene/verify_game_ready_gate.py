@@ -60,8 +60,8 @@ class _Config:
         return self._d.get(key, default)
 
 
-def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
-                  auto_recover=False):
+def _make_service(scenes, *, running=True, control_ready=True,
+                  auto_recover=False, stop_after=None):
     """构造一个只跑 `_ensure_game_ready` 的服务实例（绕过 __init__ 的重活）。"""
 
     class _Svc:
@@ -96,15 +96,24 @@ def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
     svc.logger = _Logger()
     svc.running = running
     svc.config = _Config({})
-    svc_mod.GAME_READY_TIMEOUT = timeout
     svc._phases = []
     svc._set_phase = lambda kind, phase, message="", **k: svc._phases.append((phase, message))
     svc._scenes = list(scenes)
     svc._clicks = []
     svc.device = _Device()
-    svc._read_scene_name = lambda: (svc._scenes.pop(0) if svc._scenes else "")
+    svc._read_count = 0
+
+    def _read_scene():
+        svc._read_count += 1
+        if stop_after is not None and svc._read_count >= stop_after:
+            svc.running = False
+            return ""
+        return svc._scenes.pop(0) if svc._scenes else ""
+
+    svc._read_scene_name = _read_scene
     svc._click_login_start = lambda: (svc._clicks.append(1), True)[1]
     svc._control_ready = lambda: svc.device.control_manager.ready
+    svc._game_is_foreground = lambda: True
     svc._ensure_game_ready = svc_mod.SchedulerService._ensure_game_ready.__get__(svc)
     return svc
 
@@ -114,8 +123,7 @@ class GameReadyGateTest(unittest.TestCase):
         self._saved = (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
                        svc_mod.GAME_LOGIN_CLICK_INTERVAL,
                        svc_mod.GAME_LOGIN_CLICK_LIMIT,
-                       svc_mod.GAME_CONTROL_RECOVER_INTERVAL,
-                       svc_mod.GAME_READY_TIMEOUT)
+                       svc_mod.GAME_CONTROL_RECOVER_INTERVAL)
         svc_mod.GAME_READY_INTERVAL = 0.0
         svc_mod.GAME_READY_CONFIRM = 2
         svc_mod.GAME_LOGIN_CLICK_INTERVAL = 0.0
@@ -126,8 +134,7 @@ class GameReadyGateTest(unittest.TestCase):
         (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
          svc_mod.GAME_LOGIN_CLICK_INTERVAL,
          svc_mod.GAME_LOGIN_CLICK_LIMIT,
-         svc_mod.GAME_CONTROL_RECOVER_INTERVAL,
-         svc_mod.GAME_READY_TIMEOUT) = self._saved
+         svc_mod.GAME_CONTROL_RECOVER_INTERVAL) = self._saved
 
     def test_login_page_clicked_then_ready(self):
         svc = _make_service(["登录界面-开始游戏", "主场景", "主场景"])
@@ -145,36 +152,36 @@ class GameReadyGateTest(unittest.TestCase):
         # 换场景算重置：前两帧不同 → 第 2、3 帧才凑够连续 2 帧
         self.assertEqual(len(svc._clicks), 0)
 
-    def test_timeout_reports_reason_without_restart(self):
-        svc = _make_service(["未知场景"] * 40, timeout=1.0)
+    def test_unknown_scene_waits_without_restart(self):
+        """未知/加载页一直等待，不按秒数失败，也不重启火影。"""
+        svc = _make_service(["未知场景"] * 40, stop_after=6)
         ok, msg = svc._ensure_game_ready()
         self.assertFalse(ok)
-        self.assertIn("火影未进入可识别画面", msg)
-        self.assertIn("请确认火影已登录", msg)
-        self.assertEqual(svc.device.restarts, [], "即使超时也不能重启火影（用户明确要求）")
+        self.assertIn("取消", msg, "只有用户停止才退出")
+        self.assertEqual(svc.device.restarts, [], "未知画面不能重启火影")
 
     def test_click_is_capped(self):
-        svc = _make_service(["登录界面-开始游戏"] * 20, timeout=1.0)
+        svc = _make_service(["登录界面-开始游戏"] * 20, stop_after=20)
         ok, _ = svc._ensure_game_ready()
         self.assertFalse(ok)
         self.assertLessEqual(len(svc._clicks), svc_mod.GAME_LOGIN_CLICK_LIMIT,
                              "点不动时不能无限点")
 
     def test_stop_requested_during_wait(self):
-        svc = _make_service([""] * 40, timeout=5.0, running=False)
+        svc = _make_service([""] * 40, running=False)
         ok, msg = svc._ensure_game_ready()
         self.assertFalse(ok)
         self.assertIn("取消", msg, "等待期间用户点了停止 → 立刻退出")
 
     def test_unknown_scene_does_not_count_as_ready(self):
-        svc = _make_service(["未知场景"] * 40, timeout=1.0)
+        svc = _make_service(["未知场景"] * 40, stop_after=5)
         ok, _ = svc._ensure_game_ready()
         self.assertFalse(ok, "未知场景不能算就绪")
 
     def test_unknown_scene_does_not_tap_center(self):
         """未知画面只等待，不再点屏幕中央（2026-12 用户确认：盲点没有可靠语义）。"""
         svc = _make_service(["未知场景", "未知场景", "登录界面-开始游戏",
-                             "主场景", "主场景"], timeout=5.0)
+                             "主场景", "主场景"])
         ok, msg = svc._ensure_game_ready()
         self.assertTrue(ok, msg)
         self.assertEqual(svc.device.taps, [], "未知画面不能点屏幕中央")
@@ -183,12 +190,12 @@ class GameReadyGateTest(unittest.TestCase):
 
     def test_login_click_waits_for_control(self):
         """输入通道没就绪时不要浪费点击次数（现场:连点 3 次全丢在空中）。"""
-        svc = _make_service(["登录界面-开始游戏"] * 6, timeout=1.0, control_ready=False)
+        svc = _make_service(["登录界面-开始游戏"] * 6, stop_after=6, control_ready=False)
         ok, _ = svc._ensure_game_ready()
         self.assertFalse(ok)
         self.assertEqual(svc._clicks, [], "控制实例未就绪时不该发起点「开始游戏」")
 
-        svc2 = _make_service(["登录界面-开始游戏", "主场景", "主场景"], timeout=5.0)
+        svc2 = _make_service(["登录界面-开始游戏", "主场景", "主场景"])
         ok2, msg2 = svc2._ensure_game_ready()
         self.assertTrue(ok2, msg2)
         self.assertEqual(len(svc2._clicks), 1, "通道就绪后应立即点一次")
@@ -196,7 +203,7 @@ class GameReadyGateTest(unittest.TestCase):
     def test_gate_actively_recovers_control(self):
         """输入通道失效时门禁不能干等：要主动请求重建，恢复后立即点登录。"""
         svc = _make_service(["登录界面-开始游戏", "登录界面-开始游戏",
-                             "主场景", "主场景"], timeout=5.0,
+                             "主场景", "主场景"],
                             control_ready=False, auto_recover=True)
         ok, msg = svc._ensure_game_ready()
         self.assertTrue(ok, msg)
@@ -206,7 +213,7 @@ class GameReadyGateTest(unittest.TestCase):
     def test_login_clicks_are_spaced(self):
         """两次「开始游戏」之间要留间隔，避免把 5 次机会在 2 秒内点完。"""
         svc_mod.GAME_LOGIN_CLICK_INTERVAL = 30.0
-        svc = _make_service(["登录界面-开始游戏"] * 20, timeout=1.0)
+        svc = _make_service(["登录界面-开始游戏"] * 20, stop_after=20)
         ok, msg = svc._ensure_game_ready()
         self.assertFalse(ok)
         self.assertEqual(len(svc._clicks), 1, f"间隔内的重复点击要跳过（{msg}）")
@@ -222,13 +229,14 @@ class StartGateWiringTest(unittest.TestCase):
         self.assertFalse(outcome.ok)
         self.assertFalse(outcome.already_running)
 
-    def test_stale_timeout_override_is_ignored(self):
-        """旧配置里的「启动就绪等待秒」不能覆盖 180s 门禁（Config_1=5s 现场）。"""
+    def test_startup_gate_has_no_wall_clock_deadline(self):
+        """启动门禁不再使用固定等待秒数/旧配置覆盖。"""
         import inspect
 
         src = inspect.getsource(svc_mod.SchedulerService._ensure_game_ready)
         self.assertNotIn("启动就绪等待秒", src)
-        self.assertIn("timeout = float(GAME_READY_TIMEOUT)", src)
+        self.assertNotIn("GAME_READY_TIMEOUT", src)
+        self.assertIn("while True", src)
 
     def test_gate_runs_before_watchdog_start(self):
         import inspect

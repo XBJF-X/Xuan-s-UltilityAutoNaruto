@@ -1,5 +1,7 @@
 # 恢复链状态机改造方案（2026-12-11）
 
+**状态**：已实施（用户 2026-12-11 确认四项取舍后落地；见文末“实施记录”）。
+
 ## 背景
 
 2026-12-10 16:06–16:11 Config_1 现场暴露了当前恢复链的问题：
@@ -196,7 +198,37 @@ WAIT_GAME_FOREGROUND → WAIT_GAME_SCENE → CLICK_LOGIN → READY
 
 每批独立提交，不 push、不 bump 版本。
 
-## 七、需要确认的取舍
+## 七、已确认的取舍（2026-12-11）
+
+1. **总体恢复链最多 10 分钟**：超过 10 分钟停止调度器，UI 显示恢复状态/失败原因。已实现为 `RECOVERY_TOTAL_BUDGET=600s`，只在总体预算处使用 wall-clock；单状态不设超时。
+2. **启动门禁去掉 180s**：复用状态机，等待游戏前台/登录页/可操作画面；用户停止才取消。
+3. **MuMu 按推荐实现**：`MuMuManager info` + adb `sys.boot_completed` 回退。
+4. **看门狗 60s/180s 检测阈值不动**：它们是检测策略，不是恢复等待时间。
+
+## 八、实施记录
+
+- 新增 `backend/core/legacy/Screen/emulator_state.py`：`EmulatorRuntimeState`。
+- `LD.emulator_state()` 使用 `ldconsole list2` 的 `sysboot/playerpid/topWnd`；`0xFFFFFFFF` 视为无效 PID。
+- `MuMu.emulator_state()` 使用 `MuMuManager info`，失败回退 adb `sys.boot_completed`。
+- `Device.emulator_state()` / `Device.device_ready_for_use()` / `ScreenManager.emulator_state()`。
+- 新增 `backend/services/scheduler/recovery_state.py`：`RecoveryStateMachine` 与恢复阶段枚举。
+- L2 重启游戏：前台 → 登录页自动点「开始游戏」→ 连续 2 帧可操作场景。
+- L3 启停模拟器：关闭 → 确认退出 → 启动 → 确认进程 → 确认系统启动完成 → 重建截图/控制 → 拉起游戏 → 确认游戏画面。
+- `RecoveryController` 接入状态机；总预算 10 分钟；超时 `_fail` 停调度器并记录系统条幅。
+- 启动门禁改为状态机，删除 `GAME_READY_TIMEOUT`。
+- 快照增加 `recovery` 字段；UI 显示“恢复中：等待模拟器启动完成…”等状态，失败时 toast。
+- 修复 `_fail` 的 `failure_store` 属性错误（改用 `task_failure_store`，兼容旧桩）。
+- 测试：`verify_recovery_state_machine.py`、`verify_emulator_state.py`；`verify_game_ready_gate.py` 改为状态驱动。
+- 全量批处理 135/135 PASS；pytest 132 passed / 8 deselected / 3 xfailed / 3 xpassed。
+
+## 九、剩余风险
+
+- 状态机不设单状态 wall-clock 超时：模拟器永远不 `sysboot` 或游戏永远不 ready 时会持续等待，直到 10 分钟总预算或用户停止。
+- MuMuManager 不同版本 JSON 字段可能不同，已做候选键解析与 adb 回退；仍建议真机验证。
+- `_recover_control` 的 30s 输入通道自愈预算仍存在，属于自愈窗口，受 10 分钟总预算约束；若后续要求彻底去时间化，可单独改。
+- 看门狗检测阈值保持 60s/180s。
+
+## 十、原待确认问题（已由用户 2026-12-11 回答）
 
 1. **无限等待**：状态机不再用时间自动失败，如果模拟器永远不 `sysboot` 或游戏永远不 ready，恢复/启动会一直停在等待状态，直到用户停止。是否接受？
    - 推荐：接受，UI 显示状态 + 用户可停止；

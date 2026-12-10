@@ -1124,6 +1124,39 @@ class MainWindow(QMainWindow):
         stop_error = str(snap.get("stop_error") or "")
         generic_error = str(snap.get("error") or "")
 
+        # ---- 恢复状态（状态机）→ 状态栏/提示 ----
+        recovery = snap.get("recovery") or {}
+        rec_state = str(recovery.get("state") or "")
+        rec_detail = str(recovery.get("detail") or "")
+        rec_labels = {
+            "probing": "恢复中：检查设备",
+            "escaping": "恢复中：尝试脱困",
+            "game_restarting": "恢复中：重启游戏",
+            "wait_game_foreground": "恢复中：等待游戏前台",
+            "wait_game_scene": "恢复中：等待可操作画面",
+            "click_login": "恢复中：点击开始游戏",
+            "emulator_stopping": "恢复中：关闭模拟器",
+            "wait_emulator_exit": "恢复中：等待模拟器退出",
+            "emulator_starting": "恢复中：启动模拟器",
+            "wait_emulator_process": "恢复中：等待模拟器进程",
+            "wait_emulator_boot": "恢复中：等待模拟器启动完成",
+            "emulator_rebooting": "恢复中：重启模拟器",
+            "reconnecting_device": "恢复中：重连截图/控制",
+            "wait_device_ready": "恢复中：等待设备就绪",
+            "starting_game": "恢复中：拉起游戏",
+            "ready": "恢复完成",
+            "failed": "恢复失败",
+            "cancelled": "恢复已取消",
+        }
+        if rec_state not in ("", "idle"):
+            label = rec_labels.get(rec_state, f"恢复中：{rec_state}")
+            self._status(f"{cid}：{label}" + (f" —— {rec_detail}" if rec_detail else ""))
+            if rec_state == "failed" and rec_detail:
+                key = f"recovery:{rec_detail}"
+                if self._notified_error.get(cid) != key:
+                    self._notified_error[cid] = key
+                    self.toast(f"{cid} 恢复失败：{rec_detail}", "error", 8000)
+
         # ---- 生命周期 → 卡片状态（优先用后端 SchedulerStatus 枚举）----
         if starting or status_name == "starting":
             card.state = "starting"

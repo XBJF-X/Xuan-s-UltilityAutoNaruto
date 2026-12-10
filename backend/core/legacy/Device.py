@@ -219,6 +219,33 @@ class Device:
             self.logger.error(f"重启模拟器失败: {e}")
             return False
 
+    def emulator_state(self):
+        """模拟器运行时状态（恢复状态机使用）；没有截图实例时返回 unsupported。"""
+        manager = self.screen_manager
+        if manager is None:
+            from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
+            return EmulatorRuntimeState(supported=False, detail="没有截图实例")
+        try:
+            return manager.emulator_state()
+        except Exception as e:
+            from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
+            self.logger.debug("查询模拟器状态失败: %s", e)
+            return EmulatorRuntimeState(supported=False, detail=str(e))
+
+    def device_ready_for_use(self) -> bool:
+        """截图/控制都就绪，且能取到新帧。"""
+        try:
+            manager = getattr(self, "control_manager", None)
+            if manager is None or not bool(getattr(manager, "ready", False)):
+                return False
+            screen = getattr(self, "screen_manager", None)
+            if screen is None or not bool(getattr(screen, "ready", False)):
+                return False
+            return self.screen_cap(allow_reuse=False) is not None
+        except Exception as e:
+            self.logger.debug("设备可用性检查失败: %s", e)
+            return False
+
     def reconnect(self) -> bool:
         """模拟器重启后重建截图/控制连接，并做可用性校验。
 

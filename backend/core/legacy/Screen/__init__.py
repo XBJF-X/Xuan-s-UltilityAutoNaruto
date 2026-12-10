@@ -3,6 +3,7 @@ import logging
 from enum import Enum
 
 from backend.core.legacy.Config import Config
+from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
 
 
 class ScreenMode(Enum):
@@ -76,6 +77,34 @@ class Screen(abc.ABC):
     def start_emulator(self) -> bool:
         """启动模拟器实例（与 `stop_emulator` 成对；基类不支持，返回 False）。"""
         return False
+
+    def emulator_state(self) -> EmulatorRuntimeState:
+        """查询模拟器运行时状态（基类只有截图 ready，无法精确判断进程/启动）。"""
+        return EmulatorRuntimeState(
+            supported=False,
+            present=bool(self.ready),
+            booted=bool(self.ready),
+            window_ready=bool(self.ready),
+            detail="该截图后端不支持精确模拟器状态",
+        )
+
+    def adb_boot_completed(self) -> bool | None:
+        """通过 adb 查询系统启动完成；查询失败返回 None。"""
+        serial = str(self.config.get_config("串口", "") or "").strip().replace("：", ":")
+        if not serial:
+            return None
+        try:
+            import subprocess
+            from backend.runtime.adb_env import get_adb_executable
+            result = subprocess.run(
+                [get_adb_executable(), "-s", serial, "shell",
+                 "getprop", "sys.boot_completed"],
+                capture_output=True, text=True, timeout=10,
+            )
+            return result.stdout.strip() == "1"
+        except Exception as e:
+            self.logger.debug("查询 adb 启动完成失败: %s", e)
+            return None
 
     def __del__(self):
         """通用析构方法：自动释放资源"""

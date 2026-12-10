@@ -182,11 +182,9 @@ START_CODE_GAME_NOT_READY = "game_not_ready"
 #: 启动就绪门禁等待期间被用户取消（不是失败，UI 不应显示错误条）
 START_CODE_CANCELLED = "cancelled"
 
-# ---- 启动就绪门禁（用户第十二轮）----
-#: 等"可操作画面"的总预算（秒）：一键启动刚拉起游戏时，登录/加载通常 20~40s
-#: 2026-12 用户确认：90s → 180s；不再用“点屏幕中央”打发未知画面。
-GAME_READY_TIMEOUT = 180.0
-#: 轮询间隔（秒）
+# ---- 启动就绪门禁（2026-12-11 状态机）----
+#: 轮询间隔（秒）：只作为采样频率，不是等待/失败超时
+
 GAME_READY_INTERVAL = 1.5
 #: 同一已知场景连续多少帧才算稳定（防过渡动画/偶发误判）
 GAME_READY_CONFIRM = 2
@@ -1218,7 +1216,7 @@ class SchedulerService:
         # 「一键启动」刚把火影拉起来时，画面通常还停在加载页/登录页，此时起任务
         # 会撞出"等待画面稳定超时"，甚至让 minitouch 在游戏加载期被反复终止。
         # 这里先等"可识别且非登录页"的画面（登录页会自动点掉「开始游戏」），
-        # 超预算就**不启动**（一键启动本来就在重启游戏，这里再重启只会打转）。
+        # 状态不满足就继续等（不再用固定秒数失败）；用户取消才不启动。
         ready_ok, ready_msg = self._ensure_game_ready()
         if not ready_ok:
             cancelled = (self._lifecycle_status() is SchedulerStatus.STOPPING
@@ -1314,28 +1312,28 @@ class SchedulerService:
         * 长时间未识别（启动动画/公告）→ 只等待，**不点屏幕中央**
           （2026-12 用户确认：盲点没有可靠语义，删除）；
         * 输入通道不可用时不消耗点击次数，等它恢复；
-        * 总预算 ``GAME_READY_TIMEOUT``（180s）用尽 → 失败（**不重启火影**）。
+        * **不使用 wall-clock 预算**：一直等到状态满足，或用户停止调度器。
 
         Returns:
-            (是否就绪, 失败原因)
+            (是否就绪, 失败/取消原因)
         """
         from backend.services.watchdog_service import is_known_scene
 
-        # 固定预算（2026-12 用户确认 180s）：不再读取历史配置里的自定义等待秒数，
-        # 避免旧数据把门禁缩到几秒后误判启动失败。
-        timeout = float(GAME_READY_TIMEOUT)
-        start_at = time.monotonic()
-        deadline = start_at + max(5.0, timeout)
+        # 启动门禁状态机（2026-12-11 用户原则）：不使用 wall-clock 预算；
+        # 只根据「游戏前台 / 登录页 / 可操作场景」状态推进，用户停止才取消。
         self._set_phase("start", "start:game",
                         "等待火影进入可识别画面…（登录页会自动点开始游戏）")
+        state = "wait_foreground"
         last_name = ""
         confirm = 0
         clicked = 0
         last_login_click_at = 0.0
-        announced = False
+        announced_foreground = False
+        announced_wait = False
         control_warned = False
         last_control_recover = 0.0
-        while time.monotonic() < deadline:
+        app_start_attempted = False
+        while True:
             _status = getattr(getattr(self, "state", None), "status", None)
             if _status is None:
                 _status = (SchedulerStatus.RUNNING if self.running
@@ -1355,12 +1353,34 @@ class SchedulerService:
                         recover()
                     except Exception as e:
                         self.logger.warning("启动门禁：主动重建控制实例异常: %s", e)
+
+            if not self._game_is_foreground():
+                if not app_start_attempted:
+                    app_start_attempted = True
+                    try:
+                        with self.operationer.ignoring_stop():
+                            self.operationer.app_start()
+                    except Exception as e:
+                        self.logger.warning("启动门禁：拉起游戏失败: %s", e)
+                if state != "wait_foreground":
+                    state = "wait_foreground"
+                    self._set_phase("start", "start:game",
+                                    "等待火影回到前台…")
+                if not announced_foreground:
+                    announced_foreground = True
+                    self.logger.info("等待火影回到前台…")
+                time.sleep(GAME_READY_INTERVAL)
+                continue
+
             name = self._read_scene_name()
             if name and name.startswith(GAME_LOGIN_SCENE_PREFIX):
                 confirm = 0
                 last_name = name
+                state = "click_login"
+                self._set_phase("start", "start:game",
+                                f"检测到登录页（{name}），等待点击开始游戏…")
                 if not self._control_ready():
-                    # 输入通道正在重建：等它，别把 3 次机会浪费在"点了没反应"上
+                    # 输入通道正在重建：等它，别把点击次数浪费在"点了没反应"上
                     if not control_warned:
                         control_warned = True
                         self.logger.warning("检测到登录页，但输入通道尚未就绪，先等待恢复…")
@@ -1379,22 +1399,36 @@ class SchedulerService:
             if name and is_known_scene(name):
                 confirm = confirm + 1 if name == last_name else 1
                 last_name = name
+                state = "wait_scene"
+                self._set_phase("start", "start:game",
+                                f"等待可操作画面（当前：{name}）")
                 if confirm >= GAME_READY_CONFIRM:
                     self.logger.info("火影画面已就绪：%s（连续 %d 帧）", name, confirm)
                     return True, ""
             else:
                 confirm = 0
                 last_name = name
-                if not announced:
-                    announced = True
+                state = "wait_scene"
+                self._set_phase("start", "start:game",
+                                f"等待可操作画面（当前：{name or '无法识别'}）")
+                if not announced_wait:
+                    announced_wait = True
                     self.logger.info("等待火影进入可识别画面（当前：%s）",
                                      name or "无法识别/截图失败")
                 # 未知画面只等待，不点击：盲点没有可靠语义（2026-12 用户确认）
             time.sleep(GAME_READY_INTERVAL)
-        return False, (f"火影未进入可识别画面（等待 {int(timeout)}s，"
-                       f"最后画面：{last_name or '无法识别'}，"
-                       f"已点「开始游戏」{clicked} 次）："
-                       f"请确认火影已登录并停在主场景后重试")
+
+    def _game_is_foreground(self) -> bool:
+        """游戏是否在前台；设备/测试桩没有前台能力时视为前台。"""
+        try:
+            current = str(self.device.current_app_package or "").strip()
+            current = current.split("/")[0].strip()
+            return bool(current and current == self.device.package_name)
+        except AttributeError:
+            return True
+        except Exception as e:
+            self.logger.debug("启动门禁：查询前台应用失败: %s", e)
+            return True
 
     # ----------------------------------------------------------------
     # 设备初始化（含就绪等待与有界重试）
