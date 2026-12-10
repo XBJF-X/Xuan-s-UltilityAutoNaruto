@@ -950,6 +950,31 @@ class Round9FeedbackTest(unittest.TestCase):
         finally:
             window.deleteLater()
 
+    def test_thumbnail_poll_only_running(self):
+        """starting 阶段不轮询缩略图，避免后端 503 刷日志。"""
+        from ui.app import MainWindow
+
+        class _FakeThumbs:
+            def __init__(self):
+                self.ids = []
+
+            def set_ids(self, ids):
+                self.ids = list(ids)
+
+        window = MainWindow(demo=True)
+        try:
+            window._ws = None
+            fake = _FakeThumbs()
+            window._thumbs = fake
+            first, second = window._all_cards[0], window._all_cards[1]
+            first.state = "starting"
+            second.state = "running"
+            window._refresh_thumbs()
+            self.assertEqual(fake.ids, [second.id],
+                             "只轮询 running；starting 时取不到画面只会 503")
+        finally:
+            window.deleteLater()
+
     def test_video_frame_updates_cover(self):
         from PySide6.QtCore import QBuffer, QIODevice
         from PySide6.QtGui import QColor, QPixmap

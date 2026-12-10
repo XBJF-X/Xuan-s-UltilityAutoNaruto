@@ -95,7 +95,8 @@ def _make_service(scenes, *, timeout=5.0, running=True, control_ready=True,
     svc = _Svc()
     svc.logger = _Logger()
     svc.running = running
-    svc.config = _Config({"启动就绪等待秒": timeout})
+    svc.config = _Config({})
+    svc_mod.GAME_READY_TIMEOUT = timeout
     svc._phases = []
     svc._set_phase = lambda kind, phase, message="", **k: svc._phases.append((phase, message))
     svc._scenes = list(scenes)
@@ -113,7 +114,8 @@ class GameReadyGateTest(unittest.TestCase):
         self._saved = (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
                        svc_mod.GAME_LOGIN_CLICK_INTERVAL,
                        svc_mod.GAME_LOGIN_CLICK_LIMIT,
-                       svc_mod.GAME_CONTROL_RECOVER_INTERVAL)
+                       svc_mod.GAME_CONTROL_RECOVER_INTERVAL,
+                       svc_mod.GAME_READY_TIMEOUT)
         svc_mod.GAME_READY_INTERVAL = 0.0
         svc_mod.GAME_READY_CONFIRM = 2
         svc_mod.GAME_LOGIN_CLICK_INTERVAL = 0.0
@@ -124,7 +126,8 @@ class GameReadyGateTest(unittest.TestCase):
         (svc_mod.GAME_READY_INTERVAL, svc_mod.GAME_READY_CONFIRM,
          svc_mod.GAME_LOGIN_CLICK_INTERVAL,
          svc_mod.GAME_LOGIN_CLICK_LIMIT,
-         svc_mod.GAME_CONTROL_RECOVER_INTERVAL) = self._saved
+         svc_mod.GAME_CONTROL_RECOVER_INTERVAL,
+         svc_mod.GAME_READY_TIMEOUT) = self._saved
 
     def test_login_page_clicked_then_ready(self):
         svc = _make_service(["登录界面-开始游戏", "主场景", "主场景"])
@@ -218,6 +221,14 @@ class StartGateWiringTest(unittest.TestCase):
                                        detail="火影未进入可识别画面")
         self.assertFalse(outcome.ok)
         self.assertFalse(outcome.already_running)
+
+    def test_stale_timeout_override_is_ignored(self):
+        """旧配置里的「启动就绪等待秒」不能覆盖 180s 门禁（Config_1=5s 现场）。"""
+        import inspect
+
+        src = inspect.getsource(svc_mod.SchedulerService._ensure_game_ready)
+        self.assertNotIn("启动就绪等待秒", src)
+        self.assertIn("timeout = float(GAME_READY_TIMEOUT)", src)
 
     def test_gate_runs_before_watchdog_start(self):
         import inspect

@@ -1171,6 +1171,13 @@ class MainWindow(QMainWindow):
             self.detail.set_card(card)
             if tasks:
                 self.detail.load_tasks(self._tasks_from_snapshot(snap, cid))
+            elif not running:
+                # 调度器停止/启动失败时快照没有 tasks；详情页仍应显示配置里的
+                # 任务清单（用户反馈：启动失败后进详情队列变成空的）。
+                cfg_rows = self._tasks_from_config(
+                    {"tasks": self._config_tasks.get(cid) or {}})
+                if cfg_rows:
+                    self.detail.load_tasks(cfg_rows)
         self._refresh_thumbs()
         self._sync_video_subs()      # 运行/停止会改变该订阅哪些配置的画面
 
@@ -1191,8 +1198,10 @@ class MainWindow(QMainWindow):
             return
         # 已经在走 WS 实时画面的卡片不再走 HTTP 轮询（避免同一帧抓两遍）
         streaming = set(self._ws.video_subs) if self._ws is not None else set()
+        # 只轮询 running：starting 期间调度器还没交出 device，缩略图接口只能 503；
+        # 继续轮询只会刷错误日志，等真正 running 后再开始取图。
         self._thumbs.set_ids([c.id for c in self._all_cards
-                              if c.state in ("running", "starting")
+                              if c.state == "running"
                               and c.id not in streaming])
 
     # ---- 实时画面（WS 推帧，10~15fps）----
