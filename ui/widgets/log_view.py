@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
-    QAbstractListModel, QAbstractProxyModel, QModelIndex, QRect, QSize, Qt, Signal,
+    QAbstractListModel, QAbstractProxyModel, QModelIndex, QRect, QSize, Qt,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -366,11 +366,9 @@ class LogDelegate(QStyledItemDelegate):
 class _LogListView(QListView):
     """日志列表：滚轮 3 行/格；点被省略的行就地展开/收起。
 
-    ``user_scrolled`` 只在**用户主动滚动**（滚轮 / 拖滚动条）时发出——
-    程序自动滚动（追加日志）绝不能触发它，否则"自动滚动"会被自己关掉。
+    滚轮只移动视图，**不改变自动滚动状态**；自动滚动只由「自动滚动」开关和
+    拖动滚动条（非底部）控制，避免鼠标扫过/滚轮误关跟随。
     """
-
-    user_scrolled = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -386,22 +384,17 @@ class _LogListView(QListView):
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         bar = self.verticalScrollBar()
-        before = bar.value()
         angle = event.angleDelta().y()
         pixel = event.pixelDelta().y()
         if angle:
-            bar.setValue(before - int(round(angle / 120.0 * ROW_H * 3)))
+            bar.setValue(bar.value() - int(round(angle / 120.0 * ROW_H * 3)))
         elif pixel:
-            bar.setValue(before - pixel)
+            bar.setValue(bar.value() - pixel)
         else:
             super().wheelEvent(event)
             return
         event.accept()
-        # 只有**真的往上翻了**才算"用户想看历史"。
-        # 旧实现只要滚轮事件就发 user_scrolled：鼠标扫过日志区、或已经在底部还往下滚，
-        # 都会把"自动滚动"关掉（用户反馈：一进二级页自动滚动就没了）。
-        if bar.value() < before:
-            self.user_scrolled.emit()
+        # 滚轮只移动视图，不参与自动滚动开关状态；状态只由开关/拖滚动条控制。
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
@@ -493,9 +486,8 @@ class LogView(QWidget):
         self.view.setWordWrap(False)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self._show_menu)
-        # 只有"用户主动往上翻"才取消自动滚动（程序追加日志导致的 valueChanged 不算）
-        self.view.user_scrolled.connect(self._on_user_scrolled)
-        # 拖滚动条：只有拖离底部才取消（拖到底部反而应该恢复）
+        # 自动滚动只由开关和拖动滚动条控制：拖离底部暂停，拖回底部恢复。
+        # 滚轮/程序滚动都不改状态。
         self.view.verticalScrollBar().sliderMoved.connect(self._on_slider_moved)
 
         self.empty = QLabel("暂无日志")
@@ -573,7 +565,7 @@ class LogView(QWidget):
 
     # ---- 内部 ----
     def _scroll_to_bottom(self) -> None:
-        """程序滚动。**不会**触发 user_scrolled / sliderMoved，所以不会被误判成用户上翻。"""
+        """程序滚动。不会触发 sliderMoved，因此不会被误判成用户拖滚动条。"""
         self.view.scrollToBottom()
 
     def _update_empty(self) -> None:
@@ -592,11 +584,6 @@ class LogView(QWidget):
     def _on_follow_toggled(self, on: bool) -> None:
         if on:
             self._scroll_to_bottom()
-
-    def _on_user_scrolled(self) -> None:
-        """用户主动**往上翻** → 取消自动滚动（程序滚动不会走到这里）。"""
-        if self.follow_btn.isChecked():
-            self.follow_btn.setChecked(False)
 
     def _on_slider_moved(self, value: int) -> None:
         """拖动滚动条：拖离底部才取消；拖回底部则恢复跟随。"""

@@ -748,16 +748,32 @@ class Round8LayoutTest(unittest.TestCase):
 
         view = LogView(max_rows=50, title="t")
         try:
+            from PySide6.QtWidgets import QApplication
+            view.resize(500, 300)
+            view.show()
+            QApplication.processEvents()
             self.assertTrue(view.follow_btn.isChecked(), "默认应勾选自动滚动")
-            for i in range(5):
+            for i in range(40):
                 view.append("INFO", f"第 {i} 条", 0.0)
             self.assertTrue(view.follow_btn.isChecked(),
                             "程序追加日志不能把自动滚动关掉")
             view.append_many([LogRow("INFO", "批量", 0.0)])
             self.assertTrue(view.follow_btn.isChecked())
-            # 用户主动滚动才取消
-            view.view.user_scrolled.emit()
+            # 拖动滚动条非底部才取消；拖回底部恢复
+            bar = view.view.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 2, "需要足够日志产生滚动范围")
+            bar.setValue(bar.maximum() // 2)
+            bar.sliderMoved.emit(bar.value())
             self.assertFalse(view.follow_btn.isChecked())
+            # 点击开关：关闭后追加日志不能自动滚到底，再次点击恢复
+            view.follow_btn.click()
+            self.assertTrue(view.follow_btn.isChecked())
+            view.follow_btn.click()
+            self.assertFalse(view.follow_btn.isChecked())
+            view.append("INFO", "关闭后新增", 0.0)
+            self.assertFalse(view.follow_btn.isChecked())
+            view.follow_btn.click()
+            self.assertTrue(view.follow_btn.isChecked())
             view.reset_follow()
             self.assertTrue(view.follow_btn.isChecked())
         finally:
@@ -1228,17 +1244,22 @@ class Round11FeedbackTest(unittest.TestCase):
         from ui.app import build_app
         cls.app = build_app(["test"])
 
-    # ---- 3) 进二级页自动滚动被误取消 ----
-    def test_bottom_wheel_keeps_autoscroll(self):
+    # ---- 3) 自动滚动只受开关/滚动条控制，不受滚轮影响 ----
+    def test_wheel_keeps_autoscroll_and_slider_controls_it(self):
         from PySide6.QtCore import QPoint, QPointF, Qt
         from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import QApplication
 
         from ui.widgets.log_view import LogView
 
         view = LogView(max_rows=50, title="t")
         try:
+            view.resize(500, 300)
+            view.show()
+            QApplication.processEvents()
             for i in range(40):
                 view.append("INFO", f"第 {i} 条", 0.0)
+            QApplication.processEvents()
             self.assertTrue(view.follow_btn.isChecked())
 
             def wheel(delta: int):
@@ -1250,13 +1271,23 @@ class Round11FeedbackTest(unittest.TestCase):
                                     Qt.ScrollPhase.NoScrollPhase, False)
                 view.view.wheelEvent(event)
 
-            wheel(-120)     # 已经在底部还往下滚
+            wheel(-120)
             self.assertTrue(view.follow_btn.isChecked(),
-                            "到底部再往下滚不该取消自动滚动（旧实现会）")
-            wheel(120)      # 往上翻
-            self.assertFalse(view.follow_btn.isChecked(), "主动往上翻才取消")
-            view.reset_follow()
-            self.assertTrue(view.follow_btn.isChecked())
+                            "滚轮向下不影响自动滚动")
+            wheel(120)
+            self.assertTrue(view.follow_btn.isChecked(),
+                            "滚轮向上也不影响自动滚动（用户要求）")
+
+            bar = view.view.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 2, "需要可滚动内容")
+            bar.setValue(bar.maximum() // 2)
+            bar.sliderMoved.emit(bar.value())
+            self.assertFalse(view.follow_btn.isChecked(),
+                             "拖动滚动条离开底部才取消自动滚动")
+            bar.setValue(bar.maximum())
+            bar.sliderMoved.emit(bar.maximum())
+            self.assertTrue(view.follow_btn.isChecked(),
+                            "拖回底部恢复自动滚动")
         finally:
             view.deleteLater()
 
