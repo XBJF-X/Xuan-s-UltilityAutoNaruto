@@ -1221,11 +1221,6 @@ class SchedulerService:
         # 会撞出"等待画面稳定超时"，甚至让 minitouch 在游戏加载期被反复终止。
         # 这里先等"可识别且非登录页"的画面（登录页会自动点掉「开始游戏」），
         # 超预算就**不启动**（一键启动本来就在重启游戏，这里再重启只会打转）。
-        legacy_timeout = self.config.get_config("启动就绪等待秒", None)
-        if legacy_timeout is not None:
-            self.logger.warning(
-                "配置项「启动就绪等待秒」已废弃（当前=%s），门禁统一等待 %ss；"
-                "旧配置不会再生效", legacy_timeout, int(GAME_READY_TIMEOUT))
         ready_ok, ready_msg = self._ensure_game_ready()
         if not ready_ok:
             cancelled = (self._lifecycle_status() is SchedulerStatus.STOPPING
