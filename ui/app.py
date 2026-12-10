@@ -1135,6 +1135,8 @@ class MainWindow(QMainWindow):
             "wait_game_foreground": "恢复中：等待游戏前台",
             "wait_game_scene": "恢复中：等待可操作画面",
             "click_login": "恢复中：点击开始游戏",
+            "waiting_control": "恢复中：等待输入通道自愈",
+            "control_ready": "恢复中：输入通道已恢复",
             "emulator_stopping": "恢复中：关闭模拟器",
             "wait_emulator_exit": "恢复中：等待模拟器退出",
             "emulator_starting": "恢复中：启动模拟器",

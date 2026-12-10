@@ -22,6 +22,8 @@ class RecoveryPhase(enum.Enum):
     WAIT_GAME_FOREGROUND = "wait_game_foreground"
     WAIT_GAME_SCENE = "wait_game_scene"
     CLICK_LOGIN = "click_login"
+    WAITING_CONTROL = "waiting_control"
+    CONTROL_READY = "control_ready"
     EMULATOR_STOPPING = "emulator_stopping"
     WAIT_EMULATOR_EXIT = "wait_emulator_exit"
     EMULATOR_STARTING = "emulator_starting"
@@ -215,6 +217,41 @@ class RecoveryStateMachine:
         except RecoveryBudgetExceeded:
             self._set_phase(RecoveryPhase.FAILED, "恢复总预算耗尽")
             raise
+
+    # ---------------- CONTROL_LOST：纯状态等待自愈 ----------------
+
+    def wait_control_ready(self) -> bool:
+        """等待输入通道恢复；不设固定自愈窗口，只受总体恢复预算约束。
+
+        这是 CONTROL_LOST 专用：不点屏幕、不重启游戏/模拟器，只等
+        minitouch/控制实例自己重建成功（控制健康总线 + manager.ready）。
+        """
+        from backend.core.control_health import control_health, resolve_control_serial
+
+        serial = resolve_control_serial(self.controller.device)
+        serial_text = serial or "聚合"
+        self._set_phase(RecoveryPhase.WAITING_CONTROL,
+                        f"等待输入通道自愈（串口={serial_text}）")
+        while True:
+            self._check_abort()
+            try:
+                snap = control_health.snapshot(serial)
+                manager = getattr(self.controller.device, "control_manager", None)
+                control_ready = (True if manager is None
+                                 else bool(getattr(manager, "ready", False)))
+                if snap.ok and control_ready:
+                    self._set_phase(
+                        RecoveryPhase.CONTROL_READY,
+                        f"输入通道已恢复（串口={serial_text}，"
+                        f"重建 {snap.rebuilds} 次）")
+                    self.controller.logger.info(
+                        "[恢复] 输入通道已恢复（串口=%s，重建 %d 次）",
+                        serial_text, snap.rebuilds)
+                    return True
+            except Exception as e:
+                self.controller.logger.debug(
+                    "[恢复状态] 查询输入通道健康失败: %s", e)
+            time.sleep(self.poll_interval)
 
     # ---------------- L2 重启游戏 ----------------
 

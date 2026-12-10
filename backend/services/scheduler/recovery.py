@@ -29,8 +29,6 @@ from backend.services.scheduler.recovery_state import (
 
 # 恢复链总体预算（用户确认：不允许超过 10 分钟；超时停止调度器）
 RECOVERY_TOTAL_BUDGET = 600.0
-# 输入通道失效后等 minitouch 自愈的预算（它有 3/6/12→30s 退避重建）
-CONTROL_RECOVER_TIMEOUT = 30.0
 # 连续恢复失败达到该次数（且每次都"画面有响应"、从未触发重启）→ 判 XUAN 自身问题
 RECOVERY_STREAK_LIMIT = 3
 
@@ -344,13 +342,13 @@ class RecoveryController:
     # ---------------- 输入通道失效（CONTROL_LOST） ----------------
 
     def _recover_control(self, event) -> bool:
-        """输入通道失效：先停任务（handle 已做），再等 minitouch 自愈；仍不行就停调度器。
+        """输入通道失效：先停任务（handle 已做），再按状态等待 minitouch 自愈。
 
         与画面恢复链的区别（很关键）：
         * **不点屏幕**（`_escape_sequence` 需要点击，而点击正是坏掉的能力）；
         * **不重启游戏/模拟器**（那是画面恢复的手段，对输入通道无效且代价大）；
-        * minitouch 自己有 3/6/12→30s 退避重建，这里只是"等它"；
-        * 超过预算仍不可用 → 记 ERROR + 停调度器（不能点就等于跑不了）。
+        * 不设固定自愈秒数：控制健康总线 + manager.ready 满足才恢复；
+        * 一直等到总体恢复预算（10 分钟）耗尽才停调度器。
 
         v0.19.1 修复：必须按**设备实际串口**读取健康总线。旧实现读空串桶，
         空桶永远健康 → 恢复流程立即返回，327 次 CONTROL_LOST 全部"重建 0 次已恢复"。
@@ -360,41 +358,24 @@ class RecoveryController:
         self.logger.warning(
             "[恢复] 输入通道失效 → 已停止执行中的任务，等待 minitouch 自愈"
             "（串口=%s）", serial_text)
-        deadline = time.monotonic() + CONTROL_RECOVER_TIMEOUT
-        snap = control_health.snapshot(serial)
-        while time.monotonic() < deadline:
-            snap = control_health.snapshot(serial)
-            manager = getattr(self.device, "control_manager", None)
-            # 没有 device/manager 的测试桩：只按健康总线判断，保持兼容
-            control_ready = (True if manager is None
-                             else bool(getattr(manager, "ready", False)))
-            if snap.ok and control_ready:
-                self.logger.info(
-                    "[恢复] 输入通道已恢复（串口=%s，重建 %d 次），任务将在下一轮扫描继续",
-                    serial_text, snap.rebuilds)
-                return True
-            if self._shutdown_pending():
-                return False
-            time.sleep(1.0)
-
-        # 输入通道坏不代表模拟器一定坏：若截图也失败/设备未就绪，先尝试重启模拟器；
-        # 若截图正常，则保持原语义（停调度器 + 通知），不为纯 MiniTouch 问题重启模拟器。
-        env = self._probe_environment()
-        self.logger.info("[恢复] 输入通道恢复超时后环境检查（串口=%s）：%s",
-                         serial_text, env.detail)
-        if not env.screen_ok:
-            self.logger.warning(
-                "[恢复] 输入通道不可用且截图失败，尝试重启模拟器")
-            if self._restart_emulator():
-                return True
-        detail = (f"输入通道不可用（串口={serial_text}，"
-                  f"{snap.reason or 'minitouch 重建失败'}，"
-                  f"已等待 {CONTROL_RECOVER_TIMEOUT:.0f}s），已停止调度器。"
-                  f"请检查模拟器/ADB 后重试")
-        # `_fail()` 内已有"记录失败条 → 桌面通知 → 推送快照 → request_stop（停调度器）"，
-        # 与其它级别的终局一致，这里不再另起线程重复停一次。
-        self._fail(detail)
-        return False
+        try:
+            return self._machine().wait_control_ready()
+        except RecoveryBudgetExceeded:
+            try:
+                snap = control_health.snapshot(serial)
+                reason = snap.reason or "minitouch 重建失败"
+            except Exception:
+                reason = "minitouch 重建失败"
+            detail = (f"输入通道不可用（串口={serial_text}，{reason}，"
+                      f"恢复总时长超过 {RECOVERY_TOTAL_BUDGET / 60:.0f} 分钟），"
+                      f"已停止调度器。请检查模拟器/ADB 后重试")
+            if self._state_machine is not None:
+                self._state_machine.mark_failed(detail)
+            self._fail(detail)
+            return False
+        except RecoveryCancelled:
+            self.logger.info("[恢复] 等待输入通道自愈期间调度器已停止")
+            return False
 
     def _shutdown_pending(self) -> bool:
         """调度器已经在停/已停 → 恢复流程没必要继续等。"""
@@ -523,5 +504,4 @@ class RecoveryController:
 
 __all__ = [
     "RecoveryController", "RECOVERY_STREAK_LIMIT", "RECOVERY_TOTAL_BUDGET",
-    "CONTROL_RECOVER_TIMEOUT",
 ]

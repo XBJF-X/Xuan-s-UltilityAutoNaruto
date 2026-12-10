@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -265,7 +266,7 @@ class _FakeService:
 
 
 class RecoveryControlTest(unittest.TestCase):
-    """恢复分支：等自愈 → 恢复 / 超时 → 停调度器。"""
+    """恢复分支：条件等自愈 → 恢复 / 总预算耗尽 → 停调度器。"""
 
     def setUp(self):
         control_health.reset()
@@ -282,15 +283,23 @@ class RecoveryControlTest(unittest.TestCase):
 
         logger = _Logger()
         service = _FakeService(logger)
+        service.device = SimpleNamespace(serial="emulator-5554", control_manager=None)
         controller = recovery_mod.RecoveryController(service)
-        # 缩短等待预算，避免测试真的等 30 秒
-        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
-        recovery_mod.CONTROL_RECOVER_TIMEOUT = 3.0
+        # 缩短总体恢复预算，避免测试真的等 10 分钟
+        old_budget = recovery_mod.RECOVERY_TOTAL_BUDGET
+        recovery_mod.RECOVERY_TOTAL_BUDGET = 3.0
         try:
-            threading.Timer(0.2, lambda: control_health.report_ok("click")).start()
+            # 先置失败，确保确实等到定时器把串口桶翻成健康，避免测试提前返回
+            control_health.report_fail(
+                "重建中", "minitouch", serial="emulator-5554")
+            threading.Timer(
+                0.2,
+                lambda: control_health.report_ok(
+                    "click", serial="emulator-5554"),
+            ).start()
             self.assertTrue(controller._recover_control(self._event()))
         finally:
-            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
+            recovery_mod.RECOVERY_TOTAL_BUDGET = old_budget
         self.assertEqual(service.stopped, [], "自愈成功时不该停调度器")
         self.assertTrue(any("输入通道已恢复" in t for t in logger.texts()))
 
@@ -299,17 +308,19 @@ class RecoveryControlTest(unittest.TestCase):
 
         logger = _Logger()
         service = _FakeService(logger)
+        service.device = SimpleNamespace(serial="emulator-5554", control_manager=None)
         controller = recovery_mod.RecoveryController(service)
-        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
-        recovery_mod.CONTROL_RECOVER_TIMEOUT = 0.2
+        old_budget = recovery_mod.RECOVERY_TOTAL_BUDGET
+        recovery_mod.RECOVERY_TOTAL_BUDGET = 0.2
         try:
-            control_health.report_fail("重建失败", "minitouch")
+            control_health.report_fail(
+                "重建失败", "minitouch", serial="emulator-5554")
             self.assertFalse(controller._recover_control(self._event()))
             deadline = time.time() + 3
             while not service.stopped and time.time() < deadline:
                 time.sleep(0.05)
         finally:
-            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
+            recovery_mod.RECOVERY_TOTAL_BUDGET = old_budget
         self.assertEqual(len(service.stopped), 1, "超时后应停一次调度器")
         self.assertIn("输入通道不可用", service.stopped[0])
         self.assertTrue(any("输入通道不可用" in t for t in logger.texts("ERROR")), logger.texts())
@@ -324,6 +335,17 @@ class RecoveryControlTest(unittest.TestCase):
         head = src.split("if level == FreezeLevel.UNRECOGNIZED")[0]
         self.assertIn("CONTROL_LOST", head)
         self.assertIn("_recover_control", head)
+
+    def test_control_recovery_has_no_fixed_self_heal_timeout(self):
+        import inspect
+
+        from backend.services.scheduler import recovery as recovery_mod
+        from backend.services.scheduler import recovery_state as state_mod
+
+        src = (inspect.getsource(recovery_mod)
+               + inspect.getsource(state_mod))
+        self.assertNotIn("CONTROL_RECOVER_TIMEOUT", src)
+        self.assertIn("wait_control_ready", src)
 
 
 class MiniTouchBackoffTest(unittest.TestCase):
@@ -573,12 +595,12 @@ class SerialRecoveryRegressionTest(unittest.TestCase):
             detail="fake")
         control_health.report_fail("A 断了", "click", serial="emulator-5554")
         threading.Timer(0.1, lambda: control_health.report_ok("click")).start()
-        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
-        recovery_mod.CONTROL_RECOVER_TIMEOUT = 0.5
+        old_budget = recovery_mod.RECOVERY_TOTAL_BUDGET
+        recovery_mod.RECOVERY_TOTAL_BUDGET = 0.5
         try:
             self.assertFalse(controller._recover_control(self._event()))
         finally:
-            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
+            recovery_mod.RECOVERY_TOTAL_BUDGET = old_budget
         self.assertFalse(control_health.snapshot("emulator-5554").ok)
 
     def test_recovers_when_serial_bucket_flips_ok(self):
@@ -591,12 +613,12 @@ class SerialRecoveryRegressionTest(unittest.TestCase):
             0.15,
             lambda: control_health.report_ok("rebuild-handshake", serial="emulator-5554"),
         ).start()
-        old_timeout = recovery_mod.CONTROL_RECOVER_TIMEOUT
-        recovery_mod.CONTROL_RECOVER_TIMEOUT = 2.0
+        old_budget = recovery_mod.RECOVERY_TOTAL_BUDGET
+        recovery_mod.RECOVERY_TOTAL_BUDGET = 2.0
         try:
             self.assertTrue(controller._recover_control(self._event()))
         finally:
-            recovery_mod.CONTROL_RECOVER_TIMEOUT = old_timeout
+            recovery_mod.RECOVERY_TOTAL_BUDGET = old_budget
 
 
 if __name__ == "__main__":

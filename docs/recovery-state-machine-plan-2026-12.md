@@ -218,19 +218,19 @@ WAIT_GAME_FOREGROUND → WAIT_GAME_SCENE → CLICK_LOGIN → READY
 - 启动门禁改为状态机，删除 `GAME_READY_TIMEOUT`。
 - 快照增加 `recovery` 字段；UI 显示“恢复中：等待模拟器启动完成…”等状态，失败时 toast。
 - 修复 `_fail` 的 `failure_store` 属性错误（改用 `task_failure_store`，兼容旧桩）。
-- 测试：`verify_recovery_state_machine.py`、`verify_emulator_state.py`；`verify_game_ready_gate.py` 改为状态驱动。
+- CONTROL_LOST：删除 `CONTROL_RECOVER_TIMEOUT=30s`，改为 `WAITING_CONTROL` 条件状态；控制健康总线 + manager.ready 满足才恢复，否则一直等到 10 分钟总预算。
+- 测试：`verify_recovery_state_machine.py`、`verify_emulator_state.py`；`verify_game_ready_gate.py`、`verify_control_health_watchdog.py` 改为状态驱动。
 - 全量批处理 135/135 PASS；pytest 132 passed / 8 deselected / 3 xfailed / 3 xpassed。
 
 ## 九、剩余风险
 
 - 状态机不设单状态 wall-clock 超时：模拟器永远不 `sysboot` 或游戏永远不 ready 时会持续等待，直到 10 分钟总预算或用户停止。
 - MuMuManager 不同版本 JSON 字段可能不同，已做候选键解析与 adb 回退；仍建议真机验证。
-- `_recover_control` 的 30s 输入通道自愈预算仍存在，属于自愈窗口，受 10 分钟总预算约束；若后续要求彻底去时间化，可单独改。
 - 看门狗检测阈值保持 60s/180s。
 
 ## 十、原待确认问题（已由用户 2026-12-11 回答）
 
-1. **无限等待**：状态机不再用时间自动失败，如果模拟器永远不 `sysboot` 或游戏永远不 ready，恢复/启动会一直停在等待状态，直到用户停止。是否接受？
+1. **无限等待**：状态机不再用时间自动失败，如果模拟器永远不 `sysboot` 或游戏永远不 ready，恢复会停在等待状态，直到 10 分钟总预算或用户停止。是否接受？
    - 推荐：接受，UI 显示状态 + 用户可停止；
    - 备选：保留一个“最终安全上限”，但不再是性能敏感固定值（例如用户手动配置）。
 2. **MuMu 状态**：先只实现 LD 的 `sysboot` 精确状态，MuMu 用 `MuMuManager info` + adb 回退，还是本轮只保证 LD、MuMu 保持现有行为？
