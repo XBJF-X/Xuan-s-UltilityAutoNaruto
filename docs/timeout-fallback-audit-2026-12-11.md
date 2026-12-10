@@ -224,16 +224,17 @@ ADB_WAIT → CORE_START → HANDSHAKE → ALIVE_CHECK → SETTLE_CHECK → READY
 - 收到 `STOPPED` 事件后立即执行结束动作；
 - 线程异常/用户强制退出才走失败路径，不按 30s 判定。
 
-### P1-5 旧设备等待代码：`DeviceRuntime.wait_device_ready`
+### P1-5 旧设备等待代码：`DeviceRuntime.wait_device_ready`（已删除）
 
 文件：[`backend/services/scheduler/device_runtime.py`](../backend/services/scheduler/device_runtime.py:112)
 
-现状：`timeout=120`，每 5s 轮询 `device_ready && screen_cap()`；当前生产调用点未找到（`SchedulerService._wait_device_ready` 也没有实际调用者），疑似遗留代码。
+审计确认：`DeviceRuntime.wait_device_ready` 与 `SchedulerService._wait_device_ready` 在**当前源码、UI、测试、API 中均无调用者**；只有旧版 `build/release` 与 `.update_backup` 生成物和历史文档提到它。该方法是固定 120s、每 5s 轮询的遗留代码，已直接删除，不改成状态机。
 
-建议：
+清理内容：
 
-- 删除，或改为 `DeviceReadiness.wait_ready()` 的状态条件；
-- 如保留，不应自带 120s 失败判定。
+- 删除 `DeviceRuntime.wait_device_ready(timeout=120)`；
+- 删除 `SchedulerService._wait_device_ready()` 包装；
+- 删除 `device_runtime.py` 中不再使用的 `time` 导入。
 
 ---
 
@@ -267,7 +268,7 @@ ADB_WAIT → CORE_START → HANDSHAKE → ALIVE_CHECK → SETTLE_CHECK → READY
    - 删除 `DEVICE_READY_TIMEOUT / MAX_ATTEMPTS / FAST_FAIL_SECONDS / LAUNCH_WAIT_DEVICE_SECONDS` 作为成功失败条件。
 2. **批次 2（P1）**：停止阶段状态化（`_stop_watchdog` / `finish_actions` / UI launch poll）。
 3. **批次 3（P1）**：MiniTouch 初始化/重建状态化（保留退避冷却）。
-4. **批次 4（清理）**：删除 `DeviceRuntime.wait_device_ready`、收敛 `Device.reconnect` 内部重试。
+4. **批次 4（清理）**：`DeviceRuntime.wait_device_ready` 已删除；后续收敛 `Device.reconnect` 内部重试。
 5. 每批补离线状态机测试：模拟“慢启动/永远不 boot/用户取消/明确错误”，不连真机。
 
 ## 六、风险与注意

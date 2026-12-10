@@ -1,4 +1,4 @@
-"""设备运行时（串口解析 / 连点引擎关闭 / 残留触点自检 / 设备就绪等待）
+"""设备运行时（串口解析 / 连点引擎关闭 / 残留触点自检）
 
 阶段 4.1：从 `SchedulerService`(1604 行) 抽出的第一块职责。这些方法都只关心"设备与
 连点引擎的状态"，不参与排期决策，抽走后 `start()` / `stop()` 只保留流程编排。
@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
 
@@ -108,19 +107,3 @@ class DeviceRuntime:
         except Exception as e:
             self.logger.warning(f"等待连点线程退出出错（继续停止流程）: {e}")
             return False
-
-    def wait_device_ready(self, timeout: int = 120) -> bool:
-        """等待设备重新就绪（轮询截图能力，间隔 5s）"""
-        waited = 0
-        while waited < timeout:
-            try:
-                device = self.device
-                if device and device.device_ready and device.screen_cap() is not None:
-                    self.logger.info("设备已恢复就绪")
-                    return True
-            except Exception as e:
-                self.logger.debug(f"设备就绪探测失败（继续等待）: {e}")
-            time.sleep(5)
-            waited += 5
-        self.logger.warning(f"等待设备恢复超时（{timeout}s）")
-        return False

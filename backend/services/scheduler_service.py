@@ -2108,7 +2108,3 @@ class SchedulerService:
     def recovery_in_progress(self) -> bool:
         with self._lock:
             return self._recovery_in_progress
-
-    def _wait_device_ready(self, timeout: int = 120):
-        """等待设备重新就绪（轮询截图能力，间隔 5s）——实现见 DeviceRuntime"""
-        return self.device_runtime.wait_device_ready(timeout)
