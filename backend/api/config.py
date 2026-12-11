@@ -113,7 +113,12 @@ async def update_setting(config_id: str, req: UpdateConfigRequest):
     if is_sensitive_config_key(req.key) and str(req.value) == MASK:
         # 掩码是"只读占位"，不可能是真实值；写进去会把用户的密码抹成 ********
         raise HTTPException(status_code=400, detail="不能把掩码值保存为敏感配置")
-    ok = config_service.set_config_value(config_id, req.key, req.value)
+    from backend.core.config_schema import validate_config_setting
+    try:
+        value = validate_config_setting(req.key, req.value)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    ok = config_service.set_config_value(config_id, req.key, value)
     if not ok:
         raise HTTPException(status_code=400, detail="更新失败")
     return {"ok": True}

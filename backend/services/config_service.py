@@ -230,6 +230,11 @@ class ConfigService:
         # 防止通用设置接口把它当成普通配置项写入。
         if key == "任务执行顺序":
             return False
+        from backend.core.config_schema import validate_config_setting
+        try:
+            value = validate_config_setting(key, value)
+        except ValueError:
+            return False
         cfg.set_config(key, value)
         return True
 

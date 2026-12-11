@@ -170,9 +170,111 @@ def schema_payload() -> dict:
     return {"section": SECTION, "groups": groups}
 
 
+# ================================================================
+# 配置级 schema（DefaultConfig.json 顶层键）
+# ================================================================
+KIND_LIST = "list"
+KIND_DICT = "dict"
+KIND_SECRET = "secret"
+
+
+@dataclass(frozen=True)
+class ConfigField:
+    key: str
+    kind: str
+    default: Any = ""
+    choices: tuple[Any, ...] = ()
+    minimum: int | None = None
+    maximum: int | None = None
+    allow_empty: bool = False
+    sensitive: bool = False
+    writable: bool = True
+    label: str = ""
+
+
+CONFIG_FIELDS: tuple[ConfigField, ...] = (
+    ConfigField("配置文件版本", KIND_TEXT, "V3", writable=False),
+    ConfigField("用户名", KIND_TEXT, "默认配置"),
+    ConfigField("配置类型", KIND_CHOICE, "持久", choices=("持久", "临时")),
+    ConfigField("调试模式", KIND_INT, 0, minimum=0, maximum=1),
+    ConfigField("控制模式", KIND_INT, 0, minimum=0, maximum=1),
+    ConfigField("串口", KIND_TEXT, "", allow_empty=True),
+    ConfigField("截图模式", KIND_INT, 4, minimum=0, maximum=4),
+    ConfigField("模拟器类型", KIND_INT, 0, minimum=0, maximum=3),
+    ConfigField("模拟器分辨率", KIND_INT, 2, minimum=0, maximum=10),
+    ConfigField("窗口类名", KIND_LIST, (), writable=False),
+    ConfigField("窗口标题", KIND_LIST, (), writable=False),
+    ConfigField("MuMu实例索引", KIND_INT, 0, minimum=0, maximum=999),
+    ConfigField("MuMu操作应用包名", KIND_TEXT, "com.tencent.KiHan"),
+    ConfigField("雷电实例索引", KIND_INT, 0, minimum=0, maximum=999),
+    ConfigField("扫描间隔", KIND_INT, 1000, minimum=100, maximum=10000),
+    ConfigField("保存截图", KIND_INT, 0, minimum=0, maximum=1),
+    ConfigField("结束后执行", KIND_CHOICE, "none",
+                choices=("none", "close_scheduler", "close_emulator")),
+    ConfigField("任务执行顺序", KIND_LIST, (), writable=False),
+    ConfigField("二级密码", KIND_SECRET, "", allow_empty=True, sensitive=True),
+    ConfigField("键位", KIND_LIST, (), writable=False),
+    ConfigField("任务", KIND_DICT, {}, writable=False),
+)
+
+CONFIG_SCHEMA: dict[str, ConfigField] = {f.key: f for f in CONFIG_FIELDS}
+
+
+def get_config_field(key: str) -> ConfigField:
+    try:
+        return CONFIG_SCHEMA[str(key)]
+    except KeyError:
+        raise ValueError(f"未知配置项：{key}") from None
+
+
+def normalize_config_value(key: str, value: Any) -> Any:
+    """校验并归一化配置级值；未知/非法值抛 ValueError。"""
+    field = get_config_field(key)
+    if not field.writable:
+        raise ValueError(f"配置项 {key} 不能通过通用设置接口写入")
+    if field.kind == KIND_INT:
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} 必须是整数") from None
+        if field.minimum is not None:
+            number = max(int(field.minimum), number)
+        if field.maximum is not None:
+            number = min(int(field.maximum), number)
+        return number
+    if field.kind == KIND_CHOICE:
+        if value not in field.choices:
+            raise ValueError(f"{key} 取值非法：{value!r}")
+        return value
+    if field.kind == KIND_LIST:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"{key} 必须是列表")
+        return list(value)
+    if field.kind == KIND_DICT:
+        if not isinstance(value, dict):
+            raise ValueError(f"{key} 必须是对象")
+        return dict(value)
+    text = "" if value is None else str(value)
+    if field.kind == KIND_SECRET and field.key == "二级密码":
+        if text and (not text.isdigit() or len(text) != 6):
+            raise ValueError("二级密码必须是六位数字（留空表示没有）")
+    if not text and not field.allow_empty:
+        raise ValueError(f"{key} 不能为空")
+    return text
+
+
+def validate_config_setting(key: str, value: Any) -> Any:
+    """API 通用配置写入口的校验（任务执行顺序走专用接口）。"""
+    if key == "任务执行顺序":
+        raise ValueError("任务执行顺序只能通过专用排序接口写入")
+    return normalize_config_value(key, value)
+
+
 __all__ = [
     "SECTION", "KIND_BOOL", "KIND_INT", "KIND_CHOICE", "KIND_PATH",
-    "KIND_SECRET", "KIND_TEXT", "SettingField", "SETTING_FIELDS",
-    "SETTING_SCHEMA", "SETTING_GROUPS", "get_field", "normalize_value",
-    "validate_setting", "schema_payload",
+    "KIND_SECRET", "KIND_TEXT", "KIND_LIST", "KIND_DICT",
+    "SettingField", "SETTING_FIELDS", "SETTING_SCHEMA", "SETTING_GROUPS",
+    "get_field", "normalize_value", "validate_setting", "schema_payload",
+    "ConfigField", "CONFIG_FIELDS", "CONFIG_SCHEMA", "get_config_field",
+    "normalize_config_value", "validate_config_setting",
 ]
