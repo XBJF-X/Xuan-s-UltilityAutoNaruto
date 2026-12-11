@@ -30,41 +30,21 @@ from ui.widgets.spin import NoWheelSpinBox
 SECTION = "助手设置"
 MASK = "********"
 
-#: 这些键允许为空（路径/Token）
-ALLOW_EMPTY = {"MuMu安装路径", "雷电安装路径", "GithubPAT"}
+from ui.views.settings_schema_generated import (  # noqa: E402
+    CHOICE_LABELS, CHOICES, HINTS, SETTING_SECTIONS,
+)
 
-#: 兼容旧测试/外部引用：枚举字段的候选值（值 == 显示文本的字段）
-CHOICES: dict[str, list[str]] = {
-    "更新源": ["auto", "github", "gitee"],
-    "OCR加速设备": ["auto", "cpu", "0", "1", "2", "3", "4", "5", "6", "7"],
-    "OCR子进程": ["auto", "on", "off"],
-    "结束后执行": ["none", "close_program", "shutdown"],
+#: 这些键允许为空（路径/Token）；由生成数据推导，避免第二份名单。
+ALLOW_EMPTY = {
+    field["key"]
+    for section in SETTING_SECTIONS
+    for field in section["fields"]
+    if field["allow_empty"]
 }
 
-#: 全局结束后执行：接口值 → UI 文案
-BEHAVIOR_LABELS = [
-    ("无", "none"),
-    ("关闭程序", "close_program"),
-    ("关机", "shutdown"),
-]
+#: 全局结束后执行：接口值 → UI 文案（生成数据）
+BEHAVIOR_LABELS = [tuple(pair) for pair in CHOICE_LABELS.get("结束后执行", [])]
 BEHAVIOR_LABELS_DICT = {value: label for label, value in BEHAVIOR_LABELS}
-
-HINTS: dict[str, str] = {
-    "自动更新": "启动时检查 GitHub/Gitee 是否有新版本",
-    "更新源": "auto=GitHub 优先、Gitee 兜底",
-    "GithubPAT": "提高 GitHub 接口限额；留空也可以，属于敏感信息，不会写进日志",
-    "MuMu安装路径": "填 MuMu 根目录（里面能找到 MuMuManager.exe）",
-    "雷电安装路径": "填雷电根目录（里面能找到 ldconsole.exe）",
-    "连点间隔": "连点器相邻两次点击的间隔（毫秒，20~2000）",
-    "每日截图上限": "每个配置每天最多保留多少张自动截图，最小 100",
-    "任务通知": "预设跑完/账号配置告一段落时弹系统通知",
-    "OCR加速": "使用 DirectML GPU 推理；不可用时自动回退 CPU",
-    "OCR加速设备": "auto=自动优先独显；cpu=纯 CPU；数字=指定适配器",
-    "OCR低内存模式": "开启后 OCR 常驻内存更小，速度略慢",
-    "OCR子进程": "auto=按低内存模式自动决定；on/off 强制开关",
-    "启动提示": "程序启动时弹出使用引导弹窗",
-    "结束后执行": "所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器",
-}
 
 
 @dataclass(frozen=True)
@@ -91,42 +71,32 @@ def _choices(*values: str) -> tuple[tuple[str, str], ...]:
     return tuple((v, v) for v in values)
 
 
-#: 固定分区/字段顺序（用户 2026-12-09 反馈 9）
-SECTIONS: tuple[SectionSpec, ...] = (
-    SectionSpec("更新", (
-        FieldSpec("自动更新", "自动更新", "bool", "False",
-                  hint=HINTS["自动更新"]),
-        FieldSpec("更新源", "更新源", "choice", "auto",
-                  choices=_choices(*CHOICES["更新源"]), hint=HINTS["更新源"]),
-        FieldSpec("GithubPAT", "GithubPAT", "secret", "",
-                  hint=HINTS["GithubPAT"], allow_empty=True, sensitive=True),
-    )),
-    SectionSpec("助手依赖", (
-        FieldSpec("MuMu安装路径", "MuMu 安装路径", "path", "",
-                  hint=HINTS["MuMu安装路径"], allow_empty=True),
-        FieldSpec("雷电安装路径", "雷电安装路径", "path", "",
-                  hint=HINTS["雷电安装路径"], allow_empty=True),
-        FieldSpec("连点间隔", "连点间隔(ms)", "int", "230",
-                  minimum=20, maximum=2000, hint=HINTS["连点间隔"]),
-        FieldSpec("每日截图上限", "每日截图上限", "int", "100",
-                  minimum=100, maximum=100000, hint=HINTS["每日截图上限"]),
-        FieldSpec("任务通知", "任务通知", "bool", "True", hint=HINTS["任务通知"]),
-    )),
-    SectionSpec("OCR图像文字识别", (
-        FieldSpec("OCR加速", "OCR 加速", "bool", "True", hint=HINTS["OCR加速"]),
-        FieldSpec("OCR加速设备", "OCR 加速设备", "choice", "auto",
-                  choices=_choices(*CHOICES["OCR加速设备"]), hint=HINTS["OCR加速设备"]),
-        FieldSpec("OCR低内存模式", "OCR 低内存模式", "bool", "False",
-                  hint=HINTS["OCR低内存模式"]),
-        FieldSpec("OCR子进程", "OCR 子进程", "choice", "auto",
-                  choices=_choices(*CHOICES["OCR子进程"]), hint=HINTS["OCR子进程"]),
-    )),
-    SectionSpec("程序行为", (
-        FieldSpec("启动提示", "启动提示", "bool", "True", hint=HINTS["启动提示"]),
-        FieldSpec("结束后执行", "结束后执行", "choice", "none",
-                  choices=tuple(BEHAVIOR_LABELS), hint=HINTS["结束后执行"]),
-    )),
-)
+def _build_sections() -> tuple[SectionSpec, ...]:
+    sections = []
+    for section in SETTING_SECTIONS:
+        fields = []
+        for raw in section["fields"]:
+            choices = tuple(tuple(pair) for pair in raw.get("choice_labels") or ())
+            if not choices and raw.get("choices"):
+                choices = _choices(*raw["choices"])
+            fields.append(FieldSpec(
+                key=raw["key"],
+                label=raw["label"],
+                kind=raw["kind"],
+                default=str(raw.get("default") or ""),
+                choices=choices,
+                minimum=raw.get("minimum"),
+                maximum=raw.get("maximum"),
+                hint=raw.get("hint", ""),
+                allow_empty=bool(raw.get("allow_empty")),
+                sensitive=bool(raw.get("sensitive")),
+            ))
+        sections.append(SectionSpec(section["title"], tuple(fields)))
+    return tuple(sections)
+
+
+#: 固定分区/字段顺序：来自 config_schema 生成数据（唯一事实源）
+SECTIONS: tuple[SectionSpec, ...] = _build_sections()
 
 
 def _is_bool(value: str) -> bool:

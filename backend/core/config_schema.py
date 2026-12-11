@@ -38,6 +38,7 @@ class SettingField:
     hint: str = ""
     group: str = ""
     section: str = SECTION
+    choice_labels: tuple[tuple[str, str], ...] = ()
 
 
 #: 固定分组/顺序（UI 直接使用；后端校验不依赖分组）
@@ -89,7 +90,9 @@ SETTING_FIELDS: tuple[SettingField, ...] = (
     SettingField("结束后执行", "结束后执行", KIND_CHOICE, "none",
                  choices=("none", "close_program", "shutdown"),
                  group="程序行为",
-                 hint="所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器"),
+                 hint="所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器",
+                 choice_labels=(("无", "none"), ("关闭程序", "close_program"),
+                                ("关机", "shutdown"))),
 )
 
 SETTING_SCHEMA: dict[str, SettingField] = {f.key: f for f in SETTING_FIELDS}
@@ -162,6 +165,7 @@ def schema_payload() -> dict:
                     "allow_empty": field.allow_empty,
                     "sensitive": field.sensitive,
                     "hint": field.hint,
+                    "choice_labels": [list(pair) for pair in field.choice_labels],
                 }
                 for key in keys
                 for field in (SETTING_SCHEMA[key],)
