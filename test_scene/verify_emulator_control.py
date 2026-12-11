@@ -10,6 +10,7 @@
    截图 3 次校验、失败返回 False；
 6. 配置接线：`DefaultConfig.json` 含「模拟器类型」，`ConfigDetail.vue` 有下拉。
 """
+from _factories import bare_new
 import sys
 import unittest
 from pathlib import Path
@@ -82,7 +83,7 @@ class DetectKindTest(unittest.TestCase):
 
 
 def _mumu_screen(index=3):
-    screen = object.__new__(MUMU_MOD.MuMu)
+    screen = bare_new(MUMU_MOD.MuMu)
     screen.config = _FakeConfig(**{"MuMu安装路径": "C:/mumu", "MuMu实例索引": index})
     # 绕过 __init__ 的替身：补齐 release/析构需要的字段
     screen.mumu_handle = 0
@@ -132,7 +133,7 @@ class MuMuControlTest(unittest.TestCase):
 
 
 def _ld_screen(index=2):
-    screen = object.__new__(LD_MOD.LD)
+    screen = bare_new(LD_MOD.LD)
     screen.config = _FakeConfig(**{"雷电安装路径": "C:/ld", "雷电实例索引": index})
     # 绕过 __init__ 的替身：补齐 release/析构需要的字段
     screen.dll_handle = None
@@ -191,7 +192,7 @@ class BaseScreenTest(unittest.TestCase):
 
 class ManagerDelegateTest(unittest.TestCase):
     def _build(self, screen):
-        manager = object.__new__(ScreenManager)
+        manager = bare_new(ScreenManager)
         manager.current_screen = screen
         manager.logger = SimpleNamespace(info=lambda *a: None, warning=lambda *a: None,
                                          debug=lambda *a: None)
@@ -219,7 +220,7 @@ class ManagerDelegateTest(unittest.TestCase):
 
 class DeviceReconnectTest(unittest.TestCase):
     def _device(self, screen_ok=True, control_ok=True, cap_ok=True):
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.logger = SimpleNamespace(
             info=lambda *a: None, warning=lambda *a: None,
             error=lambda *a: None, debug=lambda *a: None)

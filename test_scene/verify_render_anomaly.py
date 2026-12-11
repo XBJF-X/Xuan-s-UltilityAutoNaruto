@@ -10,6 +10,7 @@
 4. 失败分级：`SceneUnrenderableError` 归渲染级（任务级关闭 + 条幅）；
 5. 源码接线：两个忍界指引分支都在点 X 前调用检测；`_execute` 捕获后调用恢复。
 """
+from _factories import bare_new
 import logging
 import sqlite3
 import sys
@@ -155,7 +156,7 @@ class _FakeWatchdog:
 
 
 def _task(operationer, watchdog=None):
-    task = object.__new__(BaseTask)
+    task = bare_new(BaseTask)
     task.logger = LOGGER
     task.operationer = operationer
     task.watchdog = watchdog or _FakeWatchdog()

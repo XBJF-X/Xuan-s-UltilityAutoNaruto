@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """停止完成事件正式 API 回归（SchedulerService.wait_stop_done）。"""
 from __future__ import annotations
+from _factories import bare_new
 
 import logging
 import os
@@ -16,7 +17,7 @@ from backend.services.scheduler_service import SchedulerService  # noqa: E402
 
 def _bare_service() -> SchedulerService:
     """绕过 __init__ 构造只带停止事件字段的最小实例。"""
-    svc = object.__new__(SchedulerService)
+    svc = bare_new(SchedulerService)
     svc._lock = threading.RLock()
     svc.logger = logging.getLogger("verify.stop_done")
     svc._framework_stop_reason = ""
@@ -72,7 +73,7 @@ class StopDoneEventTest(unittest.TestCase):
         self.assertIn("_mark_stop_done", src)
 
     def test_no_event_fallback_uses_running_for_old_stub(self):
-        svc = object.__new__(SchedulerService)
+        svc = bare_new(SchedulerService)
         svc._running_compat = False
         self.assertTrue(svc.wait_stop_done())
         svc._running_compat = True

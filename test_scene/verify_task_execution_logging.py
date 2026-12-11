@@ -22,6 +22,7 @@
 10. 未到执行时间：结果=未到执行时间 + 重排期；
 11. 真实 _execute 循环：跳过窗口说明与场景日志去重（同一场景只输出一条 INFO）。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -369,7 +370,7 @@ class LoopExecutionLogTest(unittest.TestCase):
     """真实 _execute 循环：日志去重 + 错误日志带处理函数位置"""
 
     def _make_task(self, handler, succeed_after=3, ignore=True, force=False):
-        task = object.__new__(_LoopTask)
+        task = bare_new(_LoopTask)
         _make_attrs(task, force=force, ignore=ignore)
         task.operationer = _LoopOperationer()
         task.transition_manager = _FakeTransitionManager()

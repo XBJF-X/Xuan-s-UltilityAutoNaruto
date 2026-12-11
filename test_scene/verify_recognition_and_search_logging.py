@@ -31,6 +31,7 @@ C. Operationer 汇总
   8. OCR 区域：总述含识别到的文本列表（文本+置信度），明细压成 1 条 DEBUG；
   9. 纯坐标元素（无匹配过程）不产生总述；匹配值过多时折叠计数。
 """
+from _factories import bare_new
 import glob
 import logging
 import os
@@ -303,7 +304,7 @@ class _FakeRecognizer:
 
 def _make_operationer(recognizer, device=None):
     """构造只带识别/点击依赖的 Operationer（跳过 __init__ 的设备与点击器初始化）"""
-    op = object.__new__(Operationer)
+    op = bare_new(Operationer)
     op.logger = logging.getLogger("verify.op")
     op.task_name = "验证任务"
     op.recognizer = recognizer

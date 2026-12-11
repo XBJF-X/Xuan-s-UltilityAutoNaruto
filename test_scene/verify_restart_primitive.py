@@ -11,6 +11,7 @@
 6. `default_transitions` 的"版本更新1/2"用 `expect_restart` 包住重启点击；
 7. 监视器源码不再有 `SCENE_STUCK` / `declare_waiting` / `consume_recovery_request`。
 """
+from _factories import bare_new
 import logging
 import sys
 import unittest
@@ -45,7 +46,7 @@ class _FakeWatchdog:
 
 
 def _task(watchdog=None):
-    task = object.__new__(BaseTask)
+    task = bare_new(BaseTask)
     task.watchdog = watchdog
     task.logger = logging.getLogger("verify.restart")
     return task

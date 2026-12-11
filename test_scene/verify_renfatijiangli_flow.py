@@ -6,6 +6,7 @@
 2. 活跃度档位领取：原写法 filtered_tiers=[x < hyd_num for x in TIERS] 生成布尔列表，
    随后把布尔值当档位号拼进元素名（"活跃度-True"/"活跃度-False"）。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -41,7 +42,7 @@ class _FakeOperationer:
 
 
 def _make_task(ocr_map):
-    task = object.__new__(RenFaTieJiangLi)
+    task = bare_new(RenFaTieJiangLi)
     task.logger = logging.getLogger("verify.rftjl.flow")
     task.all_tasks = False
     task.all_activations = False

@@ -20,6 +20,7 @@
 
 运行：.venv\\Scripts\\python.exe -X utf8 test_scene\\verify_known_scene_return.py
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -111,7 +112,7 @@ class _Task(BaseTask):
 
 def _make_task(scene_name, scenes=(TRANSIT_SCENE, SOURCE_SCENE), path=None,
                next_scene=None, with_graph=True, **attrs):
-    task = object.__new__(_Task)
+    task = bare_new(_Task)
     task.task_name = "编号任务"
     task.tz_info = TZ
     task.logger = logging.getLogger(LOG)

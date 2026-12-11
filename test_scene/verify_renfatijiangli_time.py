@@ -7,6 +7,7 @@
 - 周维度窗口必须保留：BaseTask._handle_initialization 会用 _get_execute_window 校验
   配置里的下次执行时间，"下周一 5:01" 只能在下一周期窗口内被判为合法，否则会被清掉。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -35,7 +36,7 @@ MON2_0501 = datetime(2026, 9, 21, 5, 1, tzinfo=_TZ)
 
 def _make_task(all_tasks=False, all_activations=False):
     """构造只含时间计算所需属性的任务实例（不跑 __init__）"""
-    task = object.__new__(RenFaTieJiangLi)
+    task = bare_new(RenFaTieJiangLi)
     task.logger = logging.getLogger("verify.rftjl")
     task.tz_info = _TZ
     task.last_run_time = THU_1400
@@ -121,7 +122,7 @@ class FlagsDefaultTest(unittest.TestCase):
     """未执行过 run() 的路径：类属性默认 False → 日周期，且不报 AttributeError"""
 
     def test_flags_default_to_false_before_run(self):
-        task = object.__new__(RenFaTieJiangLi)
+        task = bare_new(RenFaTieJiangLi)
         task.logger = logging.getLogger("verify.rftjl")
         task.tz_info = _TZ
         task.last_run_time = THU_1400

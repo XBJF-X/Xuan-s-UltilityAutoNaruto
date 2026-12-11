@@ -9,6 +9,7 @@
 """
 
 from __future__ import annotations
+from _factories import bare_new
 
 import sys
 import threading
@@ -567,7 +568,7 @@ class SerialRecoveryRegressionTest(unittest.TestCase):
     def _service(self):
         logger = _Logger()
         service = _FakeService(logger)
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.serial = "emulator-5554"
 
         class _Control:

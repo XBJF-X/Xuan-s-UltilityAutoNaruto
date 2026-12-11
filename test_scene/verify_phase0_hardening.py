@@ -14,6 +14,7 @@
 5. **MiJingTanXian 单参数异常**：`TaskCompleted` 只接受 1 个参数，旧实现传 2 个会抛
    TypeError 被误判成"未捕获异常"。
 """
+from _factories import bare_new
 import configparser
 import logging
 import os
@@ -150,7 +151,7 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
     def _scan_scheduler(self, scan_impl, scan_interval):
         from backend.services.scheduler_service import SchedulerService
 
-        sched = object.__new__(SchedulerService)
+        sched = bare_new(SchedulerService)
         sched.running = True
         sched.logger = logging.getLogger("verify_scan_loop")
         sched.config = self._FakeConfig({"扫描间隔": scan_interval})
@@ -203,7 +204,7 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
         """超时监视器：代码常量异常时降级默认值，不终止线程（配置不能再覆盖）。"""
         from backend.services import watchdog_service as wd_mod
 
-        dog = object.__new__(wd_mod.TimeoutWatchdog)
+        dog = bare_new(wd_mod.TimeoutWatchdog)
         dog.logger = logging.getLogger("verify_watchdog_loop")
         dog._running = True
         dog._lock = __import__("threading").Lock()

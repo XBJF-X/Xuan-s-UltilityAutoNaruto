@@ -10,6 +10,7 @@
 6. 不在队列中的任务被指定时间 → 仅告警、不抛异常；
 7. BaseTask._activate_another_task 的 next_execute_time/delay 透传与默认立即执行。
 """
+from _factories import bare_new
 import logging
 import os
 import shutil
@@ -169,7 +170,7 @@ class ScheduledActivationTest(unittest.TestCase):
 
     def _make_task_stub(self):
         from backend.core.legacy.Task.MeiRiFenXiang import MeiRiFenXiang
-        task = object.__new__(MeiRiFenXiang)
+        task = bare_new(MeiRiFenXiang)
         task.logger = logging.getLogger("verify.task")
         task.tz_info = _TZ
         recorder = unittest.mock.Mock()

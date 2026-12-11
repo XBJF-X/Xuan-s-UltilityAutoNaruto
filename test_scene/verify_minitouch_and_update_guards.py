@@ -11,6 +11,7 @@
 
 全部不访问网络、不触碰真实 adb/模拟器。
 """
+from _factories import bare_new
 import hashlib
 import logging
 import os
@@ -58,7 +59,7 @@ class _FakeDevice:
 
 
 def _make_minitouch(device):
-    mt = object.__new__(mt_module.MiniTouch)
+    mt = bare_new(mt_module.MiniTouch)
     mt.serial = "emulator-5560"
     mt.logger = logging.getLogger("test.minitouch.path")
     mt_module.adb = SimpleNamespace(device=lambda serial: device)
@@ -106,7 +107,7 @@ class MiniTouchPathTest(unittest.TestCase):
                  f"缺少 minidevice（{_MT_IMPORT_ERROR}）：MiniTouch 恢复用例无法导入被测模块")
 class MiniTouchRecoveryTest(unittest.TestCase):
     def test_recover_now_forces_reconnect(self):
-        mt = object.__new__(mt_module.MiniTouch)
+        mt = bare_new(mt_module.MiniTouch)
         calls = []
         mt._reconnect = lambda force=False: (calls.append(force), True)[1]
         self.assertTrue(mt.recover_now())
@@ -120,7 +121,7 @@ class ControlManagerRecoverTest(unittest.TestCase):
     def test_prefers_existing_control_recover_now(self):
         from backend.core.legacy.Control.ControlManager import ControlManager
 
-        manager = object.__new__(ControlManager)
+        manager = bare_new(ControlManager)
         manager.logger = logging.getLogger("test.control.recover")
         calls = []
 
@@ -137,7 +138,7 @@ class ControlManagerRecoverTest(unittest.TestCase):
     def test_falls_back_to_reconnect(self):
         from backend.core.legacy.Control.ControlManager import ControlManager
 
-        manager = object.__new__(ControlManager)
+        manager = bare_new(ControlManager)
         manager.logger = logging.getLogger("test.control.recover")
         calls = []
 

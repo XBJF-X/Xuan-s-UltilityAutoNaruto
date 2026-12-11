@@ -14,6 +14,7 @@
 运行：.venv\\Scripts\\python.exe -X utf8 test_scene\\verify_ocr_robustness.py
 （全部通过打印 "ALL PASS (n 项)"；任一断言失败抛 AssertionError）
 """
+from _factories import bare_new
 import copy
 import logging
 import os
@@ -148,7 +149,7 @@ check(_single.first().text == "12" and _single.best().score == 0.9
 
 # ==================== [3] ocr_recognize 恒返回 OcrResultList ====================
 print("[3] Operationer.ocr_recognize 恒返回 OcrResultList")
-_op = object.__new__(Operationer)
+_op = bare_new(Operationer)
 _op.task_name = "verify"
 _op.logger = logging.getLogger("verify.ocr")
 _op.current_scene = None
@@ -316,7 +317,7 @@ class _FakeOperationer:
 
 
 def _make_mjtx_task(operationer):
-    task = object.__new__(MiJingTanXian)
+    task = bare_new(MiJingTanXian)
     task.logger = logging.getLogger("verify.mjtx")
     task.operationer = operationer
     task.fighting = False

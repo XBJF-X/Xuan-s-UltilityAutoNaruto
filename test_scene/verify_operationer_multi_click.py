@@ -5,6 +5,7 @@
 2. OCR 相关 match_text 新增 full_match（默认 False）：全字匹配（去首尾空白后完全相等）；
 3. 两者需相互兼容（同一元素同时开启时都要生效）。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -60,7 +61,7 @@ def _coordinate_element(x=100, y=200):
 
 def _make_operationer(match_coordinates=None, ocr_results=None):
     """构造仅含测试所需依赖的 Operationer（不跑 __init__）"""
-    op = object.__new__(Operationer)
+    op = bare_new(Operationer)
     op.task_name = "verify"
     op.logger = logging.getLogger("verify.operationer")
     op.stop_event = threading.Event()

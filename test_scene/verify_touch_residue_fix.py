@@ -20,6 +20,7 @@
 
 全部使用假 adb / 假 minitouch 核心，不连接真实设备。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -257,7 +258,7 @@ class _FakeCore:
 
 def _make_minitouch(core=None, serial="emulator-5560", max_contacts=4):
     """构造不经真实设备初始化的 MiniTouch 实例"""
-    mt = object.__new__(mt_module.MiniTouch)
+    mt = bare_new(mt_module.MiniTouch)
     mt.logger = LOG
     mt.serial = serial
     mt.max_contacts = max_contacts
@@ -469,7 +470,7 @@ class _FakeControlManagerForClicker:
 
 
 def _make_clicker():
-    clicker = object.__new__(Clicker)
+    clicker = bare_new(Clicker)
     clicker.logger = LOG
     clicker.device_serial = "emulator-5560"
     clicker.last_minitouch_create_time = time.perf_counter()
@@ -634,7 +635,7 @@ class ControlManagerSwitchTest(unittest.TestCase):
     """P1：切换控制模式前先抬起旧实例触点"""
 
     def _make_manager(self, current):
-        cm = object.__new__(ControlManager)
+        cm = bare_new(ControlManager)
         cm.logger = LOG
         cm.config = types.SimpleNamespace(set_config=lambda *a, **k: None)
         cm.control_mode = ControlMode.MiniTouch
@@ -721,7 +722,7 @@ class SchedulerResidueTest(unittest.TestCase):
         self.log = []
 
     def _make_service(self):
-        svc = object.__new__(SchedulerService)
+        svc = bare_new(SchedulerService)
         svc.logger = LOG
         svc.config = types.SimpleNamespace(get_config=lambda key, default=None: "emulator-5560")
         svc._lock = threading.Lock()

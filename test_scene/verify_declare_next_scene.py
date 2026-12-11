@@ -26,6 +26,7 @@
 
 运行：.venv\\Scripts\\python.exe -X utf8 test_scene\\verify_declare_next_scene.py
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -140,7 +141,7 @@ class _Task(BaseTask):
 
 def _make_task(names, scenes=(SCENE_A, SCENE_B, SCENE_C), path=None,
                handlers=None, with_graph=True):
-    task = object.__new__(_Task)
+    task = bare_new(_Task)
     task.task_name = "编号任务"
     task.tz_info = TZ
     task.logger = logging.getLogger(LOG)
@@ -403,7 +404,7 @@ class LegacyTaskRegressionTest(unittest.TestCase):
     """既有先例（XiaoHaoTiLi 的「设 next_scene 再 return False」）行为不变。"""
 
     def _task(self, order, progress, check=True):
-        task = object.__new__(XiaoHaoTiLi)
+        task = bare_new(XiaoHaoTiLi)
         task.logger = logging.getLogger(LOG)
         task.execute_order = list(order)
         task.execute_progress = progress

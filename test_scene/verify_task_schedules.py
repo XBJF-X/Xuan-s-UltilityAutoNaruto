@@ -10,6 +10,7 @@
 赛季胜场(月窗口)、巅峰对决/天地战场/要塞争夺战(周固定时段，受叛忍参数影响)、
 叛忍来袭(多窗口，依赖其它任务参数)、消耗体力(默认日窗口)。
 """
+from _factories import bare_new
 import os
 import sys
 import unittest
@@ -60,7 +61,7 @@ class FakeConfig:
 def make_task(task_cn_name, params=None, last_run=None):
     """构造只含排期所需属性的任务实例（不跑 __init__，避免设备/配置依赖）。"""
     cls = TASK_TYPE_MAP[task_cn_name]
-    obj = object.__new__(cls)
+    obj = bare_new(cls)
     obj.tz_info = TZ
     obj.task_name = task_cn_name
     obj.config = FakeConfig(params)
@@ -346,7 +347,7 @@ class SchedulerSnapshotTest(unittest.TestCase):
         from backend.core.scheduler.state import SchedulerState
         from backend.services.scheduler_service import SchedulerService
 
-        svc = object.__new__(SchedulerService)     # 不跑 __init__（避免设备初始化）
+        svc = bare_new(SchedulerService)     # 不跑 __init__（避免设备初始化）
         svc.state = SchedulerState()
         svc._sync_task_state(make_task("修行之路"))
         entry = svc.state.get_tasks()[0]

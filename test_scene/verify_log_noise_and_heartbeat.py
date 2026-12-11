@@ -21,6 +21,7 @@ B. 心跳语义（v0.18）
  6. 冻结期间连续两帧已知场景才解冻（单帧防抖）；
  7. `BaseTask.transition()` 的心跳兜底只提示一次，且不影响任务流程（不静默）。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -64,7 +65,7 @@ class _FakeTask:
 
 
 def _make_operationer():
-    op = object.__new__(Operationer)
+    op = bare_new(Operationer)
     op.logger = logging.getLogger(LOG)
     op.task_name = "编号任务"
     return op

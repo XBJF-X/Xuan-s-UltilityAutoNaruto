@@ -13,6 +13,7 @@
 4. 程序退出清理入口存在（`shutdown_all_schedulers`）；
 5. `SchedulerService.stop()` 会等待任务执行线程（`_join_task_threads`）。
 """
+from _factories import bare_new
 import inspect
 import logging
 import os
@@ -173,7 +174,7 @@ class StopJoinsTaskThreadsTest(unittest.TestCase):
         import time as _time
         from backend.services.scheduler_service import SchedulerService
 
-        sched = object.__new__(SchedulerService)
+        sched = bare_new(SchedulerService)
         sched.logger = logging.getLogger("verify_join")
 
         class _Task:
@@ -196,7 +197,7 @@ class StopJoinsTaskThreadsTest(unittest.TestCase):
         import threading
         from backend.services.scheduler_service import SchedulerService
 
-        sched = object.__new__(SchedulerService)
+        sched = bare_new(SchedulerService)
         sched.logger = logging.getLogger("verify_join2")
         holder = {}
 

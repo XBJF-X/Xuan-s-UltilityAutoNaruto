@@ -16,6 +16,7 @@
   D. /utils/version 与 check-update 顶层 local_version（伪响应，不访问真实网络）
   E. 前端 UpdateDialog.vue / client.ts 的版本展示接线
 """
+from _factories import bare_new
 import asyncio
 import json
 import logging
@@ -104,7 +105,7 @@ class _FakeRemainTimes:
 
 
 def _make_task(cls, params=None, click_results=None, ocr_map=None):
-    task = object.__new__(cls)
+    task = bare_new(cls)
     task.logger = logging.getLogger("verify.consume")
     task.task_name = GOUMAI_TASK if cls is GouMaiTiLi else YI_LE_TASK
     task.config = _FakeConfig(params)

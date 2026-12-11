@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """v0.19 状态枚举/会话对象回归：设备健康、连点、OCR 租约、预览会话。"""
 from __future__ import annotations
+from _factories import bare_new
 
 import sys
 import threading
@@ -22,7 +23,7 @@ from backend.runtime import ocr_runtime as rt  # noqa: E402
 
 class DeviceHealthTest(unittest.TestCase):
     def test_health_is_derived_from_single_ready_check(self):
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.init_error = ""
         device.control_manager = type("C", (), {"ready": True})()
         device.screen_manager = type("S", (), {"ready": True})()
@@ -35,7 +36,7 @@ class DeviceHealthTest(unittest.TestCase):
 
 class ControlStateTest(unittest.TestCase):
     def test_control_state_derives_ready(self):
-        manager = object.__new__(ControlManager)
+        manager = bare_new(ControlManager)
         manager._control_lock = threading.RLock()
         manager.current_control = None
         self.assertIs(manager.state, ControlState.EMPTY)
@@ -50,7 +51,7 @@ class ControlStateTest(unittest.TestCase):
 
 class MiniTouchStateTest(unittest.TestCase):
     def test_state_derives_ready(self):
-        touch = object.__new__(MiniTouch)
+        touch = bare_new(MiniTouch)
         touch._released = False
         touch._mt_core = object()
         self.assertIs(touch.state, MiniTouchState.READY)
@@ -65,7 +66,7 @@ class MiniTouchStateTest(unittest.TestCase):
 
 class ClickerStateTest(unittest.TestCase):
     def test_state_follows_running_and_session(self):
-        clicker = object.__new__(Clicker)
+        clicker = bare_new(Clicker)
         clicker.running = False
         clicker._session = None
         clicker._state_lock = threading.Lock()

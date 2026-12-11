@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """批 1 回归：ResourceDBManager 单一释放出口（2026-12 架构审阅 A2）。"""
 from __future__ import annotations
+from _factories import bare_new
 
 import sys
 import unittest
@@ -30,7 +31,7 @@ class ResourceDisposeTest(unittest.TestCase):
         ResourceDBManager._instance = self.saved
 
     def test_dispose_engine_releases_instance_engine(self):
-        inst = object.__new__(ResourceDBManager)
+        inst = bare_new(ResourceDBManager)
         engine = _FakeEngine()
         inst.engine = engine
         ResourceDBManager._instance = inst

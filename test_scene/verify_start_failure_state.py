@@ -6,6 +6,7 @@
 ``self.running=False``，没有清 ``TaskStateStore`` 的 running 快照。
 """
 from __future__ import annotations
+from _factories import bare_new
 
 import logging
 import sys
@@ -40,7 +41,7 @@ class _Store:
 
 
 def _service(store, outcome):
-    svc = object.__new__(SchedulerService)
+    svc = bare_new(SchedulerService)
     svc._life_lock = threading.Lock()
     svc._start_thread = None
     svc._stop_thread = None

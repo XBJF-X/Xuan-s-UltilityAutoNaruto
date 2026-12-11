@@ -25,6 +25,7 @@
 6. 兼容：任务对象无 probe_execute_window（旧 stub）/ 探测抛异常 → 按原行为激活并留痕；
 7. 真实整合：PanRenLaiXi + 天地战场"21:N 后执行叛忍"参数在周三 21:30 / 22:30 的结论。
 """
+from _factories import bare_new
 import json
 import logging
 import os
@@ -87,7 +88,7 @@ class _AnyTimeTask(BaseTask):
 
 def _bare_task(cls, config=None, last_run_time=None):
     """构造"只跑排期逻辑"的任务对象（不执行 __init__，避免设备/配置等重依赖）。"""
-    task = object.__new__(cls)
+    task = bare_new(cls)
     task.tz_info = _TZ
     task.config = config or _FakeConfig()
     task.last_run_time = last_run_time or _day(0, 12, 0)

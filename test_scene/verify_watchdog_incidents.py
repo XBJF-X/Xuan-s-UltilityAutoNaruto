@@ -15,6 +15,7 @@
 7. 恢复门闩：并发进入被拒绝；`ScanLoop.scan` 在恢复期间不启动新任务；
 8. 心跳语义：未知场景累计、已知场景清零。
 """
+from _factories import bare_new
 import logging
 import sys
 import unittest
@@ -430,7 +431,7 @@ class GateTest(unittest.TestCase):
     def test_real_service_gate(self):
         from backend.services.scheduler_service import SchedulerService
         import threading
-        service = object.__new__(SchedulerService)
+        service = bare_new(SchedulerService)
         service._lock = threading.Lock()
         service._recovery_in_progress = False
         self.assertTrue(service.begin_recovery())

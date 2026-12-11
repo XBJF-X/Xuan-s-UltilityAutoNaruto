@@ -12,6 +12,7 @@
 
 不依赖 TestClient（当前 venv 没有 httpx）。
 """
+from _factories import bare_new
 import logging
 import sys
 import threading
@@ -40,7 +41,7 @@ class _FakeStore:
 
 
 def _fake_service() -> tuple[SchedulerService, _FakeStore]:
-    svc = object.__new__(SchedulerService)          # 绕过 __init__（不需要真配置）
+    svc = bare_new(SchedulerService)          # 绕过 __init__（不需要真配置）
     svc._life_lock = threading.Lock()
     svc._start_thread = None
     svc._stop_thread = None

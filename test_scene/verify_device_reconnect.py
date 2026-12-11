@@ -6,6 +6,7 @@
 本脚本全部离线，用 Mock 驱动。
 """
 from __future__ import annotations
+from _factories import bare_new
 
 import os
 import sys
@@ -30,7 +31,7 @@ def _logger():
 
 class DeviceReconnectRegressionTest(unittest.TestCase):
     def _device(self, *, screen_ok=True, control_ok=True, caps=None):
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.logger = _logger()
         device.screen_manager = mock.Mock()
         device.screen_manager.recreate.return_value = screen_ok

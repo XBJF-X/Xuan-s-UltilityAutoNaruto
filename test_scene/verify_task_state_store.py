@@ -8,9 +8,10 @@
 3. 推送顺序：先回调既有构造参数 `on_snapshot`（WS 契约不变），再通知订阅者；
 4. 订阅式接口：`subscribe_snapshot` / `unsubscribe_snapshot` / `subscribe_status` /
    `subscribe_task_state`，单个订阅者抛异常不影响其它订阅者与调度流程；
-5. **懒加载 + `object.__new__` 兼容**：绕过 `__init__` 构造的服务也能取到 store/state
+5. **懒加载 + `bare_new` 兼容**：绕过 `__init__` 构造的服务也能取到 store/state
    （HEAVY 脚本 `verify_touch_residue_fix.py` 就是这种构造方式）。
 """
+from _factories import bare_new
 import logging
 import sys
 import types
@@ -44,8 +45,8 @@ class _FakeQueue:
 
 
 def _bare_service(tasks=None) -> SchedulerService:
-    """用 object.__new__ 构造（与 HEAVY 脚本同款），只补 store 需要的最小依赖"""
-    svc = object.__new__(SchedulerService)
+    """用 bare_new 构造（与 HEAVY 脚本同款），只补 store 需要的最小依赖"""
+    svc = bare_new(SchedulerService)
     svc.logger = logging.getLogger("verify_task_state_store")
     svc.task_queue = _FakeQueue(tasks)
     return svc

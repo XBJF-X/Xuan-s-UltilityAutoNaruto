@@ -7,6 +7,7 @@
 
 用户给的方案：30ms 内复用同一次截图。这里钉住该窗口、序号单调与跨配置隔离。
 """
+from _factories import bare_new
 import sys
 import time
 import unittest
@@ -82,7 +83,7 @@ class DeviceReuseTest(unittest.TestCase):
                 calls.append(1)
                 return object()
 
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.config_id = "Config_hub_test"
         device.screen_manager = _Screen()
         device.frame_sink = None
@@ -108,7 +109,7 @@ class DeviceReuseTest(unittest.TestCase):
     def test_no_screen_manager_returns_none(self):
         from backend.core.legacy.Device import Device
 
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.config_id = "Config_x"
         device.screen_manager = None
         self.assertIsNone(device.screen_cap())

@@ -13,6 +13,7 @@
 """
 
 from __future__ import annotations
+from _factories import bare_new
 
 import sys
 import tempfile
@@ -151,7 +152,7 @@ class SaveHelperTest(unittest.TestCase):
 
 class TaskBehaviourTest(unittest.TestCase):
     def _task(self, enabled, operationer=None, config=None, logger=None):
-        task = object.__new__(MeiRiFenXiang)
+        task = bare_new(MeiRiFenXiang)
         task.task_name = "每日分享"
         task.config = config or _Config(enabled=enabled)
         task.operationer = operationer or _Operationer()

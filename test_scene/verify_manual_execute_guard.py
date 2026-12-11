@@ -25,6 +25,7 @@
 7. API 层：`?force=true` 透传为 `ignore_window`，响应体原样返回后端结果；
 8. 前端接线：`client.ts` 带 force 参数、`Dashboard.vue` 提示原因 + 二次确认。
 """
+from _factories import bare_new
 import json
 import logging
 import os
@@ -105,7 +106,7 @@ class _TaskConfig:
 
 def _make_task(cls, name="天地战场", enabled=True, next_ts=0):
     """构造只跑排期/调度逻辑的真实任务对象（不执行 __init__，避免设备等重依赖）"""
-    task = object.__new__(cls)
+    task = bare_new(cls)
     task.task_name = name
     task.logger = logging.getLogger("verify.task")
     task.tz_info = _TZ

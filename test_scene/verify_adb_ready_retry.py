@@ -16,6 +16,7 @@
 - `StartOutcome`：已在运行返回 already_running（而不是普通的"失败"）；
 - `Device` 判空：截图实例构造失败时 device_ready/screen_cap 不抛 AttributeError。
 """
+from _factories import bare_new
 import asyncio
 import logging
 import subprocess
@@ -297,7 +298,7 @@ class StartOutcomeTest(unittest.TestCase):
     def test_already_running_is_not_reported_as_failure(self):
         from backend.services.scheduler_service import SchedulerService
 
-        sched = object.__new__(SchedulerService)
+        sched = bare_new(SchedulerService)
         sched._lock = threading.Lock()
         sched.running = True
         outcome = sched.start_with_outcome()
@@ -376,7 +377,7 @@ class DeviceGuardTest(unittest.TestCase):
 
     def _device(self):
         from backend.core.legacy.Device import Device
-        device = object.__new__(Device)
+        device = bare_new(Device)
         device.control_manager = None
         device.screen_manager = None
         return device

@@ -11,6 +11,7 @@
    - 未识别到 → 传空包名（由 close_share_app_background 告警跳过）；
    - 采样必须在 app_start 之前（否则会把游戏包名当成分享目标）。
 """
+from _factories import bare_new
 import logging
 import os
 import sys
@@ -57,7 +58,7 @@ class DeviceStopTest(unittest.TestCase):
     """① Device 层：停包能力与前台包名读取"""
 
     def _make_device(self, current_app_result):
-        dev = object.__new__(Device)
+        dev = bare_new(Device)
         dev.package_name = GAME
         dev.logger = logging.getLogger("verify.device")
         dev.control_manager = types.SimpleNamespace(
@@ -100,7 +101,7 @@ class AdbForceStopTest(unittest.TestCase):
     @unittest.skipIf(MiniTouch is None,
                      f"缺少 minidevice（{_MT_IMPORT_ERROR}）：无法导入 MiniTouch")
     def test_minitouch_delegates_to_adb_device(self):
-        mt = object.__new__(MiniTouch)
+        mt = bare_new(MiniTouch)
         rec = _Recorder()
         mt.adb = types.SimpleNamespace(app_stop=rec)  # adbutils AdbDevice
         mt.app_stop(QQ)
@@ -124,7 +125,7 @@ class CloseShareAppTest(unittest.TestCase):
     """③ Operationer.close_share_app_background 判定分支"""
 
     def _make_operationer(self, param_value=True, use_default=False):
-        op = object.__new__(Operationer)
+        op = bare_new(Operationer)
         op.task_name = "每日分享"
         op.logger = logging.getLogger("verify.op")
         if use_default:
@@ -209,7 +210,7 @@ class ShareFlowTest(unittest.TestCase):
     FRONT_FLAGS = [False, False]
 
     def _run_flow(self, task_cls, scene, packages, front_flags=None):
-        task = object.__new__(task_cls)
+        task = bare_new(task_cls)
         task.logger = logging.getLogger("verify.task")
         task.operationer = _FakeOperationer(
             self.FRONT_FLAGS if front_flags is None else front_flags, packages)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """模拟器运行时状态 API 回归（LD sysboot / 基类回退）。"""
 from __future__ import annotations
+from _factories import bare_new
 
 import logging
 import os
@@ -32,7 +33,7 @@ class EmulatorStateTest(unittest.TestCase):
             supported=True, present=True, booted=False, window_ready=True).ready)
 
     def test_ld_uses_sysboot_and_pid(self):
-        ld = object.__new__(LD)
+        ld = bare_new(LD)
         ld.config = _Config({"雷电实例索引": 3})
         ld.logger = logging.getLogger("verify.emulator_state")
         ld._get_emu_list = lambda: [

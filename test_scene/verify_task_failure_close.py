@@ -14,6 +14,7 @@
 7. API：`GET task-failures` / `POST .../dismiss` 的空实例降级与透传；
 8. 前端接线：`TaskAlertBanner.vue`、Dashboard 过滤 + 重启按钮、schedulerApi 端点。
 """
+from _factories import bare_new
 import asyncio
 import logging
 import sys
@@ -157,7 +158,7 @@ class FailureStoreTest(unittest.TestCase):
 
 def _make_scheduler_service():
     """最小 SchedulerService：只装配错误处置路径需要的属性。"""
-    svc = object.__new__(SchedulerService)
+    svc = bare_new(SchedulerService)
     svc.logger = _logger("verify.sched")
     svc.config = SimpleNamespace(config_type="持久")
     svc.run_once = False

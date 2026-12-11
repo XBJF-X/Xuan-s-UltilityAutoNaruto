@@ -4,6 +4,7 @@
 运行：.venv\\Scripts\\python.exe test_scene\\verify_ocr_cpu_fallback.py
 （全部通过打印 "ALL PASS (n 项)"；任一失败抛出 AssertionError）
 """
+from _factories import bare_new
 import sys
 import logging
 import tempfile
@@ -44,7 +45,7 @@ class _FakeEngine:
 
 
 def _make_instance(engine: _FakeEngine, cpu_fallback: bool = False) -> OnnxOcr:
-    inst = object.__new__(OnnxOcr)
+    inst = bare_new(OnnxOcr)
     inst.logger = logging.getLogger("verify-ocr-cpu-fallback")
     inst.logger.setLevel(logging.CRITICAL)  # 静默测试日志
     inst.engine = engine
