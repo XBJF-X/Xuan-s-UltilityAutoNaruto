@@ -108,7 +108,8 @@ def _make_attrs(task, config=None, save_recorder=None, force=False, ignore=False
     task.logger = logging.getLogger("verify.task")
     task.last_run_time = datetime.now(TZ)
     task.create_time = datetime.now(TZ)
-    task.current_status = 2
+    from backend.core.task_state import TaskStatus
+    task.status = TaskStatus.WAITING
     task.bool_click = False
     task.force_execute_now = force
     task.ignore_time_window = ignore

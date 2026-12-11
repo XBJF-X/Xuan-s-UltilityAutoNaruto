@@ -337,8 +337,7 @@ class BaseTask(DefaultTransitionHandlers):
         # 任务信息
         self.create_time = datetime.datetime.now(self.tz_info)
         self.last_run_time = datetime.datetime.now(self.tz_info)
-        # v0.19：任务状态唯一源（TaskStatus 枚举 + 失败详情）；current_status
-        # 仅保留为旧整数协议兼容属性。
+        # v0.19/E5：任务状态唯一源（TaskStatus 枚举 + 失败详情）。
         self._runtime_state = TaskRuntimeState()
         self.config = config
         self._execution_thread = None
@@ -406,7 +405,7 @@ class BaseTask(DefaultTransitionHandlers):
 
     @property
     def status(self) -> TaskStatus:
-        """任务生命周期状态（枚举，唯一写入口经 status/current_status setter）。"""
+        """任务生命周期状态（枚举，唯一写入口经 status）。"""
         return self._ensure_runtime_state().status
 
     @status.setter
@@ -417,15 +416,6 @@ class BaseTask(DefaultTransitionHandlers):
         if status is not TaskStatus.FAILED:
             state.failure = None
             state.last_error = ""
-
-    @property
-    def current_status(self) -> int:
-        """旧整数协议（0 执行 / 1 就绪 / 2 等待 / 3 失败 / 4 禁用）。"""
-        return int(self._ensure_runtime_state().status)
-
-    @current_status.setter
-    def current_status(self, value) -> None:
-        self.status = value
 
     @property
     def failed(self) -> bool:
@@ -479,7 +469,7 @@ class BaseTask(DefaultTransitionHandlers):
                      f"任务连点优先级:{self.click_priority},"
                      f"任务当前优先级:{self.current_priority},"
                      f"是否启用:{self.is_activated},"
-                     f"任务状态:{self.current_status},"
+                     f"任务状态:{self.status.name},"
                      f"下次执行时间:{self.next_execute_time}")
         return info_text
 

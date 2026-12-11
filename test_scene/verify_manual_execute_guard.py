@@ -25,7 +25,6 @@
 7. API 层：`?force=true` 透传为 `ignore_window`，响应体原样返回后端结果；
 8. 前端接线：`client.ts` 带 force 参数、`Dashboard.vue` 提示原因 + 二次确认。
 """
-import asyncio
 import json
 import logging
 import os
@@ -42,6 +41,7 @@ logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
+from backend.core.task_state import TaskStatus
 from backend.core.legacy.Task.BaseTask import BaseTask  # noqa: E402
 from backend.core.legacy.Task.schedule import Custom, Window  # noqa: E402
 from backend.services.scheduler_service import (  # noqa: E402
@@ -114,7 +114,7 @@ def _make_task(cls, name="天地战场", enabled=True, next_ts=0):
     task.create_time = datetime.now(_TZ)
     task.__dict__["_bound_schedule"] = type(task).schedule.bind(
         task._build_schedule_context())
-    task.current_status = 2
+    task.status = TaskStatus.WAITING
     task.bool_click = False
     task.base_priority = 0
     task.click_priority = 0
@@ -193,7 +193,7 @@ class ManualExecuteGuardTest(unittest.TestCase):
         self.assertEqual(task.config.base["下次执行时间"], 0)
         self.assertEqual(task.config.writes, [])
         self.assertFalse(task.force_execute_now)
-        self.assertEqual(task.current_status, 2)
+        self.assertIs(task.status, TaskStatus.WAITING)
         self.assertTrue(task.config.base["是否启用"])
         self.assertTrue(any("手动立即执行被拒绝" in m
                             for m in self.captured.messages))

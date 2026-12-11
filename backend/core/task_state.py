@@ -69,4 +69,13 @@ class TaskRuntimeState:
         }
 
 
-__all__ = ["TaskStatus", "TaskRuntimeState"]
+def task_status(task, default: TaskStatus = TaskStatus.WAITING) -> TaskStatus:
+    """读取任务状态：只认 TaskStatus；测试桩仍保留的整数 current_status 仅在
+    没有 ``status`` 时作为兜底（批次 E5 迁移期）。"""
+    status = getattr(task, "status", None)
+    if isinstance(status, TaskStatus):
+        return status
+    return TaskStatus.from_value(getattr(task, "current_status", default))
+
+
+__all__ = ["TaskStatus", "TaskRuntimeState", "task_status"]

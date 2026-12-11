@@ -60,6 +60,19 @@ class _Queue:
         return self.tasks.get(name)
 
 
+class IntegerStatusProtocolGuardTest(unittest.TestCase):
+    def test_base_task_has_no_current_status_protocol(self):
+        root = Path(__file__).resolve().parent.parent
+        src = (root / "backend" / "core" / "legacy" / "Task"
+               / "BaseTask.py").read_text(encoding="utf-8")
+        self.assertNotIn("def current_status", src,
+                         "BaseTask 不应再暴露整数 current_status 协议")
+        from backend.core.task_state import TaskStatus, task_status
+        class _T:
+            status = TaskStatus.READY
+        self.assertIs(task_status(_T()), TaskStatus.READY)
+
+
 class TaskStateTest(unittest.TestCase):
     def test_runtime_state_failure(self):
         state = TaskRuntimeState()
@@ -83,7 +96,7 @@ class TaskStateTest(unittest.TestCase):
         self.assertEqual(queue.get_tasks_by_status(0), [task])
         self.assertTrue(queue.update_task_status("A", TaskStatus.READY))
         self.assertIs(task.status, TaskStatus.READY)
-        self.assertEqual(task.current_status, 1)
+        self.assertEqual(int(task.status), 1)
 
     def test_scan_skips_failed_task_without_alert_store(self):
         class _Svc:

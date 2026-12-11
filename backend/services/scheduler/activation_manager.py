@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from backend.core.task_state import TaskStatus
+from backend.core.task_state import TaskStatus, task_status as status_of
 from backend.services.scheduler.constants import SOURCE_ACTIVATION
 
 
@@ -105,7 +105,7 @@ class ActivationManager:
         self.config.set_task_base_config(task_name, "是否启用", False)
         task.force_execute_now = False
         if getattr(task, "status", TaskStatus.WAITING) is not TaskStatus.FAILED \
-                and getattr(task, "current_status", 2) != 2:
+                and status_of(task) is not TaskStatus.WAITING:
             # 兜底：避免任务停留在就绪队列导致后续仍被扫描到
             service._update_task_status(task_name, 2)
         service._sync_task_state(task)
@@ -138,7 +138,7 @@ class ActivationManager:
             if task is not None:
                 task.force_execute_now = False
                 if getattr(task, "status", TaskStatus.WAITING) is not TaskStatus.FAILED \
-                        and getattr(task, "current_status", 2) != 2:
+                        and status_of(task) is not TaskStatus.WAITING:
                     service._update_task_status(task_name, 2)
                 service._sync_task_state(task)
             restored.append(task_name)

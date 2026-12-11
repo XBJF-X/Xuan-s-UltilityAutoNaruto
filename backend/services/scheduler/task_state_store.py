@@ -22,7 +22,7 @@ import logging
 from typing import Any, Callable, List, Optional
 
 from backend.core.scheduler.state import SchedulerState
-from backend.core.task_state import TaskStatus
+from backend.core.task_state import TaskStatus, task_status
 
 
 class TaskStateStore:
@@ -59,7 +59,7 @@ class TaskStateStore:
         next_execute = getattr(task, "next_execute_time", None)
         status = getattr(task, "status", None)
         if not isinstance(status, TaskStatus):
-            status = TaskStatus.from_value(getattr(task, "current_status", 2))
+            status = task_status(task)
         failure = getattr(getattr(task, "_runtime_state", None), "failure", None)
         if hasattr(failure, "as_dict"):
             failure = failure.as_dict()

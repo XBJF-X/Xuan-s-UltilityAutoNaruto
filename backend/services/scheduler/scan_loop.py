@@ -29,6 +29,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from backend.core.task_state import TaskStatus, task_status as status_of
+
 
 class ScanLoop:
     """后台扫描循环与单轮扫描"""
@@ -49,11 +51,9 @@ class ScanLoop:
             task = service.task_queue.get_task(task_name)
         except Exception:
             task = None
-        status = getattr(task, "status", None)
-        if status is not None:
+        if task is not None:
             try:
-                from backend.core.task_state import TaskStatus
-                if status is TaskStatus.FAILED:
+                if status_of(task) is TaskStatus.FAILED:
                     return True
             except Exception:
                 pass
@@ -310,9 +310,9 @@ class ScanLoop:
                 continue
             # 预设任务按顺序立即执行：置位"忽略时间窗口"标记（不走窗口校验）
             task.ignore_time_window = True
-            if task.current_status == 2:
+            if status_of(task) is TaskStatus.WAITING:
                 service._update_task_status(task_name, 1)
-            if task.current_status == 1:
+            if status_of(task) is TaskStatus.READY:
                 service._update_task_status(task_name, 0)
                 task.force_execute_now = False  # 预设顺序执行，无需立即执行标记
                 self.logger.info(f"[预设顺序执行] 开始任务: {task_name}")
