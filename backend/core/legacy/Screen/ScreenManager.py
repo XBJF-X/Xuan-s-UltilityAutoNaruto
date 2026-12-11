@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Screen import Screen, ScreenMode
@@ -9,13 +10,34 @@ from backend.core.legacy.Screen.U2 import U2
 from backend.core.legacy.Screen.WindowCapture import WindowCapture
 
 
+@dataclass(frozen=True)
+class ScreenSelection:
+    """截图后端选择结果：配置模式与实际模式分离，回退不再静默。"""
+
+    requested: ScreenMode
+    active: ScreenMode | None = None
+    fallback: bool = False
+    error: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "requested": self.requested.name,
+            "active": self.active.name if self.active is not None else "",
+            "fallback": self.fallback,
+            "error": self.error,
+        }
+
+
 class ScreenManager:
     """截图实例管理器"""
 
     def __init__(self, config: Config, parent_logger=None):
         self.config = config
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
-        self.control_mode = ScreenMode(self.config.get_config('截图模式'))
+        self.requested_mode = ScreenMode(self.config.get_config('截图模式'))
+        # 兼容既有消费方：control_mode 表示当前实际生效的模式。
+        self.control_mode = self.requested_mode
+        self.selection = ScreenSelection(self.requested_mode)
         self.current_screen: Screen | None = self.create_screen_instance()
 
     @property
@@ -23,22 +45,35 @@ class ScreenManager:
         return (self.current_screen is not None) and self.current_screen.ready
 
     def create_screen_instance(self):
-        """根据模式创建对应的截图实例（含自动回退）"""
+        """根据模式创建截图实例；回退到 U2 时记录明确的 selection。"""
+        requested = self.requested_mode
         try:
-            screen = self._try_create(self.control_mode)
+            screen = self._try_create(requested)
             if screen and screen.ready:
+                self.control_mode = requested
+                self.selection = ScreenSelection(requested, requested)
                 return screen
 
-            # 配置的模式初始化失败，自动回退到 U2
-            self.logger.warning(
-                f"[{self.control_mode.name}] 初始化失败，自动回退到 U2 截图模式"
-            )
-            self.control_mode = ScreenMode.U2
+            reason = f"{requested.name} 初始化失败"
+            self.logger.warning("%s，回退到 U2 截图模式（仅本次运行）", reason)
             screen = self._try_create(ScreenMode.U2)
+            if screen and screen.ready:
+                self.control_mode = ScreenMode.U2
+                self.selection = ScreenSelection(requested, ScreenMode.U2, True, reason)
+            else:
+                self.control_mode = requested
+                self.selection = ScreenSelection(
+                    requested, None, True, f"{reason}；U2 回退也失败")
             return screen
         except Exception as e:
             self.logger.error(f"创建截图实例失败: {e}")
+            self.control_mode = requested
+            self.selection = ScreenSelection(requested, None, True, str(e))
             return None
+
+    def selection_snapshot(self) -> dict:
+        """截图后端选择快照（诊断/日志用）。"""
+        return self.selection.as_dict()
 
     def _try_create(self, mode: ScreenMode):
         """尝试创建指定模式的截图实例"""
