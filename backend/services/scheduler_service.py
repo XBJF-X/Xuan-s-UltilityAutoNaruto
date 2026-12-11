@@ -800,6 +800,18 @@ class SchedulerService:
                 return False
             if self.task_queue.get_tasks_by_status(1):
                 return False
+            # 与 IdleNotifier 的“告一段落”口径一致：1 小时内还有已启用排期，
+            # 说明这一段运行没有真正结束，不参与全局结束动作。
+            from datetime import datetime
+            from backend.services.scheduler.constants import IDLE_NOTIFY_THRESHOLD
+            now = datetime.now()
+            for task in self.task_queue.get_tasks_by_status(2):
+                if not getattr(task, "is_activated", False):
+                    continue
+                next_execute = getattr(task, "next_execute_time", None)
+                if (isinstance(next_execute, datetime)
+                        and next_execute <= now + IDLE_NOTIFY_THRESHOLD):
+                    return False
         except Exception:
             return False
         return True
