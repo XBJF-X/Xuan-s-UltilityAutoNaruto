@@ -121,6 +121,22 @@ class StateMachineTest(unittest.TestCase):
         self.assertIn("停止超时", state.get_status()["stop_error"])
 
 
+class StopSequenceGuardTest(unittest.TestCase):
+    def test_stop_sequence_has_no_duplicate_runtime_reset(self):
+        import inspect
+        from backend.services.scheduler.stop_sequence import StopSequence
+        src = inspect.getsource(StopSequence)
+        self.assertEqual(src.count("task_queue = service.task_queue.__class__()"), 1)
+        self.assertIn("_finish_lifecycle(\"stop\")", src)
+        self.assertNotIn("service.device = None\n        service.device = None", src)
+
+    def test_service_stop_delegates(self):
+        import inspect
+        from backend.services.scheduler_service import SchedulerService
+        src = inspect.getsource(SchedulerService.stop)
+        self.assertIn("stop_sequence.run", src)
+
+
 class SourceGuardTest(unittest.TestCase):
     def test_service_has_no_direct_running_writes(self):
         src = (ROOT / "backend" / "services" / "scheduler_service.py").read_text(

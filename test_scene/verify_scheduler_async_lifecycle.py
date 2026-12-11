@@ -288,6 +288,9 @@ class FrameworkStopLifecycleTest(unittest.TestCase):
     def test_stop_clears_stopping_lifecycle(self):
         stop_block = self.service_src.split("    def stop(", 1)[1].split(
             "    def get_status", 1)[0]
+        import inspect
+        from backend.services.scheduler.stop_sequence import StopSequence
+        stop_block = inspect.getsource(StopSequence._finish)
         self.assertIn('_finish_lifecycle("stop")', stop_block,
                       "直接调用 stop() 也必须清空 stopping，否则前端永远停在停止中")
 

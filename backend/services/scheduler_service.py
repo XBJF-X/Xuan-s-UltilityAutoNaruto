@@ -49,6 +49,8 @@ from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
 from backend.services.scheduler.recovery import RecoveryController
 # 阶段 4.7：任务状态存储（快照读写 + 推送 + 订阅）
 from backend.services.scheduler.task_state_store import TaskStateStore
+# 批次 A3：停止序列（显式步骤，消除 stop() 内重复清理）
+from backend.services.scheduler.stop_sequence import StopSequence
 # v0.18：任务/框架级错误记录（总览条幅 + 调度过滤）
 from backend.services.scheduler.failure_store import TaskFailureStore
 # 截图运行守卫（本次运行计数 / 完全重复画面跳过 / 超限提醒）
@@ -696,6 +698,11 @@ class SchedulerService:
         return self._collaborator("_device_readiness_instance", DeviceReadiness)
 
     @property
+    def stop_sequence(self) -> StopSequence:
+        """停止序列（批次 A3：固定步骤 + 单一收尾）"""
+        return self._collaborator("_stop_sequence_instance", StopSequence)
+
+    @property
     def game_ready_gate(self) -> GameReadyGate:
         """启动就绪门禁（批次 A：独立状态机）"""
         return self._collaborator("_game_ready_gate_instance",
@@ -1140,7 +1147,6 @@ class SchedulerService:
     def _run_stop(self, reason: str) -> None:
         try:
             self.stop(reason)
-            self._finish_lifecycle("stop")
         except Exception as e:
             self.logger.error("后台停止线程异常: %s", e, exc_info=True)
             self.state.fail_stop(f"{type(e).__name__}: {e}")
@@ -1506,145 +1512,8 @@ class SchedulerService:
             readiness.reset()
 
     def stop(self, reason: str = "") -> bool:
-        # 开始停止周期：清空“停止完成”事件，等真正收尾后再 set。
-        self._reset_stop_done()
-        # 启动线程还在跑就先等它收尾（最长 2s）：设备初始化不可中断，等不到也只告警
-        start_thread = self._start_thread
-        if start_thread is not None and start_thread.is_alive() \
-                and start_thread is not threading.current_thread():
-            start_thread.join(timeout=2.0)
-            if start_thread.is_alive():
-                self.logger.warning("启动线程仍在运行，继续执行停止流程（可能有竞争）")
-        with self._lock:
-            status = self.state.status
-            already_stopped = status not in (
-                SchedulerStatus.STARTING, SchedulerStatus.RUNNING,
-                SchedulerStatus.STOPPING)
-            if not already_stopped:
-                self.state.begin_stop("stop:begin", reason or "正在停止调度器…")
-                self.notify_run_state("stopping")
-                # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
-                self._recovery_in_progress = False
-        if already_stopped:
-            # 已经停过（IDLE/ERROR）→ 视为停止完成；STOPPING 说明另一个停止
-            # 流程正在进行，由它负责最终 set 事件。
-            if status is not SchedulerStatus.STOPPING:
-                self._mark_stop_done("")
-            return False
-        # 清空未处理的待激活任务登记（调度器已停止，无需再激活）
-        self._pending_activate_tasks.clear()
-        # 临时启用的任务必须在停机时**恢复原状态**：登记项 `False` 表示"原本未激活"，
-        # 而 `_restore_temp_activation` 只在"任务执行结束"回调里被调用；若调度器在
-        # 任务结束前被停止（用户手动停止 / 预设结束 / 程序退出），旧实现只 clear 登记
-        # 就把「是否启用=True」永远留在配置文件里 → 用户下次启动时该任务被正常调度，
-        # 属静默的配置副作用。这里在清登记前逐个恢复。
-        self._restore_all_temp_activations()
-
-        # 记录停止原因：显式传入优先；未传入时按执行模式给默认值
-        if reason:
-            self._stop_reason = reason
-        elif not self._stop_reason:
-            self._stop_reason = "预设执行完毕" if self.run_once else "用户手动停止"
-
-        # 记录调度器停止横幅（停止时间 / 运行时长 / 停止原因），便于反馈筛选定位
-        duration = ""
-        if self.started_at:
-            duration = str(datetime.now() - self.started_at)
-        self.logger.info("\n".join([
-            "=" * 56,
-            "调度器停止",
-            f"停止时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"运行时长: {duration}",
-            f"停止原因: {self._stop_reason}",
-            "=" * 56,
-        ]))
-        self.started_at = None
-        self._stop_reason = ""
-
-        self.logger.info("正在停止调度器...")
-        self._set_phase("stop", "stop:tasks", "正在停止运行中的任务…")
-
-        # 停止所有正在运行的任务（与原版一致）
-        running_tasks = self.task_queue.get_tasks_by_status(0)
-        for task in running_tasks:
-            self.executor.stop_task(task)
-        # 先等连点线程真正退出，再释放控制实例（v0.17.46）：否则在途的 multi_tap
-        # 批次会被「抬起命令 + 杀进程」打断，设备端 slot 永久停在按下态，
-        # 之后任何一次点击都会同时触发所有预设连点坐标。
-        self._set_phase("stop", "stop:clicker", "正在等待连点线程退出…")
-        for task in running_tasks:
-            self._wait_clicker_stopped(task)
-
-        # 再等任务执行线程收尾（v0.17.61）：旧实现从不 join，任务线程可能在
-        # `operationer` 内继续跑，而下面已经把设备/控制实例 release 并置 None ——
-        # 告警派生的脱困线程也会对已释放的设备继续下命令。这里给一个**共享预算**，
-        # 超时只告警不阻塞退出（daemon 线程会随进程结束）。
-        self._set_phase("stop", "stop:threads", "正在等待任务线程收尾…")
-        self._join_task_threads(running_tasks, timeout=5.0)
-
-        # 连点引擎是按设备全局单例、线程长驻（v0.17.60），必须在释放控制实例
-        # **之前**显式关闭：否则引擎线程会在 socket 被 release 后继续尝试投递，
-        # 且该设备的下一次调度会复用一个持有已失效控制实例的引擎。
-        self._set_phase("stop", "stop:release", "正在释放设备连接…")
-        self._shutdown_clicker_engine()
-
-        # 停止超时监视器
-        if self.watchdog:
-            self.watchdog.stop()
-            self.watchdog = None
-            self.executor.set_watchdog(None)
-
-        if self.device:
-            if getattr(self.device, "control_manager", None):
-                try:
-                    self.device.control_manager.release()
-                except Exception:
-                    pass
-            if getattr(self.device, "screen_manager", None):
-                try:
-                    self.device.screen_manager.release()
-                except Exception:
-                    pass
-            self.device = None
-        # 释放后再自检一次：释放过程中若抬起失败（连接已断/进程已死），
-        # 这里用裸 evdev 兜底清除残留触点，避免残留被带到下一轮（v0.17.46）
-        self._set_phase("stop", "stop:stale", "正在清理残留触点…")
-        self._ensure_no_stale_contacts("调度器停止后自检")
-        if self.operationer:
-            self.operationer.stop()
-            self.operationer = None
-
-        # 原版：清空队列
-        self.task_queue = PriorityQueue()
-        # 临时预设：运行结束后重置执行进度/下次执行时间，避免污染预设文件
-        if self.run_once:
-            self._reset_once_progress()
-        self._system_sample("sched:stop")
-        self.logger.info("调度器已完全停止")
-        if self.on_status_change:
-            self.on_status_change({"running": False})
-        # 更新内存快照并推送（状态写入统一走 TaskStateStore，阶段 4.7）
-        self.task_state_store.mark_running(False)
-        self.task_state_store.reset_tasks()
-        # 关键：框架级错误是在扫描线程里**直接**调用 stop()（不经过 _run_stop），
-        # 若这里只 push_snapshot，最后一条快照仍带 stopping=True（前面 _set_phase
-        # 写入了 stop:* 阶段），前端卡片会永远停在"停止中"。
-        # 因此 stop() 自己负责把生命周期收敛为 stop:done（_run_stop 再调一次也幂等）。
-        self._finish_lifecycle("stop")
-        # 正式停止完成：设备/控制/截图已释放，残留触点已清理，UI 生命周期已收尾。
-        self._mark_stop_done("")
-        self.notify_run_state("stopped")
-        # 内存优化：显式释放任务执行相关引用，便于 GC 回收任务对象与设备连接
-        # （共享 SceneGraph / OnnxOcr 为全局单例，保留复用；截图接口已判空 sched.device）
-        self.task_queue = PriorityQueue()
-        self.transition_manager = None
-        self.operationer = None
-        self.device = None
-        self.executor.set_watchdog(None)
-        # 交还 OCR 资源占用；30s 宽限内若没有新任务，由 SystemMonitor 的周期采样触发释放
-        self._note_ocr_running(False)
-        self._maybe_release_ocr("sched:stop")
-        return True
+        """停止调度器（委托 StopSequence 执行固定收尾步骤）。"""
+        return self.stop_sequence.run(reason)
 
     def get_status(self) -> dict:
         """直接读内存快照（O(1)，不遍历队列/不读 config）——实现见 TaskStateStore"""

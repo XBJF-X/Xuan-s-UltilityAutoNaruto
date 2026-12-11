@@ -67,7 +67,8 @@ class StopDoneEventTest(unittest.TestCase):
         """源码防回退：stop() 必须在收尾处 set 事件，不能只靠 request_stop。"""
         import inspect
 
-        src = inspect.getsource(SchedulerService.stop)
+        from backend.services.scheduler.stop_sequence import StopSequence
+        src = inspect.getsource(StopSequence._finish)
         self.assertIn("_mark_stop_done", src)
 
     def test_no_event_fallback_uses_running_for_old_stub(self):
