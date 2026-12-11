@@ -29,6 +29,12 @@ from backend.services.scheduler.device_readiness import (  # noqa: F401
     DEVICE_READY_RETRY_INTERVAL,
     DEVICE_READY_TIMEOUT,
 )
+# 批次 A：启动就绪门禁状态机（显式状态对象，替代 _ensure_game_ready 局部变量）
+from backend.services.scheduler.game_ready_gate import (
+    GAME_LOGIN_SCENE,
+    GameReadyGate,
+    GameReadyHooks,
+)
 # 阶段 4.2：临时预设运行器
 from backend.services.scheduler.preset_runner import PresetRunner
 # 阶段 4.3：桌面通知（空闲/预设完成）
@@ -181,22 +187,7 @@ START_CODE_GAME_NOT_READY = "game_not_ready"
 #: 启动就绪门禁等待期间被用户取消（不是失败，UI 不应显示错误条）
 START_CODE_CANCELLED = "cancelled"
 
-# ---- 启动就绪门禁（2026-12-11 状态机）----
-#: 轮询间隔（秒）：只作为采样频率，不是等待/失败超时
-
-GAME_READY_INTERVAL = 1.5
-#: 同一已知场景连续多少帧才算稳定（防过渡动画/偶发误判）
-GAME_READY_CONFIRM = 2
-#: 登录页场景名与前缀（识别器返回 "登录界面-开始游戏" / "登录界面-xxx"）
-GAME_LOGIN_SCENE = "登录界面-开始游戏"
-GAME_LOGIN_SCENE_PREFIX = "登录界面"
-#: 一次门禁里最多自动点几次「开始游戏」（防止点不动时无限点）
-GAME_LOGIN_CLICK_LIMIT = 5
-#: 两次「开始游戏」之间至少间隔多久（输入通道不稳时别连点浪费机会）
-GAME_LOGIN_CLICK_INTERVAL = 4.0
-#: 启动门禁等待期间，输入通道未就绪时主动重建控制实例的间隔（秒）
-GAME_CONTROL_RECOVER_INTERVAL = 3.0
-
+# 启动就绪门禁常量/状态机见 backend/services/scheduler/game_ready_gate.py
 
 @dataclass
 class StartOutcome:
@@ -703,6 +694,12 @@ class SchedulerService:
     def device_readiness(self) -> DeviceReadiness:
         """设备就绪状态机（批次 2）：阶段/重试/快照的唯一 owner。"""
         return self._collaborator("_device_readiness_instance", DeviceReadiness)
+
+    @property
+    def game_ready_gate(self) -> GameReadyGate:
+        """启动就绪门禁（批次 A：独立状态机）"""
+        return self._collaborator("_game_ready_gate_instance",
+                                  self._build_game_ready_gate)
 
     @property
     def preset_runner(self) -> PresetRunner:
@@ -1412,120 +1409,39 @@ class SchedulerService:
             return False
 
     def _ensure_game_ready(self) -> tuple[bool, str]:
-        """起任务前确认火影已到"可操作画面"。
+        """启动就绪门禁：状态机实现见 ``scheduler/game_ready_gate.py``。"""
+        return self.game_ready_gate.ensure_ready().as_tuple()
 
-        判据（与看门狗同一套识别，避免两套口径）：
+    def _gate_should_cancel(self) -> bool:
+        status = self._lifecycle_status()
+        return status in (SchedulerStatus.STOPPING, SchedulerStatus.IDLE) \
+            or self._start_cancel.is_set()
 
-        * 识别到**已知场景**、且**不是登录页**、且连续 ``GAME_READY_CONFIRM`` 帧相同 → 就绪；
-        * 识别到登录页 → 自动点「开始游戏」（用户第十二轮确认要自动点），继续等；
-        * 长时间未识别（启动动画/公告）→ 只等待，**不点屏幕中央**
-          （2026-12 用户确认：盲点没有可靠语义，删除）；
-        * 输入通道不可用时不消耗点击次数，等它恢复；
-        * **不使用 wall-clock 预算**：一直等到状态满足，或用户停止调度器。
+    def _app_start_for_gate(self) -> None:
+        with self.operationer.ignoring_stop():
+            self.operationer.app_start()
 
-        Returns:
-            (是否就绪, 失败/取消原因)
-        """
-        from backend.services.watchdog_service import is_known_scene
+    def _recover_control_for_gate(self) -> None:
+        manager = getattr(self.device, "control_manager", None)
+        recover = getattr(manager, "recover_control", None)
+        if callable(recover):
+            recover()
 
-        # 启动门禁状态机（2026-12-11 用户原则）：不使用 wall-clock 预算；
-        # 只根据「游戏前台 / 登录页 / 可操作场景」状态推进，用户停止才取消。
-        self._set_phase("start", "start:game",
-                        "等待火影进入可识别画面…（登录页会自动点开始游戏）")
-        state = "wait_foreground"
-        last_name = ""
-        confirm = 0
-        clicked = 0
-        last_login_click_at = 0.0
-        announced_foreground = False
-        announced_wait = False
-        control_warned = False
-        last_control_recover = 0.0
-        app_start_attempted = False
-        while True:
-            _status = getattr(getattr(self, "state", None), "status", None)
-            if _status is None:
-                _status = (SchedulerStatus.RUNNING if self.running
-                           else SchedulerStatus.IDLE)
-            if _status in (SchedulerStatus.STOPPING, SchedulerStatus.IDLE):
-                return False, "启动已被取消"
-            now = time.monotonic()
-            # 输入通道未就绪时主动重建（旧实现只是干等，Minitouch 一次失败后
-            # 门禁剩余时间永远不会恢复，最后 90s 超时——2026-12-09 现场）。
-            if not self._control_ready() and now - last_control_recover >= GAME_CONTROL_RECOVER_INTERVAL:
-                last_control_recover = now
-                manager = getattr(self.device, "control_manager", None)
-                recover = getattr(manager, "recover_control", None)
-                if callable(recover):
-                    self.logger.warning("启动门禁：输入通道未就绪，主动重建控制实例…")
-                    try:
-                        recover()
-                    except Exception as e:
-                        self.logger.warning("启动门禁：主动重建控制实例异常: %s", e)
-
-            if not self._game_is_foreground():
-                if not app_start_attempted:
-                    app_start_attempted = True
-                    try:
-                        with self.operationer.ignoring_stop():
-                            self.operationer.app_start()
-                    except Exception as e:
-                        self.logger.warning("启动门禁：拉起游戏失败: %s", e)
-                if state != "wait_foreground":
-                    state = "wait_foreground"
-                    self._set_phase("start", "start:game",
-                                    "等待火影回到前台…")
-                if not announced_foreground:
-                    announced_foreground = True
-                    self.logger.info("等待火影回到前台…")
-                time.sleep(GAME_READY_INTERVAL)
-                continue
-
-            name = self._read_scene_name()
-            if name and name.startswith(GAME_LOGIN_SCENE_PREFIX):
-                confirm = 0
-                last_name = name
-                state = "click_login"
-                self._set_phase("start", "start:game",
-                                f"检测到登录页（{name}），等待点击开始游戏…")
-                if not self._control_ready():
-                    # 输入通道正在重建：等它，别把点击次数浪费在"点了没反应"上
-                    if not control_warned:
-                        control_warned = True
-                        self.logger.warning("检测到登录页，但输入通道尚未就绪，先等待恢复…")
-                    time.sleep(GAME_READY_INTERVAL)
-                    continue
-                control_warned = False
-                if (clicked < GAME_LOGIN_CLICK_LIMIT
-                        and now - last_login_click_at >= GAME_LOGIN_CLICK_INTERVAL):
-                    clicked += 1
-                    last_login_click_at = now
-                    self.logger.info("检测到登录页（%s），点击「开始游戏」(%d/%d)",
-                                     name, clicked, GAME_LOGIN_CLICK_LIMIT)
-                    self._click_login_start()
-                time.sleep(GAME_READY_INTERVAL)
-                continue
-            if name and is_known_scene(name):
-                confirm = confirm + 1 if name == last_name else 1
-                last_name = name
-                state = "wait_scene"
-                self._set_phase("start", "start:game",
-                                f"等待可操作画面（当前：{name}）")
-                if confirm >= GAME_READY_CONFIRM:
-                    self.logger.info("火影画面已就绪：%s（连续 %d 帧）", name, confirm)
-                    return True, ""
-            else:
-                confirm = 0
-                last_name = name
-                state = "wait_scene"
-                self._set_phase("start", "start:game",
-                                f"等待可操作画面（当前：{name or '无法识别'}）")
-                if not announced_wait:
-                    announced_wait = True
-                    self.logger.info("等待火影进入可识别画面（当前：%s）",
-                                     name or "无法识别/截图失败")
-                # 未知画面只等待，不点击：盲点没有可靠语义（2026-12 用户确认）
-            time.sleep(GAME_READY_INTERVAL)
+    def _build_game_ready_gate(self) -> GameReadyGate:
+        return GameReadyGate(
+            GameReadyHooks(
+                read_scene_name=self._read_scene_name,
+                is_foreground=self._game_is_foreground,
+                control_ready=self._control_ready,
+                recover_control=self._recover_control_for_gate,
+                click_login_start=self._click_login_start,
+                app_start=self._app_start_for_gate,
+                set_phase=lambda msg: self._set_phase(
+                    "start", "start:game", msg),
+                should_cancel=self._gate_should_cancel,
+            ),
+            logger=self.logger,
+        )
 
     def _game_is_foreground(self) -> bool:
         """游戏是否在前台；设备/测试桩没有前台能力时视为前台。"""

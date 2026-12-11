@@ -171,7 +171,9 @@ class RecoveryStateMachine:
         login_clicks = 0
         last_login_click = 0.0
         try:
-            from backend.services.scheduler_service import GAME_LOGIN_CLICK_INTERVAL
+            from backend.services.scheduler.game_ready_gate import (
+                GAME_LOGIN_CLICK_INTERVAL,
+            )
             login_interval = float(GAME_LOGIN_CLICK_INTERVAL)
         except Exception:
             login_interval = 5.0

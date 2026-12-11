@@ -73,6 +73,19 @@ class StateMachineTest(unittest.TestCase):
         self.assertEqual(status["start_error"], "")
         self.assertFalse(status["running"])
 
+    def test_lifecycle_is_owned_by_scheduler_lifecycle(self):
+        from backend.core.scheduler.lifecycle import SchedulerLifecycle
+        state = SchedulerState()
+        self.assertIsInstance(state.lifecycle, SchedulerLifecycle)
+        for name in ("_status", "_phase", "_start_error", "_stop_error",
+                     "_last_kind", "_message", "_error"):
+            self.assertFalse(hasattr(state, name),
+                             f"SchedulerState 不应再持有生命周期字段 {name}")
+        state.begin_start("start:device", "连接设备")
+        self.assertIs(state.status, SchedulerStatus.STARTING)
+        self.assertEqual(state.get_status(), state.lifecycle.get_status())
+        self.assertEqual(state.snapshot().phase, "start:device")
+
     def test_legacy_set_lifecycle_still_converges(self):
         state = SchedulerState()
         state.set_lifecycle("start", "start:device", "连接设备")
