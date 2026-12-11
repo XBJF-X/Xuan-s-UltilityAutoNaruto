@@ -92,6 +92,7 @@ class RunFinishedCoordinator:
         self._action_done = False
         self._last_action = GLOBAL_NONE
         self._pending_local: set[str] = set()
+        self._closed_emulators: set[str] = set()
         self._unsubscribe = manager.subscribe(self._on_event)
         if autostart:
             self.start()
@@ -122,9 +123,11 @@ class RunFinishedCoordinator:
     def _on_event(self, event: RunStateEvent) -> None:
         with self._lock:
             if event.kind == EVENT_STARTED:
-                # 新配置启动：取消待执行的全局动作，重置一轮。
+                # 新配置启动：取消待执行的全局动作，重置一轮；
+                # 上一轮已关闭的模拟器标记失效（用户可能手动重启了模拟器）。
                 self._cancel_requested = True
                 self._action_done = False
+                self._closed_emulators.discard(event.config_id)
             self._event_queue.put(event)
         self._wake.set()
 
@@ -291,6 +294,8 @@ class RunFinishedCoordinator:
 
     # ---------------------------------------------------------------- 模拟器
     def _close_emulator(self, config_id: str) -> bool:
+        if config_id in self._closed_emulators:
+            return True
         sched = self.manager.peek(config_id)
         if sched is None:
             return True
@@ -307,6 +312,7 @@ class RunFinishedCoordinator:
                 return False
             ok, message = emulator.stop()
             if ok:
+                self._closed_emulators.add(config_id)
                 logger.info("配置 %s 已关闭模拟器：%s", config_id, message)
             else:
                 logger.error("配置 %s 关闭模拟器失败：%s", config_id, message)
