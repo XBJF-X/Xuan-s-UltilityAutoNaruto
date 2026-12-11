@@ -242,6 +242,25 @@ class _BudgetService:
         self.recovery_in_progress = False
 
 
+class RecoveryTrackerTest(unittest.TestCase):
+    def test_stats_and_self_diagnosis(self):
+        from backend.services.scheduler.recovery import (
+            RECOVERY_STREAK_LIMIT, RecoveryTracker,
+        )
+        tracker = RecoveryTracker()
+        for _ in range(RECOVERY_STREAK_LIMIT):
+            tracker.begin_attempt()
+            tracker.mark_responsive()
+        self.assertTrue(tracker.self_diagnosis())
+        self.assertEqual(tracker.stats.responsive_streak,
+                         RECOVERY_STREAK_LIMIT)
+        tracker.mark_restart()
+        self.assertFalse(tracker.self_diagnosis())
+        tracker.reset_after_recovered()
+        self.assertEqual(tracker.stats.last_result, "recovered")
+        self.assertEqual(tracker.stats.streak, 0)
+
+
 class RecoveryBudgetTest(unittest.TestCase):
     def test_overall_budget_stops_scheduler_and_records_alert(self):
         from types import SimpleNamespace as NS
@@ -261,7 +280,7 @@ class RecoveryBudgetTest(unittest.TestCase):
         self.assertTrue(service.stop_reasons)
         self.assertIn("10 分钟", service.stop_reasons[0])
         self.assertEqual(len(service.task_failure_store.entries), 1)
-        self.assertEqual(controller._last_result, "timeout")
+        self.assertEqual(controller.tracker.stats.last_result, "timeout")
         self.assertEqual(controller.recovery_state()["state"], "idle",
                          "恢复结束后快照不能一直挂着 ready/failed")
 

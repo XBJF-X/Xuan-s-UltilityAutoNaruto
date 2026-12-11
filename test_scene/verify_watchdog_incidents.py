@@ -406,9 +406,9 @@ class RecoveryControllerTest(unittest.TestCase):
         controller, service = self._controller(escape=(False, True),
                                                restart_game=False,
                                                restart_emu=False)
-        controller._streak = 3
-        controller._responsive_streak = 3
-        controller._restart_issued = 0
+        controller.tracker.stats.streak = 3
+        controller.tracker.stats.responsive_streak = 3
+        controller.tracker.stats.restart_issued = 0
         reason = controller._failure_reason(self._event(), wd.FreezeLevel.PICTURE_FROZEN)
         self.assertIn("XUAN 自身问题", reason)
 
