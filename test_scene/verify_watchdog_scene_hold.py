@@ -74,23 +74,56 @@ def _watchdog():
     return TimeoutWatchdog(_Config(), _Device(), None, _Logger())
 
 
+class WatchdogStateObjectTest(unittest.TestCase):
+    def test_suspend_and_scene_hold_are_state_objects(self):
+        from backend.services.scheduler.watchdog_state import (
+            SceneHoldState, SuspensionState,
+        )
+        wd = _watchdog()
+        wd.attach_task(_Task())
+        self.assertIsInstance(wd._suspend, SuspensionState)
+        self.assertIsInstance(wd._scene_hold, SceneHoldState)
+
+        wd.suspend("restart", max_seconds=10)
+        self.assertTrue(wd._suspend.active())
+        self.assertEqual(wd._suspend.reason, "restart")
+        self.assertGreater(wd.suspend_remaining(), 0)
+        wd.resume("test")
+        self.assertFalse(wd._suspend.active())
+
+        wd.heartbeat("版本更新1")
+        self.assertTrue(wd._scene_hold.active)
+        self.assertEqual(wd._scene_hold.category, SceneCategory.UPDATE)
+        wd.heartbeat("主场景")
+        self.assertFalse(wd._scene_hold.active)
+
+    def test_status_snapshot_uses_state_object(self):
+        wd = _watchdog()
+        wd.attach_task(_Task())
+        wd.suspend("restart")
+        status = wd.get_status()
+        self.assertTrue(status["suspended"])
+        self.assertEqual(status["suspend_reason"], "restart")
+        self.assertIn("suspend_remaining", status)
+
+
 class SceneHoldTest(unittest.TestCase):
     def test_update_scene_holds_and_normal_releases(self):
         wd = _watchdog()
         wd.attach_task(_Task())
         wd.heartbeat("版本更新1")
         self.assertTrue(wd.is_scene_held())
-        self.assertIs(wd._scene_category, SceneCategory.UPDATE)
+        self.assertIs(wd._scene_hold.category, SceneCategory.UPDATE)
         wd.heartbeat("主场景")
         self.assertFalse(wd.is_scene_held())
-        self.assertIs(wd._scene_category, SceneCategory.NORMAL)
+        self.assertIs(wd._scene_hold.category, SceneCategory.NORMAL)
 
     def test_login_prefix_holds(self):
         wd = _watchdog()
         wd.attach_task(_Task())
         wd.heartbeat("登录界面-开始游戏")
         self.assertTrue(wd.is_scene_held())
-        self.assertIs(wd._scene_category, SceneCategory.LOGIN)
+        self.assertIs(wd._scene_hold.category, SceneCategory.LOGIN)
 
     def test_unknown_scene_does_not_release_hold(self):
         wd = _watchdog()
