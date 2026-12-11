@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from backend.core.control_health import control_health, resolve_control_serial
@@ -46,6 +46,35 @@ class EnvironmentSnapshot:
     foreground: str = ""
     foreground_query_failed: bool = True
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class RecoveryIncident:
+    """一次恢复事故的不可变事实（替代直接传递外部事件对象）。"""
+
+    level: FreezeLevel
+    task_name: str = ""
+    scene_name: str = ""
+    detail: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+
+    @classmethod
+    def from_event(cls, event: Any) -> "RecoveryIncident":
+        return cls(
+            level=event.level,
+            task_name=str(getattr(event, "task_name", "") or ""),
+            scene_name=str(getattr(event, "scene_name", "") or ""),
+            detail=str(getattr(event, "detail", "") or ""),
+        )
+
+    def as_dict(self) -> dict:
+        return {
+            "level": _level_name(self.level),
+            "task_name": self.task_name,
+            "scene_name": self.scene_name,
+            "detail": self.detail,
+            "started_at": self.started_at,
+        }
 
 
 class RecoveryController:
@@ -184,21 +213,24 @@ class RecoveryController:
 
     def handle(self, event) -> bool:
         """处理一次事故（在冻结告警线程里调用）；返回是否恢复成功。"""
+        incident = (event if isinstance(event, RecoveryIncident)
+                    else RecoveryIncident.from_event(event))
         if not self.service.begin_recovery():
             self.logger.warning(
-                "[恢复] 已有恢复流程在执行，忽略本次告警 [%s]", _level_name(event.level))
+                "[恢复] 已有恢复流程在执行，忽略本次告警 [%s]",
+                _level_name(incident.level))
             return False
         watchdog = self.watchdog
         self._streak += 1
         self.logger.warning(
             "[恢复] 开始处理 [%s] 任务=%s 场景=%s 详情=%s",
-            _level_name(event.level), getattr(event, "task_name", ""),
-            getattr(event, "scene_name", ""), getattr(event, "detail", ""))
+            _level_name(incident.level), incident.task_name,
+            incident.scene_name, incident.detail)
         self._state_machine = RecoveryStateMachine(
-            self, budget_seconds=RECOVERY_TOTAL_BUDGET)
+            self, budget_seconds=RECOVERY_TOTAL_BUDGET, incident=incident)
         try:
-            self._stop_running_tasks(event)
-            recovered = self._recover(event)
+            self._stop_running_tasks(incident)
+            recovered = self._recover(incident)
             if recovered:
                 self._streak = 0
                 self._responsive_streak = 0
@@ -245,7 +277,7 @@ class RecoveryController:
 
     # ---------------- 停止任务 ----------------
 
-    def _stop_running_tasks(self, event) -> None:
+    def _stop_running_tasks(self, incident: RecoveryIncident) -> None:
         """停止当前正在执行的任务，并等连点/任务线程收尾（释放设备）。"""
         running = []
         try:
@@ -253,7 +285,7 @@ class RecoveryController:
         except Exception as e:
             self.logger.warning("[恢复] 读取执行中任务失败: %s", e)
         reason = (STOP_REASON_STUCK
-                  if event.level == FreezeLevel.UNRECOGNIZED
+                  if incident.level == FreezeLevel.UNRECOGNIZED
                   else STOP_REASON_FROZEN)
         for task in running:
             self.logger.warning("[恢复] 停止任务 [%s]（原因=%s）",
@@ -271,12 +303,12 @@ class RecoveryController:
 
     # ---------------- 恢复主流程 ----------------
 
-    def _recover(self, event) -> bool:
-        level = event.level
+    def _recover(self, incident: RecoveryIncident) -> bool:
+        level = incident.level
         # 输入通道失效：与画面无关，**不点屏幕、不重启游戏/模拟器**。
         # 点都点不了的时候，L1 的"点 X"与 L2/L3 的重启只会让情况更糟。
         if level == FreezeLevel.CONTROL_LOST:
-            return self._recover_control(event)
+            return self._recover_control(incident)
 
         if level == FreezeLevel.UNRECOGNIZED:
             env = self._probe_environment()
@@ -326,10 +358,10 @@ class RecoveryController:
             if self._restart_emulator():
                 return True
 
-        self._fail(self._failure_reason(event, level))
+        self._fail(self._failure_reason(incident, level))
         return False
 
-    def _failure_reason(self, event, level) -> str:
+    def _failure_reason(self, incident: RecoveryIncident, level: FreezeLevel) -> str:
         if (self._streak >= RECOVERY_STREAK_LIMIT
                 and self._responsive_streak >= RECOVERY_STREAK_LIMIT
                 and self._restart_issued == 0):
@@ -337,11 +369,11 @@ class RecoveryController:
             return (f"连续 {self._streak} 次自动恢复失败（画面始终有响应，未触发重启），"
                     f"判断为 XUAN 自身问题，请收集日志反馈")
         return (f"自动恢复失败（级别 {_level_name(level)}）："
-                f"{getattr(event, 'detail', '') or '未知原因'}")
+                f"{incident.detail or '未知原因'}")
 
     # ---------------- 输入通道失效（CONTROL_LOST） ----------------
 
-    def _recover_control(self, event) -> bool:
+    def _recover_control(self, incident: RecoveryIncident) -> bool:
         """输入通道失效：先停任务（handle 已做），再按状态等待 minitouch 自愈。
 
         与画面恢复链的区别（很关键）：

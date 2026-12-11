@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import enum
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
+
+from backend.services.scheduler.emulator_probe import EmulatorProbe
 
 
 class RecoveryPhase(enum.Enum):
@@ -53,6 +55,7 @@ class RecoverySnapshot:
     attempt: int = 0
     elapsed: float = 0.0
     budget: float = 0.0
+    incident: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -61,6 +64,7 @@ class RecoverySnapshot:
             "attempt": self.attempt,
             "elapsed": round(self.elapsed, 2),
             "budget": round(self.budget, 2),
+            "incident": dict(self.incident),
         }
 
 
@@ -68,8 +72,12 @@ class RecoveryStateMachine:
     """把 L2 重启游戏 / L3 启停模拟器拆成条件驱动状态。"""
 
     def __init__(self, controller: Any, *, budget_seconds: float = 600.0,
-                 poll_interval: float = 0.5) -> None:
+                 poll_interval: float = 0.5, incident: Any = None) -> None:
         self.controller = controller
+        self.incident = incident
+        self.emulator = EmulatorProbe(
+            getattr(controller, "device", None),
+            logger=getattr(controller, "logger", None))
         self.poll_interval = max(0.1, float(poll_interval))
         self.budget_seconds = max(1.0, float(budget_seconds))
         self.started_at = time.monotonic()
@@ -87,6 +95,7 @@ class RecoveryStateMachine:
             attempt=self.attempt,
             elapsed=time.monotonic() - self.started_at,
             budget=self.budget_seconds,
+            incident=(self.incident.as_dict() if self.incident is not None else {}),
         ).as_dict()
 
     def mark_failed(self, detail: str) -> None:
@@ -270,41 +279,23 @@ class RecoveryStateMachine:
 
     # ---------------- L3 启停模拟器 ----------------
 
-    def _emulator_state(self):
-        try:
-            return self.controller.device.emulator_state()
-        except Exception as e:
-            self.controller.logger.debug("[恢复状态] 查询模拟器状态失败: %s", e)
-            return None
-
     def _wait_emulator_exit(self) -> bool:
         def _gone() -> bool:
-            state = self._emulator_state()
-            if state is not None and getattr(state, "supported", False):
-                return not bool(state.present)
-            # 后端不支持精确状态：用截图是否持续为空做回退判断。
-            return self.controller.device.screen_cap(allow_reuse=False) is None
+            return not self.emulator.present()
         return self._wait_until(
             _gone, RecoveryPhase.WAIT_EMULATOR_EXIT,
             "等待模拟器实例退出")
 
     def _wait_emulator_process(self) -> bool:
         def _present() -> bool:
-            state = self._emulator_state()
-            if state is not None and getattr(state, "supported", False):
-                return bool(state.present)
-            return self.controller.device.screen_cap(allow_reuse=False) is not None
+            return self.emulator.present()
         return self._wait_until(
             _present, RecoveryPhase.WAIT_EMULATOR_PROCESS,
             "等待模拟器进程/窗口出现")
 
     def _wait_emulator_boot(self) -> bool:
         def _booted() -> bool:
-            state = self._emulator_state()
-            if state is not None and getattr(state, "supported", False):
-                # “完全启动成功”= 系统 boot 完成 + 顶层窗口/PID 有效
-                return bool(state.booted and state.window_ready)
-            return self.controller.device.device_ready_for_use()
+            return self.emulator.booted()
         return self._wait_until(
             _booted, RecoveryPhase.WAIT_EMULATOR_BOOT,
             "等待模拟器系统启动完成")
