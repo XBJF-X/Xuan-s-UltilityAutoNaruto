@@ -26,7 +26,7 @@ from backend.core.legacy.Exceptions import (
     TransitionFailedError,
     STUCK_STOP_REASONS,
 )
-from backend.core.task_failure import build_failure
+from backend.core.task_failure import build_failure_model
 from backend.core.task_state import TaskRuntimeState, TaskStatus
 from backend.core.legacy.Operationer import Operationer
 from backend.core.legacy.Task.default_transitions import DefaultTransitionHandlers
@@ -130,6 +130,8 @@ def handle_task_exceptions(func):
         self._reset_execute_log_state()
         self.logger.info(self._describe_execute_start())
         self._log_execute_context()
+        # 新一轮执行：清空上一轮失败事实（唯一源 TaskRuntimeState）
+        self.reset_runtime_status()
         self.last_execute_error = None
         self.last_failure = None
         before_next_execute_ts = self.config.get_task_base_config(
@@ -362,11 +364,8 @@ class BaseTask(DefaultTransitionHandlers):
         self.last_unregistered_scene_time = None
         # 「跳转未推进」计数（{key: (场景, 目标), count: 连续次数}），达上限即放弃该目标
         self._jump_stall = None
-        # 最后一次执行是否出错（供调度器向前端透传失败标记）
-        self.last_execute_error = None
-        # 最后一次执行的"失败分级"（core/task_failure.build_failure 的产物）：
-        # 调度器据此决定"关任务"还是"停调度器"；正常结束为 None。
-        self.last_failure = None
+        # 失败事实统一存 TaskRuntimeState；last_execute_error/last_failure
+        # 仅保留为只读投影（批次 E 删除）。
         # 停止原因（Exceptions.STOP_REASON_*）：卡死类停止由 recovery 流程接管，
         # Stop 分支只做清理（不再按原因重排期）
         self.stop_reason = ""
@@ -430,6 +429,28 @@ class BaseTask(DefaultTransitionHandlers):
     def mark_failed(self, failure=None, error: str = "") -> None:
         """记录任务失败（调度器关闭该任务的事实源）。"""
         self._ensure_runtime_state().mark_failed(failure, error)
+
+    @property
+    def last_execute_error(self):
+        """兼容只读投影：来自 TaskRuntimeState.last_error。"""
+        return self._ensure_runtime_state().last_error or None
+
+    @last_execute_error.setter
+    def last_execute_error(self, value) -> None:
+        self._ensure_runtime_state().last_error = str(value or "")
+
+    @property
+    def last_failure(self) -> dict | None:
+        """兼容只读投影：来自 TaskRuntimeState.failure。"""
+        failure = self._ensure_runtime_state().failure
+        if failure is None:
+            return None
+        return failure.as_dict() if hasattr(failure, "as_dict") else dict(failure)
+
+    @last_failure.setter
+    def last_failure(self, value) -> None:
+        """兼容 setter：写回 TaskRuntimeState.failure（批次 E 删除）。"""
+        self._ensure_runtime_state().failure = value
 
     def reset_runtime_status(self, status: TaskStatus = TaskStatus.WAITING) -> None:
         self._ensure_runtime_state().reset(status)
@@ -611,9 +632,8 @@ class BaseTask(DefaultTransitionHandlers):
 
         正常流程类异常（完成/未到时间/窗口结束/停止）不会被记录（build_failure 返回 None）。
         """
-        failure = build_failure(exc, self.transition_return)
+        failure = build_failure_model(exc, self.transition_return)
         if failure:
-            self.last_failure = failure
             self.mark_failed(failure, str(exc))
 
     def _log_execute_error(self, title: str, exc: BaseException,

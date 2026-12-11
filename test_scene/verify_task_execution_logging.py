@@ -233,6 +233,11 @@ class ExecutionLogTest(unittest.TestCase):
         self.assertEqual(task.last_execute_error, "元素 [确定] 未定义")
         self.assertEqual(task.reset_calls, 1, "失败时应复位进度")
         self.assertIsNotNone(task.last_failure)
+        from backend.core.task_failure import TaskFailure
+        self.assertIsInstance(task._runtime_state.failure, TaskFailure,
+                              "TaskRuntimeState.failure 必须是类型化事实源")
+        self.assertNotIn("last_failure", task.__dict__,
+                         "last_failure 只能是投影，不能有第二份存储")
         self.assertEqual(task.last_failure["scope"], "task")
         self.assertEqual(task.last_failure["kind"], "data")
         self.assertEqual(task.config.base["下次执行时间"], 0,

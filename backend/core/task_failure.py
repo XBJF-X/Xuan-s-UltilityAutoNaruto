@@ -11,6 +11,9 @@ v0.18 起取消"冷却 5 分钟重试"，只保留两级处置：
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
+
 from backend.core.legacy.Exceptions import (
     ConfigInvalidError,
     ElementNotDefinedError,
@@ -55,6 +58,32 @@ _LABELS = {
 _NEUTRAL = (TaskCompleted, TooEarlyToRun, TimeOutDeadLineError, Stop)
 
 
+@dataclass(frozen=True)
+class TaskFailure:
+    """一次任务失败的不可变事实（TaskRuntimeState.failure 的类型）。"""
+
+    scope: str
+    kind: str = ""
+    label: str = ""
+    reason: str = ""
+    detail: str = ""
+    at: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "scope": self.scope,
+            "kind": self.kind,
+            "label": self.label,
+            "reason": self.reason,
+            "detail": self.detail,
+            "at": self.at,
+        }
+
+    def __getitem__(self, key: str):
+        """只读兼容：旧代码可能按 dict 读取快照字段（批次 E 删除）。"""
+        return self.as_dict()[key]
+
+
 def classify(exc: BaseException) -> tuple[str, str, str]:
     """把异常分成 `(scope, kind, label)`；未知异常按框架级处理。"""
     if isinstance(exc, _NEUTRAL):
@@ -91,24 +120,26 @@ def describe_reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
-def build_failure(exc: BaseException, detail: str = "") -> dict | None:
-    """构造 `task.last_failure` 字典；`SCOPE_NONE` 返回 None（不算失败）。
-
-    `detail` 一般传 `BaseTask.transition_return`（出错处理函数的 file:line），
-    没有位置信息时留空。
-    """
+def build_failure_model(exc: BaseException,
+                        detail: str = "") -> "TaskFailure | None":
+    """构造类型化 TaskFailure；`SCOPE_NONE` 返回 None（不算失败）。"""
     scope, kind, label = classify(exc)
     if not scope:
         return None
-    from datetime import datetime
-    return {
-        "scope": scope,
-        "kind": kind,
-        "label": label,
-        "reason": describe_reason(exc),
-        "detail": detail or "",
-        "at": datetime.now().strftime("%H:%M:%S"),
-    }
+    return TaskFailure(
+        scope=scope,
+        kind=kind,
+        label=label,
+        reason=describe_reason(exc),
+        detail=detail or "",
+        at=datetime.now().strftime("%H:%M:%S"),
+    )
+
+
+def build_failure(exc: BaseException, detail: str = "") -> dict | None:
+    """兼容入口：返回 dict（Batch C 起内部改由 build_failure_model 构造）。"""
+    model = build_failure_model(exc, detail)
+    return model.as_dict() if model is not None else None
 
 
 __all__ = [
@@ -116,4 +147,5 @@ __all__ = [
     "KIND_DATA", "KIND_CONFIG", "KIND_TIMEOUT", "KIND_TASK_CODE",
     "KIND_TRANSITION", "KIND_UNKNOWN", "KIND_RENDER",
     "classify", "is_task_scope", "describe_reason", "build_failure",
+    "TaskFailure", "build_failure_model",
 ]

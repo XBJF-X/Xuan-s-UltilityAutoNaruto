@@ -61,6 +61,8 @@ class TaskStateStore:
         if not isinstance(status, TaskStatus):
             status = TaskStatus.from_value(getattr(task, "current_status", 2))
         failure = getattr(getattr(task, "_runtime_state", None), "failure", None)
+        if hasattr(failure, "as_dict"):
+            failure = failure.as_dict()
         self.state.upsert_task(
             task.task_name,
             status=int(status),
