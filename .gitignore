@@ -117,3 +117,6 @@ docs/pr7-review-and-test-report.md
 /build/ocr_eval/
 /build/out_exp/
 /build/size_analysis.json
+
+test_scene/
+docs/
