@@ -3372,6 +3372,26 @@
         ]
       }
     },
+    "/api/settings/schema": {
+      "get": {
+        "description": "设置 schema：UI 据此生成控件，不再维护第二份字段表。",
+        "operationId": "get_settings_schema_api_settings_schema_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Settings Schema",
+        "tags": [
+          "全局设置"
+        ]
+      }
+    },
     "/api/settings/{section}/{key}": {
       "get": {
         "description": "单键设置：默认掩码，``?reveal=true`` 才给明文（敏感键的\"显示\"按钮用）。",
