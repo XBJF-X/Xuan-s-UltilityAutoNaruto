@@ -108,11 +108,11 @@ class PreviewSessionTest(unittest.TestCase):
         self.assertIsInstance(session, PreviewSession)
         self.assertIs(stream._session("Config_1"), session)
         session.failures = 5
-        self.assertEqual(stream._failures["Config_1"], 5)
+        self.assertEqual(stream._session("Config_1").failures, 5)
         stream._give_up("Config_1", None, "取不到画面")
         self.assertTrue(session.gave_up)
         self.assertEqual(session.failures, 0)
-        self.assertNotIn("Config_1", stream._failures)
+        self.assertEqual(stream._session("Config_1").failures, 0)
         self.assertGreater(session.retry_after, 0)
 
 

@@ -153,34 +153,34 @@ class CaptureGuardTest(unittest.TestCase):
         state.video["Config_1"] = 15
         manager._connections[ws] = state
         stream = PreviewStream()
-        stream._failures["Config_1"] = MAX_FAILURES - 1
-        stream._last_sent["Config_1"] = 123.0
-        stream._last_seq["Config_1"] = 99
+        stream._session("Config_1").failures = MAX_FAILURES - 1
+        stream._session("Config_1").last_sent = 123.0
+        stream._session("Config_1").last_seq = 99
 
         stream._give_up("Config_1", manager, "取不到画面")
 
         # 关键：不能删除客户端订阅。否则 Qt 的 _video_subs 仍认为已订阅，
         # 调度器启动后不会重新 subscribe，预览永远不更新（2026-12-09 现场）。
         self.assertEqual(manager.video_targets(), {"Config_1": 15})
-        self.assertIn("Config_1", stream._retry_after)
-        self.assertIn("Config_1", stream._gave_up)
-        self.assertNotIn("Config_1", stream._failures)
-        self.assertNotIn("Config_1", stream._last_sent)
-        self.assertEqual(stream._last_seq["Config_1"], 0,
+        self.assertNotEqual(stream._session("Config_1").retry_after, 0.0)
+        self.assertTrue(stream._session("Config_1").gave_up)
+        self.assertEqual(stream._session("Config_1").failures, 0)
+        self.assertEqual(stream._session("Config_1").last_sent, 0.0)
+        self.assertEqual(stream._session("Config_1").last_seq, 0,
                          "恢复后的新帧序号不能被旧会话单调值挡住")
 
     def test_frame_recovery_clears_retry_state(self):
         stream = PreviewStream()
-        stream._gave_up.add("Config_1")
-        stream._retry_after["Config_1"] = 1.0
-        stream._retry_delay["Config_1"] = 2.0
+        stream._session("Config_1").gave_up = True
+        stream._session("Config_1").retry_after = 1.0
+        stream._session("Config_1").retry_delay = 2.0
         # 模拟 _loop 成功分支里的恢复清理
-        if "Config_1" in stream._gave_up:
-            stream._gave_up.discard("Config_1")
-            stream._retry_after.pop("Config_1", None)
-            stream._retry_delay.pop("Config_1", None)
-        self.assertNotIn("Config_1", stream._gave_up)
-        self.assertNotIn("Config_1", stream._retry_after)
+        if stream._session("Config_1").gave_up:
+            stream._session("Config_1").gave_up = False
+            stream._session("Config_1").retry_after = 0.0
+            stream._session("Config_1").retry_delay = 0.0
+        self.assertFalse(stream._session("Config_1").gave_up)
+        self.assertEqual(stream._session("Config_1").retry_after, 0.0)
 
 
 class RateTest(unittest.TestCase):

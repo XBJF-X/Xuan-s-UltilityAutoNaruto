@@ -34,7 +34,6 @@ import base64
 import logging
 import threading
 import time
-from collections.abc import MutableMapping
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -84,77 +83,6 @@ class PreviewSession:
     gave_up: bool = False
 
 
-class _SessionFieldView(MutableMapping):
-    """把 PreviewStream._sessions 的一个字段暴露成旧 dict/set 视图（兼容测试）。"""
-
-    def __init__(self, stream: "PreviewStream", field: str, default) -> None:
-        self._stream = stream
-        self._field = field
-        self._default = default
-
-    def _session(self, config_id, create=True):
-        return self._stream._session(str(config_id), create=create)
-
-    def __getitem__(self, config_id):
-        sess = self._session(config_id, create=False)
-        if sess is None:
-            return self._default
-        return getattr(sess, self._field)
-
-    def __setitem__(self, config_id, value):
-        setattr(self._session(config_id), self._field, value)
-
-    def __delitem__(self, config_id):
-        sess = self._session(config_id, create=False)
-        if sess is None:
-            raise KeyError(config_id)
-        setattr(sess, self._field, self._default)
-
-    def __iter__(self):
-        for cid, sess in list(self._stream._sessions.items()):
-            if getattr(sess, self._field) != self._default:
-                yield cid
-
-    def __len__(self):
-        return sum(1 for _ in self)
-
-    def __contains__(self, config_id):
-        sess = self._session(config_id, create=False)
-        return sess is not None and getattr(sess, self._field) != self._default
-
-    def get(self, config_id, default=None):
-        sess = self._session(config_id, create=False)
-        if sess is None:
-            return default
-        return getattr(sess, self._field)
-
-    def pop(self, config_id, default=None):
-        sess = self._session(config_id, create=False)
-        if sess is None:
-            return default
-        value = getattr(sess, self._field)
-        setattr(sess, self._field, self._default)
-        return value
-
-    def clear(self):
-        for sess in list(self._stream._sessions.values()):
-            setattr(sess, self._field, self._default)
-
-    # set 风格（_gave_up）
-    def add(self, config_id):
-        self[config_id] = True
-
-    def discard(self, config_id):
-        sess = self._session(config_id, create=False)
-        if sess is not None:
-            setattr(sess, self._field, self._default)
-
-    def remove(self, config_id):
-        if config_id not in self:
-            raise KeyError(config_id)
-        self.discard(config_id)
-
-
 class PreviewStream:
     """按订阅推送实时画面（进程级单例；每配置一个 PreviewSession）。"""
 
@@ -167,31 +95,6 @@ class PreviewStream:
         #: 统计（运维/测试用）
         self.frames_sent = 0
         self.frames_skipped = 0
-
-    # ---------------- 兼容视图（旧测试/外部直接读字段） ----------------
-    @property
-    def _failures(self):
-        return _SessionFieldView(self, "failures", 0)
-
-    @property
-    def _last_sent(self):
-        return _SessionFieldView(self, "last_sent", 0.0)
-
-    @property
-    def _last_seq(self):
-        return _SessionFieldView(self, "last_seq", 0)
-
-    @property
-    def _retry_after(self):
-        return _SessionFieldView(self, "retry_after", 0.0)
-
-    @property
-    def _retry_delay(self):
-        return _SessionFieldView(self, "retry_delay", 0.0)
-
-    @property
-    def _gave_up(self):
-        return _SessionFieldView(self, "gave_up", False)
 
     def _session(self, config_id: str, *, create: bool = True) -> PreviewSession | None:
         cid = str(config_id or "")
