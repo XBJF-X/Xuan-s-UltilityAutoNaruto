@@ -77,15 +77,60 @@ class RecoveryIncident:
         }
 
 
+@dataclass
+class RecoveryStats:
+    """恢复链累计统计（连续失败/响应/重启），不再散落为 controller 私有字段。"""
+
+    streak: int = 0
+    responsive_streak: int = 0
+    restart_issued: int = 0
+    last_result: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "streak": self.streak,
+            "responsive_streak": self.responsive_streak,
+            "restart_issued": self.restart_issued,
+            "last_result": self.last_result,
+        }
+
+
+class RecoveryTracker:
+    """恢复统计的唯一写入口。"""
+
+    def __init__(self) -> None:
+        self.stats = RecoveryStats()
+
+    def begin_attempt(self) -> None:
+        self.stats.streak += 1
+
+    def mark_responsive(self) -> None:
+        self.stats.responsive_streak += 1
+
+    def mark_restart(self) -> None:
+        self.stats.restart_issued += 1
+
+    def mark_result(self, result: str) -> None:
+        self.stats.last_result = str(result or "")
+
+    def reset_after_recovered(self) -> None:
+        self.stats.streak = 0
+        self.stats.responsive_streak = 0
+        self.stats.restart_issued = 0
+        self.stats.last_result = "recovered"
+
+    def self_diagnosis(self) -> bool:
+        return (self.stats.streak >= RECOVERY_STREAK_LIMIT
+                and self.stats.responsive_streak >= RECOVERY_STREAK_LIMIT
+                and self.stats.restart_issued == 0)
+
+
 class RecoveryController:
     """把一次事故从"检测"推进到"恢复/通知"的状态机。"""
 
     def __init__(self, service: Any):
         self.service = service
-        self._streak = 0            # 连续进入恢复流程的次数
-        self._responsive_streak = 0  # 其中"画面始终有响应"的次数
-        self._restart_issued = 0    # 触发过 L2/L3 的次数（用于区分游戏/模拟器问题）
-        self._last_result = ""
+        self.tracker = RecoveryTracker()
         self._state_machine: RecoveryStateMachine | None = None
 
     # ---------------- 依赖读取 ----------------
@@ -125,11 +170,13 @@ class RecoveryController:
                     "state": "idle", "detail": "", "attempt": snap.get("attempt", 0),
                     "elapsed": snap.get("elapsed", 0.0),
                     "budget": RECOVERY_TOTAL_BUDGET,
+                    "stats": self.tracker.stats.as_dict(),
                 }
             return snap
         return {
             "state": "idle", "detail": "", "attempt": 0,
             "elapsed": 0.0, "budget": RECOVERY_TOTAL_BUDGET,
+            "stats": self.tracker.stats.as_dict(),
         }
 
     # ---------------- 环境探测（未知场景恢复前置） ----------------
@@ -221,7 +268,7 @@ class RecoveryController:
                 _level_name(incident.level))
             return False
         watchdog = self.watchdog
-        self._streak += 1
+        self.tracker.begin_attempt()
         self.logger.warning(
             "[恢复] 开始处理 [%s] 任务=%s 场景=%s 详情=%s",
             _level_name(incident.level), incident.task_name,
@@ -232,34 +279,31 @@ class RecoveryController:
             self._stop_running_tasks(incident)
             recovered = self._recover(incident)
             if recovered:
-                self._streak = 0
-                self._responsive_streak = 0
-                self._restart_issued = 0
-                self._last_result = "recovered"
+                self.tracker.reset_after_recovered()
                 if watchdog is not None:
                     watchdog.resume("recovery-done")
                 self.logger.info("[恢复] 已恢复，任务将在下一轮扫描继续")
             else:
-                self._last_result = "failed"
+                self.tracker.mark_result("failed")
             return recovered
         except RecoveryBudgetExceeded as e:
             self.logger.error("[恢复] 总体恢复超时：%s", e)
             if self._state_machine is not None:
                 self._state_machine.mark_failed(str(e))
             self._fail(f"恢复总时长超过 {RECOVERY_TOTAL_BUDGET / 60:.0f} 分钟：{e}")
-            self._last_result = "timeout"
+            self.tracker.mark_result("timeout")
             return False
         except RecoveryCancelled as e:
             self.logger.warning("[恢复] 恢复被取消：%s", e)
             if self._state_machine is not None:
                 self._state_machine.mark_cancelled(str(e))
-            self._last_result = "cancelled"
+            self.tracker.mark_result("cancelled")
             return False
         except Exception as e:
             # 恢复流程自身异常：记录后按 L4 处理（绝不静默）
             self.logger.error("[恢复] 恢复流程异常: %s", e, exc_info=True)
             self._fail(f"恢复流程异常：{e}")
-            self._last_result = "exception"
+            self.tracker.mark_result("exception")
             return False
         finally:
             self.service.end_recovery()
@@ -273,7 +317,8 @@ class RecoveryController:
                 self.service._push_snapshot()
             except Exception as e:
                 self.logger.debug("[恢复] 推送恢复结束快照失败: %s", e)
-            self.logger.info("[恢复] 处理结束（结果=%s）", self._last_result)
+            self.logger.info("[恢复] 处理结束（结果=%s）",
+                             self.tracker.stats.last_result)
 
     # ---------------- 停止任务 ----------------
 
@@ -344,14 +389,14 @@ class RecoveryController:
                         # 所有脱困动作都没换来画面变化 → 等同于画面停滞
                         self.logger.warning("[恢复] 脱困各步均无画面响应，按画面停滞处理")
                     else:
-                        self._responsive_streak += 1
+                        self.tracker.mark_responsive()
                     level = FreezeLevel.PICTURE_FROZEN
 
         if level in (FreezeLevel.UNRECOGNIZED, FreezeLevel.PICTURE_FROZEN,
                      FreezeLevel.GAME_FROZEN):
             if self._restart_game():
                 return True
-            self._responsive_streak += 1
+            self.tracker.mark_responsive()
             level = FreezeLevel.EMULATOR_FROZEN
 
         if level == FreezeLevel.EMULATOR_FROZEN:
@@ -362,11 +407,9 @@ class RecoveryController:
         return False
 
     def _failure_reason(self, incident: RecoveryIncident, level: FreezeLevel) -> str:
-        if (self._streak >= RECOVERY_STREAK_LIMIT
-                and self._responsive_streak >= RECOVERY_STREAK_LIMIT
-                and self._restart_issued == 0):
+        if self.tracker.self_diagnosis():
             # 连续多次"画面有响应但始终无法推进"，且从未需要重启游戏/模拟器 → XUAN 自身问题
-            return (f"连续 {self._streak} 次自动恢复失败（画面始终有响应，未触发重启），"
+            return (f"连续 {self.tracker.stats.streak} 次自动恢复失败（画面始终有响应，未触发重启），"
                     f"判断为 XUAN 自身问题，请收集日志反馈")
         return (f"自动恢复失败（级别 {_level_name(level)}）："
                 f"{incident.detail or '未知原因'}")
@@ -492,7 +535,7 @@ class RecoveryController:
         return self._state_machine
 
     def _restart_game(self) -> bool:
-        self._restart_issued += 1
+        self.tracker.mark_restart()
         self.logger.warning("[恢复] L2 重启游戏（状态机）")
         watchdog = self.watchdog
         if watchdog is not None:
@@ -502,7 +545,7 @@ class RecoveryController:
     # ---------------- L3 启停模拟器 ----------------
 
     def _restart_emulator(self) -> bool:
-        self._restart_issued += 1
+        self.tracker.mark_restart()
         self.logger.warning("[恢复] L3 启停模拟器（状态机）")
         watchdog = self.watchdog
         if watchdog is not None:
@@ -520,7 +563,8 @@ class RecoveryController:
             if store is None:
                 raise AttributeError("服务没有失败条幅存储")
             store.record_system(
-                "system", "自动恢复失败", reason, self._last_result)
+                "system", "自动恢复失败", reason,
+                self.tracker.stats.last_result)
         except Exception as e:
             self.logger.warning("[恢复] 记录系统条幅失败: %s", e)
         try:
@@ -535,5 +579,6 @@ class RecoveryController:
 
 
 __all__ = [
-    "RecoveryController", "RECOVERY_STREAK_LIMIT", "RECOVERY_TOTAL_BUDGET",
+    "RecoveryController", "RecoveryIncident", "RecoveryTracker", "RecoveryStats",
+    "RECOVERY_STREAK_LIMIT", "RECOVERY_TOTAL_BUDGET",
 ]
