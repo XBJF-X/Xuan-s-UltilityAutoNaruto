@@ -176,7 +176,7 @@ class ScanLoop:
             take_stop = getattr(service, "_take_framework_stop_request", None)
             stop_reason = take_stop() if callable(take_stop) else ""
             if stop_reason:
-                self.logger.warning("按框架级错误停止调度器：%s", stop_reason)
+                self.logger.warning("收到停止请求，正在停止调度器：%s", stop_reason)
                 service.stop(stop_reason)
                 return
 

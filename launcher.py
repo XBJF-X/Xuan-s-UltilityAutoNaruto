@@ -471,10 +471,14 @@ def _graceful_stop_backend(proc, port: int, shutdown_token: str, log_file,
         try:
             import requests
 
-            requests.post(
+            resp = requests.post(
                 f"http://127.0.0.1:{int(port)}/api/admin/shutdown",
                 json={"token": shutdown_token}, timeout=3.0)
-            LOG.info("已请求后端优雅关闭（port=%d）", port)
+            if getattr(resp, "status_code", 0) >= 400:
+                LOG.warning("后端拒绝优雅关闭（HTTP %s），将回退 terminate: %s",
+                            resp.status_code, getattr(resp, "text", ""))
+            else:
+                LOG.info("已请求后端优雅关闭（port=%d）", port)
         except Exception as e:
             LOG.warning("请求后端优雅关闭失败（将回退 terminate）: %s", e)
     try:
@@ -533,6 +537,10 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
     # 强制后端子进程 stdout/stderr 以 UTF-8 输出（backend.log 以 utf-8 打开），
     # 否则子进程按系统 ANSI 代码页（如 GBK）编码，中文日志（如启动横幅）在文件中乱码
     env["PYTHONIOENCODING"] = "utf-8"
+    # 关闭 token 必须真正注入后端子进程；否则 /api/admin/shutdown 会 403，
+    # launcher 只能等 8s 后 terminate，lifespan 的设备/DB/adb 清理不会执行。
+    if shutdown_token:
+        env["XUAN_SHUTDOWN_TOKEN"] = str(shutdown_token)
 
     flags = 0
     if hasattr(subprocess, "CREATE_NO_WINDOW"):

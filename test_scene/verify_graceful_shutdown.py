@@ -40,6 +40,19 @@ class ShutdownTokenTest(unittest.TestCase):
             main.app.state.shutdown_requested = False
 
 
+class BackendTokenInjectionTest(unittest.TestCase):
+    def test_start_backend_injects_shutdown_token_env(self):
+        import launcher
+
+        with patch.object(launcher, "find_available_port", return_value=4199), \
+                patch.object(launcher.subprocess, "Popen") as popen, \
+                patch("builtins.open", return_value=io.StringIO()):
+            launcher.start_backend("base", "python", "", "log", shutdown_token="tok-123")
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env.get("XUAN_SHUTDOWN_TOKEN"), "tok-123",
+                         "token 没注入后端子进程，/api/admin/shutdown 必 403")
+
+
 class LauncherGracefulStopTest(unittest.TestCase):
     def test_stop_requests_endpoint_then_waits(self):
         import launcher
@@ -73,6 +86,35 @@ class LauncherGracefulStopTest(unittest.TestCase):
         self.assertEqual(sent[0][0], "http://127.0.0.1:4199/api/admin/shutdown")
         self.assertEqual(sent[0][1], {"token": "tok"})
         self.assertTrue(proc.waited)
+
+    def test_rejected_shutdown_still_falls_back_to_wait_and_terminate(self):
+        import launcher
+
+        class _Proc:
+            def __init__(self):
+                self.waited = 0
+                self.terminated = False
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                self.waited += 1
+                if self.waited == 1:
+                    raise launcher.subprocess.TimeoutExpired("proc", timeout)
+                return 0
+
+            def terminate(self):
+                self.terminated = True
+
+        class _Resp:
+            status_code = 403
+            text = '{"detail":"关闭令牌无效"}'
+
+        proc = _Proc()
+        with patch("requests.post", return_value=_Resp()):
+            launcher._graceful_stop_backend(proc, 4199, "bad", io.StringIO(), timeout=0.1)
+        self.assertTrue(proc.terminated)
 
 
 if __name__ == "__main__":
