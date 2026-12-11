@@ -7,8 +7,8 @@
 - 快照不可变，API/WS/Manager 只读快照；
 - 本类不持有任务列表，任务快照由 ``SchedulerState`` 负责（职责分离）。
 
-旧 ``set_running`` / ``set_lifecycle`` 的兼容迁移函数暂时由
-``SchedulerState`` 提供，批次 E 删除。
+``SchedulerState`` 只提供显式的 ``mark_not_running/update_*_phase/finish_*``
+门面；旧 ``set_running`` / ``set_lifecycle`` 已删除。
 """
 from __future__ import annotations
 
@@ -282,31 +282,14 @@ class SchedulerLifecycle:
             self._phase = str(phase or "stop:done")
             self._message = str(message or "")
 
-    # ------------------------------------------------------------ 兼容迁移（批次 E 删除）
     def mark_not_running(self) -> None:
-        """旧 ``set_running(False)`` 语义：ERROR 保留，其它回 IDLE。"""
+        """显式“不再运行”：ERROR 保留，其它回 IDLE。"""
         with self._lock:
             if self._status is SchedulerStatus.ERROR:
                 return
             self._set(SchedulerStatus.IDLE, phase="stop:done",
                       last_kind=self._last_kind or "stop")
 
-    def apply_legacy_lifecycle(self, kind: str = "", phase: str = "",
-                               message: str = "", error: str = "") -> None:
-        """旧 ``set_lifecycle`` 的迁移实现（批次 E 删除）。"""
-        if kind == "start":
-            self.update_start_phase(phase, message, error)
-        elif kind == "stop":
-            self.update_stop_phase(phase, message, error)
-        elif self.snapshot().last_kind == "stop":
-            self.finish_stop(phase, message, error)
-        elif self.snapshot().last_kind == "runtime":
-            if error:
-                self.fail_runtime(error, phase or "runtime:error")
-            else:
-                self.mark_not_running()
-        else:
-            self.finish_start(phase, message, error)
 
 
 __all__ = [

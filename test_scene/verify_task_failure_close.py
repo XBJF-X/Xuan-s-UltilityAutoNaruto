@@ -379,7 +379,7 @@ class SnapshotAlertsTest(unittest.TestCase):
             on_status_change=None,
         )
         state = TaskStateStore(svc)
-        state.mark_running(False)
+        state.state.mark_not_running()
         state.reset_tasks()
         state.push_snapshot()
         self.assertEqual(len(received[0]["alerts"]), 1,

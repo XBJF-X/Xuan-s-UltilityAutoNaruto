@@ -35,10 +35,6 @@ class _FakeStore:
         self.state = SchedulerState()
         self.pushes = 0
 
-    def set_lifecycle(self, kind: str = "", phase: str = "", message: str = "",
-                      error: str = "") -> None:
-        self.state.set_lifecycle(kind, phase, message, error)
-
     def push_snapshot(self) -> None:
         self.pushes += 1
 
@@ -68,14 +64,14 @@ class StateLifecycleTest(unittest.TestCase):
             self.assertIn(key, status)
         self.assertFalse(status["starting"] or status["stopping"])
 
-        state.set_lifecycle("start", "start:device", "正在连接模拟器")
+        state.update_start_phase("start:device", "正在连接模拟器")
         status = state.get_status()
         self.assertTrue(status["starting"])
         self.assertFalse(status["stopping"])
         self.assertEqual(status["start_phase"], "start:device")
         self.assertEqual(status["start_message"], "正在连接模拟器")
 
-        state.set_lifecycle("stop", "stop:release", "正在释放设备", error="")
+        state.update_stop_phase("stop:release", "正在释放设备")
         status = state.get_status()
         self.assertTrue(status["stopping"])
         self.assertFalse(status["starting"], "start/stop 状态必须互斥")
@@ -83,7 +79,7 @@ class StateLifecycleTest(unittest.TestCase):
 
     def test_snapshot_carries_lifecycle(self):
         state = SchedulerState()
-        state.set_lifecycle("start", "start:failed", "", "设备未就绪")
+        state.update_start_phase("start:failed", "", "设备未就绪")
         snap = state.get_snapshot()
         self.assertTrue(snap["starting"])
         self.assertEqual(snap["start_error"], "设备未就绪")

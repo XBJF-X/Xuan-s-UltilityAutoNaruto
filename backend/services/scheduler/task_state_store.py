@@ -85,23 +85,9 @@ class TaskStateStore:
                 self.sync_task_state(task)
         return ok
 
-    def mark_running(self, running: bool, task_count: int = 0,
-                     mode: str = "persistent") -> None:
-        """调度器启停时更新"运行中"标志（原 `service.state.set_running(...)`）"""
-        self.state.set_running(running, task_count=task_count, mode=mode)
-
     def reset_tasks(self) -> None:
         """清空任务快照（调度器停止时）"""
         self.state.reset_tasks()
-
-    def set_lifecycle(self, kind: str = "", phase: str = "", message: str = "",
-                      error: str = "") -> None:
-        """更新启动/停止阶段（异步启停的进度真源，v0.18 M4）。
-
-        ``kind`` ∈ ``""``/``"start"``/``"stop"``；写入后 ``get_status()`` 与
-        ``get_snapshot()`` 都会带 ``starting/stopping/*_phase/*_message/*_error``。
-        """
-        self.state.set_lifecycle(kind, phase, message, error)
 
     # ---------------- 推送与订阅 ----------------
 

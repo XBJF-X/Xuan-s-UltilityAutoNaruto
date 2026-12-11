@@ -752,7 +752,10 @@ class SchedulerService:
             # object.__new__ 构造的测试桩：保留兼容值，等真实 state 挂上后再迁移
             self.__dict__["_running_compat"] = bool(value)
             return
-        store.state.set_running(bool(value))
+        if value:
+            store.state.start_succeeded()
+        else:
+            store.state.mark_not_running()
 
     @property
     def state(self) -> "SchedulerState":
@@ -958,8 +961,8 @@ class SchedulerService:
         """
         try:
             # 兼容旧快照契约（running=False）；ERROR 状态由 _finish_lifecycle 保留，
-            # 不会被 set_running(False) 静默清掉。
-            self.task_state_store.mark_running(False)
+            # 不会被 mark_not_running() 静默清掉。
+            self.state.mark_not_running()
             self.task_state_store.reset_tasks()
         except Exception as e:
             self.logger.debug("收敛启动失败状态失败（继续走生命周期收尾）: %s", e)
@@ -993,7 +996,10 @@ class SchedulerService:
         **必须在锁外调用 ``_push_snapshot()``**：这里不由调用方持锁，避免死锁。
         """
         try:
-            self.task_state_store.set_lifecycle(kind, phase, message, error)
+            if kind == "start":
+                self.state.update_start_phase(phase, message, error)
+            elif kind == "stop":
+                self.state.update_stop_phase(phase, message, error)
         except Exception:      # 状态写入失败不能影响启停主流程
             self.logger.debug("写入生命周期状态失败: %s", phase, exc_info=True)
         if message:
@@ -1004,25 +1010,17 @@ class SchedulerService:
             self.logger.debug("推送生命周期快照失败: %s", phase, exc_info=True)
 
     def _finish_lifecycle(self, kind: str, error: str = "") -> None:
-        """收尾（kind=""）：启动成功/停止完成/失败后调用。
-
-        ``kind=""`` 让前端立刻退出"启动中/停止中"；但 ``SchedulerState`` 会保留
-        ``last_kind`` 与 phase/error —— 失败原因不会随收尾一起丢掉。
-        """
-        phase = f"{kind}:failed" if error else f"{kind}:done"
-        message = f"{'启动' if kind == 'start' else '停止'}失败: {error}" if error else ""
-        if error:
-            # 直接 start()/stop() 路径可能没有前置 _set_phase，SchedulerState 的
-            # last_kind 还是空，收尾会把 start_error/stop_error 吞掉。先显式写一次
-            # 带 kind 的失败阶段，确保错误在最终快照里可见（不额外推送）。
-            try:
-                self.task_state_store.set_lifecycle(kind, phase, message, error)
-            except Exception:
-                pass
-        try:
-            self.task_state_store.set_lifecycle("", phase, message, error)
-        except Exception:
-            self.logger.debug("清理生命周期状态失败", exc_info=True)
+        """收尾：启动/停止成功或失败统一交给生命周期状态机。"""
+        if kind == "start":
+            if error:
+                self.state.finish_start("start:failed", error=error)
+            else:
+                self.state.finish_start("start:done")
+        elif kind == "stop":
+            if error:
+                self.state.finish_stop("stop:failed", error=error)
+            else:
+                self.state.finish_stop("stop:done")
         try:
             self._push_snapshot()
         except Exception:

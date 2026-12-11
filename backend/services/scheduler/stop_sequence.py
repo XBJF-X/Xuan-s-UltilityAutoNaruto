@@ -169,7 +169,7 @@ class StopSequence:
         self.logger.info("调度器已完全停止")
         if service.on_status_change:
             service.on_status_change({"running": False})
-        service.task_state_store.mark_running(False)
+        service.state.mark_not_running()
         service.task_state_store.reset_tasks()
         service._finish_lifecycle("stop")
         service._mark_stop_done("")

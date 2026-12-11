@@ -59,7 +59,7 @@ class StoreWiringTest(unittest.TestCase):
         self.assertIsInstance(svc.state, SchedulerState)
         # state 整体替换（既有测试写法）
         replacement = SchedulerState()
-        replacement.set_running(True, 3, mode="once")
+        replacement.start_succeeded(3, mode="once")
         svc.state = replacement
         self.assertIs(svc.state, replacement)
         self.assertIs(svc.task_state_store.state, replacement)
@@ -152,9 +152,9 @@ class PushAndSubscribeTest(unittest.TestCase):
         self.assertEqual([kind for kind, _ in events],
                          ["cb_status", "sub_status", "cb_task", "sub_task"])
 
-    def test_mark_running_and_reset_tasks(self):
+    def test_start_succeeded_and_reset_tasks(self):
         svc = _bare_service()
-        svc.task_state_store.mark_running(True, 4, mode="once")
+        svc.state.start_succeeded(4, mode="once")
         status = svc.get_status()
         self.assertEqual({k: status[k] for k in ("running", "task_count", "mode")},
                          {"running": True, "task_count": 4, "mode": "once"})
@@ -169,14 +169,14 @@ class PushAndSubscribeTest(unittest.TestCase):
         svc.task_state_store.reset_tasks()
         self.assertEqual(svc.get_tasks_status(), [])
 
-    def test_set_lifecycle_roundtrip(self):
+    def test_stop_phase_roundtrip(self):
         svc = _bare_service()
-        svc.task_state_store.set_lifecycle("stop", "stop:release", "正在释放设备")
+        svc.state.update_stop_phase("stop:release", "正在释放设备")
         status = svc.get_status()
         self.assertTrue(status["stopping"])
         self.assertFalse(status["starting"])
         self.assertEqual(status["stop_phase"], "stop:release")
-        svc.task_state_store.set_lifecycle("", "stop:done", "", "")
+        svc.state.finish_stop("stop:done")
         status = svc.get_status()
         self.assertFalse(status["stopping"], "收尾后不该继续显示停止中")
 
@@ -194,10 +194,23 @@ class SourceGuardTest(unittest.TestCase):
             self.assertNotIn(forbidden, self.src,
                              f"{forbidden} 应改为经 TaskStateStore")
 
+    def test_legacy_state_shims_are_gone(self):
+        state_src = (_PROJECT_ROOT / "backend" / "core" / "scheduler"
+                     / "state.py").read_text(encoding="utf-8")
+        lifecycle_src = (_PROJECT_ROOT / "backend" / "core" / "scheduler"
+                         / "lifecycle.py").read_text(encoding="utf-8")
+        store_src = (_PROJECT_ROOT / "backend" / "services" / "scheduler"
+                     / "task_state_store.py").read_text(encoding="utf-8")
+        for forbidden in ("def set_running", "def set_lifecycle"):
+            self.assertNotIn(forbidden, state_src)
+            self.assertNotIn(forbidden, store_src)
+        self.assertNotIn("apply_legacy_lifecycle", lifecycle_src)
+        self.assertNotIn("apply_legacy_lifecycle", state_src)
+
     def test_service_keeps_forwarding_methods(self):
         for name in ("get_status", "get_tasks_status", "_sync_task_state",
                      "_update_task_status", "_push_snapshot"):
-            self.assertIn(f"task_state_store.", self.src)
+            self.assertIn("task_state_store.", self.src)
         self.assertIn("def task_state_store(self) -> TaskStateStore", self.src)
         self.assertIn("def state(self) -> \"SchedulerState\"", self.src)
 

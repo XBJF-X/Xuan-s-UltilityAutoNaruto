@@ -86,21 +86,21 @@ class StateMachineTest(unittest.TestCase):
         self.assertEqual(state.get_status(), state.lifecycle.get_status())
         self.assertEqual(state.snapshot().phase, "start:device")
 
-    def test_legacy_set_lifecycle_still_converges(self):
+    def test_explicit_phase_transitions(self):
         state = SchedulerState()
-        state.set_lifecycle("start", "start:device", "连接设备")
+        state.update_start_phase("start:device", "连接设备")
         self.assertTrue(state.get_status()["starting"])
-        state.set_lifecycle("", "start:done", "", "")
+        state.finish_start("start:done")
         self.assertIs(state.status, SchedulerStatus.RUNNING)
-        state.set_lifecycle("stop", "stop:release", "释放设备")
+        state.update_stop_phase("stop:release", "释放设备")
         self.assertTrue(state.get_status()["stopping"])
-        state.set_lifecycle("", "stop:done", "", "")
+        state.finish_stop("stop:done")
         self.assertIs(state.status, SchedulerStatus.IDLE)
 
-    def test_legacy_set_running_does_not_clear_error(self):
+    def test_mark_not_running_does_not_clear_error(self):
         state = SchedulerState()
         state.fail_start("设备未就绪")
-        state.set_running(False)
+        state.mark_not_running()
         self.assertIs(state.status, SchedulerStatus.ERROR)
         self.assertEqual(state.get_status()["start_error"], "设备未就绪")
 
@@ -116,7 +116,7 @@ class StateMachineTest(unittest.TestCase):
         state = SchedulerState()
         state.begin_stop()
         state.fail_stop("停止超时")
-        state.set_lifecycle("", "stop:done", "", "")
+        state.finish_stop("stop:done")
         self.assertIs(state.status, SchedulerStatus.ERROR)
         self.assertIn("停止超时", state.get_status()["stop_error"])
 

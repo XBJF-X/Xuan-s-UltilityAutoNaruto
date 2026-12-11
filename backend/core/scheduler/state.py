@@ -4,7 +4,7 @@
 2026-12 重构批次 A：
 - 生命周期事实已移入 ``backend/core/scheduler/lifecycle.py::SchedulerLifecycle``；
 - ``SchedulerState`` 只负责任务快照（tasks/task_count/mode 由生命周期快照携带）；
-- 旧 ``set_running()`` / ``set_lifecycle()`` 仅作为迁移 shim 保留，批次 E 删除；
+- 旧 ``set_running()`` / ``set_lifecycle()`` 迁移 shim 已删除；
 - 本类不再有 ``_status/_phase/_start_error`` 等重复字段。
 """
 from __future__ import annotations
@@ -64,19 +64,25 @@ class SchedulerState:
     def fail_runtime(self, error: str, phase: str = "runtime:error") -> None:
         self.lifecycle.fail_runtime(error, phase)
 
-    # ---------------------------------------------------------------- 迁移 shim
-    def set_running(self, running: bool, task_count: int = 0,
-                    mode: str = "persistent") -> None:
-        """旧入口：批次 E 删除。"""
-        if running:
-            self.lifecycle.start_succeeded(task_count, mode)
-        else:
-            self.lifecycle.mark_not_running()
+    def mark_not_running(self) -> None:
+        """显式“不再运行”：ERROR 保留，其它回 IDLE。"""
+        self.lifecycle.mark_not_running()
 
-    def set_lifecycle(self, kind: str = "", phase: str = "", message: str = "",
-                      error: str = "") -> None:
-        """旧入口：批次 E 删除。"""
-        self.lifecycle.apply_legacy_lifecycle(kind, phase, message, error)
+    def update_start_phase(self, phase: str = "", message: str = "",
+                           error: str = "") -> None:
+        self.lifecycle.update_start_phase(phase, message, error)
+
+    def update_stop_phase(self, phase: str = "", message: str = "",
+                          error: str = "") -> None:
+        self.lifecycle.update_stop_phase(phase, message, error)
+
+    def finish_start(self, phase: str = "start:done", message: str = "",
+                     error: str = "") -> None:
+        self.lifecycle.finish_start(phase, message, error)
+
+    def finish_stop(self, phase: str = "stop:done", message: str = "",
+                    error: str = "") -> None:
+        self.lifecycle.finish_stop(phase, message, error)
 
     # ================================================================
     # 任务快照

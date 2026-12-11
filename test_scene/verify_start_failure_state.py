@@ -29,19 +29,11 @@ class _Store:
         self.marked = []
         self.reset = 0
 
-    def set_lifecycle(self, *a, **k):
-        self.state.set_lifecycle(*a, **k)
-
     def push_snapshot(self):
         pass
 
     def get_status(self):
         return self.state.get_status()
-
-    def mark_running(self, running, task_count=0, mode="persistent"):
-        self.marked.append(bool(running))
-        self.state.set_running(bool(running), task_count=task_count, mode=mode)
-
     def reset_tasks(self):
         self.reset += 1
         self.state.reset_tasks()
@@ -76,7 +68,7 @@ class StartFailureStateTest(unittest.TestCase):
         self.assertFalse(status["running"], "快照 running 必须随 self.running 一起清掉")
         self.assertFalse(status["starting"])
         self.assertIn("更新界面", status["start_error"])
-        self.assertIn(False, store.marked)
+        self.assertIs(store.state.status.value, "error")
         self.assertGreaterEqual(store.reset, 1)
 
     def test_direct_start_failure_also_converges(self):
