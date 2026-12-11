@@ -132,8 +132,7 @@ def handle_task_exceptions(func):
         self._log_execute_context()
         # 新一轮执行：清空上一轮失败事实（唯一源 TaskRuntimeState）
         self.reset_runtime_status()
-        self.last_execute_error = None
-        self.last_failure = None
+        # 失败事实由 _runtime_state 持有；last_* 仅只读投影。
         before_next_execute_ts = self.config.get_task_base_config(
             self.task_name, "下次执行时间")
         reason, detail = "结束", ""
@@ -161,7 +160,7 @@ def handle_task_exceptions(func):
         except StepFailedError as e:
             # 任务级：元素/配置缺失、OCR 失败等 —— 关闭任务（由调度器执行）
             reason = "任务失败"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             self._log_execute_error(
                 "任务执行失败", e,
@@ -170,7 +169,7 @@ def handle_task_exceptions(func):
         except TimeOutMaxDurationError as e:
             # 任务级：执行超时 —— 关闭任务（下次大概率还是超时）
             reason = "执行超时"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             max_duration = _format_duration(self.task_max_duration.total_seconds())
             self._log_execute_error(
@@ -180,7 +179,7 @@ def handle_task_exceptions(func):
         except TaskExecutionError as e:
             # 任务级：处理函数里抛出的 KeyError/TypeError 等（任务代码问题）
             reason = "任务代码异常"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             self._log_execute_error(
                 "任务代码异常", e,
@@ -190,7 +189,7 @@ def handle_task_exceptions(func):
         except SceneUnrenderableError as e:
             # 兜底（正常由 _execute 捕获并重启游戏后继续）：真漏到这里按任务级关闭
             reason = "界面渲染异常"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             self._log_execute_error(
                 "界面渲染异常", e,
@@ -199,7 +198,7 @@ def handle_task_exceptions(func):
         except TransitionFailedError as e:
             # 框架级：跳转失败（场景图/路由假设被破坏）
             reason = "框架错误"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             self._log_execute_error(
                 "框架错误（跳转失败）", e,
@@ -220,7 +219,7 @@ def handle_task_exceptions(func):
                 self._cleanup_on_stop()
         except TimeOutDeadLineError as e:
             reason = "窗口超时"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._log_execute_error(
                 "窗口超时（已到达可执行窗口截止时间）", e,
                 self._auto_screenshot(SCREENSHOT_REASON_DEADLINE))
@@ -229,7 +228,7 @@ def handle_task_exceptions(func):
         except Exception as e:
             # 框架级：处理函数之外逃出的未捕获异常
             reason = "未捕获异常"
-            self.last_execute_error = str(e)
+            self.mark_execute_error(str(e))
             self._record_failure(e)
             self._log_execute_error(
                 "未捕获异常", e,
@@ -441,9 +440,9 @@ class BaseTask(DefaultTransitionHandlers):
         """兼容只读投影：来自 TaskRuntimeState.last_error。"""
         return self._ensure_runtime_state().last_error or None
 
-    @last_execute_error.setter
-    def last_execute_error(self, value) -> None:
-        self._ensure_runtime_state().last_error = str(value or "")
+    def mark_execute_error(self, error: str) -> None:
+        """记录一次执行错误文本（不改变 FAILED 状态）。"""
+        self._ensure_runtime_state().last_error = str(error or "")
 
     @property
     def last_failure(self) -> dict | None:
@@ -452,11 +451,6 @@ class BaseTask(DefaultTransitionHandlers):
         if failure is None:
             return None
         return failure.as_dict() if hasattr(failure, "as_dict") else dict(failure)
-
-    @last_failure.setter
-    def last_failure(self, value) -> None:
-        """兼容 setter：写回 TaskRuntimeState.failure（批次 E 删除）。"""
-        self._ensure_runtime_state().failure = value
 
     def reset_runtime_status(self, status: TaskStatus = TaskStatus.WAITING) -> None:
         self._ensure_runtime_state().reset(status)

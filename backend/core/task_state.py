@@ -47,7 +47,7 @@ class TaskRuntimeState:
     """单个任务的运行时状态（status + 失败详情）。"""
 
     status: TaskStatus = TaskStatus.WAITING
-    failure: Optional[dict] = None
+    failure: Optional[Any] = None
     last_error: str = ""
 
     def mark_failed(self, failure: Optional[dict] = None,

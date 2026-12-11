@@ -150,7 +150,7 @@ def _make_task(names, scenes=(SCENE_A, SCENE_B, SCENE_C), path=None,
     task.force_execute_now = False
     task.ignore_time_window = True
     task.is_temp = False
-    task.last_execute_error = None
+    task.reset_runtime_status()
     task.watchdog = None
     task.transition_return = ""
     task.last_unregistered_scene_time = None

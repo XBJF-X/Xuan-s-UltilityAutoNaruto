@@ -27,6 +27,7 @@ import os
 import sys
 import threading
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -112,8 +113,7 @@ def _make_attrs(task, config=None, save_recorder=None, force=False, ignore=False
     task.force_execute_now = force
     task.ignore_time_window = ignore
     task.is_temp = False
-    task.last_execute_error = None
-    task.last_failure = None
+    task.reset_runtime_status()
     task.watchdog = None
     task.transition_return = ""
     task.last_unregistered_scene_time = None
@@ -448,6 +448,16 @@ class RealTaskCompatibilityTest(unittest.TestCase):
         self.assertIn("结果=完成", logs)
         self.assertIn("详情=组织争霸任务暂未实现", logs)
         self.assertEqual(len(reports), 1, "任务结束必须回调调度器")
+
+
+class FailureProjectionGuardTest(unittest.TestCase):
+    def test_last_failure_is_read_only_projection(self):
+        src = Path(os.path.join(
+            _PROJECT_ROOT, "backend", "core", "legacy", "Task",
+            "BaseTask.py")).read_text(encoding="utf-8")
+        self.assertNotIn("@last_execute_error.setter", src)
+        self.assertNotIn("@last_failure.setter", src)
+        self.assertIn("def mark_execute_error", src)
 
 
 class DecoratorAndDedupTest(unittest.TestCase):

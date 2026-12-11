@@ -120,7 +120,7 @@ def _make_task(cls, name="天地战场", enabled=True, next_ts=0):
     task.click_priority = 0
     task.force_execute_now = False
     task.is_temp = False
-    task.last_execute_error = None
+    task.reset_runtime_status()
     return task
 
 
