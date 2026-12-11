@@ -34,31 +34,27 @@ class ConfigStoreTest(unittest.TestCase):
         store.set_cards([_Card("C1"), _Card("C2")])
         self.assertEqual([c.id for c in store.cards], ["C1", "C2"])
 
-    def test_ui_state_field_views(self):
+    def test_ui_state_direct_fields(self):
         store = ConfigStore([_Card("C1")])
-        launch = store.field_view("launch_phase")
-        launch["C1"] = "running"
-        self.assertEqual(launch["C1"], "running")
-        self.assertIn("C1", launch)
-        launch.pop("C1")
-        self.assertNotIn("C1", launch)
-
-        was = store.field_view("was_running")
-        was.add("C1")
-        self.assertIn("C1", was)
+        state = store.ui_state("C1")
+        state.launch_phase = "running"
+        self.assertEqual(store.ui_state("C1", create=False).launch_phase, "running")
+        state.was_running = True
         self.assertTrue(store.ui_state("C1").was_running)
-        was.discard("C1")
-        self.assertNotIn("C1", was)
+        state.runtime_state = {"emulator": True, "game": True}
+        self.assertTrue(store.ui_state("C1").runtime_state["game"])
+        state.lifecycle_polls = 0
+        self.assertEqual(store.ui_state("C1").lifecycle_polls, 0)
 
-        runtime = store.field_view("runtime_state")
-        runtime["C1"] = {"emulator": True, "game": True}
-        self.assertTrue(runtime["C1"]["game"])
-        self.assertEqual(runtime.get("missing"), None)
 
-        polls = store.field_view("lifecycle_polls")
-        polls["C1"] = 0
-        self.assertIn("C1", polls, "显式写入 0 也必须表示存在")
-        self.assertEqual(polls.pop("C1"), 0)
+class ConfigFieldViewGuardTest(unittest.TestCase):
+    def test_field_views_removed(self):
+        root = Path(__file__).resolve().parent.parent
+        for rel in ("ui/state/config_ui_state.py", "ui/state/config_store.py",
+                    "ui/app.py"):
+            src = (root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("ConfigFieldView", src, rel)
+            self.assertNotIn("field_view(", src, rel)
 
 
 class MainWindowStoreTest(unittest.TestCase):
@@ -78,10 +74,11 @@ class MainWindowStoreTest(unittest.TestCase):
             self.assertIs(win._config_detail, win._store.config_detail)
             # v0.19：每配置 UI 瞬态状态统一进 ConfigStore.ui_states
             card = win._all_cards[0]
-            win._launch_phase[card.id] = "running"
-            win._runtime_state[card.id] = {"emulator": True}
-            win._was_running.add(card.id)
-            win._limit_shown.add(card.id)
+            ui_state = win._store.ui_state(card.id)
+            ui_state.launch_phase = "running"
+            ui_state.runtime_state = {"emulator": True}
+            ui_state.was_running = True
+            ui_state.limit_shown = True
             self.assertEqual(win._store.ui_state(card.id).launch_phase, "running")
             self.assertEqual(win._store.ui_state(card.id).runtime_state["emulator"], True)
             self.assertTrue(win._store.ui_state(card.id).was_running)

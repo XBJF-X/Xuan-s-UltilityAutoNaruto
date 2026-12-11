@@ -563,7 +563,7 @@ class MainWindow(QMainWindow):
         if action in ("start", "pause", "run_once"):
             QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
         if action == "launch_chain":
-            self._launch_phase.pop(card_id, None)   # 新一轮：清掉上一轮的终态
+            self._ui_set(card_id, "launch_phase", "")   # 新一轮：清掉上一轮的终态
             self._launch_poll(card_id, 0)
 
     def _delete_configs(self, card_ids: list[str]) -> None:
@@ -588,7 +588,7 @@ class MainWindow(QMainWindow):
     # ---- 启动门禁（模拟器 / 火影 / 一键启动排他）----
     def _launch_busy(self, config_id: str) -> bool:
         """一键启动是否还在跑（进行中就禁止再点其它启动）。"""
-        phase = str(self._launch_phase.get(config_id) or "")
+        phase = str(self._ui_get(config_id, "launch_phase", "") or "")
         if phase in ("", "done", "failed"):
             return False
         return True
@@ -598,7 +598,7 @@ class MainWindow(QMainWindow):
         if action in LAUNCH_ACTIONS and self._launch_busy(card.id):
             return False, "一键启动进行中，请等它跑完"
         if action in ("start", "run_once"):
-            state = self._runtime_state.get(card.id) or {}
+            state = self._ui_get(card.id, "runtime_state", {}) or {}
             if state:
                 if not state.get("emulator", True):
                     return False, "模拟器未启动：请先「启动模拟器」或「一键启动」"
@@ -610,16 +610,16 @@ class MainWindow(QMainWindow):
         """查一次运行状态，条件满足才真正启动调度器。"""
         if self._http is None:
             return
-        self._pending_run_action[config_id] = action
+        self._store.ui_state(config_id).pending_run_action = action
         self._http.get(f"/api/device/{config_id}/runtime-state", timeout=20.0)
 
     def _apply_runtime_state(self, config_id: str, data: dict) -> None:
         """记录状态 → 决定"放行启动"还是"告诉用户该先点什么"。"""
-        self._runtime_state[config_id] = dict(data or {})
-        action = self._pending_run_action.pop(config_id, "")
+        self._store.ui_state(config_id).runtime_state = dict(data or {})
+        action = self._ui_pop(config_id, "pending_run_action", "")
         if not action:
             return                               # 只是刷新状态（菜单门禁用）
-        state = self._runtime_state[config_id]
+        state = self._store.ui_state(config_id).runtime_state
         if not state.get("emulator"):
             self.toast("模拟器未启动：请先「启动模拟器」或直接「一键启动」", "error", 6000)
             self._status(f"{config_id}：模拟器未启动，已取消启动调度器")
@@ -772,7 +772,7 @@ class MainWindow(QMainWindow):
         if self._http is None:
             self._status("演示模式：不截图")
             return
-        self._pending_shots[config_id] = bool(announce_global)
+        self._ui_set(config_id, "pending_shot", bool(announce_global))
         self._http.post(f"/api/device/{config_id}/save-screenshot", timeout=30.0)
         self._status(f"{config_id}：正在截图…")
     # ---- 调度器 ----
@@ -798,16 +798,16 @@ class MainWindow(QMainWindow):
             if self._detail_cid == config_id:
                 self.detail.set_card(card)
         self._status(f"{config_id}：{message}")
-        self._lifecycle_polls[config_id] = 0
+        self._store.ui_state(config_id).lifecycle_polls = 0
         QTimer.singleShot(1200, lambda: self._poll_lifecycle(config_id))
 
     def _poll_lifecycle(self, config_id: str) -> None:
         """兜底轮询 `/scheduler/status`，直到 starting/stopping 都为 False。"""
-        if self._http is None or config_id not in self._lifecycle_polls:
+        if self._http is None or self._ui_get(config_id, "lifecycle_polls") is None:
             return
-        attempts = self._lifecycle_polls[config_id]
+        attempts = self._store.ui_state(config_id).lifecycle_polls
         if attempts >= 60:          # ≈120s
-            self._lifecycle_polls.pop(config_id, None)
+            self._ui_set(config_id, "lifecycle_polls", None)
             # 本地也强制收敛：不能让界面永远停在"启动中/停止中"
             card = next((c for c in self._all_cards if c.id == config_id), None)
             if card is not None and card.state in ("starting", "stopping"):
@@ -817,7 +817,7 @@ class MainWindow(QMainWindow):
                     self.detail.set_card(card)
             self._status(f"{config_id}：启动/停止等待超时，已停止等待（请查看日志）")
             return
-        self._lifecycle_polls[config_id] = attempts + 1
+        self._store.ui_state(config_id).lifecycle_polls = attempts + 1
         self._http.get(f"/api/scheduler/status/{config_id}")
         QTimer.singleShot(2000, lambda: self._poll_lifecycle(config_id))
 
@@ -885,7 +885,7 @@ class MainWindow(QMainWindow):
             file_path = str((data or {}).get("path") or "")
             # 请求来源决定提示范围：顶栏/快捷键发起的（全局动作）一定弹 toast；
             # 二级页 📷 只在对应配置的页面开着时弹，别飘到主界面。
-            announce_global = self._pending_shots.pop(cid, False)
+            announce_global = self._ui_pop(cid, "pending_shot", False)
             if ok:
                 name = file_path.replace("\\", "/").rsplit("/", 1)[-1] if file_path else "已保存"
                 text = f"截图已保存：{name}"
@@ -956,8 +956,8 @@ class MainWindow(QMainWindow):
             cid = str(cfg.get("id") or "")
             error = str(cfg.get("load_error") or "配置文件损坏")
             key = f"config-invalid:{error}"
-            if cid and self._notified_error.get(cid) != key:
-                self._notified_error[cid] = key
+            if cid and self._ui_get(cid, "notified_error", "") != key:
+                self._store.ui_state(cid).notified_error = key
                 self.toast(f"{cid} 配置损坏：{error}", "error", 8000)
                 self._status(f"{cid}：配置损坏，禁止启动（{error}）")
         self._refresh_cards()
@@ -1171,8 +1171,8 @@ class MainWindow(QMainWindow):
             self._status(f"{cid}：{label}" + (f" —— {rec_detail}" if rec_detail else ""))
             if rec_state == "failed" and rec_detail:
                 key = f"recovery:{rec_detail}"
-                if self._notified_error.get(cid) != key:
-                    self._notified_error[cid] = key
+                if self._ui_get(cid, "notified_error", "") != key:
+                    self._store.ui_state(cid).notified_error = key
                     self.toast(f"{cid} 恢复失败：{rec_detail}", "error", 8000)
 
         # ---- 生命周期 → 卡片状态（优先用后端 SchedulerStatus 枚举）----
@@ -1190,22 +1190,22 @@ class MainWindow(QMainWindow):
             card.state = "running"
         elif failed:
             card.state = "error"
-        elif cid in self._was_running:
+        elif self._ui_get(cid, "was_running", False):
             # 用户口径：暂停 = 未运行 = "未启动"，不再单独一个"已暂停"灰态
             card.state = "idle"
         else:
             card.state = "idle"
 
         if running:
-            self._was_running.add(cid)
+            self._ui_set(cid, "was_running", True)
         if not running and not stopping:
             # 停止后回到默认封面（不留最后一帧）
             card.cover = None
         self._notify_lifecycle(cid, start_error or generic_error, stop_error)
         if not starting and not stopping:
             # 生命周期收敛：停掉兜底轮询，并给一次成功提示（只提示一次）
-            if cid in self._lifecycle_polls:
-                self._lifecycle_polls.pop(cid, None)
+            if self._ui_get(cid, "lifecycle_polls") is not None:
+                self._ui_set(cid, "lifecycle_polls", None)
                 if not start_error and not stop_error:
                     self.toast(f"{cid}：{'已启动' if running else '已停止'}",
                                "success" if running else "info")
@@ -1242,9 +1242,9 @@ class MainWindow(QMainWindow):
             if not error:
                 continue
             key = f"{label}:{error}"
-            if self._notified_error.get(cid) == key:
+            if self._ui_get(cid, "notified_error", "") == key:
                 continue
-            self._notified_error[cid] = key
+            self._store.ui_state(cid).notified_error = key
             self.toast(f"{cid} {label}：{error}", "error", 6000)
             self._status(f"{cid}：{label} —— {error}")
 
@@ -1299,10 +1299,10 @@ class MainWindow(QMainWindow):
         if not data:
             return
         if seq:
-            last = self._frame_seq.get(config_id, 0)
+            last = self._ui_get(config_id, "frame_seq", 0)
             if seq <= last:
                 return
-            self._frame_seq[config_id] = seq
+            self._store.ui_state(config_id).frame_seq = seq
         pixmap = QPixmap()
         if not pixmap.loadFromData(data, "JPEG"):
             return
@@ -1336,11 +1336,11 @@ class MainWindow(QMainWindow):
         """
         if self._http is None:
             return
-        if self._launch_phase.get(config_id) in ("done", "error"):
+        if self._ui_get(config_id, "launch_phase", "") in ("done", "error"):
             return
         if attempt > 90:
             self._status(f"{config_id}：一键启动超时")
-            self._launch_phase[config_id] = "timeout"
+            self._store.ui_state(config_id).launch_phase = "timeout"
             return
         self._http.get(f"/api/device/{config_id}/launch-chain/status")
         QTimer.singleShot(800, lambda: self._launch_poll(config_id, attempt + 1))
@@ -1348,10 +1348,10 @@ class MainWindow(QMainWindow):
     def _on_launch_status(self, config_id: str, state: dict) -> None:
         phase = str(state.get("phase") or "idle")
         message = str(state.get("message") or "")
-        previous = self._launch_phase.get(config_id)
+        previous = self._ui_get(config_id, "launch_phase", "")
         if phase != previous:
             self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
-        self._launch_phase[config_id] = phase
+        self._store.ui_state(config_id).launch_phase = phase
         # 终态只处理**一次**：轮询是 800ms 一次，之前在飞的响应会各触发一遍，
         # 于是 done 之后反复 POST /scheduler/start（日志里那串"设置 控制模式"就是它）。
         if phase in ("done", "error") and previous == phase:
@@ -1612,10 +1612,10 @@ class MainWindow(QMainWindow):
     def _on_screenshot_limit(self, payload: dict) -> None:
         """WS ``screenshot_limit``：每个配置每次运行只弹一次，多余的排队。"""
         config_id = str(payload.get("config_id") or "")
-        if config_id and config_id in self._limit_shown:
+        if config_id and self._ui_get(config_id, "limit_shown", False):
             return
         if config_id:
-            self._limit_shown.add(config_id)
+            self._ui_set(config_id, "limit_shown", True)
         self._limit_queue.append(payload)
         self._show_next_limit()
 
@@ -1829,44 +1829,22 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-    # ---- 状态仓兼容属性（B1：MainWindow 不再自己持有四份缓存）----
-    # ---- v0.19：每配置 UI 瞬态状态（统一委托 ConfigStore.ui_states） ----
+    # ---- 状态仓访问器（B1：MainWindow 不再自己持有四份缓存）----
 
-    @property
-    def _launch_phase(self):
-        return self._store.field_view("launch_phase")
+    def _ui_get(self, config_id, field_name: str, default=None):
+        state = self._store.ui_state(str(config_id or ""), create=False)
+        if state is None:
+            return default
+        value = getattr(state, field_name)
+        return default if value is None else value
 
-    @property
-    def _was_running(self):
-        return self._store.field_view("was_running")
+    def _ui_set(self, config_id, field_name: str, value) -> None:
+        setattr(self._store.ui_state(str(config_id or "")), field_name, value)
 
-    @property
-    def _notified_error(self):
-        return self._store.field_view("notified_error")
-
-    @property
-    def _lifecycle_polls(self):
-        return self._store.field_view("lifecycle_polls")
-
-    @property
-    def _frame_seq(self):
-        return self._store.field_view("frame_seq")
-
-    @property
-    def _pending_shots(self):
-        return self._store.field_view("pending_shot")
-
-    @property
-    def _runtime_state(self):
-        return self._store.field_view("runtime_state")
-
-    @property
-    def _pending_run_action(self):
-        return self._store.field_view("pending_run_action")
-
-    @property
-    def _limit_shown(self):
-        return self._store.field_view("limit_shown")
+    def _ui_pop(self, config_id, field_name: str, default=None):
+        value = self._ui_get(config_id, field_name, default)
+        self._ui_set(config_id, field_name, None if default is None else default)
+        return value
 
     @property
     def _all_cards(self):

@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from ui.state.config_ui_state import ConfigFieldView, ConfigUiState
+from ui.state.config_ui_state import ConfigUiState
 
 
 class ConfigStore:
@@ -37,9 +37,6 @@ class ConfigStore:
             state = ConfigUiState()
             self.ui_states[cid] = state
         return state
-
-    def field_view(self, field: str) -> ConfigFieldView:
-        return ConfigFieldView(self, field)
 
     # ---- 写入 ----
     def set_cards(self, cards: list) -> None:

@@ -1231,7 +1231,7 @@ class Round10FeedbackTest(unittest.TestCase):
         window = MainWindow(demo=True)
         try:
             window._detail_cid = ""                    # 在主界面
-            window._pending_shots["Config_1"] = True
+            window._store.ui_state("Config_1").pending_shot = True
             window._on_json("/api/device/Config_1/save-screenshot",
                             {"ok": True, "path": "x/y/20261207_170020.png"})
             self.assertEqual(len(window.toast_mgr._items), 1,
@@ -1241,7 +1241,7 @@ class Round10FeedbackTest(unittest.TestCase):
             # 二级页 📷：只在对应页面弹
             window._detail_cid = "Config_2"
             before = len(window.toast_mgr._items)
-            window._pending_shots["Config_1"] = False
+            window._store.ui_state("Config_1").pending_shot = False
             window._on_json("/api/device/Config_1/save-screenshot",
                             {"ok": True, "path": "x/y/a.png"})
             self.assertEqual(len(window.toast_mgr._items), before, "别的配置不弹")
@@ -1376,25 +1376,25 @@ class Round11FeedbackTest(unittest.TestCase):
         try:
             card = window._all_cards[0]
 
-            window._launch_phase[card.id] = "running"
+            window._store.ui_state(card.id).launch_phase = "running"
             for action in ("start", "emu_start", "game_start", "launch_chain"):
                 enabled, reason = window._card_action_gate(card, action)
                 self.assertFalse(enabled, action)
                 self.assertIn("一键启动", reason)
-            window._launch_phase[card.id] = "done"
+            window._store.ui_state(card.id).launch_phase = "done"
             self.assertTrue(window._card_action_gate(card, "start")[0])
 
-            window._runtime_state[card.id] = {"emulator": False, "game": False}
+            window._store.ui_state(card.id).runtime_state = {"emulator": False, "game": False}
             enabled, reason = window._card_action_gate(card, "start")
             self.assertFalse(enabled)
             self.assertIn("模拟器", reason)
 
-            window._runtime_state[card.id] = {"emulator": True, "game": False}
+            window._store.ui_state(card.id).runtime_state = {"emulator": True, "game": False}
             enabled, reason = window._card_action_gate(card, "start")
             self.assertFalse(enabled)
             self.assertIn("火影", reason)
 
-            window._runtime_state[card.id] = {"emulator": True, "game": True}
+            window._store.ui_state(card.id).runtime_state = {"emulator": True, "game": True}
             self.assertTrue(window._card_action_gate(card, "start")[0])
         finally:
             window.deleteLater()
@@ -1416,14 +1416,14 @@ class Round11FeedbackTest(unittest.TestCase):
         try:
             window._http = _FakeHttp()
             card = window._all_cards[0]
-            window._pending_run_action[card.id] = "start"
+            window._store.ui_state(card.id).pending_run_action = "start"
             window._apply_runtime_state(card.id, {"emulator": False, "game": False})
             self.assertEqual([c for c in window._http.calls if "scheduler/start" in c[1]], [],
                              "模拟器没开时不该请求启动调度器")
             self.assertGreaterEqual(len(window.toast_mgr._items), 1)
 
             window._http.calls.clear()
-            window._pending_run_action[card.id] = "start"
+            window._store.ui_state(card.id).pending_run_action = "start"
             window._apply_runtime_state(card.id, {"emulator": True, "game": True})
             self.assertTrue(any("scheduler/start" in c[1] for c in window._http.calls),
                             "条件满足时要真的启动")
