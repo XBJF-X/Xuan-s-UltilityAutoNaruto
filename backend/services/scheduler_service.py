@@ -1165,7 +1165,6 @@ class SchedulerService:
                     ok=False, code=START_CODE_ALREADY_RUNNING,
                     detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
             self.state.begin_start("start:prepare", "正在启动调度器…")
-            self._ever_started = True
             self.notify_run_state("started")
             # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
             self.task_failure_store.reset()
@@ -1337,6 +1336,8 @@ class SchedulerService:
         task_count = len(self.task_queue.heap)
         self.state.start_succeeded(
             task_count, mode="once" if self.run_once else "persistent")
+        # 只有真正进入 RUNNING 才算“启动过”，启动失败/取消的实例不参与全局结束判定。
+        self._ever_started = True
         if self.on_status_change:
             self.on_status_change({"running": True, "task_count": task_count})
         self._push_snapshot()
