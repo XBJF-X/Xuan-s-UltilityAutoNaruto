@@ -131,6 +131,8 @@ class Operationer:
         self.logger = parent_logger.getChild(self.__class__.__name__)
         self.recognizer = Recognizer(scene_graph, self.logger)
         self.clicker = Clicker(self, parent_logger=self.logger)
+        # 连续点击日志去重（批次 C2：显式字段，不再 __dict__ 动态写入）
+        self._last_click_key = None
 
     def _should_stop(self):
         """检查是否收到停止请求"""
@@ -337,10 +339,10 @@ class Operationer:
         保证用户仍能看到"点了什么"。文件日志仍保留完整 DEBUG 明细。
         """
         key = (getattr(self, "task_name", ""), element_name)
-        if self.__dict__.get("_last_click_key") == key:
+        if getattr(self, "_last_click_key", None) == key:
             self.logger.debug(f"[Click] [{element_name}]")
             return
-        self.__dict__["_last_click_key"] = key
+        self._last_click_key = key
         self.logger.info(f"[Click] [{element_name}]")
 
     def click_and_wait(self, element, match_text='', all_coordinates=False,

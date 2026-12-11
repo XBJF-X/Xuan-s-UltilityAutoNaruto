@@ -370,6 +370,12 @@ class BaseTask(DefaultTransitionHandlers):
         # Stop 分支只做清理（不再按原因重排期）
         self.stop_reason = ""
 
+        # 日志/渲染恢复的跨轮状态（批次 C2：从 __dict__ 动态属性提升为显式字段）
+        self._logged_once_keys: set = set()
+        self._last_logged_scene = None
+        self._render_restarted = False
+        self._graph_known_streak: dict | None = None
+
         # 超时监视器（由调度器在任务开始执行前注入，任务结束后收回）
         self.watchdog = None
 
@@ -548,14 +554,20 @@ class BaseTask(DefaultTransitionHandlers):
     # ------------------------------------------------------------------ #
     def _reset_execute_log_state(self) -> None:
         """每次执行开始时清空"只记一次"的日志键与场景日志去重状态。"""
-        self.__dict__["_logged_once_keys"] = set()
-        self.__dict__.pop("_last_logged_scene", None)
+        logged = getattr(self, "_logged_once_keys", None)
+        if logged is None:
+            self._logged_once_keys = set()
+        else:
+            logged.clear()
+        self._last_logged_scene = None
         self._clear_graph_known_streak()
 
     def _log_once(self, key: str, message: str,
                   level: int = logging.INFO) -> None:
         """同一任务执行周期内相同提示只输出一次（避免窗口类提示每轮刷屏）。"""
-        logged = self.__dict__.setdefault("_logged_once_keys", set())
+        logged = getattr(self, "_logged_once_keys", None)
+        if logged is None:
+            logged = self._logged_once_keys = set()
         if key in logged:
             return
         logged.add(key)
@@ -899,7 +911,7 @@ class BaseTask(DefaultTransitionHandlers):
         self.operationer.next_scene = self.source_scene
         # 每次执行重新开始：清空上一轮遗留的「跳转未推进」计数与渲染重启标记
         self._clear_jump_stall()
-        self.__dict__["_render_restarted"] = False
+        self._render_restarted = False
         # 是否跳过窗口校验、排期规则已由"开始日志"统一输出，循环内不再重复
         while True:
             # 检查停止信号
@@ -933,11 +945,11 @@ class BaseTask(DefaultTransitionHandlers):
             True = 已重启并等待画面恢复，调用方继续循环；
             False = 本次运行已经重启过（或重启失败），应向上抛出、由失败分级关闭任务。
         """
-        if self.__dict__.get("_render_restarted"):
+        if getattr(self, "_render_restarted", False):
             self.logger.error(
                 "✖ 本界面再次渲染异常（本次运行已重启过游戏），不再重试，按任务失败关闭")
             return False
-        self.__dict__["_render_restarted"] = True
+        self._render_restarted = True
         self.logger.warning(
             f"检测到界面渲染异常，重启游戏后继续: {_format_exception(exc)}")
         try:
@@ -972,8 +984,8 @@ class BaseTask(DefaultTransitionHandlers):
             scene_name = scene.name
         # 场景日志：切换场景时 INFO（用户关心流程走向），持续停留同一场景降为 DEBUG
         # （旧实现每轮循环都打 INFO，长时间任务会刷屏）
-        if scene_name != self.__dict__.get("_last_logged_scene"):
-            self.__dict__["_last_logged_scene"] = scene_name
+        if scene_name != getattr(self, "_last_logged_scene", None):
+            self._last_logged_scene = scene_name
             self.logger.info(f"识别到场景: {scene_name}")
         else:
             # 同上：文件全量保留，面板侧由 WS 出口过滤/限流
@@ -1175,9 +1187,9 @@ class BaseTask(DefaultTransitionHandlers):
             return False
 
         need = max(1, int(getattr(self, "graph_known_scene_confirm_frames", 1) or 1))
-        streak = self.__dict__.get("_graph_known_streak") or {}
+        streak = getattr(self, "_graph_known_streak", None) or {}
         count = streak.get("count", 0) + 1 if streak.get("scene") == scene_name else 1
-        self.__dict__["_graph_known_streak"] = {"scene": scene_name, "count": count}
+        self._graph_known_streak = {"scene": scene_name, "count": count}
         if count < need:
             self.logger.debug(
                 f"[{scene_name}] 场景图已知但本任务未注册，等待连续确认"
@@ -1199,7 +1211,7 @@ class BaseTask(DefaultTransitionHandlers):
 
     def _clear_graph_known_streak(self) -> None:
         """清空「图内已知但未注册」的连续确认计数。"""
-        self.__dict__.pop("_graph_known_streak", None)
+        self._graph_known_streak = None
 
     def _retreat_on_unregistered_scene(self) -> None:
         """未注册场景的循环退避：避免处理函数立即返回导致的高速空转（见类属性说明）。"""
