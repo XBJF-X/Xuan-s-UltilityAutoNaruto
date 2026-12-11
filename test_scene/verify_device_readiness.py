@@ -10,12 +10,10 @@ import os
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
-from backend.services.scheduler import device_readiness as mod  # noqa: E402
 from backend.services.scheduler.device_readiness import (  # noqa: E402
     DeviceReadiness,
     DeviceReadinessState,
@@ -104,14 +102,14 @@ class DeviceReadinessTest(unittest.TestCase):
         self.assertIs(device.last_allow_reuse, False,
                       "启动截图校验必须用新帧")
 
-    def test_control_not_ready_fails_after_retries_and_releases(self):
+    def test_control_not_ready_fails_single_attempt_and_releases(self):
         device = _Device(control_ready=False)
         service = _Service(device)
         readiness = DeviceReadiness(service)
-        with mock.patch.object(mod, "DEVICE_READY_RETRY_INTERVAL", 0.0), \
-                mock.patch.object(mod, "DEVICE_READY_TIMEOUT", 0.2):
-            self.assertIsNone(readiness.ensure_ready())
+        self.assertIsNone(readiness.ensure_ready())
         self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertEqual(service.lazy_calls, 1,
+                         "就绪阶段只做一次完整初始化，物理重试由 MiniTouch 内部负责")
         self.assertGreaterEqual(service.release_calls, 1)
         self.assertIn("控制实例未就绪", readiness.snapshot()["error"])
 
@@ -119,9 +117,8 @@ class DeviceReadinessTest(unittest.TestCase):
         device = _Device(frame=None)
         service = _Service(device)
         readiness = DeviceReadiness(service)
-        with mock.patch.object(mod, "DEVICE_READY_RETRY_INTERVAL", 0.0), \
-                mock.patch.object(mod, "DEVICE_READY_TIMEOUT", 0.2):
-            self.assertIsNone(readiness.ensure_ready())
+        self.assertIsNone(readiness.ensure_ready())
+        self.assertEqual(service.lazy_calls, 1)
         self.assertIn("截图为空", readiness.snapshot()["error"])
 
     def test_dependency_missing_fails_fast_without_retry(self):
@@ -154,6 +151,18 @@ class DeviceReadinessTest(unittest.TestCase):
         readiness.reset()
         self.assertIs(readiness.state, DeviceReadinessState.IDLE)
         self.assertEqual(readiness.snapshot()["stage"], "")
+
+
+class RetryOwnershipGuardTest(unittest.TestCase):
+    def test_readiness_is_single_attempt_physical_retry_belongs_to_minitouch(self):
+        from backend.services.scheduler import device_readiness as readiness_mod
+        from backend.core.legacy.Control import MiniTouch as mt_mod
+        self.assertEqual(readiness_mod.DEVICE_READY_MAX_ATTEMPTS, 1,
+                         "就绪阶段只允许一次完整初始化")
+        self.assertFalse(hasattr(readiness_mod, "DEVICE_READY_RETRY_INTERVAL"),
+                         "外层不得再保留就绪重试间隔")
+        self.assertGreater(mt_mod._INIT_ATTEMPTS, 1,
+                           "物理连接重试应由 MiniTouch 内部单层负责")
 
 
 if __name__ == "__main__":

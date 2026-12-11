@@ -24,9 +24,7 @@ from backend.services.scheduler.device_runtime import DeviceRuntime
 # 批次 2：设备就绪状态机（原 _init_device_with_retry 的重试/阶段/快照收口）
 from backend.services.scheduler.device_readiness import (  # noqa: F401
     DeviceReadiness,
-    DEVICE_READY_FAST_FAIL_SECONDS,
     DEVICE_READY_MAX_ATTEMPTS,
-    DEVICE_READY_RETRY_INTERVAL,
     DEVICE_READY_TIMEOUT,
 )
 # 批次 A：启动就绪门禁状态机（显式状态对象，替代 _ensure_game_ready 局部变量）
