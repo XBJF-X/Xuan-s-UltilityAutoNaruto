@@ -21,7 +21,6 @@
 """
 from __future__ import annotations
 
-import enum
 import logging
 import threading
 import time
@@ -70,19 +69,11 @@ SUSPEND_CONFIRM_FRAMES = 2
 UNKNOWN_SCENES = {"未知场景", "未知含X场景"}
 
 
-class SceneCategory(enum.Enum):
-    """场景分类（看门狗内部策略，不是场景识别的一部分）。
-
-    - NORMAL：可操作场景；
-    - LOGIN/UPDATE/LOADING/MAINTENANCE：启动/维护页，冻结场景相关判定。
-    """
-
-    NORMAL = "normal"
-    LOGIN = "login"
-    UPDATE = "update"
-    LOADING = "loading"
-    MAINTENANCE = "maintenance"
-
+from backend.services.scheduler.watchdog_state import (  # noqa: E402
+    SceneCategory,
+    SceneHoldState,
+    SuspensionState,
+)
 
 # 场景分类策略：先放 watchdog 内部常量；后续你补充加载/维护场景名时直接扩展。
 SCENE_LOGIN_PREFIXES: tuple[str, ...] = ("登录界面",)
@@ -173,16 +164,11 @@ class TimeoutWatchdog:
         self._awaiting_recovery = False
         self._last_game_restart: float = 0.0
 
-        # ---- 冷启动冻结 ----
-        self._suspended_until: float = 0.0
-        self._suspend_reason: str = ""
-        self._suspend_since: float = 0.0
-        self._known_confirm: int = 0
+        # ---- 冷启动冻结（状态对象，批次 B4b）----
+        self._suspend = SuspensionState()
 
         # ---- 场景分类 hold（登录/更新/加载/停服；与冷启动 suspend 分开）----
-        self._scene_category: SceneCategory = SceneCategory.NORMAL
-        self._scene_hold_reason: str = ""
-        self._scene_hold_since: float = 0.0
+        self._scene_hold = SceneHoldState()
 
         # ---- 事件历史（供排查，仅保留最近 50 条）----
         self._event_history: List[FreezeEvent] = []
@@ -232,7 +218,7 @@ class TimeoutWatchdog:
         self._running = False
         with self._lock:
             self._current_task = None
-            self._suspended_until = 0.0
+            self._suspend.reset()
         self.logger.info("超时监视器已停止")
 
     def attach_task(self, task: "BaseTask"):
@@ -250,10 +236,8 @@ class TimeoutWatchdog:
             self._last_frame = None
             self._capture_fail_count = 0
             self._awaiting_recovery = False
-            self._known_confirm = 0
-            self._scene_category = SceneCategory.NORMAL
-            self._scene_hold_reason = ""
-            self._scene_hold_since = 0.0
+            self._suspend.clear_confirm()
+            self._scene_hold.clear()
             self._warned_keys.clear()
         task.attach_watchdog(self)
         self.logger.debug(f"开始监视任务 [{task.task_name}]")
@@ -264,10 +248,8 @@ class TimeoutWatchdog:
             if self._current_task is task:
                 self._current_task = None
                 self._unknown_since = None
-                self._known_confirm = 0
-                self._scene_category = SceneCategory.NORMAL
-                self._scene_hold_reason = ""
-                self._scene_hold_since = 0.0
+                self._suspend.clear_confirm()
+                self._scene_hold.clear()
         task.detach_watchdog()
         self.logger.debug(f"停止监视任务 [{task.task_name}]")
 
@@ -299,32 +281,28 @@ class TimeoutWatchdog:
         """在锁内更新场景分类并 hold/release（调用方必须持有 self._lock）。"""
         if category is None:
             return
-        self._scene_category = category
         now = time.monotonic()
         if category is SceneCategory.NORMAL:
-            if not self._scene_hold_reason:
+            if not self._scene_hold.clear():
                 return
-            self._scene_hold_reason = ""
-            self._scene_hold_since = 0.0
             self._last_frame = None
             self._static_since = now
             self._unknown_since = None
             self.logger.info("看门狗场景冻结解除（回到可操作场景）")
             return
-        if self._scene_hold_reason:
+        if self._scene_hold.active:
             return
-        self._scene_hold_reason = f"scene-{category.value}"
-        self._scene_hold_since = now
+        self._scene_hold.enter(category, now)
         self._unknown_since = None
         self._last_frame = None
         self._static_since = now
         self.logger.info(
             "看门狗场景冻结（%s）：%s 期间不判 UNRECOGNIZED/PICTURE_FROZEN",
-            self._scene_hold_reason, category.value)
+            self._scene_hold.reason, category.value)
 
     def is_scene_held(self) -> bool:
         with self._lock:
-            return bool(self._scene_hold_reason)
+            return self._scene_hold.active
 
     def heartbeat(self, scene_name: Optional[str] = None):
         """任务每轮场景识别后上报当前场景。
@@ -348,12 +326,12 @@ class TimeoutWatchdog:
             else:
                 # 识别出任何已知场景（或未上报）→ 未知计时从零开始
                 self._unknown_since = None if name else self._unknown_since
-            if self._suspended_until > now:
+            if self._suspend.active(now):
                 if self._is_playable_scene(name):
-                    self._known_confirm += 1
-                    should_resume = self._known_confirm >= SUSPEND_CONFIRM_FRAMES
+                    should_resume = (
+                        self._suspend.confirm() >= SUSPEND_CONFIRM_FRAMES)
                 else:
-                    self._known_confirm = 0
+                    self._suspend.clear_confirm()
         if should_resume:
             self.resume("recognized")
 
@@ -362,38 +340,30 @@ class TimeoutWatchdog:
         limit = T_SUSPEND_MAX if max_seconds is None else max(1.0, float(max_seconds))
         now = time.monotonic()
         with self._lock:
-            self._suspended_until = now + limit
-            self._suspend_reason = reason or "restart"
-            self._suspend_since = now
-            self._known_confirm = 0
+            self._suspend.suspend(reason or "restart", limit, now)
             # 冻结期不计入"无法识别"，解冻后重新计时
             self._unknown_since = None
             self._last_frame = None
             self._static_since = now
-        self.logger.info(f"监视器已冻结（{self._suspend_reason}，最多 {limit:.0f}s，"
+        self.logger.info(f"监视器已冻结（{self._suspend.reason}，最多 {limit:.0f}s，"
                          f"识别到第一个可操作场景后解冻）")
 
     def resume(self, reason: str = "") -> None:
         """解冻并重置全部计时。"""
         now = time.monotonic()
         with self._lock:
-            was = self._suspended_until > now
-            self._suspended_until = 0.0
-            self._suspend_reason = ""
-            self._known_confirm = 0
+            was = self._suspend.resume(now)
             self._unknown_since = None
             self._last_frame = None
             self._static_since = now
             self._capture_fail_count = 0
             # 显式 resume 也解除场景 hold；若当前仍是登录/更新页，下一次 heartbeat 会重新 hold
-            self._scene_hold_reason = ""
-            self._scene_hold_since = 0.0
-            self._scene_category = SceneCategory.NORMAL
+            self._scene_hold.clear()
         if was:
             self.logger.info(f"监视器已解冻（{reason or 'ok'}）")
 
     def is_suspended(self) -> bool:
-        return time.monotonic() < self._suspended_until
+        return self._suspend.active()
 
     def _control_serial(self) -> str:
         """当前控制通道的串口（健康总线按串口分桶）。
@@ -405,7 +375,7 @@ class TimeoutWatchdog:
         return resolve_control_serial(self.device)
 
     def suspend_remaining(self) -> float:
-        return max(0.0, self._suspended_until - time.monotonic())
+        return self._suspend.remaining()
 
     def is_recognizable(self) -> bool:
         """当前画面是否是可操作场景（供恢复流程验证）。"""
@@ -464,7 +434,7 @@ class TimeoutWatchdog:
             self._capture_fail_count = 0
             self._static_since = now
             self._unknown_since = None
-            self._known_confirm = 0
+            self._suspend.clear_confirm()
             if level == FreezeLevel.GAME_FROZEN:
                 self._last_game_restart = now
         self.logger.info(f"告警 [{_level_name(level)}] 处理完毕")
@@ -481,9 +451,7 @@ class TimeoutWatchdog:
                 "unknown_seconds": (round(now - self._unknown_since, 1)
                                     if self._unknown_since else 0.0),
                 "static_seconds": round(now - self._static_since, 1),
-                "suspended": now < self._suspended_until,
-                "suspend_reason": self._suspend_reason,
-                "suspend_remaining": round(max(0.0, self._suspended_until - now), 1),
+                **self._suspend.snapshot(now),
                 "awaiting_recovery": self._awaiting_recovery,
                 "recent_events": [{
                     "level": FreezeLevel(e.level).name,
@@ -525,8 +493,8 @@ class TimeoutWatchdog:
         with self._lock:
             if self._current_task is None or self._awaiting_recovery:
                 return
-            suspended = self._suspended_until > now
-            suspend_until = self._suspended_until
+            suspended = self._suspend.active(now)
+            suspend_until = self._suspend.until
             unknown_since = self._unknown_since
         if suspended:
             self._try_autoresume(now, suspend_until)
@@ -565,7 +533,7 @@ class TimeoutWatchdog:
         # ---- 场景分类 hold：登录/更新/加载/停服期间跳过场景相关判定 ----
         # 控制通道/截图失败仍在上方检测，保证设备真死时仍能告警。
         with self._lock:
-            scene_held = bool(self._scene_hold_reason)
+            scene_held = self._scene_hold.active
         if scene_held:
             return
 
@@ -593,7 +561,7 @@ class TimeoutWatchdog:
     def _try_autoresume(self, now: float, suspend_until: float) -> None:
         """冻结期间：识别到连续已知场景自动解冻；到兜底时间强制解冻。"""
         with self._lock:
-            confirm = self._known_confirm
+            confirm = self._suspend.known_confirm
         if confirm >= SUSPEND_CONFIRM_FRAMES:
             self.resume("recognized")
             return
