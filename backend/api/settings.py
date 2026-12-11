@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from backend.api.schemas import OkResponse, SettingValueResponse
+from backend.core.config_schema import schema_payload, validate_setting
 from backend.core.settings_store import MASK, is_sensitive_key
 from backend.services.settings_service import SettingsService
 
@@ -24,6 +25,12 @@ class SetSettingRequest(BaseModel):
     section: str
     key: str
     value: str
+
+
+@router.get("/schema")
+async def get_settings_schema():
+    """设置 schema：UI 据此生成控件，不再维护第二份字段表。"""
+    return schema_payload()
 
 
 @router.get("/", response_model=Dict[str, Dict[str, str]])
@@ -43,5 +50,9 @@ async def set_setting(req: SetSettingRequest):
     if is_sensitive_key(req.section, req.key) and req.value == MASK:
         # 掩码是"只读占位"，不可能是一个真实 token/密码
         raise HTTPException(status_code=400, detail="不能把掩码值保存为敏感设置")
+    try:
+        validate_setting(req.section, req.key, req.value)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     settings_service.set(req.section, req.key, req.value)
     return {"ok": True}

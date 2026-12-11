@@ -1,0 +1,178 @@
+# -*- coding: utf-8 -*-
+"""全局设置 schema（2026-12 重构批次 D）。
+
+目标：设置键的“声明、默认值、类型、范围、候选、敏感标记、UI 文案”只写一次。
+- `Setting.set()` 通过本模块做类型归一化/范围校验/未知键拒绝；
+- API `/api/settings/schema` 直接返回 schema，UI 可据此生成控件；
+- `DefaultSetting.ini` 与 schema 的键集合由回归断言保持一致。
+
+本模块必须保持纯数据/纯函数，不 import services/UI，避免分层回退。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+SECTION = "助手设置"
+
+#: 字段类型
+KIND_BOOL = "bool"
+KIND_INT = "int"
+KIND_CHOICE = "choice"
+KIND_PATH = "path"
+KIND_SECRET = "secret"
+KIND_TEXT = "text"
+
+
+@dataclass(frozen=True)
+class SettingField:
+    key: str
+    label: str
+    kind: str
+    default: str
+    choices: tuple[str, ...] = ()
+    minimum: int | None = None
+    maximum: int | None = None
+    allow_empty: bool = False
+    sensitive: bool = False
+    hint: str = ""
+    group: str = ""
+    section: str = SECTION
+
+
+#: 固定分组/顺序（UI 直接使用；后端校验不依赖分组）
+SETTING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("更新", ("自动更新", "更新源", "GithubPAT")),
+    ("助手依赖", ("MuMu安装路径", "雷电安装路径", "连点间隔",
+                  "每日截图上限", "任务通知")),
+    ("OCR图像文字识别", ("OCR加速", "OCR加速设备", "OCR低内存模式", "OCR子进程")),
+    ("程序行为", ("启动提示", "结束后执行")),
+)
+
+#: 唯一设置声明表（新增设置只改这里 + DefaultSetting.ini）
+SETTING_FIELDS: tuple[SettingField, ...] = (
+    SettingField("自动更新", "自动更新", KIND_BOOL, "False",
+                 group="更新", hint="启动时检查 GitHub/Gitee 是否有新版本"),
+    SettingField("更新源", "更新源", KIND_CHOICE, "auto",
+                 choices=("auto", "github", "gitee"), group="更新",
+                 hint="auto=GitHub 优先、Gitee 兜底"),
+    SettingField("GithubPAT", "GithubPAT", KIND_SECRET, "",
+                 allow_empty=True, sensitive=True, group="更新",
+                 hint="提高 GitHub 接口限额；留空也可以，属于敏感信息，不会写进日志"),
+    SettingField("MuMu安装路径", "MuMu 安装路径", KIND_PATH, "",
+                 allow_empty=True, group="助手依赖",
+                 hint="填 MuMu 根目录（里面能找到 MuMuManager.exe）"),
+    SettingField("雷电安装路径", "雷电 安装路径", KIND_PATH, "",
+                 allow_empty=True, group="助手依赖",
+                 hint="填雷电根目录（里面能找到 ldconsole.exe）"),
+    SettingField("连点间隔", "连点间隔(ms)", KIND_INT, "230",
+                 minimum=20, maximum=2000, group="助手依赖",
+                 hint="连点器相邻两次点击的间隔（毫秒，20~2000）"),
+    SettingField("每日截图上限", "每日截图上限", KIND_INT, "100",
+                 minimum=100, maximum=100000, group="助手依赖",
+                 hint="每个配置每天最多保留多少张自动截图，最小 100"),
+    SettingField("任务通知", "任务通知", KIND_BOOL, "True", group="助手依赖",
+                 hint="预设跑完/账号配置告一段落时弹系统通知"),
+    SettingField("OCR加速", "OCR 加速", KIND_BOOL, "True", group="OCR图像文字识别",
+                 hint="使用 DirectML GPU 推理；不可用时自动回退 CPU"),
+    SettingField("OCR加速设备", "OCR 加速设备", KIND_CHOICE, "auto",
+                 choices=("auto", "cpu", "0", "1", "2", "3", "4", "5", "6", "7"),
+                 group="OCR图像文字识别",
+                 hint="auto=自动优先独显；cpu=纯 CPU；数字=指定适配器"),
+    SettingField("OCR低内存模式", "OCR 低内存模式", KIND_BOOL, "False",
+                 group="OCR图像文字识别", hint="开启后 OCR 常驻内存更小，速度略慢"),
+    SettingField("OCR子进程", "OCR 子进程", KIND_CHOICE, "auto",
+                 choices=("auto", "on", "off"), group="OCR图像文字识别",
+                 hint="auto=按低内存模式自动决定；on/off 强制开关"),
+    SettingField("启动提示", "启动提示", KIND_BOOL, "True", group="程序行为",
+                 hint="程序启动时弹出使用引导弹窗"),
+    SettingField("结束后执行", "结束后执行", KIND_CHOICE, "none",
+                 choices=("none", "close_program", "shutdown"),
+                 group="程序行为",
+                 hint="所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器"),
+)
+
+SETTING_SCHEMA: dict[str, SettingField] = {f.key: f for f in SETTING_FIELDS}
+
+_TRUE = {"true", "1", "yes", "on"}
+_FALSE = {"false", "0", "no", "off"}
+
+
+def get_field(key: str) -> SettingField:
+    try:
+        return SETTING_SCHEMA[str(key)]
+    except KeyError:
+        raise ValueError(f"未知设置项：{SECTION}.{key}") from None
+
+
+def normalize_value(field: SettingField, value: Any) -> str:
+    """按 schema 归一化；非法值抛 ValueError（带可展示原因）。"""
+    text = "" if value is None else str(value).strip()
+    if field.kind == KIND_BOOL:
+        low = text.lower()
+        if low in _TRUE:
+            return "True"
+        if low in _FALSE:
+            return "False"
+        raise ValueError(f"{field.key} 必须是布尔值（True/False）")
+    if field.kind == KIND_INT:
+        try:
+            number = int(float(text))
+        except (TypeError, ValueError):
+            raise ValueError(f"{field.key} 必须是整数") from None
+        if field.minimum is not None:
+            number = max(int(field.minimum), number)
+        if field.maximum is not None:
+            number = min(int(field.maximum), number)
+        return str(number)
+    if field.kind == KIND_CHOICE:
+        if text not in field.choices:
+            raise ValueError(
+                f"{field.key} 取值非法：{text!r}，可选：{', '.join(field.choices)}")
+        return text
+    if not text and not field.allow_empty:
+        raise ValueError(f"{field.key} 不能为空")
+    return text
+
+
+def validate_setting(section: str, key: str, value: Any) -> tuple[str, SettingField]:
+    """校验并归一化设置；未知 section/key 或非法值抛 ValueError。"""
+    if str(section or "") != SECTION:
+        raise ValueError(f"未知设置节：{section}")
+    field = get_field(key)
+    return normalize_value(field, value), field
+
+
+def schema_payload() -> dict:
+    """API/UI 可直接消费的 schema 表示。"""
+    groups = []
+    for title, keys in SETTING_GROUPS:
+        groups.append({
+            "title": title,
+            "fields": [
+                {
+                    "section": field.section,
+                    "key": field.key,
+                    "label": field.label,
+                    "kind": field.kind,
+                    "default": field.default,
+                    "choices": list(field.choices),
+                    "minimum": field.minimum,
+                    "maximum": field.maximum,
+                    "allow_empty": field.allow_empty,
+                    "sensitive": field.sensitive,
+                    "hint": field.hint,
+                }
+                for key in keys
+                for field in (SETTING_SCHEMA[key],)
+            ],
+        })
+    return {"section": SECTION, "groups": groups}
+
+
+__all__ = [
+    "SECTION", "KIND_BOOL", "KIND_INT", "KIND_CHOICE", "KIND_PATH",
+    "KIND_SECRET", "KIND_TEXT", "SettingField", "SETTING_FIELDS",
+    "SETTING_SCHEMA", "SETTING_GROUPS", "get_field", "normalize_value",
+    "validate_setting", "schema_payload",
+]

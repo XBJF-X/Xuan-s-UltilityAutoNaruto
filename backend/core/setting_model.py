@@ -101,11 +101,14 @@ class Setting:
             return default
 
     def set(self, section: str, key: str, value: Any):
+        """写入设置；未知键/非法值抛 ValueError（schema 见 core/config_schema.py）。"""
+        from backend.core.config_schema import validate_setting
+        normalized, field = validate_setting(section, key, value)
         if not self.config.has_section(section):
             self.config.add_section(section)
             self.logger.debug(f"新增配置节: [{section}]")
-        self.config.set(section, key, str(value))
-        self.logger.debug(f"设置 [{section}] {key} 为 {value}")
+        self.config.set(section, key, normalized)
+        self.logger.debug(f"设置 [{section}] {field.key} 为 {normalized}")
         self.save_to_file()
 
     def _load_default_config(self) -> configparser.ConfigParser:
