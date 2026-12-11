@@ -167,8 +167,8 @@ async def rename_config(config_id: str, req: UpdateConfigRequest):
 async def delete_config(config_id: str):
     # 删除配置前先停止并销毁对应调度器，释放设备/串口占用，
     # 否则残留的调度器会继续占用串口，导致下一个配置无法连接
-    from backend.api.scheduler import destroy_scheduler
-    destroy_scheduler(config_id)
+    from backend.services.scheduler_manager import get_scheduler_manager
+    get_scheduler_manager().destroy(config_id)
     config_service.delete_config(config_id)
     # 摘掉 System.log 的写入目标：注册表以 config_id 为键、从不移除，
     # 反复增删配置会让旧 logger/用户名常驻（每个 config 一个 logger 实例）

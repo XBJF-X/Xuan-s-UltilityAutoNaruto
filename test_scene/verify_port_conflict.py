@@ -160,7 +160,7 @@ class PrecheckWiringTest(unittest.TestCase):
                 return self._d.get(key, default)
 
         cfg = _SchedCfg()
-        with patch.object(sched_api, "_schedulers", {}), \
+        with patch.object(sched_api.scheduler_manager, "_instances", {}), \
                 patch("backend.api.device.get_adb_serials",
                       return_value=["127.0.0.1:16384"]), \
                 patch("backend.services.port_inspector.find_listener",

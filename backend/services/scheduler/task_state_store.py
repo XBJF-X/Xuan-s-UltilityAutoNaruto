@@ -124,14 +124,15 @@ class TaskStateStore:
                 recovery.recovery_state() if recovery is not None else {})
         except Exception as e:
             self.logger.debug("读取恢复状态快照失败（忽略）: %s", e)
+        try:
+            from backend.services.scheduler_manager import get_scheduler_manager
+            manager = get_scheduler_manager()
+            snapshot["global_exit_requested"] = manager.exit_requested
+            snapshot["run_finished"] = manager.run_finished_snapshot
+        except Exception as e:
+            self.logger.debug("读取全局结束状态失败（忽略）: %s", e)
             snapshot["device"] = {}
         snapshot["alerts"] = self._alerts()
-        # 运行结束自动关闭程序：非空表示"请前端退出"（Todo B5）
-        try:
-            snapshot["exit_requested"] = str(
-                getattr(self.service, "exit_requested", "") or "")
-        except Exception:
-            snapshot["exit_requested"] = ""
         callback = getattr(self.service, "on_snapshot", None)
         if callback:
             callback(snapshot)

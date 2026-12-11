@@ -234,10 +234,10 @@ class PreviewStream:
         * ``capture_failed``：真正截图失败（设备/连接异常）——才累计失败。
         """
         try:
-            from backend.api.scheduler import peek_scheduler
             from backend.core.frame_hub import frame_hub
+            from backend.services.scheduler_manager import get_scheduler_manager
 
-            sched = peek_scheduler(config_id)
+            sched = get_scheduler_manager().peek(config_id)
             if sched is None or not getattr(sched, "running", False):
                 return None, 0, "not_running"
             device = getattr(sched, "device", None)

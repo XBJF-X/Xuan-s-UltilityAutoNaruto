@@ -117,34 +117,34 @@ class CaptureGuardTest(unittest.TestCase):
 
         stream = PreviewStream()
         self.assertEqual(stream._capture("Config_none"), (None, 0))
-        sched_api._schedulers["Config_x"] = type(
+        sched_api.scheduler_manager.instances["Config_x"] = type(
             "Fake", (), {"running": False, "device": None})()
         try:
             self.assertEqual(stream._capture("Config_x"), (None, 0),
                              "调度器没运行就不该抓帧（否则每次都要新建 Device）")
         finally:
-            sched_api._schedulers.pop("Config_x", None)
+            sched_api.scheduler_manager.instances.pop("Config_x", None)
 
     def test_capture_reason_not_running_and_no_device(self):
         from backend.api import scheduler as sched_api
 
         stream = PreviewStream()
         self.assertEqual(stream._capture_ex("Config_none")[2], "not_running")
-        sched_api._schedulers["Config_starting"] = type(
+        sched_api.scheduler_manager.instances["Config_starting"] = type(
             "Fake", (), {"running": False, "device": object()})()
         try:
             self.assertEqual(stream._capture_ex("Config_starting")[2], "not_running")
-            sched_api._schedulers["Config_nodevice"] = type(
+            sched_api.scheduler_manager.instances["Config_nodevice"] = type(
                 "Fake", (), {"running": True, "device": None})()
             self.assertEqual(stream._capture_ex("Config_nodevice")[2], "no_device")
-            sched_api._schedulers["Config_badcap"] = type(
+            sched_api.scheduler_manager.instances["Config_badcap"] = type(
                 "Fake", (), {"running": True,
                              "device": type("Dev", (), {
                                  "screen_cap": staticmethod(lambda allow_reuse=True: None)})()})()
             self.assertEqual(stream._capture_ex("Config_badcap")[2], "capture_failed")
         finally:
             for cid in ("Config_starting", "Config_nodevice", "Config_badcap"):
-                sched_api._schedulers.pop(cid, None)
+                sched_api.scheduler_manager.instances.pop(cid, None)
 
     def test_gives_up_keeps_subscription_for_retry(self):
         manager = ws_module.ConnectionManager()
@@ -209,7 +209,7 @@ class RateTest(unittest.TestCase):
 
         original_manager = ws_module.manager
         ws_module.manager = _CollectingManager()
-        sched_api._schedulers["Config_1"] = type(
+        sched_api.scheduler_manager.instances["Config_1"] = type(
             "FakeSched", (), {
                 "running": True,
                 "device": type("FakeDev", (), {
@@ -229,7 +229,7 @@ class RateTest(unittest.TestCase):
         try:
             stream = asyncio.run(scenario())
         finally:
-            sched_api._schedulers.pop("Config_1", None)
+            sched_api.scheduler_manager.instances.pop("Config_1", None)
             sched_api._main_loop = None
             ws_module.manager = original_manager
 

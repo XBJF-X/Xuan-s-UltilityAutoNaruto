@@ -338,14 +338,14 @@ class StartOutcomeApiTest(unittest.TestCase):
             def start_async(self_inner):
                 return outcome
 
-        api._schedulers["Config_unittest"] = _FakeScheduler()
+        api.scheduler_manager.instances["Config_unittest"] = _FakeScheduler()
         try:
             # v0.18 M4：路由改成 async 受理（202），这里直接跑协程
             return asyncio.run(api.start_scheduler("Config_unittest"))
         except HTTPException as e:
             return ("http_error", e.status_code, e.detail)
         finally:
-            api._schedulers.pop("Config_unittest", None)
+            api.scheduler_manager.instances.pop("Config_unittest", None)
             assert StartOutcome is not None
 
     def test_success_returns_ok(self):

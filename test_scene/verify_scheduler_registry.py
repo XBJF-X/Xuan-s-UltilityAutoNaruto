@@ -1,19 +1,9 @@
 # -*- coding: utf-8 -*-
-"""回归：调度器实例注册表（统一待办 F2，`refactor-plan-2026.md` §7.3 待办②）。
+"""回归：SchedulerManager（进程级实例 owner）。
 
-原本 `backend/api/scheduler.py` 自己拿着 `_schedulers` + 一把**全局锁**，构造
-调度器（挂 logger handler / 建 planner / executor）也在全局锁里 —— 两个配置同时
-点启动会互相串行。现在锁、按配置互斥、构造去重、销毁/停机编排下沉到
-`services/scheduler_registry.py`。
-
-锁住的行为：
-* `peek` 无副作用（GET /status 不会创建实例）；
-* `ensure`：同配置并发只构造一次；不同配置并行构造（不被全局锁串行化）；
-* `discard` / `destroy`（同步 stop + 等停止线程）；
-* `shutdown_all` 汇总未收尾的 config_id；
-* api 层兼容：`_schedulers` 字典仍可被测试 patch、`_schedulers_lock` 仍是 RLock。
+2026-12-11 架构调整：实例字典、构造/销毁/停机生命周期从 API 层移入
+`services/scheduler_manager.py`；API 不再持有 `_schedulers`。
 """
-
 from __future__ import annotations
 
 import sys
@@ -26,8 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.services.scheduler_registry import (  # noqa: E402
-    SHUTDOWN_TIMEOUT, SchedulerRegistry, scheduler_registry,
+from backend.services.scheduler_manager import (  # noqa: E402
+    SHUTDOWN_TIMEOUT, SchedulerManager,
 )
 
 
@@ -45,47 +35,45 @@ class _FakeScheduler:
 
 class PeekTest(unittest.TestCase):
     def test_peek_does_not_create(self):
-        registry = SchedulerRegistry()
-        instances = {}
-        self.assertIsNone(registry.peek(instances, "Config_1"))
-        self.assertEqual(instances, {}, "peek 绝不能有副作用")
+        manager = SchedulerManager()
+        self.assertIsNone(manager.peek("Config_1"))
+        self.assertEqual(manager.count(), 0, "peek 绝不能有副作用")
 
     def test_peek_returns_existing(self):
-        registry = SchedulerRegistry()
+        manager = SchedulerManager()
         sentinel = object()
-        instances = {"Config_1": sentinel}
-        self.assertIs(registry.peek(instances, "Config_1"), sentinel)
+        manager.put("Config_1", sentinel)
+        self.assertIs(manager.peek("Config_1"), sentinel)
 
 
 class EnsureTest(unittest.TestCase):
     def test_ensure_creates_once(self):
-        registry = SchedulerRegistry()
-        instances = {}
         calls = []
 
-        def factory():
-            calls.append(1)
+        def factory(config_id):
+            calls.append(config_id)
             return _FakeScheduler()
 
-        first = registry.ensure(instances, "Config_1", factory)
-        second = registry.ensure(instances, "Config_1", factory)
+        manager = SchedulerManager(factory)
+        first = manager.ensure("Config_1")
+        second = manager.ensure("Config_1")
         self.assertIs(first, second)
-        self.assertEqual(len(calls), 1, "已有实例时不能重复构造")
+        self.assertEqual(calls, ["Config_1"], "已有实例时不能重复构造")
 
     def test_concurrent_same_config_builds_once(self):
-        registry = SchedulerRegistry()
-        instances = {}
         built = []
         barrier = threading.Barrier(8, timeout=5)
 
-        def factory():
-            built.append(1)
-            time.sleep(0.05)          # 放大竞态窗口
+        def factory(config_id):
+            built.append(config_id)
+            time.sleep(0.05)
             return _FakeScheduler()
+
+        manager = SchedulerManager(factory)
 
         def worker():
             barrier.wait()
-            registry.ensure(instances, "Config_1", factory)
+            manager.ensure("Config_1")
 
         threads = [threading.Thread(target=worker) for _ in range(8)]
         for thread in threads:
@@ -93,32 +81,26 @@ class EnsureTest(unittest.TestCase):
         for thread in threads:
             thread.join(timeout=5)
         self.assertEqual(len(built), 1, "同一配置并发启动只能构造一个调度器")
-        self.assertIn("Config_1", instances)
+        self.assertIsNotNone(manager.peek("Config_1"))
 
     def test_different_configs_build_in_parallel(self):
-        """不同配置的构造不能被全局锁串行（否则 A 慢就卡死 B 的启动）。"""
-        registry = SchedulerRegistry()
-        instances = {}
         started = threading.Event()
         barrier = threading.Barrier(2, timeout=3)
 
         def factory(config_id):
-            def _make():
-                if config_id == "A":
-                    started.set()
-                    # A 等 B 也进入构造：如果真的串行，这里会超时
-                    barrier.wait(timeout=2)
-                else:
-                    started.wait(timeout=2)
-                    barrier.wait(timeout=2)
-                return _FakeScheduler()
-            return _make
+            if config_id == "A":
+                started.set()
+                barrier.wait(timeout=2)
+            else:
+                started.wait(timeout=2)
+                barrier.wait(timeout=2)
+            return _FakeScheduler()
 
+        manager = SchedulerManager(factory)
         results = {}
 
         def worker(config_id):
-            results[config_id] = registry.ensure(
-                instances, config_id, factory(config_id))
+            results[config_id] = manager.ensure(config_id)
 
         threads = [threading.Thread(target=worker, args=(cid,)) for cid in ("A", "B")]
         for thread in threads:
@@ -129,50 +111,79 @@ class EnsureTest(unittest.TestCase):
         self.assertIsNot(results["A"], results["B"])
 
     def test_factory_exception_not_registered(self):
-        registry = SchedulerRegistry()
-        instances = {}
-
-        def factory():
+        def factory(config_id):
             raise RuntimeError("构造失败")
 
+        manager = SchedulerManager(factory)
         with self.assertRaises(RuntimeError):
-            registry.ensure(instances, "Config_1", factory)
-        self.assertEqual(instances, {}, "构造失败不能留下半成品登记")
+            manager.ensure("Config_1")
+        self.assertIsNone(manager.peek("Config_1"), "构造失败不能留下半成品")
 
     def test_discard(self):
-        registry = SchedulerRegistry()
+        manager = SchedulerManager()
         sentinel = object()
-        instances = {"Config_1": sentinel}
-        self.assertIs(registry.discard(instances, "Config_1"), sentinel)
-        self.assertIsNone(registry.discard(instances, "Config_1"))
-        self.assertEqual(instances, {})
+        manager.put("Config_1", sentinel)
+        self.assertIs(manager.discard("Config_1"), sentinel)
+        self.assertIsNone(manager.discard("Config_1"))
+        self.assertEqual(manager.count(), 0)
+
+
+class RuntimeSnapshotTest(unittest.TestCase):
+    def test_ensure_wires_state_callback_and_snapshot(self):
+        manager = SchedulerManager()
+
+        class _Live:
+            config = type("C", (), {"config_path": type("P", (), {"stem": "Config_1"})()})()
+
+            def runtime_snapshot(self):
+                return {
+                    "config_id": "Config_1", "status": "running",
+                    "quiescent": True, "active_tasks": 0,
+                    "pending_activation": False,
+                    "local_finish_action": "close_emulator",
+                    "generation": 3, "error": "",
+                }
+
+        manager.configure(lambda _cid: _Live())
+        sched = manager.ensure("Config_1")
+        events = []
+        manager.subscribe(events.append)
+        self.assertIsNotNone(getattr(sched, "_on_run_state_change", None),
+                             "Manager 必须给实例注入状态回调")
+        sched._on_run_state_change(sched.runtime_snapshot(), "finished")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kind, "finished")
+        snaps = manager.snapshot_all()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0].config_id, "Config_1")
+        self.assertEqual(snaps[0].local_finish_action, "close_emulator")
+        self.assertTrue(snaps[0].quiescent)
 
 
 class ItemsTest(unittest.TestCase):
     def test_items_returns_snapshot(self):
-        registry = SchedulerRegistry()
-        instances = {"Config_1": object()}
-        snapshot = registry.items(instances)
-        instances["Config_2"] = object()
+        manager = SchedulerManager()
+        manager.put("Config_1", object())
+        snapshot = manager.items()
+        manager.put("Config_2", object())
         self.assertEqual(len(snapshot), 1, "快照不随字典后续变化")
-        self.assertEqual(registry.count(instances), 2)
+        self.assertEqual(manager.count(), 2)
 
 
 class DestroyTest(unittest.TestCase):
     def test_destroy_running_scheduler(self):
-        registry = SchedulerRegistry()
+        manager = SchedulerManager()
         sched = _FakeScheduler(running=True)
-        instances = {"Config_1": sched}
-        self.assertTrue(registry.destroy(instances, "Config_1"))
-        self.assertEqual(instances, {})
+        manager.put("Config_1", sched)
+        self.assertTrue(manager.destroy("Config_1"))
+        self.assertIsNone(manager.peek("Config_1"))
         self.assertEqual(sched.stop_calls, ["配置删除"])
 
     def test_destroy_missing_returns_false(self):
-        registry = SchedulerRegistry()
-        self.assertFalse(registry.destroy({}, "Config_1"))
+        manager = SchedulerManager()
+        self.assertFalse(manager.destroy("Config_1"))
 
     def test_destroy_joins_stop_thread(self):
-        registry = SchedulerRegistry()
         released = threading.Event()
 
         def _stop_worker():
@@ -181,50 +192,51 @@ class DestroyTest(unittest.TestCase):
         stop_thread = threading.Thread(target=_stop_worker, daemon=True)
         stop_thread.start()
         sched = _FakeScheduler(running=True, stop_thread=stop_thread)
-        instances = {"Config_1": sched}
-        released.set()                        # 让停止线程很快结束
-        registry.destroy(instances, "Config_1")
+        manager = SchedulerManager()
+        manager.put("Config_1", sched)
+        released.set()
+        manager.destroy("Config_1")
         self.assertFalse(stop_thread.is_alive())
         self.assertEqual(sched.stop_calls, ["配置删除"])
 
     def test_destroy_never_raises(self):
-        registry = SchedulerRegistry()
-
         class _Boom:
             running = True
 
             def stop(self, reason=""):
                 raise RuntimeError("stop 炸了")
 
-        self.assertTrue(registry.destroy({"Config_1": _Boom()}, "Config_1"))
+        manager = SchedulerManager()
+        manager.put("Config_1", _Boom())
+        self.assertTrue(manager.destroy("Config_1"))
 
 
 class ShutdownAllTest(unittest.TestCase):
     def test_stops_all_running(self):
-        registry = SchedulerRegistry()
         first = _FakeScheduler(running=True)
         second = _FakeScheduler(running=False)
-        failed = registry.shutdown_all({"A": first, "B": second}, timeout=1.0)
+        manager = SchedulerManager()
+        manager.put("A", first)
+        manager.put("B", second)
+        failed = manager.shutdown_all("程序退出", timeout=1.0)
         self.assertEqual(failed, [])
         self.assertEqual(first.stop_calls, ["程序退出"])
         self.assertEqual(second.stop_calls, [], "没在跑的不需要 stop")
 
     def test_empty_returns_empty(self):
-        self.assertEqual(SchedulerRegistry().shutdown_all({}), [])
+        self.assertEqual(SchedulerManager().shutdown_all(), [])
 
     def test_hanging_scan_thread_reported(self):
-        registry = SchedulerRegistry()
         hang = threading.Event()
         thread = threading.Thread(target=lambda: hang.wait(5), daemon=True)
         thread.start()
         self.addCleanup(hang.set)
-        failed = registry.shutdown_all(
-            {"A": _FakeScheduler(running=True, scan_thread=thread)}, timeout=0.2)
+        manager = SchedulerManager()
+        manager.put("A", _FakeScheduler(running=True, scan_thread=thread))
+        failed = manager.shutdown_all(timeout=0.2)
         self.assertEqual(failed, ["A"], "扫描线程没停下来要如实上报")
 
     def test_stop_exception_reported(self):
-        registry = SchedulerRegistry()
-
         class _Boom:
             running = True
             _scan_thread = None
@@ -232,49 +244,48 @@ class ShutdownAllTest(unittest.TestCase):
             def stop(self, reason=""):
                 raise RuntimeError("stop 炸了")
 
-        self.assertEqual(registry.shutdown_all({"A": _Boom()}, timeout=0.1), ["A"])
+        manager = SchedulerManager()
+        manager.put("A", _Boom())
+        self.assertEqual(manager.shutdown_all(timeout=0.1), ["A"])
 
 
-class ApiCompatibilityTest(unittest.TestCase):
-    """api/scheduler.py 仍保留 `_schedulers`（可被测试 patch）与锁别名。"""
+class ApiAdapterTest(unittest.TestCase):
+    """API 层只做薄适配，实例表归 Manager。"""
 
     def setUp(self):
         from backend.api import scheduler as api
 
         self.api = api
-        self._saved = dict(api._schedulers)
-        api._schedulers.clear()
+        self._saved = dict(api.scheduler_manager.instances)
+        api.scheduler_manager.instances.clear()
         self.addCleanup(self._restore)
 
     def _restore(self):
-        self.api._schedulers.clear()
-        self.api._schedulers.update(self._saved)
+        self.api.scheduler_manager.instances.clear()
+        self.api.scheduler_manager.instances.update(self._saved)
 
-    def test_lock_alias_is_registry_lock(self):
-        self.assertIs(self.api._schedulers_lock, scheduler_registry.lock)
-        self.assertIsInstance(self.api._schedulers_lock, type(threading.RLock()))
-
-    def test_peek_scheduler_reads_module_dict(self):
+    def test_manager_owns_instances(self):
         sentinel = object()
-        self.api._schedulers["Config_1"] = sentinel
+        self.api.scheduler_manager.put("Config_1", sentinel)
         self.assertIs(self.api.peek_scheduler("Config_1"), sentinel)
         self.assertIsNone(self.api.peek_scheduler("Config_2"))
+        self.assertFalse(hasattr(self.api, "_schedulers"))
 
     def test_get_scheduler_returns_existing_without_building(self):
         sentinel = object()
-        self.api._schedulers["Config_1"] = sentinel
+        self.api.scheduler_manager.put("Config_1", sentinel)
         self.assertIs(self.api._get_scheduler("Config_1"), sentinel,
                       "已有实例时不能重新构造")
 
-    def test_destroy_scheduler_removes_from_module_dict(self):
+    def test_destroy_scheduler_removes_from_manager(self):
         sched = _FakeScheduler(running=False)
-        self.api._schedulers["Config_1"] = sched
+        self.api.scheduler_manager.put("Config_1", sched)
         self.api.destroy_scheduler("Config_1")
-        self.assertNotIn("Config_1", self.api._schedulers)
+        self.assertIsNone(self.api.scheduler_manager.peek("Config_1"))
 
     def test_shutdown_all_delegates(self):
         sched = _FakeScheduler(running=True)
-        self.api._schedulers["Config_1"] = sched
+        self.api.scheduler_manager.put("Config_1", sched)
         failed = self.api.shutdown_all_schedulers(timeout=1.0)
         self.assertEqual(failed, [])
         self.assertEqual(sched.stop_calls, ["程序退出"])

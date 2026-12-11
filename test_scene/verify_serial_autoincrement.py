@@ -132,7 +132,7 @@ class PrecheckWarningTest(unittest.TestCase):
         from backend.api import scheduler as sched_api
 
         cfg = _FakeConfig(serial_in_config)
-        with patch.object(sched_api, "_schedulers", {}), \
+        with patch.object(sched_api.scheduler_manager, "_instances", {}), \
                 patch("backend.api.device.get_adb_serials", return_value=list(serials)), \
                 patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
                       return_value=False):

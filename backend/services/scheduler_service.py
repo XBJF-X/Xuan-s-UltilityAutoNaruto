@@ -32,7 +32,6 @@ from backend.services.scheduler.device_readiness import (  # noqa: F401
 # 阶段 4.2：临时预设运行器
 from backend.services.scheduler.preset_runner import PresetRunner
 # 阶段 4.3：桌面通知（空闲/预设完成）
-from backend.services.scheduler.finish_actions import FinishActions
 from backend.services.scheduler.idle_notifier import IdleNotifier
 # 阶段 4.4a：激活管理（临时启用登记/恢复、启用切换、手动执行窗口预检）
 from backend.services.scheduler.activation_manager import ActivationManager
@@ -231,9 +230,15 @@ class SchedulerService:
                  on_status_change: Optional[Callable] = None,
                  on_task_state_change: Optional[Callable] = None,
                  on_snapshot: Optional[Callable] = None,
-                 on_screenshot_limit: Optional[Callable] = None):
+                 on_screenshot_limit: Optional[Callable] = None,
+                 on_run_state_change: Optional[Callable] = None):
         self.logger = logging.getLogger(
             f"SchedulerService_{config.config_path.stem}")
+        # 全局状态事件：只上报“状态可能变化”，不携带权威 finished 集合。
+        self._on_run_state_change = on_run_state_change
+        self._runtime_generation = 0
+        #: 是否真正启动过：只构造未启动的实例不参与全局结束判定。
+        self._ever_started = False
         # 显式绑定 config_id：副本配置（Config_N_副本）靠 logger 名正则会被错判成源配置，
         # 导致副本日志面板空白、源面板混入副本日志（见 backend/log_setup.bind_config_id）
         from backend.log_setup import bind_config_id
@@ -307,11 +312,9 @@ class SchedulerService:
         # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
         self._framework_stop_reason = ""
         # 停止完成事件：request_stop() 清零，stop() 真正收尾（含设备释放/残留清理）后置位。
-        # FinishActions 等“停止完成”而不是轮询 running（STOPPING 时 running 已为 False）。
+        # 运行结束动作等“停止完成”而不是轮询 running（STOPPING 时 running 已为 False）。
         self._stop_done_event = threading.Event()
         self._stop_done_error = ""
-        # 运行结束自动关闭程序：置为非空后随快照发给前端，前端据此退出
-        self._exit_requested = ""
         # v0.18：卡死恢复进行中（扫描循环暂停启动新任务，避免和救援动作抢设备）
         self._recovery_in_progress = False
 
@@ -712,11 +715,6 @@ class SchedulerService:
         return self._collaborator("_idle_notifier_instance", IdleNotifier)
 
     @property
-    def finish_actions(self) -> FinishActions:
-        """运行结束后的可选动作：自动关模拟器 / 自动退出程序（Todo B5）"""
-        return self._collaborator("_finish_actions_instance", FinishActions)
-
-    @property
     def activation_manager(self) -> ActivationManager:
         """激活管理：临时启用登记/恢复、启用切换、手动执行窗口预检（阶段 4.4a）"""
         return self._collaborator("_activation_manager_instance", ActivationManager)
@@ -761,6 +759,95 @@ class SchedulerService:
     def state(self, value) -> None:
         # 既有测试会整体替换（verify_task_schedules / verify_touch_residue_fix）
         self.task_state_store.state = value
+
+    # ================================================================
+    # 全局运行时快照 / 事件（SchedulerManager / Coordinator 使用）
+    # ================================================================
+
+    def runtime_generation(self) -> int:
+        return int(getattr(self, "_runtime_generation", 0))
+
+    def local_finish_action(self) -> str:
+        """当前配置的“结束后执行”：none / close_scheduler / close_emulator。"""
+        try:
+            raw = str(self.config.get_config("结束后执行", "none") or "").strip().lower()
+        except Exception:
+            return "none"
+        return raw if raw in ("none", "close_scheduler", "close_emulator") else "none"
+
+    def is_quiescent(self) -> bool:
+        """当前配置是否无活跃任务（用于全局动作判定，不缓存）。"""
+        try:
+            status = self.state.status
+        except Exception:
+            status = None
+        if status is not None:
+            name = getattr(status, "value", str(status))
+            if name in ("starting", "stopping"):
+                return False
+            if name == "idle":
+                return True
+            if name == "error":
+                return True
+            if name != "running":
+                return not bool(getattr(self, "running", False))
+        if not bool(getattr(self, "running", False)):
+            return True
+        try:
+            if self._pending_activate_tasks:
+                return False
+            if self.task_queue.get_tasks_by_status(0):
+                return False
+            if self.task_queue.get_tasks_by_status(1):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def runtime_snapshot(self) -> dict:
+        """不可变运行时快照的 dict 形式（Manager 负责转 dataclass）。"""
+        status = "created"
+        error = ""
+        try:
+            raw = self.state.status
+            status = str(getattr(raw, "value", raw) or "created")
+            status = {"idle": "stopped"}.get(status, status)
+            error = str(getattr(self.state, "get_status", lambda: {})().get("error", "") or "")
+        except Exception as e:
+            status = "error"
+            error = str(e)
+        active = 0
+        pending = False
+        try:
+            active = (len(self.task_queue.get_tasks_by_status(0))
+                      + len(self.task_queue.get_tasks_by_status(1)))
+            pending = bool(self._pending_activate_tasks)
+        except Exception:
+            pass
+        return {
+            "config_id": self.config.config_path.stem,
+            "status": status,
+            "quiescent": self.is_quiescent(),
+            "active_tasks": active,
+            "pending_activation": pending,
+            "local_finish_action": self.local_finish_action(),
+            "generation": self.runtime_generation(),
+            "participating": bool(
+                getattr(self, "_ever_started", False)
+                or status in ("starting", "running", "stopping")),
+            "error": error,
+        }
+
+    def notify_run_state(self, kind: str) -> None:
+        """上报状态变化（事件只触发协调器重算，不携带 finished 集合）。"""
+        self._runtime_generation = self.runtime_generation() + 1
+        callback = getattr(self, "_on_run_state_change", None)
+        if not callable(callback):
+            return
+        try:
+            callback(self.runtime_snapshot(), kind)
+        except Exception as e:
+            self.logger.debug("上报运行状态失败（忽略）: %s", e)
 
     @property
     def freeze_handler(self) -> FreezeIncidentHandler:
@@ -865,6 +952,7 @@ class SchedulerService:
             self._note_ocr_running(False)
         except Exception as e:
             self.logger.debug("释放启动失败的 OCR 登记失败（继续收尾）: %s", e)
+        self.notify_run_state("error")
 
     def start(self) -> bool:
         """启动调度器（兼容旧调用：只关心成功/失败）。
@@ -1077,10 +1165,11 @@ class SchedulerService:
                     ok=False, code=START_CODE_ALREADY_RUNNING,
                     detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
             self.state.begin_start("start:prepare", "正在启动调度器…")
+            self._ever_started = True
+            self.notify_run_state("started")
             # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
             self.task_failure_store.reset()
             self._framework_stop_reason = ""
-            self._exit_requested = ""
 
         # 依赖库版本拦截（兜底：API 层 start_scheduler 已拦截，这里防止绕过 API 直接调用，
         # 保证任何入口都不会在依赖库版本不满足时启动调度器）
@@ -1504,6 +1593,7 @@ class SchedulerService:
                 SchedulerStatus.STOPPING)
             if not already_stopped:
                 self.state.begin_stop("stop:begin", reason or "正在停止调度器…")
+                self.notify_run_state("stopping")
                 # 停调度器时清掉恢复门闩（残留会让下次 start 后永远不扫描）
                 self._recovery_in_progress = False
         if already_stopped:
@@ -1614,6 +1704,7 @@ class SchedulerService:
         self._finish_lifecycle("stop")
         # 正式停止完成：设备/控制/截图已释放，残留触点已清理，UI 生命周期已收尾。
         self._mark_stop_done("")
+        self.notify_run_state("stopped")
         # 内存优化：显式释放任务执行相关引用，便于 GC 回收任务对象与设备连接
         # （共享 SceneGraph / OnnxOcr 为全局单例，保留复用；截图接口已判空 sched.device）
         self.task_queue = PriorityQueue()
@@ -1825,10 +1916,8 @@ class SchedulerService:
         """
         notified = self.idle_notifier.notify_preset_finished()
         if notified:
-            try:
-                self.finish_actions.after_run_finished("预设任务全部执行完毕")
-            except Exception as e:
-                self.logger.warning(f"运行结束自动动作失败（预设）: {e}")
+            # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
+            self.notify_run_state("finished")
 
     def _notify_account_idle(self, now: datetime) -> None:
         """账号配置模式：执行告一段落时通知用户——实现见 IdleNotifier
@@ -1838,10 +1927,8 @@ class SchedulerService:
         """
         notified = self.idle_notifier.notify_account_idle(now)
         if notified:
-            try:
-                self.finish_actions.after_run_finished("任务告一段落")
-            except Exception as e:
-                self.logger.warning(f"运行结束自动动作失败（空闲）: {e}")
+            # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
+            self.notify_run_state("finished")
 
     @property
     def _idle_notified(self) -> bool:
@@ -2026,27 +2113,6 @@ class SchedulerService:
             reason = getattr(self, "_framework_stop_reason", "")
             self._framework_stop_reason = ""
         return reason
-
-    # ----------------------------------------------------------------
-    # 运行结束自动退出程序（Todo B5）：前端轮询/推送看到后自己关窗
-    # ----------------------------------------------------------------
-
-    @property
-    def exit_requested(self) -> str:
-        """非空的退出原因：前端据此弹出提示并退出程序。"""
-        with self._lock:
-            return getattr(self, "_exit_requested", "")
-
-    def request_exit(self, reason: str) -> None:
-        """请求退出**整个程序**（不是停调度器）：写标记 + 推快照。
-
-        真正退出由 Qt 界面执行（关闭窗口 → launcher 收尾终止后端、清理 adb），
-        后端不直接 ``os._exit``：那样会留下未 flush 的日志与未释放的设备连接。
-        """
-        with self._lock:
-            self._exit_requested = str(reason or "运行结束")
-        self.logger.warning("已请求退出程序：%s", reason)
-        self._push_snapshot()
 
 
     def dismiss_task_failure(self, key: str) -> dict:

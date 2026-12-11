@@ -64,12 +64,12 @@ class ActivationEndpointTest(unittest.TestCase):
     def test_no_instance_does_not_create_scheduler_and_persists(self):
         import backend.api.scheduler as api
         self._fake_config_patch()
-        before = dict(api._schedulers)
+        before = dict(api.scheduler_manager.instances)
         result = api.toggle_task_activation("Temp", "任务A", True)
         self.assertEqual(result, {"ok": True, "synced": False})
         self.assertEqual(self.writes, {("任务A", "是否启用"): True},
                          "无实例时也必须落盘")
-        self.assertEqual(dict(api._schedulers), before,
+        self.assertEqual(dict(api.scheduler_manager.instances), before,
                          "不得因为没有实例而创建一个调度器")
 
     def test_missing_config_raises_404(self):

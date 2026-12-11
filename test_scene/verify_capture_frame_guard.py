@@ -42,9 +42,9 @@ class _FakeDevice:
 class CaptureFrameGuardTest(unittest.TestCase):
     def _call(self, sched):
         from backend.api import device as device_api
-        from backend.api import scheduler as scheduler_api
+        from backend.services.scheduler_manager import get_scheduler_manager
 
-        with patch.object(scheduler_api, "peek_scheduler", return_value=sched):
+        with patch.object(get_scheduler_manager(), "peek", return_value=sched):
             with patch("backend.core.legacy.Device.Device") as temp_cls:
                 frame = device_api._capture_frame("Config_1", object())
                 return frame, temp_cls
@@ -85,8 +85,8 @@ class CaptureFrameGuardTest(unittest.TestCase):
         with patch.object(self, "_call", wraps=self._call):
             pass
         from backend.api import device as device_api
-        from backend.api import scheduler as scheduler_api
-        with patch.object(scheduler_api, "peek_scheduler", return_value=sched), \
+        from backend.services.scheduler_manager import get_scheduler_manager
+        with patch.object(get_scheduler_manager(), "peek", return_value=sched), \
                 patch("backend.core.legacy.Device.Device", _Temp):
             frame = device_api._capture_frame("Config_1", object())
         self.assertEqual(frame, "temp-frame")

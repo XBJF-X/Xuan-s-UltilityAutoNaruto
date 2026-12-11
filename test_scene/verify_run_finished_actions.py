@@ -1,19 +1,18 @@
 # -*- coding: utf-8 -*-
-"""回归：运行结束自动关闭模拟器 / 自动退出程序（Todo B5，统一待办 T1）。
+"""回归：RunFinishedCoordinator（方案 B：全局结束动作）。
 
-判定复用已有的两个"运行结束"通知点（预设跑完 / 账号任务告一段落），避免再来一套口径：
-* `IdleNotifier.notify_preset_finished()` / `notify_account_idle()` 现在**返回是否真的通知了**，
-  服务侧只有在这两个返回 True 时才执行动作（不会每次扫描都触发）；
-* 动作 = 先停调度器（非阻塞 + `wait_stop_done()` 等真正收尾）→ 再关模拟器 → 最后把
-  `exit_requested` 写进快照，由 Qt 前端负责关窗，launcher 收尾（后端不 os._exit，
-  避免日志/设备未释放）。
+覆盖用户确认的语义：
+- 事件只触发，每轮从 Manager 全量实时快照判断（不缓存 finished）；
+- 先完成的配置后来重新启动 → 不得关机；
+- 全部已启动配置非活跃后才执行全局动作；
+- 单配置动作 none / close_scheduler / close_emulator；
+- close_program：只关闭配置级=close_emulator 的模拟器；
+- shutdown：关闭全部模拟器；失败仍继续关机；
+- 未启动配置不在 Manager 实例表中，不参与。
 """
-
 from __future__ import annotations
 
-import os
 import sys
-import threading
 import unittest
 from pathlib import Path
 
@@ -21,401 +20,320 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-try:
-    import PySide6.QtWidgets  # noqa: F401
-
-    _HAS_QT = True
-except Exception:                                   # pragma: no cover
-    _HAS_QT = False
-
-
-class _Logger:
-    def __init__(self):
-        self.records = []
-
-    def _add(self, level, msg, *args):
-        try:
-            text = msg % args if args else msg
-        except Exception:
-            text = str(msg)
-        self.records.append((level, str(text)))
-
-    def debug(self, m, *a, **k):
-        self._add("DEBUG", m, *a)
-
-    def info(self, m, *a, **k):
-        self._add("INFO", m, *a)
-
-    def warning(self, m, *a, **k):
-        self._add("WARNING", m, *a)
-
-    def error(self, m, *a, **k):
-        self._add("ERROR", m, *a)
-
-    def texts(self, level=None):
-        return [t for lv, t in self.records if level is None or lv == level]
+from backend.services.run_finished_coordinator import (  # noqa: E402
+    GLOBAL_CLOSE_PROGRAM,
+    GLOBAL_NONE,
+    GLOBAL_SHUTDOWN,
+    RunFinishedCoordinator,
+)
+from backend.services.scheduler_runtime import (  # noqa: E402
+    EVENT_FINISHED,
+    RunStateEvent,
+    SchedulerRuntimeSnapshot,
+)
 
 
-class _Device:
-    def __init__(self, ok=True):
+class _FakeScheduler:
+    def __init__(self, config_id, *, quiescent=True, action="none", status="stopped"):
+        self.config_id = config_id
+        self.quiescent = quiescent
+        self.action = action
+        self.status = status
+        self.stop_calls = []
+        self.config = _FakeConfig(config_id)
+
+    def runtime_snapshot(self):
+        return {
+            "config_id": self.config_id,
+            "status": self.status,
+            "quiescent": self.quiescent,
+            "active_tasks": 0 if self.quiescent else 1,
+            "pending_activation": False,
+            "local_finish_action": self.action,
+            "generation": 1,
+            "error": "",
+        }
+
+    def stop(self, reason=""):
+        self.stop_calls.append(reason)
+        self.quiescent = True
+        self.status = "stopped"
+
+
+class _FakeConfig:
+    def __init__(self, config_id):
+        self._id = config_id
+        self.config_path = type("P", (), {"stem": config_id})()
+
+    def get_config(self, key, default=None):
+        return default
+
+
+class _FakeManager:
+    def __init__(self, schedulers=None):
+        self._items = {s.config_id: s for s in (schedulers or [])}
+        self.stop_calls = []
+        self.exit_reason = ""
+        self.run_finished = {}
+        self._subscribers = []
+
+    def items(self):
+        return list(self._items.items())
+
+    def peek(self, config_id):
+        return self._items.get(str(config_id))
+
+    def put(self, scheduler):
+        self._items[scheduler.config_id] = scheduler
+
+    def remove(self, config_id):
+        self._items.pop(config_id, None)
+
+    def snapshot_all(self):
+        return [SchedulerRuntimeSnapshot(**s.runtime_snapshot()) for s in self._items.values()]
+
+    def snapshot(self, config_id):
+        sched = self.peek(config_id)
+        return SchedulerRuntimeSnapshot(**sched.runtime_snapshot()) if sched else None
+
+    def subscribe(self, callback):
+        self._subscribers.append(callback)
+        return lambda: None
+
+    def request_stop(self, config_id, reason=""):
+        self.stop_calls.append((config_id, reason))
+        return True
+
+    def wait_stop_done(self, config_id):
+        return True
+
+    def request_program_exit(self, reason):
+        self.exit_reason = reason
+
+    def set_run_finished_snapshot(self, snapshot):
+        self.run_finished = dict(snapshot)
+
+
+class _FakeEmulator:
+    def __init__(self, *, ok=True):
         self.ok = ok
         self.calls = []
 
-    def stop_emulator(self):
-        self.calls.append("stop_emulator")
-        return self.ok
+    @property
+    def supported(self):
+        return True
+
+    def describe(self):
+        return "fake"
+
+    def stop(self):
+        self.calls.append(1)
+        return self.ok, "ok" if self.ok else "fail"
 
 
-class _Service:
-    """FinishActions 的最小宿主。"""
+class SettingsContractTest(unittest.TestCase):
+    """无旧版本兼容：只保留两个作用域的新键，旧键不得再出现。"""
 
-    def __init__(self, *, running=False, device=None, stop_done_result=True):
-        self.logger = _Logger()
-        self.running = running
-        self.device = device
-        self.stop_requests = []
-        self.exit_requests = []
-        self.order = []
-        self.stop_done_result = stop_done_result
-        self.stop_done_calls = 0
+    def test_default_config_has_finish_action(self):
+        import json
+        data = json.loads(Path(ROOT, "src", "DefaultConfig.json").read_text(encoding="utf-8"))
+        self.assertEqual(data.get("结束后执行"), "none")
 
-    def request_stop(self, reason):
-        self.order.append("request_stop")
-        self.stop_requests.append(reason)
+    def test_default_setting_has_global_finish_action(self):
+        text = Path(ROOT, "src", "DefaultSetting.ini").read_text(encoding="utf-8")
+        self.assertIn("结束后执行 = none", text)
+        self.assertNotIn("运行结束后行为", text)
+        self.assertNotIn("运行结束自动关闭模拟器", text)
+        self.assertNotIn("运行结束自动关闭程序", text)
 
-    def wait_stop_done(self):
-        """正式停止完成 API：真实 SchedulerService 由 stop() 收尾后返回。"""
-        self.stop_done_calls += 1
-        return self.stop_done_result
-
-    def request_exit(self, reason):
-        self.order.append("request_exit")
-        self.exit_requests.append(reason)
-
-
-class SettingsKeysTest(unittest.TestCase):
-    def test_defaults_present_and_off(self):
-        from backend.core.settings_store import SettingsService
-
-        service = SettingsService()
-        self.assertEqual(service.get("助手设置", "运行结束后行为"), "none")
-        self.assertFalse(service.getboolean("助手设置", "运行结束自动关闭模拟器",
-                                            default=None))
-        self.assertFalse(service.getboolean("助手设置", "运行结束自动关闭程序",
-                                            default=None))
-        self.assertEqual(service.get("助手设置", "不存在的键", "fallback"),
-                         "fallback", "SettingsService.get 必须支持默认值")
-
-    def test_behavior_does_not_log_startup_warning(self):
-        """2026-12-09 现场：FinishActions 调 get 少传 default 导致启动首条 WARNING。"""
-        from backend.services.scheduler.finish_actions import FinishActions
-
-        with self.assertNoLogs("FinishActions", level="WARNING"):
-            behavior = FinishActions.behavior()
-        self.assertIn(behavior, ("none", "close_emulator", "close_program", "shutdown"))
-
-
-class FinishActionsTest(unittest.TestCase):
-    def _actions(self, service, behavior="none", shutdown_ok=True):
-        from backend.services.scheduler.finish_actions import FinishActions
-
-        actions = FinishActions(service, shutdown_fn=lambda: shutdown_ok)
-        actions.behavior = lambda: behavior                 # type: ignore[assignment]
-        # 同步执行"后台线程"，测试不需要真线程
-        actions._thread_factory = lambda target: target()
-        return actions
-
-    def test_none_does_nothing(self):
-        service = _Service(device=_Device())
-        actions = self._actions(service, "none")
-        self.assertFalse(actions.after_run_finished("预设任务全部执行完毕"))
-        self.assertEqual(service.order, [])
-        self.assertEqual(service.device.calls, [])
-
-    def test_close_emulator_only(self):
-        device = _Device()
-        service = _Service(device=device)
-        actions = self._actions(service, "close_emulator")
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertEqual(service.order, ["request_stop"])
-        self.assertEqual(device.calls, ["stop_emulator"])
-        self.assertEqual(service.exit_requests, [])
-        self.assertTrue(any("自动关闭模拟器" in t for t in service.logger.texts("INFO")))
-
-    def test_close_program_stops_then_requests_exit(self):
-        service = _Service(running=True)
-        actions = self._actions(service, "close_program")
-        service.running = False
-        self.assertTrue(actions.after_run_finished("预设任务全部执行完毕"))
-        self.assertEqual(service.order, ["request_stop", "request_exit"])
-        self.assertEqual(service.exit_requests, ["预设任务全部执行完毕"])
-        self.assertEqual(service.device, None)
-
-    def test_shutdown_stops_flushes_and_calls_shutdown(self):
-        service = _Service(running=False)
-        actions = self._actions(service, "shutdown", shutdown_ok=True)
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertEqual(service.order, ["request_stop"])
-        self.assertTrue(any("关机" in t for t in service.logger.texts("WARNING")))
-
-    def test_shutdown_failure_is_logged(self):
-        service = _Service(running=False)
-        actions = self._actions(service, "shutdown", shutdown_ok=False)
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertTrue(any("关机命令执行失败" in t
-                            for t in service.logger.texts("ERROR")))
-
-    def test_waits_for_scheduler_stop_done(self):
-        service = _Service(running=True)
-        actions = self._actions(service, "close_program")
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertEqual(service.stop_done_calls, 1,
-                         "必须先调用正式 wait_stop_done()")
-        self.assertEqual(service.order, ["request_stop", "request_exit"],
-                         "必须先等调度器停稳，再请求退出")
-
-    def test_stop_failure_blocks_destructive_action(self):
-        """停止失败/异常时不能关模拟器/退出/关机（设备可能还在释放）。"""
-        service = _Service(running=True, device=_Device(), stop_done_result=False)
-        actions = self._actions(service, "close_emulator")
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertEqual(service.exit_requests, [])
-        self.assertEqual(service.device.calls, [],
-                         "停止未正常完成时不能关模拟器")
-        self.assertTrue(any("停止未正常完成" in t
-                            for t in service.logger.texts("ERROR")))
-
-    def test_emulator_failure_is_logged_not_raised(self):
-        device = _Device(ok=False)
-        service = _Service(device=device)
-        actions = self._actions(service, "close_emulator")
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertTrue(any("未响应关闭命令" in t
-                            for t in service.logger.texts("WARNING")))
-
-    def test_missing_device_is_safe(self):
-        service = _Service(device=None)
-        actions = self._actions(service, "close_emulator")
-        self.assertTrue(actions.after_run_finished("任务告一段落"))
-        self.assertTrue(any("设备未初始化" in t for t in service.logger.texts("WARNING")))
-
-
-class BehaviorMigrationTest(unittest.TestCase):
-    """新键缺失时从旧两个布尔迁移（用户 2026-12-09 反馈 8）。"""
-
-    class _FakeSettings:
-        def __init__(self, has_new=False, new="none", old_prog=False, old_emu=False):
-            self.has_new = has_new
-            self.new = new
-            self.old_prog = old_prog
-            self.old_emu = old_emu
-
-        def get(self, section, key, default=""):
-            return self.new if key == "运行结束后行为" else default
-
-        def getboolean(self, section, key, default=False):
-            if key == "运行结束自动关闭程序":
-                return self.old_prog
-            if key == "运行结束自动关闭模拟器":
-                return self.old_emu
-            return default
-
-        def has_user_option(self, section, key):
-            return self.has_new
-
-    def _behavior(self, fake):
-        from unittest.mock import patch
-
-        from backend.services.scheduler.finish_actions import FinishActions
-
-        with patch("backend.services.settings_service.SettingsService", return_value=fake):
-            return FinishActions.behavior()
-
-    def test_explicit_new_value_wins(self):
-        self.assertEqual(self._behavior(self._FakeSettings(
-            has_new=True, new="shutdown", old_prog=True)), "shutdown")
-
-    def test_old_program_flag_migrates(self):
-        self.assertEqual(self._behavior(self._FakeSettings(old_prog=True)),
-                         "close_program")
-
-    def test_old_emulator_flag_migrates(self):
-        self.assertEqual(self._behavior(self._FakeSettings(old_emu=True)),
-                         "close_emulator")
-
-    def test_nothing_set_is_none(self):
-        self.assertEqual(self._behavior(self._FakeSettings()), "none")
-
-
-class SettingMigrationTest(unittest.TestCase):
-    """旧 setting.ini 只有两个布尔时，加载阶段迁移成新枚举。"""
-
-    def _load(self, text):
-        import logging
-        import tempfile
-
-        from backend.core.setting_model import Setting
-
-        folder = tempfile.mkdtemp(prefix="xuan_behavior_")
-        path = Path(folder) / "setting.ini"
-        path.write_text(text, encoding="utf-8")
-        setting = Setting(logging.getLogger("test.behavior"), path, readonly=True)
-        return setting.get("助手设置", "运行结束后行为")
-
-    def test_old_program_flag_migrates_on_load(self):
-        self.assertEqual(self._load("[助手设置]\n运行结束自动关闭程序 = True\n"),
-                         "close_program")
-
-    def test_old_emulator_flag_migrates_on_load(self):
-        self.assertEqual(self._load("[助手设置]\n运行结束自动关闭模拟器 = True\n"),
-                         "close_emulator")
-
-    def test_explicit_new_value_wins(self):
-        self.assertEqual(self._load(
-            "[助手设置]\n运行结束后行为 = none\n运行结束自动关闭程序 = True\n"),
-            "none")
-
-
-class SchedulerExitSignalTest(unittest.TestCase):
-    """SchedulerService.request_exit / exit_requested / 快照字段。"""
-
-    def _service(self):
+    def test_scheduler_service_reads_only_new_key(self):
+        import inspect
         from backend.services.scheduler_service import SchedulerService
-
-        service = SchedulerService.__new__(SchedulerService)
-        service._lock = threading.RLock()
-        service._exit_requested = ""
-        service.logger = _Logger()
-        service.pushes = []
-        service._push_snapshot = lambda: service.pushes.append(1)
-        return service
-
-    def test_request_exit_sets_flag_and_pushes(self):
-        service = self._service()
-        self.assertEqual(service.exit_requested, "")
-        service.request_exit("预设任务全部执行完毕")
-        self.assertEqual(service.exit_requested, "预设任务全部执行完毕")
-        self.assertEqual(len(service.pushes), 1, "要立刻推一次快照让前端看到")
-
-    def test_empty_reason_falls_back(self):
-        service = self._service()
-        service.request_exit("")
-        self.assertTrue(service.exit_requested)
-
-    def test_snapshot_carries_exit_requested(self):
-        from backend.services.scheduler.task_state_store import TaskStateStore
-
-        service = _Service()
-        service.exit_requested = "任务告一段落"
-        service.logger = _Logger()
-        store = TaskStateStore(service)
-        captured = []
-        store.subscribe_snapshot(captured.append)
-        store.push_snapshot()
-        self.assertEqual(captured[0]["exit_requested"], "任务告一段落")
-
-    def test_snapshot_defaults_empty(self):
-        from backend.services.scheduler.task_state_store import TaskStateStore
-
-        service = _Service()
-        service.logger = _Logger()
-        store = TaskStateStore(service)
-        self.assertEqual(store.state.get_snapshot().get("exit_requested", ""), "")
-        store.push_snapshot()          # 缺属性也不能炸
+        src = inspect.getsource(SchedulerService.local_finish_action)
+        self.assertIn("结束后执行", src)
+        self.assertNotIn("运行结束后行为", src)
 
 
-class NotifierReturnsTest(unittest.TestCase):
-    """两个通知方法必须返回"是否真的通知"，服务侧据此决定是否执行动作。"""
-
-    def test_preset_finished_returns_true(self):
-        from backend.services.scheduler.idle_notifier import IdleNotifier
-
-        service = _Service()
-        service.config = type("_C", (), {"get_config": lambda self, k, d=None: "用户"})()
-        service._preset_total = 3
-        notified = []
-        service._notify_user = lambda title, msg: notified.append((title, msg))
-        notifier = IdleNotifier(service)
-        self.assertTrue(notifier.notify_preset_finished())
-        self.assertEqual(len(notified), 1)
-
-    def test_account_idle_early_returns_false(self):
-        from backend.services.scheduler.idle_notifier import IdleNotifier
-
-        class _Queue:
-            def get_tasks_by_status(self, status):
-                return []
-
-        service = _Service()
-        service.run_once = True                     # 预设模式不进空闲判定
-        service.config = type("_C", (), {"get_config": lambda self, k, d=None: "用户"})()
-        service.task_queue = _Queue()
-        notifier = IdleNotifier(service)
-        self.assertIs(notifier.notify_account_idle(__import__("datetime").datetime.now()),
-                      False)
+class CoordinatorTestBase(unittest.TestCase):
+    def _make(self, schedulers, *, action=GLOBAL_NONE):
+        manager = _FakeManager(schedulers)
+        exit_calls = []
+        shutdown_calls = []
+        coordinator = RunFinishedCoordinator(
+            manager,
+            settings_fn=lambda: action,
+            exit_fn=lambda reason: exit_calls.append(reason),
+            shutdown_fn=lambda: (shutdown_calls.append(1), True)[1],
+            flush_logs_fn=lambda: None,
+            autostart=False,
+        )
+        self.addCleanup(coordinator.close)
+        return manager, coordinator, exit_calls, shutdown_calls
 
 
-@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
-class UiExitTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from ui.app import build_app
-        cls.app = build_app(["test"])
+class GlobalGateTest(CoordinatorTestBase):
+    def test_created_but_unstarted_config_does_not_participate(self):
+        s1 = _FakeScheduler("Config_1", quiescent=True)
+        snap = s1.runtime_snapshot()
+        snap["participating"] = False
+        s1.runtime_snapshot = lambda: dict(snap)
+        manager, coordinator, exits, _ = self._make([s1], action=GLOBAL_CLOSE_PROGRAM)
+        coordinator.evaluate()
+        self.assertEqual(exits, [], "仅构造未启动的配置不得触发全局动作")
+        self.assertEqual(manager.stop_calls, [])
 
-    def _window(self):
-        from ui.app import MainWindow
+    def test_no_instances_never_acts(self):
+        manager, coordinator, exits, _ = self._make([], action=GLOBAL_SHUTDOWN)
+        coordinator.evaluate()
+        self.assertTrue(manager.stop_calls == [])
+        self.assertEqual(exits, [])
+        self.assertEqual(coordinator.snapshot()["state"], "idle")
 
-        window = MainWindow(demo=True)
-        self.addCleanup(window.deleteLater)
-        return window
+    def test_waits_for_all_quiescent(self):
+        s1 = _FakeScheduler("Config_1")
+        s2 = _FakeScheduler("Config_2", quiescent=False, status="running")
+        manager, coordinator, exits, _ = self._make(
+            [s1, s2], action=GLOBAL_CLOSE_PROGRAM)
+        coordinator.evaluate()
+        self.assertEqual(exits, [])
+        self.assertEqual(coordinator.snapshot()["state"], "waiting")
 
-    def test_exit_requested_shows_toast_and_schedules_once(self):
+        s2.quiescent = True
+        s2.status = "stopped"
+        coordinator.evaluate()
+        self.assertEqual(exits, ["全部调度器运行结束"])
+
+    def test_first_finished_restart_prevents_stale_shutdown(self):
+        s1 = _FakeScheduler("Config_1")
+        s2 = _FakeScheduler("Config_2", quiescent=False, status="running")
+        manager, coordinator, exits, shutdowns = self._make(
+            [s1, s2], action=GLOBAL_SHUTDOWN)
+        coordinator.evaluate()                 # Config_1 finished, Config_2 active
+        self.assertEqual(shutdowns, [])
+
+        # Config_1 重新启动：实时快照必须让全局条件失效
+        s1.quiescent = False
+        s1.status = "running"
+        s2.quiescent = True
+        s2.status = "stopped"
+        coordinator.evaluate()
+        self.assertEqual(shutdowns, [])
+        self.assertEqual(coordinator.snapshot()["state"], "waiting")
+
+        s1.quiescent = True
+        s1.status = "stopped"
+        coordinator.evaluate()
+        self.assertEqual(len(shutdowns), 1)
+
+    def test_global_action_runs_once(self):
+        s1 = _FakeScheduler("Config_1")
+        manager, coordinator, exits, _ = self._make(
+            [s1], action=GLOBAL_CLOSE_PROGRAM)
+        coordinator.evaluate()
+        coordinator.evaluate()
+        self.assertEqual(len(exits), 1)
+
+    def test_new_start_event_cancels_ready_action(self):
+        s1 = _FakeScheduler("Config_1")
+        manager, coordinator, exits, _ = self._make(
+            [s1], action=GLOBAL_CLOSE_PROGRAM)
+        coordinator._on_event(RunStateEvent("started", "Config_1", 1))
+        coordinator.evaluate(events=[])
+        self.assertEqual(exits, [])
+
+
+class LocalActionTest(CoordinatorTestBase):
+    def _patch_emulator(self, emulator):
         from unittest.mock import patch
+        return patch(
+            "backend.services.emulator_control.EmulatorController.from_config",
+            return_value=emulator)
 
-        window = self._window()
-        scheduled = []
-        window._detail_cid = "Config_1"       # 二级页正在看该配置
-        window.detail.logs.clear()
-        window.main_logs.clear()
-        # 注意：QTimer.singleShot 是**类方法**，toast 的自动消失也会走到这里，
-        # 所以只统计「3000ms 且回调是退出函数」的那一次。
-        with patch("ui.app.QTimer.singleShot",
-                   side_effect=lambda ms, fn: scheduled.append((ms, fn))):
-            window._maybe_exit_requested("Config_1", "预设任务全部执行完毕")
-            window._maybe_exit_requested("Config_1", "预设任务全部执行完毕")   # 重复快照
-        exits = [item for item in scheduled
-                 if item[0] == 3000
-                 and getattr(item[1], "__name__", "") == "_quit_after_run_finished"]
-        self.assertEqual(len(exits), 1, f"同一原因只调度一次退出：{scheduled}")
-        self.assertTrue(any("3 秒后退出" in toast.text
-                            for toast in window.toast_mgr._items))
-        # 2026-12-08 日志分流：配置级"运行结束"只进该配置日志，不进主程序日志
-        self.assertTrue(any("运行结束" in r.message
-                            for r in window.detail.logs.model._rows))
-        self.assertFalse(any("运行结束" in r.message
-                             for r in window.main_logs.model._rows),
-                         "配置级运行结束不能进主程序日志")
+    def test_close_scheduler_does_not_close_emulator(self):
+        s1 = _FakeScheduler("Config_1", action="close_scheduler")
+        manager, coordinator, _, _ = self._make([s1], action=GLOBAL_NONE)
+        with self._patch_emulator(_FakeEmulator()) as factory:
+            coordinator.evaluate(events=[RunStateEvent(EVENT_FINISHED, "Config_1", 1)])
+        self.assertEqual(manager.stop_calls, [("Config_1", "运行结束：关闭本配置调度器")])
+        factory.assert_not_called()
 
-    def test_empty_reason_ignored(self):
+    def test_close_emulator_stops_then_closes(self):
+        s1 = _FakeScheduler("Config_1", action="close_emulator")
+        manager, coordinator, _, _ = self._make([s1], action=GLOBAL_NONE)
+        emu = _FakeEmulator()
+        with self._patch_emulator(emu):
+            coordinator.evaluate(events=[RunStateEvent(EVENT_FINISHED, "Config_1", 1)])
+        self.assertEqual(len(manager.stop_calls), 1)
+        self.assertEqual(emu.calls, [1])
+
+    def test_close_emulator_failure_does_not_block_global(self):
+        s1 = _FakeScheduler("Config_1", action="close_emulator")
+        manager, coordinator, exits, _ = self._make(
+            [s1], action=GLOBAL_CLOSE_PROGRAM)
+        with self._patch_emulator(_FakeEmulator(ok=False)):
+            coordinator.evaluate(events=[RunStateEvent(EVENT_FINISHED, "Config_1", 1)])
+        self.assertEqual(len(exits), 1, "模拟器关闭失败仍继续关程序")
+
+
+class GlobalProgramExitTest(CoordinatorTestBase):
+    def test_close_program_only_closes_local_close_emulator(self):
+        s1 = _FakeScheduler("Config_1", action="close_emulator")
+        s2 = _FakeScheduler("Config_2", action="close_scheduler")
+        manager, coordinator, exits, _ = self._make(
+            [s1, s2], action=GLOBAL_CLOSE_PROGRAM)
+        emus = {}
+
+        def _factory(cfg):
+            emu = _FakeEmulator()
+            emus[cfg.config_path.stem] = emu
+            return emu
+
         from unittest.mock import patch
+        with patch("backend.services.emulator_control.EmulatorController.from_config",
+                   side_effect=_factory):
+            coordinator.evaluate()
+        self.assertEqual(set(emus), {"Config_1"})
+        self.assertEqual(len(exits), 1)
 
-        window = self._window()
-        with patch("ui.app.QTimer.singleShot") as single:
-            window._maybe_exit_requested("Config_1", "")
-        self.assertFalse(single.called)
+    def test_shutdown_closes_all_emulators_even_local_none(self):
+        s1 = _FakeScheduler("Config_1", action="none")
+        s2 = _FakeScheduler("Config_2", action="close_scheduler")
+        manager, coordinator, exits, shutdowns = self._make(
+            [s1, s2], action=GLOBAL_SHUTDOWN)
+        emus = {}
 
-    def test_quit_closes_window_and_app(self):
+        def _factory(cfg):
+            emu = _FakeEmulator()
+            emus[cfg.config_path.stem] = emu
+            return emu
+
         from unittest.mock import patch
+        with patch("backend.services.emulator_control.EmulatorController.from_config",
+                   side_effect=_factory):
+            coordinator.evaluate()
+        self.assertEqual(set(emus), {"Config_1", "Config_2"})
+        self.assertEqual(shutdowns, [1])
+        self.assertEqual(exits, [])
 
-        window = self._window()
-        closed = []
-        window.close = lambda: closed.append(1)
-        with patch("PySide6.QtWidgets.QApplication.quit") as quit_spy:
-            window._quit_after_run_finished()
-        self.assertTrue(closed, "退出前要关窗（launcher 靠 UI 退出感知）")
-        self.assertTrue(quit_spy.called)
+    def test_shutdown_continues_when_emulator_close_fails(self):
+        s1 = _FakeScheduler("Config_1", action="none")
+        manager, coordinator, _, shutdowns = self._make(
+            [s1], action=GLOBAL_SHUTDOWN)
+
+        from unittest.mock import patch
+        with patch("backend.services.emulator_control.EmulatorController.from_config",
+                   return_value=_FakeEmulator(ok=False)):
+            coordinator.evaluate()
+        self.assertEqual(shutdowns, [1], "模拟器失败仍应关机（OS 兜底）")
+
+    def test_stop_failure_aborts_global_action(self):
+        s1 = _FakeScheduler("Config_1")
+        manager, coordinator, exits, _ = self._make(
+            [s1], action=GLOBAL_CLOSE_PROGRAM)
+        manager.request_stop = lambda *a, **k: False
+        coordinator.evaluate()
+        self.assertEqual(exits, [])
+        self.assertEqual(coordinator.snapshot()["state"], "failed")
 
 
 if __name__ == "__main__":

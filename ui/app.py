@@ -1103,11 +1103,27 @@ class MainWindow(QMainWindow):
         if not cid:
             return
         self._snapshots[cid] = snap
+        # 运行结束自动关闭程序：全局协调器写 global_exit_requested，前端负责真正退出。
+        # 先处理全局字段，再判断卡片是否存在（删除配置后的尾帧也不能吞掉退出请求）。
+        global_exit = str(snap.get("global_exit_requested") or "")
+        if global_exit:
+            self._maybe_exit_requested("全局", global_exit)
+        run_finished = snap.get("run_finished") or {}
+        rf_state = str(run_finished.get("state") or "")
+        if rf_state and rf_state != "idle":
+            waiting = run_finished.get("waiting") or {}
+            detail = ("，等待：" + "、".join(str(k) for k in waiting)) if waiting else ""
+            labels = {
+                "waiting": "等待全部配置结束",
+                "ready": "全部配置已结束，准备执行全局动作",
+                "executing": "正在执行全局结束动作",
+                "done": "全局结束动作已完成",
+                "failed": "全局结束动作失败",
+            }
+            self._status(f"{cid}：{labels.get(rf_state, '全局结束：' + rf_state)}{detail}")
         card = next((c for c in self._all_cards if c.id == cid), None)
         if card is None:
             return
-        # 运行结束自动关闭程序（Todo B5）：后端把原因写进快照，前端负责真正退出
-        self._maybe_exit_requested(cid, str(snap.get("exit_requested") or ""))
         tasks = snap.get("tasks") or []
         failed = {a.get("task_name") for a in (snap.get("alerts") or [])
                   if a.get("scope") == "task"}
@@ -1785,7 +1801,7 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
 
     def _maybe_exit_requested(self, config_id: str, reason: str) -> None:
-        """运行结束自动关闭程序（Todo B5）：后端请求退出 → 提示后关窗。
+        """全局运行结束：协调器请求退出 → 提示后关窗。
 
         只处理**第一次**：``exit_requested`` 会随每份快照重复下发，
         不缓存就会连弹好几次提示、反复调 quit。

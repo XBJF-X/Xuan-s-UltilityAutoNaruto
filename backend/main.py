@@ -261,12 +261,9 @@ def _shutdown_schedulers():
 
     兜底逻辑：launcher 关窗口时用 terminate 强杀后端，此处仅在优雅退出时生效。
     """
-    sched_module = _API_MODULES.get("scheduler")
-    shutdown = getattr(sched_module, "shutdown_all_schedulers", None)
-    if shutdown is None:
-        return []
+    from backend.services.scheduler_manager import get_scheduler_manager
     try:
-        failed = shutdown()
+        failed = get_scheduler_manager().shutdown_all("程序退出")
         if failed:
             logging.getLogger("Shutdown").warning("未完成收尾的调度器: %s", failed)
         return failed

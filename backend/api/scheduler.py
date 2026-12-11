@@ -5,7 +5,7 @@ import time
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
-from backend.services.scheduler_registry import scheduler_registry
+from backend.services.scheduler_manager import configure_scheduler_manager
 # 阶段 3.4：版本工具的唯一实现在 core/version_info（不再经由 api.utils 中转）
 from backend.core.version_info import (
     read_client_version as _read_local_version,
@@ -15,11 +15,8 @@ from backend.core.version_info import (
 from backend.api.schemas import OkResponse, SchedulerStatus, TaskRuntimeItem
 
 router = APIRouter()
-# 实例字典仍留在 api 层：既有测试直接 patch 这个模块变量（`sched_api._schedulers[...]`）。
-# 锁、构造去重、销毁/停机编排已下沉到 services/scheduler_registry.py（统一待办 F2）。
-_schedulers: dict[str, object] = {}
-#: 兼容别名：注册表的全局锁（保护实例字典快照/写入）
-_schedulers_lock = scheduler_registry.lock
+# 实例字典与生命周期由 services/scheduler_manager.py 唯一持有；
+# API 层不再保存 _schedulers，也不再承担构造去重/停机编排。
 
 # precheck 结果 TTL 缓存（秒）：避免短时间内重复启动触发多次 adb 查询。
 # 只缓存**通过**的结果：失败结果若也缓存，用户在 5s 内重试会直接复用旧错误
@@ -74,17 +71,16 @@ def peek_scheduler(config_id: str):
     SchedulerService（挂 logger handler、进注册表、构造 planner/executor），而
     Dashboard 5s 轮询会让每个被看过的配置常驻对象；销毁只在删配置时发生。
     """
-    return scheduler_registry.peek(_schedulers, config_id)
+    return scheduler_manager.peek(config_id)
 
 
 def _get_scheduler(config_id: str):
     """取（必要时创建）指定配置的调度器实例 —— 仅限有副作用的写/启动路径调用。
 
-    实例的"取或建"由 `services/scheduler_registry.py` 的 per-config 锁保证：
+    实例的"取或建"由 `services/scheduler_manager.py` 的 per-config 锁保证：
     同一配置并发只会构造一个实例，不同配置并行构造。
     """
-    return scheduler_registry.ensure(_schedulers, config_id,
-                                     lambda: _build_scheduler(config_id))
+    return scheduler_manager.ensure(config_id)
 
 
 def _build_scheduler(config_id: str):
@@ -155,26 +151,40 @@ def _build_scheduler(config_id: str):
     )
 
 
-def destroy_scheduler(config_id: str):
-    """停止并销毁指定配置的调度器实例（删除配置时调用）。
+# 进程级 Manager：实例字典唯一 owner，API 只做薄适配。
+scheduler_manager = configure_scheduler_manager(_build_scheduler)
 
-    调度器持有设备/控制/截图连接（含串口占用），若只删配置文件不销毁调度器，
-    旧连接不会被释放，导致后续使用同一串口的配置无法连接。
-    """
-    scheduler_registry.destroy(_schedulers, config_id)
+# 全局运行结束协调器：只依赖 Manager，事件触发 + 全量实时快照。
+from backend.services.run_finished_coordinator import RunFinishedCoordinator  # noqa: E402
+
+
+def _request_global_exit(reason: str) -> None:
+    """全局退出：写 Manager 状态并让现有 UI 快照能读到（不再由单个配置决定）。"""
+    scheduler_manager.request_program_exit(reason)
+    for _cid, sched in scheduler_manager.items():
+        push = getattr(sched, "_push_snapshot", None)
+        if callable(push):
+            try:
+                push()
+            except Exception:
+                _logger.debug("推送全局退出快照失败（忽略）", exc_info=True)
+
+
+run_finished_coordinator = RunFinishedCoordinator(
+    scheduler_manager, exit_fn=_request_global_exit)
+
+
+def destroy_scheduler(config_id: str):
+    """停止并销毁指定配置的调度器实例（删除配置时调用）。"""
+    return scheduler_manager.destroy(config_id)
 
 
 def shutdown_all_schedulers(timeout: float = None) -> list[str]:
-    """停止全部调度器实例（程序退出路径），返回未能正常收尾的 config_id 列表。
-
-    旧实现没有任何退出清理：带运行中调度器关闭程序时，任务线程被硬杀在 multi_tap
-    半途 → 设备端 evdev MT slot 停在按下态（v0.17.46 记录的"残留触点"故障），只能
-    靠下次启动时的自检兜底。
-    """
+    """停止全部调度器实例（程序退出路径），返回未能正常收尾的 config_id 列表。"""
     if timeout is None:
-        from backend.services.scheduler_registry import SHUTDOWN_TIMEOUT
+        from backend.services.scheduler_manager import SHUTDOWN_TIMEOUT
         timeout = SHUTDOWN_TIMEOUT
-    return scheduler_registry.shutdown_all(_schedulers, timeout)
+    return scheduler_manager.shutdown_all("程序退出", timeout=timeout)
 
 
 def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
@@ -190,7 +200,7 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         return errors, warnings
 
     # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
-    for other_id, other in scheduler_registry.items(_schedulers):
+    for other_id, other in scheduler_manager.items():
         if other_id == cfg.config_path.stem or not getattr(other, "running", False):
             continue
         other_serial = str(
@@ -373,6 +383,10 @@ async def start_scheduler(config_id: str):
             ),
         )
 
+    if scheduler_manager.global_action_pending:
+        raise HTTPException(
+            status_code=409,
+            detail="正在执行全局结束动作（关闭程序/关机），已拒绝启动请求")
     sched = _get_scheduler(config_id)
     outcome = sched.start_async()
     if outcome.ok:

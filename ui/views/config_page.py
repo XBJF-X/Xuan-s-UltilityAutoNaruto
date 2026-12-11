@@ -39,6 +39,12 @@ from ui.widgets.spin import NoWheelSpinBox
 SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
+#: 配置级“结束后执行”：只影响本配置；关闭模拟器包含关闭调度器。
+FINISH_ACTIONS = [
+    ("无", "none"),
+    ("关闭调度器", "close_scheduler"),
+    ("关闭模拟器", "close_emulator"),
+]
 
 #: 配置级敏感字段的掩码占位串（与后端 `services/config_service.CONFIG_SENSITIVE_KEYS`
 #: 走同一个接口契约；值等于它表示"已配置但不可见"，输入框留空即"不修改"）。
@@ -208,6 +214,16 @@ class ConfigSettingsPage(QWidget):
         panel, form = _panel("运行")
         self.scan_interval = self._int_spin(self.fields.get("扫描间隔"), 100, 10000)
         form.addRow(QLabel("扫描间隔(ms)"), self.scan_interval)
+
+        self.finish_action = NoWheelComboBox()
+        for label, value in FINISH_ACTIONS:
+            self.finish_action.addItem(label, value)
+        current = str(self.fields.get("结束后执行") or "none").strip().lower()
+        idx = self.finish_action.findData(current)
+        self.finish_action.setCurrentIndex(idx if idx >= 0 else 0)
+        self.finish_action.setToolTip(
+            "仅影响本配置：关闭模拟器会先关闭调度器再关闭模拟器；全局关机等动作在全局设置中")
+        form.addRow(QLabel("结束后执行"), self.finish_action)
         return panel
 
     def _build_account(self) -> QFrame:
@@ -545,6 +561,9 @@ class ConfigSettingsPage(QWidget):
             out.append(("串口", self.serial.currentText()))
         if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
             out.append(("扫描间隔", self.scan_interval.value()))
+        finish_action = str(self.finish_action.currentData() or "none")
+        if finish_action != str(self._original.get("结束后执行") or "none"):
+            out.append(("结束后执行", finish_action))
         # 掩码 + 用户没点「显示」也没输入 → 视为不修改（否则空串会抹掉已配置的密码）
         if not (self._password_masked and not self._password_revealed
                 and not self.password.text().strip()):

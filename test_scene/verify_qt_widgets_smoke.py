@@ -577,10 +577,10 @@ class SettingsPageTest(unittest.TestCase):
                     self.assertFalse(combo.isEditable(), f"{key} 不应可手输")
                     items = [combo.itemText(i) for i in range(combo.count())]
                     self.assertTrue(items, f"{key} 下拉没有选项")
-                    if key == "运行结束后行为":
+                    if key == "结束后执行":
                         self.assertEqual(
                             [combo.itemData(i) for i in range(combo.count())],
-                            ["none", "close_emulator", "close_program", "shutdown"])
+                            ["none", "close_program", "shutdown"])
                     elif key in CHOICES:
                         for choice in CHOICES[key]:
                             self.assertIn(choice, items, f"{key} 缺少候选 {choice}")

@@ -201,20 +201,6 @@ class Setting:
             for key in user_config.options(section)
         }
         self.config = self._merge_configs(user_config, default_config)
-        # 2026-12-09 运行结束后行为迁移：用户文件还没有新键时，从旧两个布尔推导一次，
-        # 避免 DefaultSetting 合并出的默认 none 把用户原来的选择吃掉。
-        if not user_config.has_option("助手设置", "运行结束后行为"):
-            try:
-                old_prog = (user_config.has_option("助手设置", "运行结束自动关闭程序")
-                            and user_config.getboolean("助手设置", "运行结束自动关闭程序"))
-                old_emu = (user_config.has_option("助手设置", "运行结束自动关闭模拟器")
-                           and user_config.getboolean("助手设置", "运行结束自动关闭模拟器"))
-            except (ValueError, configparser.Error):
-                old_prog = old_emu = False
-            if old_prog:
-                self.config.set("助手设置", "运行结束后行为", "close_program")
-            elif old_emu:
-                self.config.set("助手设置", "运行结束后行为", "close_emulator")
         self.logger.info(f"设置加载并合并完成，共 {len(self.config.sections())} 个节")
 
     def _serialize(self) -> str:

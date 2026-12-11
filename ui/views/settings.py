@@ -38,13 +38,12 @@ CHOICES: dict[str, list[str]] = {
     "更新源": ["auto", "github", "gitee"],
     "OCR加速设备": ["auto", "cpu", "0", "1", "2", "3", "4", "5", "6", "7"],
     "OCR子进程": ["auto", "on", "off"],
-    "运行结束后行为": ["none", "close_emulator", "close_program", "shutdown"],
+    "结束后执行": ["none", "close_program", "shutdown"],
 }
 
-#: 运行结束后行为：接口值 → UI 文案
+#: 全局结束后执行：接口值 → UI 文案
 BEHAVIOR_LABELS = [
     ("无", "none"),
-    ("关闭模拟器", "close_emulator"),
     ("关闭程序", "close_program"),
     ("关机", "shutdown"),
 ]
@@ -64,7 +63,7 @@ HINTS: dict[str, str] = {
     "OCR低内存模式": "开启后 OCR 常驻内存更小，速度略慢",
     "OCR子进程": "auto=按低内存模式自动决定；on/off 强制开关",
     "启动提示": "程序启动时弹出使用引导弹窗",
-    "运行结束后行为": "预设跑完或账号配置告一段落后执行的动作；非“无”会先停止调度器",
+    "结束后执行": "所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器",
 }
 
 
@@ -124,8 +123,8 @@ SECTIONS: tuple[SectionSpec, ...] = (
     )),
     SectionSpec("程序行为", (
         FieldSpec("启动提示", "启动提示", "bool", "True", hint=HINTS["启动提示"]),
-        FieldSpec("运行结束后行为", "运行结束后行为", "choice", "none",
-                  choices=tuple(BEHAVIOR_LABELS), hint=HINTS["运行结束后行为"]),
+        FieldSpec("结束后执行", "结束后执行", "choice", "none",
+                  choices=tuple(BEHAVIOR_LABELS), hint=HINTS["结束后执行"]),
     )),
 )
 
@@ -277,7 +276,7 @@ class SettingsPage(QWidget):
                     SECTION, spec.key, kind, widget, value,
                     sensitive=spec.sensitive and value == MASK,
                 ))
-                if spec.key == "运行结束后行为" and self.behavior_combo is not None:
+                if spec.key == "结束后执行" and self.behavior_combo is not None:
                     self._behavior_prev = str(
                         self.behavior_combo.currentData() or "none")
                     self.behavior_combo.currentIndexChanged.connect(
@@ -329,7 +328,7 @@ class SettingsPage(QWidget):
             combo.setCurrentIndex(idx)
             if spec.hint:
                 combo.setToolTip(spec.hint)
-            if spec.key == "运行结束后行为":
+            if spec.key == "结束后执行":
                 self.behavior_combo = combo
             return fit_combo(combo), "choice"
 
@@ -423,16 +422,18 @@ class SettingsPage(QWidget):
             return
         label = BEHAVIOR_LABELS_DICT.get(value, value)
         detail = (
-            "运行结束判定：\n"
-            "· 任务预设模式：勾选的任务全部执行完毕，调度器自动停止；\n"
-            "· 账号配置模式：执行队列和就绪队列均为空，且下一个已启用任务的排期"
-            "在 1 小时之后（或没有待执行任务）。\n\n"
-            f"选择「{label}」后，会先停止调度器，再执行该动作。"
+            "全局结束判定：\n"
+            "· 只统计已实例化/已启动过的调度器；\n"
+            "· 所有调度器都进入任务结束或无活跃任务后才会执行全局动作；\n"
+            "· 等待期间任何配置重新启动都会取消本次全局动作。\n\n"
+            f"选择「{label}」后：\n"
+            "· 关闭程序：停止全部调度器；只关闭配置级选择“关闭模拟器”的模拟器后退出。\n"
+            "· 关机：停止全部调度器，关闭所有配置的模拟器后关机。"
         )
         if value == "shutdown":
             detail += "\n\n⚠ 关机将关闭 Windows，请先保存其它工作。"
         answer = QMessageBox.question(
-            self, "确认运行结束后行为", detail,
+            self, "确认结束后执行", detail,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

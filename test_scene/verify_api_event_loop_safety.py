@@ -99,25 +99,25 @@ class EndpointLoopSafetyTest(unittest.TestCase):
 class PeekSchedulerTest(unittest.TestCase):
 
     def setUp(self):
-        self._saved = dict(sched_api._schedulers)
-        sched_api._schedulers.clear()
+        self._saved = dict(sched_api.scheduler_manager.instances)
+        sched_api.scheduler_manager.instances.clear()
 
     def tearDown(self):
-        sched_api._schedulers.clear()
-        sched_api._schedulers.update(self._saved)
+        sched_api.scheduler_manager.instances.clear()
+        sched_api.scheduler_manager.instances.update(self._saved)
 
     def test_peek_returns_none_and_does_not_create(self):
         sentinel = object()
         self.assertIsNone(sched_api.peek_scheduler("Config_404"))
-        self.assertEqual(sched_api._schedulers, {},
+        self.assertEqual(sched_api.scheduler_manager.instances, {},
                          "peek_scheduler 不得写入注册表（不得实例化调度器）")
 
-        sched_api._schedulers["Config_1"] = sentinel
+        sched_api.scheduler_manager.instances["Config_1"] = sentinel
         self.assertIs(sched_api.peek_scheduler("Config_1"), sentinel)
 
     def test_registry_has_lock(self):
         import threading
-        self.assertIsInstance(sched_api._schedulers_lock, type(threading.RLock()),
+        self.assertIsInstance(sched_api.scheduler_manager.lock, type(threading.RLock()),
                               "注册表必须有锁（check-then-create 并发会建两个调度器）")
 
     def test_read_endpoints_do_not_create_scheduler(self):

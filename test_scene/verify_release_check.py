@@ -51,7 +51,7 @@ def _make_project(root: Path) -> Path:
         _write(root / "ui" / "resources" / "icons" / f"Icon{index}.svg", "<svg/>")
     _write(root / "src" / "DefaultConfig.json", '{"任务": {"每日分享": {}}}')
     _write(root / "src" / "DefaultSetting.ini",
-           "[助手设置]\n运行结束自动关闭模拟器 = False\n运行结束自动关闭程序 = False\n")
+           "[助手设置]\n结束后执行 = none\n")
     _write(root / "src" / "ASDS.ico", "ico")
     _write(root / "src" / "database.db", "db")
     _write(root / "bin" / "ppocrv5" / "det.onnx", "onnx")

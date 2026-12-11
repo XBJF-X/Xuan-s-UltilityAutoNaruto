@@ -255,7 +255,7 @@ class HandwrittenSettingsTest(unittest.TestCase):
         self.assertEqual(sections, ["更新", "助手依赖", "OCR图像文字识别", "程序行为"])
         keys = {row.key for row in page._rows}
         self.assertIn("GithubPAT", keys)
-        self.assertIn("运行结束后行为", keys)
+        self.assertIn("结束后执行", keys)
         self.assertNotIn("未知设置项", keys, "手写 spec 之外的键不能自动出现")
         self.assertEqual(len(page._rows), 14)
 
@@ -265,7 +265,7 @@ class HandwrittenSettingsTest(unittest.TestCase):
         values = {row.key: row.value() for row in page._rows}
         self.assertEqual(values["连点间隔"], "230")
         self.assertEqual(values["每日截图上限"], "100")
-        self.assertEqual(values["运行结束后行为"], "none")
+        self.assertEqual(values["结束后执行"], "none")
 
     def test_behavior_change_requires_confirmation(self):
         from unittest.mock import patch

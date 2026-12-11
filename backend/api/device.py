@@ -40,8 +40,8 @@ def _capture_frame(config_id: str, cfg=None):
         # 刚建好的设备端 minitouch 杀掉，随后就是 10053 + “MiniTouch 重建失败”。
         # 因此**启动中/停止中/运行中一律不允许创建临时设备**：取不到帧就返回 None，
         # 让预览下一拍再试；设备实例必须由调度器独享。
-        from backend.api.scheduler import peek_scheduler
-        sched = peek_scheduler(config_id)
+        from backend.services.scheduler_manager import get_scheduler_manager
+        sched = get_scheduler_manager().peek(config_id)
         if sched is not None:
             try:
                 status = sched.get_status()

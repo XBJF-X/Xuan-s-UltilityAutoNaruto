@@ -37,6 +37,7 @@ _PAYLOAD = {
         "雷电实例索引": 3,
         "MuMu实例索引": 1,
         "扫描间隔": 1000,
+        "结束后执行": "close_emulator",
         "二级密码": "111111",
         "键位": [[100, 200], [300, 400]],
         "调试模式": 1,
@@ -63,6 +64,7 @@ class ConfigPageTest(unittest.TestCase):
             self.assertEqual(page.username, "玄不救非")
             self.assertEqual(page.serial.currentText(), "emulator-5560")
             self.assertEqual(page.scan_interval.value(), 1000)
+            self.assertEqual(page.finish_action.currentData(), "close_emulator")
             self.assertEqual(page.password.text(), "111111")
             self.assertIn("2 个键位", page.keymap_label.text())
             # 这些字段不该出现在页面上
@@ -99,6 +101,15 @@ class ConfigPageTest(unittest.TestCase):
             page.scan_interval.setValue(1500)
             changes = dict(page.changes())
             self.assertEqual(changes, {"扫描间隔": 1500})
+        finally:
+            page.deleteLater()
+
+    def test_finish_action_is_saved(self):
+        page = self._make()
+        try:
+            page.finish_action.setCurrentIndex(
+                page.finish_action.findData("close_scheduler"))
+            self.assertEqual(dict(page.changes()), {"结束后执行": "close_scheduler"})
         finally:
             page.deleteLater()
 
