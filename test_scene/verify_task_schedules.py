@@ -355,6 +355,8 @@ class SchedulerSnapshotTest(unittest.TestCase):
         self.assertIn("status", entry)
         self.assertIn("priority", entry)
         self.assertTrue(entry["next_execute"])
+        self.assertIn("create_time", entry,
+                      "任务队列排序需要创建时间（缺失时为 None）")
         self.assertNotIn("schedule", entry, "排期描述不进快照（前端不再展示）")
 
 

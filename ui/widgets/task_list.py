@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
@@ -51,6 +52,45 @@ STATUS_STYLE = {
     "failed": ("失败", COLORS["danger"], COLORS["danger_bg"]),
     "disabled": ("已禁用", "#d9d9d9", ""),
 }
+
+#: 任务队列排序的状态优先级：执行 → 就绪 → 等待 → 失败 → 禁用
+STATUS_ORDER = {
+    "running": 0,
+    "ready": 1,
+    "waiting": 2,
+    "failed": 3,
+    "disabled": 4,
+}
+
+
+def _time_sort_value(value: datetime | None) -> float:
+    """时间排序值：None 排最后；aware/naive 统一转 timestamp 避免混合比较异常。"""
+    if value is None:
+        return float("inf")
+    try:
+        return float(value.timestamp())
+    except (OverflowError, OSError, ValueError):
+        return float("inf")
+
+
+def sort_task_rows(rows: list["TaskRow"]) -> list["TaskRow"]:
+    """任务队列统一排序：状态 → 下次执行时间 → 优先级 → 创建时间 → 名称。
+
+    - 禁用的任务按 disabled 处理，与 UI 灰色“已禁用”一致；
+    - 下次执行时间/创建时间缺失时排在同类最后；
+    - 名称使用 Unicode 字典序（无额外依赖）。
+    """
+    def key(row: "TaskRow"):
+        status = row.status if row.enabled else "disabled"
+        return (
+            STATUS_ORDER.get(status, STATUS_ORDER["waiting"]),
+            _time_sort_value(row.next_execute_at),
+            int(row.priority or 0),
+            _time_sort_value(row.create_time_at),
+            row.name,
+        )
+
+    return sorted(rows, key=key)
 
 
 def pill_color_for(status: str, enabled: bool) -> tuple[str, str, str]:
@@ -104,8 +144,11 @@ class TaskRow:
     group: str = "每日"
     priority: int = 0
     status: str = "waiting"      # running / ready / waiting / failed / disabled
-    next_run: str = "—"          # "12-06 05:01" 或 "—"
+    next_run: str = "—"          # 展示用："12-06 05:01" 或 "—"
     enabled: bool = True
+    #: 排序用完整时间（快照格式解析）；展示仍用 next_run
+    next_execute_at: datetime | None = None
+    create_time_at: datetime | None = None
 
 
 class TaskModel(QAbstractListModel):

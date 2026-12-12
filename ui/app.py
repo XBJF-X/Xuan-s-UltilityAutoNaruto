@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
@@ -997,8 +998,8 @@ class MainWindow(QMainWindow):
                 status="waiting" if enabled else "disabled",
                 next_run=next_run,
                 enabled=enabled,
+                next_execute_at=(datetime.fromtimestamp(ts) if ts else None),
             ))
-        rows.sort(key=lambda r: (r.priority, r.name))
         return rows
 
     def _on_config_detail(self, config_id: str, data: dict) -> None:
@@ -1053,6 +1054,16 @@ class MainWindow(QMainWindow):
         raw = values[0]                       # "2026-12-06 05:01:00"
         return raw[5:16] if len(raw) >= 16 else raw
 
+    @staticmethod
+    def _parse_task_time(raw) -> datetime | None:
+        """解析快照里的 ``YYYY-MM-DD HH:MM:SS``；空/非法返回 None（排序最后）。"""
+        if not raw:
+            return None
+        try:
+            return datetime.strptime(str(raw), "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+
     def _tasks_from_snapshot(self, snap: dict, config_id: str = "") -> list:
         """快照 → 任务队列行。
 
@@ -1097,6 +1108,8 @@ class MainWindow(QMainWindow):
                 status=status,
                 next_run=self._next_execute([task]) or "—",
                 enabled=enabled,
+                next_execute_at=self._parse_task_time(task.get("next_execute")),
+                create_time_at=self._parse_task_time(task.get("create_time")),
             ))
         return rows
 

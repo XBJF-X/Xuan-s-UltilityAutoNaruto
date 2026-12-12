@@ -34,7 +34,8 @@ from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.switch import LineSwitch
-from ui.widgets.task_list import TaskList, TaskModel, TaskRow, demo_tasks
+from ui.widgets.task_list import (TaskList, TaskModel, TaskRow, demo_tasks,
+                                  sort_task_rows)
 from ui.widgets.video_panel import VideoPanel
 
 
@@ -445,6 +446,7 @@ class DetailPage(QWidget):
         rows = [r for r in self._all_tasks
                 if (group is None or r.group == group)
                 and (show_disabled or r.enabled)]
+        rows = sort_task_rows(rows)
         self.task_model.set_rows(rows)
         self.task_count.setText(f"({len(rows)})")
 

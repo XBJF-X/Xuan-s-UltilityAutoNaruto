@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, Callable, List, Optional
 
 from backend.core.scheduler.state import SchedulerState
@@ -63,6 +64,13 @@ class TaskStateStore:
         failure = getattr(getattr(task, "_runtime_state", None), "failure", None)
         if hasattr(failure, "as_dict"):
             failure = failure.as_dict()
+        create_time = getattr(task, "create_time", None)
+        if isinstance(create_time, datetime):
+            create_time_text = create_time.strftime("%Y-%m-%d %H:%M:%S")
+        elif create_time:
+            create_time_text = str(create_time)
+        else:
+            create_time_text = None
         self.state.upsert_task(
             task.task_name,
             status=int(status),
@@ -74,6 +82,7 @@ class TaskStateStore:
             activated=bool(getattr(task, "is_activated", False)),
             next_execute=next_execute.strftime("%Y-%m-%d %H:%M:%S")
             if next_execute else None,
+            create_time=create_time_text,
         )
 
     def update_task_status(self, task_name: str, new_status: int) -> bool:
