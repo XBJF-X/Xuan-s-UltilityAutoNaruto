@@ -133,6 +133,12 @@ class PriorityQueue(Generic[T]):
         with self._lock:
             return len(self.heap) == 0
 
+    def clear(self) -> None:
+        """清空队列（新一轮 start 前调用，避免重复 start 把任务堆成两份）。"""
+        with self._lock:
+            self.heap.clear()
+            self.task_dic.clear()
+
     def get_task(self, task_name: str) -> Optional[T]:
         with self._lock:
             return self.task_dic.get(task_name)
@@ -1273,6 +1279,10 @@ class SchedulerService:
 
         self._set_phase("start", "start:tasks",
                         f"正在加载 {len(self.config.tasks)} 个任务…")
+        # 关键：同一服务实例失败后再次 start 时，旧队列里的任务对象必须清空；
+        # 否则同名任务在 heap 里出现两份，状态更新只命中 task_dic 的那一份，
+        # 扫描会看到旧对象仍是 WAITING，从而反复拉起同一任务（2026-12-12 现场）。
+        self.task_queue.clear()
         for task_name, task_info in self.config.tasks.items():
             task_class = TASK_TYPE_MAP.get(task_name)
             if not task_class:

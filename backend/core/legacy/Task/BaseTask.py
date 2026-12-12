@@ -130,8 +130,9 @@ def handle_task_exceptions(func):
         self._reset_execute_log_state()
         self.logger.info(self._describe_execute_start())
         self._log_execute_context()
-        # 新一轮执行：清空上一轮失败事实（唯一源 TaskRuntimeState）
-        self.reset_runtime_status()
+        # 新一轮执行：只清上一轮失败事实，不能把 status 从 RUNNING 重置回 WAITING，
+        # 否则扫描循环会误判“没有正在执行的任务”并对同一任务反复拉起线程。
+        self.clear_failure()
         # 失败事实由 _runtime_state 持有；last_* 仅只读投影。
         before_next_execute_ts = self.config.get_task_base_config(
             self.task_name, "下次执行时间")
@@ -444,6 +445,10 @@ class BaseTask(DefaultTransitionHandlers):
 
     def reset_runtime_status(self, status: TaskStatus = TaskStatus.WAITING) -> None:
         self._ensure_runtime_state().reset(status)
+
+    def clear_failure(self) -> None:
+        """清空失败事实（不动 status）。"""
+        self._ensure_runtime_state().clear_failure()
 
     def __lt__(self, other):
         """

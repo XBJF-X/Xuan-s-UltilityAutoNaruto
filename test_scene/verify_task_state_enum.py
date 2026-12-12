@@ -60,6 +60,27 @@ class _Queue:
         return self.tasks.get(name)
 
 
+class RunningStatusPreservedTest(unittest.TestCase):
+    def test_clear_failure_keeps_running_status(self):
+        from backend.core.task_state import TaskRuntimeState, TaskStatus
+        state = TaskRuntimeState(status=TaskStatus.RUNNING)
+        state.failure = {"scope": "task"}
+        state.last_error = "上一轮失败"
+        state.clear_failure()
+        self.assertIs(state.status, TaskStatus.RUNNING,
+                      "执行开始时清失败事实不能把 RUNNING 重置为 WAITING")
+        self.assertIsNone(state.failure)
+        self.assertEqual(state.last_error, "")
+
+    def test_task_wrapper_does_not_reset_status_on_start(self):
+        import inspect
+        from backend.core.legacy.Task import BaseTask
+        src = inspect.getsource(BaseTask.handle_task_exceptions)
+        self.assertIn("self.clear_failure()", src)
+        self.assertNotIn("self.reset_runtime_status()", src,
+                         "执行开始不得重置 status，否则扫描会重复拉起同一任务")
+
+
 class IntegerStatusProtocolGuardTest(unittest.TestCase):
     def test_base_task_has_no_current_status_protocol(self):
         root = Path(__file__).resolve().parent.parent

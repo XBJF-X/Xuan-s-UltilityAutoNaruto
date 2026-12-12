@@ -61,6 +61,11 @@ class TaskRuntimeState:
         self.failure = None
         self.last_error = ""
 
+    def clear_failure(self) -> None:
+        """只清上一轮失败事实，保留当前 status（执行开始时调用）。"""
+        self.failure = None
+        self.last_error = ""
+
     def snapshot_fields(self) -> dict:
         return {
             "status": int(self.status),

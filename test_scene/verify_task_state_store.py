@@ -182,6 +182,30 @@ class PushAndSubscribeTest(unittest.TestCase):
         self.assertFalse(status["stopping"], "收尾后不该继续显示停止中")
 
 
+class TaskQueueClearTest(unittest.TestCase):
+    def test_clear_removes_heap_and_index(self):
+        from backend.services.scheduler_service import PriorityQueue
+        task = types.SimpleNamespace(
+            task_name="任务A", status=2, current_priority=0,
+            base_priority=0, is_activated=True, create_time=None,
+            next_execute_time=None)
+        queue = PriorityQueue()
+        queue.enqueue(task)
+        self.assertIs(queue.get_task("任务A"), task)
+        queue.clear()
+        self.assertEqual(len(queue.heap), 0)
+        self.assertIsNone(queue.get_task("任务A"))
+
+    def test_start_clears_queue_before_loading(self):
+        src = (_PROJECT_ROOT / "backend" / "services"
+               / "scheduler_service.py").read_text(encoding="utf-8")
+        load_at = src.index("正在加载 {len(self.config.tasks)} 个任务")
+        clear_at = src.index("self.task_queue.clear()", load_at)
+        enqueue_at = src.index("self.task_queue.enqueue(task_instance)", clear_at)
+        self.assertLess(clear_at, enqueue_at,
+                        "start 必须先 clear 再 enqueue，避免重复 start 产生同名双份对象")
+
+
 class SourceGuardTest(unittest.TestCase):
     """防回退：状态读写不应再散落在服务里直接操作 SchedulerState"""
 
