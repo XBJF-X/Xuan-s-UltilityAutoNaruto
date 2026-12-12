@@ -119,6 +119,9 @@ async def lifespan(app: FastAPI):
     # ---- 启动逻辑 ----
     # 1. 初始化文件日志系统（Main.log 10MB 轮转）
     setup_backend_logging()
+    # 1-0. 阶段内存采样：基线从这里开始（后续设备/截图/停止阶段都相对它）
+    from backend.runtime.memory_probe import memory_probe
+    memory_probe.mark("backend:lifespan:ready")
 
     # 1-0. v0.18：系统资源监控（每 30s 写 log/<用户名>/<日期>/System.log；
     #      只写文件、不进日志面板；写入目标由各 Config 挂载日志时注册）
@@ -211,8 +214,10 @@ async def lifespan(app: FastAPI):
 
     # 3. 清理过期日志
     _clean_old_logs()
+    memory_probe.mark("backend:startup:done")
 
     yield  # 应用运行期间
+    memory_probe.mark("backend:shutdown:begin")
 
     # ---- 关闭逻辑 ----
     # 先停实时画面推送（它在抓 device.screen_cap，必须先于调度器停止，否则会和

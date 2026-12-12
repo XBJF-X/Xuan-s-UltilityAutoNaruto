@@ -61,10 +61,21 @@ class Device:
         # "分辨率回退"告警的边沿标记（控制实例失效时避免高频刷屏）
         self._size_warned = False
         try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("device:init:begin", logger_=self.logger)
+        except Exception:
+            pass
+        try:
             self.control_manager = ControlManager(config, self.logger)
         except Exception as e:
             self.init_error = f"控制实例初始化异常: {type(e).__name__}: {e}"
             self.logger.error(self.init_error)
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("device:control_ready", logger_=self.logger,
+                              control_ready=bool(getattr(self.control_manager, "ready", False)))
+        except Exception:
+            pass
         try:
             self.screen_manager = ScreenManager(config, self.logger)
         except Exception as e:
@@ -73,6 +84,12 @@ class Device:
                 msg += "（通常是[助手设置]的截图模式取值非法，应为 0~4）"
             self.init_error = f"{self.init_error}；{msg}" if self.init_error else msg
             self.logger.error(msg)
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("device:screen_ready", logger_=self.logger,
+                              screen_ready=bool(getattr(self.screen_manager, "ready", False)))
+        except Exception:
+            pass
         self.logger.debug("Device初始化完成...")
 
     @property
@@ -153,6 +170,12 @@ class Device:
             except Exception as e:
                 # 缩略图是"顺带"的能力，绝不能影响识别主流程；但要留痕便于排查
                 self.logger.debug("缩略图帧回调失败（忽略）: %s", e)
+        if frame is not None:
+            try:
+                from backend.runtime.memory_probe import memory_probe
+                memory_probe.note_screenshot(config_id, logger_=self.logger)
+            except Exception as e:
+                self.logger.debug("内存采样失败（忽略）: %s", e)
         return frame
 
     def click(self, coordinate_x, coordinate_y, times=1):

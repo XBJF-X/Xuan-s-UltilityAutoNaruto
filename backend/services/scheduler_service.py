@@ -441,9 +441,12 @@ class SchedulerService:
 
     def _lazy_init(self):
         """延迟导入重型依赖（与原版 Scheduler.start 中的初始化一致）"""
+        from backend.runtime.memory_probe import memory_probe
+        memory_probe.mark("scheduler:lazy_init:begin", logger_=self.logger)
         # 未显式注入 SceneGraph 时使用全局共享单例（避免每个配置重复解码元素图）
         if self.scene_graph is None:
             self.scene_graph = get_shared_scene_graph()
+        memory_probe.mark("scheduler:scene_graph", logger_=self.logger)
         from backend.core.legacy.Device import Device
         from backend.core.legacy.Operationer import Operationer
         from backend.core.legacy.Scene.TransitionManager import TransitionManager
@@ -455,7 +458,15 @@ class SchedulerService:
         self._save_screenshot = _save_screenshot
 
         self.transition_manager = TransitionManager(self.config, self.logger)
-        self.device = Device(self.config, parent_logger=self.logger)
+        memory_probe.mark("scheduler:transition_manager", logger_=self.logger)
+        self.device = None
+        try:
+            self.device = Device(self.config, parent_logger=self.logger)
+        finally:
+            memory_probe.mark(
+                "scheduler:device", logger_=self.logger,
+                ready=bool(getattr(self.device, "device_ready", False)),
+                init_error=str(getattr(self.device, "init_error", "") or "")[:120])
         # 卡片墙的实时缩略图：把识别帧顺手喂给共享缓存（只有 UI 在看时才编码，
         # 见 backend/services/frame_cache.py）。挂不上不影响任何识别逻辑。
         try:
@@ -467,14 +478,19 @@ class SchedulerService:
                     lambda frame, cid=config_id: frame_cache.publish(cid, frame))
         except Exception as e:
             self.logger.warning("挂载缩略图帧回调失败（卡片墙将按需截图）: %s", e)
-        self.operationer = Operationer(
-            "",
-            self.config,
-            self.device,
-            self.scene_graph,
-            _save_screenshot,
-            parent_logger=self.logger,
-        )
+        self.operationer = None
+        try:
+            self.operationer = Operationer(
+                "",
+                self.config,
+                self.device,
+                self.scene_graph,
+                _save_screenshot,
+                parent_logger=self.logger,
+            )
+        finally:
+            memory_probe.mark("scheduler:operationer", logger_=self.logger,
+                              created=bool(self.operationer is not None))
         # 创建超时监视器：调度器持有，任务执行时通过 attach_task 交给任务
         from backend.services.watchdog_service import TimeoutWatchdog
         self.watchdog = TimeoutWatchdog(
@@ -484,6 +500,7 @@ class SchedulerService:
             self.logger,
             on_freeze=self._on_watchdog_freeze,
         )
+        memory_probe.mark("scheduler:lazy_init:done", logger_=self.logger)
         self.executor.set_watchdog(self.watchdog)
         return TASK_TYPE_MAP, BaseTask, TaskType
 
@@ -1456,6 +1473,11 @@ class SchedulerService:
 
     def _release_device(self) -> None:
         """释放当前设备/控制/截图/监视器引用（失败重试与退出共用）。"""
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("scheduler:release_device:begin", logger_=self.logger)
+        except Exception:
+            pass
         watchdog = self.watchdog
         self.watchdog = None
         if watchdog is not None:
@@ -1483,9 +1505,20 @@ class SchedulerService:
         readiness = self.__dict__.get("_device_readiness_instance")
         if readiness is not None:
             readiness.reset()
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("scheduler:release_device:done", logger_=self.logger)
+        except Exception:
+            pass
 
     def stop(self, reason: str = "") -> bool:
         """停止调度器（委托 StopSequence 执行固定收尾步骤）。"""
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("scheduler:stop:begin", logger_=self.logger,
+                              reason=str(reason or ""))
+        except Exception:
+            pass
         close_after_recovery = self._consume_recovery_close_before_stop(reason)
         if reason != TASK_FINISH_STOP_REASON:
             self._cancel_task_finish_action(reason or "调度器停止")
@@ -1498,6 +1531,12 @@ class SchedulerService:
         ok = self.stop_sequence.run(reason)
         if ok:
             self._close_emulator_after_task_finish_if_needed()
+        try:
+            from backend.runtime.memory_probe import memory_probe
+            memory_probe.mark("scheduler:stop:done", logger_=self.logger,
+                              ok=bool(ok))
+        except Exception:
+            pass
         return ok
 
     def get_status(self) -> dict:
