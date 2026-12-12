@@ -303,6 +303,8 @@ class MainWindow(QMainWindow):
         self._exit_requested_reason = ""
         #: 上一次展示的全局结束状态文案：相同快照重复推送时不刷屏
         self._last_run_finished_text = ""
+        #: 每配置最近一条配置级状态文案：WS 快照高频重复时不再重复写配置日志
+        self._last_config_status: dict[str, str] = {}
         #: 截图超限提醒队列（事件型，一次一条地弹）
         self._limit_queue: list = []
         self._limit_dialog = None
@@ -1221,9 +1223,11 @@ class MainWindow(QMainWindow):
         # ---- 生命周期 → 卡片状态（优先用后端 SchedulerStatus 枚举）----
         if starting or status_name == "starting":
             card.state = "starting"
-            self._status(f"{cid}：{snap.get('start_message') or '正在启动调度器…'}")
         elif stopping or status_name == "stopping":
             card.state = "stopping"
+            # 停止阶段的消息用于告知用户正在收尾；由 _status 内部去重，
+            # 不会随快照频率重复。启动阶段不再由 UI 写日志（后端 set_phase 已记录），
+            # 避免出现 "Config_1：等待可操作画面" + 后端同名日志的双份。
             self._status(f"{cid}：{snap.get('stop_message') or '正在停止调度器…'}")
         elif status_name == "error" or start_error or stop_error or generic_error:
             # 失败优先于 running：后端若因历史 bug 残留 running=True，也不能把
@@ -1769,6 +1773,10 @@ class MainWindow(QMainWindow):
         # 配置/任务参数修改等属于配置级。少数"用户对某个配置发起的启动动作"
         # （一键启动/启动模拟器/启动火影等）仍作为主程序级操作保留。
         if config_id and getattr(self, "_detail_cid", "") == config_id:
+            # WS 快照约每秒推送一次；恢复/启动阶段同一句文案不能每个快照都写一遍。
+            if self._last_config_status.get(config_id) == text:
+                return
+            self._last_config_status[config_id] = text
             detail_logs = getattr(getattr(self, "detail", None), "logs", None)
             if detail_logs is not None:
                 detail_logs.append(level, text, ts, config_id=config_id)

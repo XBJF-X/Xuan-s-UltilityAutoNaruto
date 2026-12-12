@@ -947,6 +947,11 @@ class SchedulerService:
 
         **必须在锁外调用 ``_push_snapshot()``**：这里不由调用方持锁，避免死锁。
         """
+        previous = ""
+        try:
+            previous = str(self.state.get_status().get(f"{kind}_message") or "")
+        except Exception:
+            pass
         try:
             if kind == "start":
                 self.state.update_start_phase(phase, message, error)
@@ -954,7 +959,9 @@ class SchedulerService:
                 self.state.update_stop_phase(phase, message, error)
         except Exception:      # 状态写入失败不能影响启停主流程
             self.logger.debug("写入生命周期状态失败: %s", phase, exc_info=True)
-        if message:
+        # 同一阶段文案只记一次：GameReadyGate 每次轮询都会 set_phase 同一句，
+        # 不能把“等待可操作画面”按 1.5s 一次刷进配置日志。
+        if message and message != previous:
             self.logger.info(message)
         try:
             self._push_snapshot()
