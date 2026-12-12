@@ -301,12 +301,31 @@ class LocalActionTest(CoordinatorTestBase):
         self.assertEqual(len(exits), 1, "模拟器关闭失败仍继续关程序")
 
 
+class ManualProgramCloseGuardTest(unittest.TestCase):
+    def test_manual_program_shutdown_does_not_invoke_coordinator(self):
+        """用户关程序走 main._shutdown_schedulers → manager.shutdown_all，
+        不应触发全局结束后动作（协调器只由自然结束事件驱动）。"""
+        import inspect
+        from backend import main as main_mod
+        src = inspect.getsource(main_mod._shutdown_schedulers)
+        self.assertIn("shutdown_all", src)
+        self.assertNotIn("RunFinishedCoordinator", src)
+        self.assertNotIn("evaluate(", src)
+
+        from backend.services.run_finished_coordinator import RunFinishedCoordinator
+        evaluate_src = inspect.getsource(RunFinishedCoordinator.evaluate)
+        self.assertIn("finished_naturally", evaluate_src,
+                      "全局动作必须只认自然结束")
+
+
 class GlobalProgramExitTest(CoordinatorTestBase):
-    def test_close_program_only_closes_local_close_emulator(self):
+    def test_close_program_closes_all_emulators(self):
+        """全局关闭程序不参考独立配置的结束后行为：所有模拟器都要关。"""
         s1 = _FakeScheduler("Config_1", action="close_emulator")
         s2 = _FakeScheduler("Config_2", action="close_scheduler")
+        s3 = _FakeScheduler("Config_3", action="none")
         manager, coordinator, exits, _ = self._make(
-            [s1, s2], action=GLOBAL_CLOSE_PROGRAM)
+            [s1, s2, s3], action=GLOBAL_CLOSE_PROGRAM)
         emus = {}
 
         def _factory(cfg):
@@ -318,7 +337,7 @@ class GlobalProgramExitTest(CoordinatorTestBase):
         with patch("backend.services.emulator_control.EmulatorController.from_config",
                    side_effect=_factory):
             coordinator.evaluate()
-        self.assertEqual(set(emus), {"Config_1"})
+        self.assertEqual(set(emus), {"Config_1", "Config_2", "Config_3"})
         self.assertEqual(len(exits), 1)
 
     def test_shutdown_closes_all_emulators_even_local_none(self):

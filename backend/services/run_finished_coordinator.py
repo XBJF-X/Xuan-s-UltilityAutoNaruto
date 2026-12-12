@@ -327,11 +327,13 @@ class RunFinishedCoordinator:
             logger.error("配置 %s 关闭模拟器异常: %s", config_id, e, exc_info=True)
             return False
 
-    def _close_emulators(self, snapshots: list[SchedulerRuntimeSnapshot], *,
-                         only_local_close: bool) -> None:
+    def _close_emulators(self, snapshots: list[SchedulerRuntimeSnapshot]) -> None:
+        """全局动作：关闭本次参与运行的**所有**模拟器。
+
+        不再参考独立配置的 `local_finish_action`：独立配置的结束后行为只负责
+        它自己的调度收尾，不能同时决定全局关闭程序时关哪些模拟器。
+        """
         for snap in snapshots:
-            if only_local_close and snap.local_finish_action != LOCAL_CLOSE_EMULATOR:
-                continue
             # 失败按用户确认：记录错误，继续执行全局动作。
             self._close_emulator(snap.config_id)
 
@@ -367,7 +369,8 @@ class RunFinishedCoordinator:
                 return
 
             if action == GLOBAL_CLOSE_PROGRAM:
-                self._close_emulators(snapshots, only_local_close=True)
+                # 全局关闭程序：无论各配置的独立结束后行为是什么，都关闭模拟器。
+                self._close_emulators(snapshots)
                 self._flush_logs_fn()
                 if self._cancel_requested:
                     logger.info("退出前检测到新启动，取消关闭程序")
@@ -379,7 +382,7 @@ class RunFinishedCoordinator:
                 logger.warning("全局结束动作：已请求退出程序")
             elif action == GLOBAL_SHUTDOWN:
                 # 关机语义：所有模拟器都关闭；失败也继续关机（OS 兜底）。
-                self._close_emulators(snapshots, only_local_close=False)
+                self._close_emulators(snapshots)
                 self._flush_logs_fn()
                 if self._cancel_requested:
                     logger.info("关机前检测到新启动，取消关机")
