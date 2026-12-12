@@ -1268,14 +1268,14 @@ class MainWindow(QMainWindow):
         if self._detail_cid == cid:
             self.detail.set_card(card)
             if tasks:
-                self.detail.load_tasks(self._tasks_from_snapshot(snap, cid))
+                self.detail.update_tasks(self._tasks_from_snapshot(snap, cid))
             elif not running:
                 # 调度器停止/启动失败时快照没有 tasks；详情页仍应显示配置里的
                 # 任务清单（用户反馈：启动失败后进详情队列变成空的）。
                 cfg_rows = self._tasks_from_config(
                     {"tasks": self._config_tasks.get(cid) or {}})
                 if cfg_rows:
-                    self.detail.load_tasks(cfg_rows)
+                    self.detail.update_tasks(cfg_rows)
         self._refresh_thumbs()
         self._sync_video_subs()      # 运行/停止会改变该订阅哪些配置的画面
 

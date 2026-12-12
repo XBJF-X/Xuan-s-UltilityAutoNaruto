@@ -106,5 +106,70 @@ class DetailQueueSortTest(unittest.TestCase):
             app.processEvents()
 
 
+class TreeRefreshTest(unittest.TestCase):
+    def _page(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+            from ui.views.detail import DetailPage
+            from ui.resources import theme
+        except Exception:
+            self.skipTest("未安装 PySide6")
+        app = QApplication.instance() or QApplication([])
+        theme.set_palette("light")
+        return app, DetailPage()
+
+    def _rows(self, status="waiting"):
+        return [
+            _row("任务A", status, priority=1),
+            _row("任务B", "waiting", priority=2),
+            _row("任务C", "waiting", priority=3),
+        ]
+
+    def test_status_only_update_does_not_rebuild_tree(self):
+        app, page = self._page()
+        try:
+            page.load_tasks(self._rows())
+            item = page.tree.topLevelItem(0)
+            changed = self._rows()
+            changed[0].status = "running"
+            page.update_tasks(changed)
+            self.assertIs(page.tree.topLevelItem(0), item,
+                          "只有状态变化时不得 clear 重建任务树")
+        finally:
+            page.deleteLater()
+            app.processEvents()
+
+    def test_enabled_change_rebuilds_tree(self):
+        app, page = self._page()
+        try:
+            page.load_tasks(self._rows())
+            item = page.tree.topLevelItem(0)
+            changed = self._rows()
+            changed[1].enabled = False
+            changed[1].status = "disabled"
+            page.update_tasks(changed)
+            self.assertIsNot(page.tree.topLevelItem(0), item,
+                             "启用状态变化需要重建树")
+        finally:
+            page.deleteLater()
+            app.processEvents()
+
+    def test_queue_selection_preserved_on_status_update(self):
+        app, page = self._page()
+        try:
+            page.load_tasks(self._rows())
+            page.task_list.setCurrentIndex(page.task_model.index(1, 0))
+            selected = page.current_task_name()
+            self.assertIsNotNone(selected)
+            changed = self._rows()
+            changed[0].status = "running"
+            page.update_tasks(changed)
+            self.assertEqual(page.current_task_name(), selected,
+                             "快照状态更新不能丢失任务队列当前选中项")
+        finally:
+            page.deleteLater()
+            app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

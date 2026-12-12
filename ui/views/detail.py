@@ -278,9 +278,27 @@ class DetailPage(QWidget):
         self.log_hint.setText("实时" if ok else "离线（历史）")
 
     def load_tasks(self, rows: list[TaskRow]) -> None:
+        """显式加载/切换配置：强制重建任务树。"""
         self._all_tasks = list(rows)
         self._rebuild_tree()
         self.filter_group(None)
+
+    def update_tasks(self, rows: list[TaskRow]) -> None:
+        """WS 快照热路径：只有任务结构（成员/分组/启用）变化时才重建任务树。
+
+        调度器运行时快照约每秒推送一次；旧实现每次都 clear + 重建 QTreeWidget，
+        用户点击/滚动会被不断打断。这里把状态/时间更新与树结构更新分开：
+        - 成员、分组、启用状态没变 → 只更新任务队列模型；
+        - 变了 → 才重建树（并保留滚动位置）。
+        """
+        def _tree_sig(items: list[TaskRow]):
+            return tuple(sorted((r.name, r.group, bool(r.enabled)) for r in items))
+
+        old_sig = _tree_sig(self._all_tasks)
+        self._all_tasks = list(rows)
+        if _tree_sig(self._all_tasks) != old_sig:
+            self._rebuild_tree()
+        self.filter_group(self._current_group)
 
     def append_log(self, level: str, message: str, ts: float = 0.0) -> None:
         self.logs.append(level, message, ts)
@@ -369,6 +387,11 @@ class DetailPage(QWidget):
         self._emit(self.feedback_requested)
 
     def _rebuild_tree(self) -> None:
+        old_scroll = self.tree.verticalScrollBar().value()
+        old_expanded = {}
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            old_expanded[item.data(0, Qt.ItemDataRole.UserRole)] = item.isExpanded()
         self.tree.clear()
         self._switches.clear()
         show_disabled = self.show_disabled.isChecked()
@@ -412,8 +435,9 @@ class DetailPage(QWidget):
                 self.tree.setItemWidget(child, 0, holder)
                 self._switches[row.name] = switch
             self.tree.addTopLevelItem(item)
-            item.setExpanded(True)
+            item.setExpanded(old_expanded.get(group, True))
         self.tree.clearSelection()
+        self.tree.verticalScrollBar().setValue(old_scroll)
 
     def _on_tree_click(self, item: QTreeWidgetItem, _column: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
@@ -447,7 +471,11 @@ class DetailPage(QWidget):
                 if (group is None or r.group == group)
                 and (show_disabled or r.enabled)]
         rows = sort_task_rows(rows)
-        self.task_model.set_rows(rows)
+        if rows != self.task_model.rows():
+            selected = self.current_task_name()
+            self.task_model.set_rows(rows)
+            if selected:
+                self._select_task(selected)
         self.task_count.setText(f"({len(rows)})")
 
     def current_task_name(self) -> str | None:
