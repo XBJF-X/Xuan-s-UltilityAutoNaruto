@@ -25,7 +25,7 @@ class TaskPlanner:
 
         - prefer_force：优先执行带 force_execute_now 标记的任务（"立即执行"请求），
           否则低优先级任务会被高优先级就绪任务无限延后；
-        - 无强制标记时按优先级取最高（heapq 最小堆的 min 即优先级最高）。
+        - 无强制标记时按优先级取最高（任务池有序队列的 min 即优先级最高）。
         """
         if not ready_tasks:
             return None
