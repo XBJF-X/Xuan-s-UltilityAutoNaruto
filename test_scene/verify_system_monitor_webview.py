@@ -242,6 +242,14 @@ class ClassifyTest(unittest.TestCase):
         groups = pg.classify([launcher, child], self.w["me_pid"], [500])
         self.assertEqual(groups["webview"]["rss"], 50 * MB)
 
+    def test_ui_process_grouped_separately(self):
+        me_pid = os.getpid()
+        ui = _FakeProc(810, "python.exe", rss=300 * MB,
+                       cmdline=["python.exe", "-m", "ui.main", "--port", "4199"])
+        groups = pg.classify([ui], me_pid, [])
+        self.assertEqual(groups["ui"]["rss"], 300 * MB,
+                         "Qt UI 进程必须单列 ui 组，不能混入 other")
+
     def test_worker_group_single_listed(self):
         me_pid = os.getpid()
         worker = _FakeProc(800, "ocr_worker.exe", rss=376 * MB, cpu=1.0,

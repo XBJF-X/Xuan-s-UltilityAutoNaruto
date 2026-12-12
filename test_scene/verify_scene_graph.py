@@ -753,6 +753,17 @@ class SceneGraphNavigationTest(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         return window
 
+    def test_scene_pages_created_lazily(self):
+        window = self._window()
+        self.assertIsNone(window._scene_graph,
+                          "启动时不应创建场景资源图")
+        self.assertIsNone(window._scene_editor,
+                          "启动时不应创建场景编辑器")
+        window.open_scene_graph()
+        self.assertIsNotNone(window._scene_graph)
+        window.open_scene_editor("demo-scene-1", "主场景")
+        self.assertIsNotNone(window._scene_editor)
+
     def test_topbar_opens_scene_graph(self):
         window = self._window()
         window.topbar.graph.emit()

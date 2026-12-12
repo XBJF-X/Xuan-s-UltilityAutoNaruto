@@ -45,6 +45,14 @@ SWITCH_TTL_SECONDS = 5.0
 START_TIMEOUT = 30.0          # 冷启动含模型加载（实测 0.64s，留足余量）
 CALL_TIMEOUT = 10.0           # 单次推理上限（< watchdog 阈值）
 MAX_START_FAILURES = 3        # S2：连续 3 次启动失败即熔断
+#: worker 空闲多久后自动停止释放内存（秒）。默认 180s：任务间短暂停顿不会重启，
+#: 长时间等待/空闲时回收约 260MB；可用 XUAN_OCR_WORKER_IDLE_SECONDS 覆盖（测试用）。
+try:
+    IDLE_STOP_SECONDS = max(10.0, float(
+        os.environ.get("XUAN_OCR_WORKER_IDLE_SECONDS", "180")))
+except (TypeError, ValueError):
+    IDLE_STOP_SECONDS = 180.0
+IDLE_CHECK_INTERVAL = 15.0
 
 
 class OcrWorkerState(enum.Enum):
@@ -147,6 +155,8 @@ class OcrWorkerClient:
         self._last_error = ""
         self._pid = 0
         self._stderr_path = ""
+        self._last_activity = 0.0
+        self._idle_thread: Optional[threading.Thread] = None
 
     # ---------------- 对外 ----------------
 
@@ -154,6 +164,7 @@ class OcrWorkerClient:
         """与 OnnxOcr.ocr 同签名；worker 不可用时自动回落进程内引擎。"""
         switch = _read_switch()
         with self._lock:
+            self._last_activity = time.monotonic()
             if switch == "off":
                 return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
             if self._circuit:
@@ -184,6 +195,7 @@ class OcrWorkerClient:
         **DML 模式首帧可达 8~9s**（设备/会话初始化）——都藏到第一个任务之前。
         """
         with self._lock:
+            self._last_activity = time.monotonic()
             switch = _read_switch()
             if switch == "off" or self._circuit:
                 return False
@@ -299,6 +311,7 @@ class OcrWorkerClient:
                     f"engine={handshake.get('engine', 'auto')}")
                 logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s",
                             self._pid, handshake.get("port"), Path(exe).name)
+                self._ensure_idle_guard_locked()
                 return True
             except Exception as e:
                 self._last_error = f"{type(e).__name__}: {e}"
@@ -316,6 +329,36 @@ class OcrWorkerClient:
             except Exception:
                 pass
         return False
+
+    def _ensure_idle_guard_locked(self) -> None:
+        """启动空闲监控线程（只启动一次；worker 可被反复启停）。"""
+        thread = self._idle_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._idle_thread = threading.Thread(
+            target=self._idle_guard_loop, name="ocr-worker-idle", daemon=True)
+        self._idle_thread.start()
+
+    def _idle_guard_loop(self) -> None:
+        while True:
+            time.sleep(IDLE_CHECK_INTERVAL)
+            try:
+                self._maybe_stop_idle_worker()
+            except Exception as e:
+                logger.debug("OCR 子进程空闲回收检查失败（忽略）: %s", e)
+
+    def _maybe_stop_idle_worker(self) -> bool:
+        """worker 长时间无 OCR 调用时停止它，释放约 260MB。"""
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return False
+            idle = time.monotonic() - self._last_activity
+            if idle < IDLE_STOP_SECONDS:
+                return False
+            logger.info("OCR 子进程已空闲 %.0fs（阈值 %.0fs），自动停止释放内存",
+                        idle, IDLE_STOP_SECONDS)
+            return bool(self._teardown_locked(wait=1.0, graceful=True))
 
     def _note_start_failure(self) -> None:
         """记一次启动失败；连续 MAX_START_FAILURES 次即熔断（S2：重启程序才重试）。"""

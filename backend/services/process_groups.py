@@ -27,12 +27,14 @@ logger = logging.getLogger(__name__)
 
 GROUP_BACKEND = "backend"
 GROUP_LAUNCHER = "launcher"
+GROUP_UI = "ui"
 GROUP_WEBVIEW = "webview"
 GROUP_WORKER = "ocr_worker"
 GROUP_OTHER = "other"
 
 # 输出顺序：与 System.log 分项一致（worker 仅在有 worker 进程时出现）
-GROUP_ORDER = (GROUP_BACKEND, GROUP_LAUNCHER, GROUP_WEBVIEW, GROUP_WORKER, GROUP_OTHER)
+GROUP_ORDER = (GROUP_BACKEND, GROUP_LAUNCHER, GROUP_UI, GROUP_WEBVIEW,
+               GROUP_WORKER, GROUP_OTHER)
 
 WEBVIEW_NAME = "msedgewebview2.exe"
 CONHOST_NAME = "conhost.exe"
@@ -41,6 +43,7 @@ USER_DATA_FLAG = "--user-data-dir="
 # 不含该标记的 webview 进程即 browser（渲染/GPU/utility 进程都带 --type=）
 TYPE_FLAG = "--type="
 LAUNCHER_SCRIPT = "launcher.py"
+UI_MARKERS = ("ui.main", "ui/main.py", "ui\\main.py")
 BACKEND_MARKERS = ("backend.main", "uvicorn")
 WORKER_MARKERS = ("ocr_worker",)
 
@@ -278,6 +281,8 @@ def classify(
             group = GROUP_BACKEND
         elif name == CONHOST_NAME:
             group = GROUP_OTHER
+        elif any(marker in joined for marker in UI_MARKERS):
+            group = GROUP_UI
         elif any(tag in joined for tag in WORKER_MARKERS):
             group = GROUP_WORKER
         elif is_launcher_script:
@@ -323,7 +328,8 @@ def total(groups: Dict[str, Dict[str, float]]) -> Dict[str, float]:
 
 
 __all__ = [
-    "GROUP_BACKEND", "GROUP_LAUNCHER", "GROUP_WEBVIEW", "GROUP_WORKER", "GROUP_OTHER",
+    "GROUP_BACKEND", "GROUP_LAUNCHER", "GROUP_UI", "GROUP_WEBVIEW",
+    "GROUP_WORKER", "GROUP_OTHER",
     "GROUP_ORDER", "WEBVIEW_NAME", "CONHOST_NAME", "MOJO_FLAG", "USER_DATA_FLAG",
     "mojo_host_pid", "user_data_dir", "is_browser", "webview_pid_set", "classify", "total",
 ]

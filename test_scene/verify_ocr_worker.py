@@ -243,6 +243,41 @@ class PrewarmTest(unittest.TestCase):
             SchedulerService._prewarm_ocr_worker(fake_self)   # 不抛即可
 
 
+class IdleStopTest(unittest.TestCase):
+    """worker 空闲自动停止：任务间长等待时释放约 260MB。"""
+
+    def _client(self):
+        client = owc.OcrWorkerClient()
+        client._proc = SimpleNamespace(poll=lambda: None)
+        client._state_enum = owc.OcrWorkerState.ALIVE
+        return client
+
+    def test_idle_after_threshold_stops_worker(self):
+        client = self._client()
+        client._last_activity = time.monotonic() - (owc.IDLE_STOP_SECONDS + 1)
+        stopped = []
+        with mock.patch.object(client, "_teardown_locked",
+                               side_effect=lambda **kw: stopped.append(kw) or True):
+            self.assertTrue(client._maybe_stop_idle_worker())
+        self.assertEqual(len(stopped), 1)
+
+    def test_recent_activity_keeps_worker(self):
+        client = self._client()
+        client._last_activity = time.monotonic()
+        with mock.patch.object(client, "_teardown_locked") as teardown:
+            self.assertFalse(client._maybe_stop_idle_worker())
+        teardown.assert_not_called()
+
+    def test_ocr_call_refreshes_activity(self):
+        client = self._client()
+        client._last_activity = 0.0
+        with mock.patch.object(owc, "_read_switch", return_value="off"), \
+                mock.patch.object(client, "_in_process",
+                                  return_value=SimpleNamespace(ocr=lambda *a, **k: [])):
+            client.ocr(np.zeros((4, 4, 3), dtype=np.uint8), raw_json=True)
+        self.assertGreater(client._last_activity, 0.0)
+
+
 class RuntimeReleaseTest(unittest.TestCase):
     def setUp(self):
         rt.reset_for_tests()

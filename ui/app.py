@@ -18,7 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QLinearGradient, QPainter, QPen,
-    QPixmap,
+    QPixmap, QPixmapCache,
 )
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -32,8 +32,6 @@ from ui.state.config_store import ConfigStore
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
-from ui.views.scene_editor import SceneEditorPage
-from ui.views.scene_graph import SceneGraphPage
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
@@ -339,14 +337,11 @@ class MainWindow(QMainWindow):
         self.settings_page.reload_requested.connect(self._load_settings)
         self.settings_page.reveal_requested.connect(self._on_settings_reveal)
 
-        # 场景资源子系统（M7）：场景资源图 →（双击）场景编辑器
-        # 2026-12-08：资源管理器已删除（被场景图 + 单场景编辑器覆盖）
-        self.scene_graph = SceneGraphPage(http=None)
-        self.scene_graph.back.connect(self._back_to_home)
-        self.scene_graph.open_editor.connect(self.open_scene_editor)
+        # 场景资源子系统（M7）：页面按需创建（见 scene_graph/scene_editor property）。
+        # 启动时不再实例化，也不 import 其重型 UI 依赖；用户第一次打开时再建。
+        self._scene_graph = None
+        self._scene_editor = None
         self.topbar.graph.connect(self.open_scene_graph)
-        self.scene_editor = SceneEditorPage(http=None)
-        self.scene_editor.back.connect(self._back_to_graph)
 
         self.detail = DetailPage()
         self.detail.back.connect(self._back_to_home)
@@ -433,12 +428,12 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(home_page)
         self.stack.addWidget(self.detail)
         self.stack.addWidget(self.settings_page)
-        self.stack.addWidget(self.scene_graph)
-        self.stack.addWidget(self.scene_editor)
         self._home = home_page
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
         self.toast_mgr = ToastManager(self)
+        # UI 是长驻进程：限制 Qt 图像缓存，避免缩略图/预览缩放结果无界累积
+        QPixmapCache.setCacheLimit(8 * 1024)
         self._refresh_cards()
 
         if not demo:
@@ -446,9 +441,6 @@ class MainWindow(QMainWindow):
             self._http = HttpClient(port, self)
             self._http.json_ready.connect(self._on_json)
             self._http.failed.connect(self._on_http_failed)
-            # 场景资源页后建：把同一个 HTTP 客户端注入（它自己订阅 json/bytes/failed）
-            self.scene_graph.attach_http(self._http)
-            self.scene_editor.attach_http(self._http)
             self._thumbs = ThumbnailPoller(self._http, self)
             self._thumbs.thumb_ready.connect(self._on_thumb)
             self._ws = WsClient(port, self)
@@ -674,13 +666,43 @@ class MainWindow(QMainWindow):
         return self._http
 
     def _back_to_home(self) -> None:
+        self._release_detail_preview()
         self._detail_cid = ""
         self.stack.setCurrentWidget(self._home)
         self._sync_video_subs()
 
+    # ---- 场景资源页（懒创建：启动时不再常驻） ----
+    @property
+    def scene_graph(self):
+        if self._scene_graph is None:
+            from ui.views.scene_graph import SceneGraphPage
+            page = SceneGraphPage(http=getattr(self, "_http", None))
+            page.back.connect(self._back_to_home)
+            page.open_editor.connect(self.open_scene_editor)
+            self.stack.addWidget(page)
+            self._scene_graph = page
+        return self._scene_graph
+
+    @property
+    def scene_editor(self):
+        if self._scene_editor is None:
+            from ui.views.scene_editor import SceneEditorPage
+            page = SceneEditorPage(http=getattr(self, "_http", None))
+            page.back.connect(self._back_to_graph)
+            self.stack.addWidget(page)
+            self._scene_editor = page
+        return self._scene_editor
+
+    def _release_detail_preview(self) -> None:
+        detail = getattr(self, "detail", None)
+        release = getattr(detail, "release_preview", None)
+        if callable(release):
+            release()
+
     # ---- 设置页 ----
     def open_scene_graph(self) -> None:
         """顶栏「场景资源」：打开场景资源图（M7 S2.2b/S2.3，原前端入口）。"""
+        self._release_detail_preview()
         self.stack.setCurrentWidget(self.scene_graph)
         self.scene_graph.refresh()
 
@@ -691,10 +713,12 @@ class MainWindow(QMainWindow):
 
     def open_scene_editor(self, scene_id: str = "", name: str = "") -> None:
         """打开场景编辑器（M7 S2.2a；S2.3 起由场景资源图双击节点调用）。"""
+        self._release_detail_preview()
         self.stack.setCurrentWidget(self.scene_editor)
         self.scene_editor.open_scene(scene_id, name)
 
     def open_settings(self) -> None:
+        self._release_detail_preview()
         self.stack.setCurrentWidget(self.settings_page)
         self._load_settings()
 

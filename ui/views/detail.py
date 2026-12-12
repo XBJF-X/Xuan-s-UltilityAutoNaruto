@@ -255,6 +255,10 @@ class DetailPage(QWidget):
     def set_preview(self, pixmap: QPixmap) -> None:
         self.preview.set_frame(pixmap)
 
+    def release_preview(self) -> None:
+        """离开详情页时释放最新一帧，减少 UI 常驻 QPixmap。"""
+        self.preview.clear_frame()
+
     def set_preview_state(self, state: str) -> None:
         """没画面时给一句人话，别让面板空着。"""
         text, _tag = STATE_BADGE.get(state, STATE_BADGE["idle"])

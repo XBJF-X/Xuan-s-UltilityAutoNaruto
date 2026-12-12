@@ -1272,8 +1272,8 @@ class SchedulerService:
         self._mark_active_config()
         # 登记"本配置在跑"：OCR 资源只有在零活跃调度器时才允许释放（B+F）
         self._note_ocr_running(True)
-        # 后台预热 OCR 子进程：把冷启动（0.6~3.4s）藏到第一个任务开始之前
-        self._prewarm_ocr_worker()
+        # OCR 子进程不再在调度器启动时预热：首次真正 OCR 调用时按需启动，
+        # 避免"启动后长时间无任务"仍常驻约 260MB；worker 空闲 180s 也会自动停止。
         self._system_sample("sched:start")
         self.logger.debug(f"当前执行模式：[{"预设模式" if self.run_once else "持久模式"}]")
         # 临时预设：生成按序待执行任务列表；未勾选任何任务则不启动
