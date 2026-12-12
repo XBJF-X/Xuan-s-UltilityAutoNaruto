@@ -157,11 +157,24 @@ class ServiceFinishActionTest(unittest.TestCase):
         svc._begin_task_finish_close()
         self.assertEqual(svc.stop_requests, [TASK_FINISH_STOP_REASON])
 
+    def test_skipped_activation_with_future_schedule_still_closes(self):
+        # 窗口跳过时目标可能仍保留一个未来排期；它不是本次激活排的，不能等。
+        svc = _service()
+        target = _Task("叛忍来袭", status=TaskStatus.WAITING,
+                       next_execute=datetime.now(ZoneInfo("Asia/Shanghai"))
+                       + timedelta(days=7))
+        svc.task_queue.enqueue(target)
+        svc._on_task_finish_request("天地战场", "叛忍来袭")
+        svc._resolve_task_finish_action(set())
+        svc._begin_task_finish_close()
+        self.assertEqual(svc.stop_requests, [TASK_FINISH_STOP_REASON])
+
     def test_scheduled_future_target_waits(self):
         svc = _service()
         target = _Task("叛忍来袭", status=TaskStatus.WAITING,
                        next_execute=datetime.now(ZoneInfo("Asia/Shanghai")) + timedelta(minutes=30))
         svc.task_queue.enqueue(target)
+        svc._delayed_activation_tasks = {"叛忍来袭"}
         svc._on_task_finish_request("天地战场", "叛忍来袭")
         svc._resolve_task_finish_action(set())
         self.assertEqual(svc.stop_requests, [])

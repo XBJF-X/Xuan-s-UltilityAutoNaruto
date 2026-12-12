@@ -248,6 +248,10 @@ class SchedulerService:
         # 任务级“结束后关闭模拟器和调度器”状态（Q2）
         self._task_finish_action: Optional[TaskFinishAction] = None
         self._close_emulator_after_task_finish = False
+        # 通过 _activate_another_task(delay=...) 明确排到未来时间的任务：
+        # 任务级结束动作只有对这些任务才允许“等待未来执行”，
+        # 普通等待任务（窗口跳过/正常排期）不等待。
+        self._delayed_activation_tasks: set[str] = set()
         # 停止完成事件：request_stop() 清零，stop() 真正收尾（含设备释放/残留清理）后置位。
         # 运行结束动作等“停止完成”而不是轮询 running（STOPPING 时 running 已为 False）。
         self._stop_done_event = threading.Event()
@@ -1205,6 +1209,9 @@ class SchedulerService:
         self._pending_activate_tasks.clear()
         # 清空临时启用登记（跨轮次的临时启用不应影响本轮判定）
         self._temp_activated_tasks.clear()
+        self._delayed_activation_tasks.clear()
+        self._task_finish_action = None
+        self._close_emulator_after_task_finish = False
         # 通知去抖标记与执行计数按本轮重置（避免上一轮的“已通知”状态影响本轮）；
         # 计数由 PresetRunner 持有（阶段 4.2），去抖标记由 IdleNotifier 持有（4.3）
         self.idle_notifier.idle_notified = False
@@ -1776,7 +1783,9 @@ class SchedulerService:
             nxt = getattr(target, "next_execute_time", None)
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
             try:
-                scheduled_future = nxt is not None and nxt > now
+                scheduled_future = (
+                    target_name in getattr(self, "_delayed_activation_tasks", set())
+                    and nxt is not None and nxt > now)
             except TypeError:
                 scheduled_future = False
             if scheduled_future or bool(getattr(target, "force_execute_now", False)):
@@ -1884,6 +1893,7 @@ class SchedulerService:
         # 跨任务临时启用的任务：结束后恢复其激活前状态（原本未激活 → 恢复未激活）
         self._restore_temp_activation(task)
         # 任务级结束后关闭：先记录目标完成，再处理待激活任务
+        getattr(self, "_delayed_activation_tasks", set()).discard(task.task_name)
         self._notify_task_finished_for_finish(task.task_name)
         # 处理其他任务登记的待激活任务（当前任务已结束，激活并立即执行）
         activated = self._process_pending_activations() or set()
@@ -2088,6 +2098,7 @@ class SchedulerService:
 
     def _schedule_task_activation(self, task_name: str, next_execute_time) -> None:
         """指定被激活任务的下次执行时间——实现见 ActivationManager"""
+        self._delayed_activation_tasks.add(str(task_name))
         return self.activation_manager.schedule_task_activation(
             task_name, next_execute_time)
 
