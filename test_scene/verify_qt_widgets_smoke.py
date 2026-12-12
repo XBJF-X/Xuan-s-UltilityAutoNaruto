@@ -1655,12 +1655,39 @@ class Round14FeedbackTest(unittest.TestCase):
             window.deleteLater()
 
 
+class RunFinishedStatusTest(unittest.TestCase):
+    def test_waiting_reason_is_human_readable_and_deduped(self):
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        try:
+            card = window._all_cards[0]
+            captured = []
+            window._status = lambda text: captured.append(str(text))
+            snap = {
+                "config_id": card.id,
+                "running": False,
+                "run_finished": {
+                    "state": "waiting",
+                    "waiting": {"*": "检测到新的启动事件，等待其稳定"},
+                },
+            }
+            window._apply_snapshot(dict(snap))
+            window._apply_snapshot(dict(snap))
+            self.assertEqual(len(captured), 1,
+                             "同一等待状态被快照重复推送时只应写一条日志")
+            self.assertNotIn("*", captured[0], "内部占位 * 不能原样展示给用户")
+            self.assertIn("检测到新的启动事件", captured[0])
+        finally:
+            window.deleteLater()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ARG001
     suite = unittest.TestSuite()
     for case in (ThemeTokenTest, WidgetSmokeTest, DetailPageTest, M3WiringTest,
                  SettingsPageTest, Round8LayoutTest, Round9FeedbackTest,
                  Round10FeedbackTest, Round11FeedbackTest, Round12FeedbackTest,
-                 Round14FeedbackTest, ProtocolParseTest):
+                 Round14FeedbackTest, ProtocolParseTest, RunFinishedStatusTest):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite
 

@@ -300,6 +300,8 @@ class MainWindow(QMainWindow):
         self._startup_shown = False
         #: 运行结束自动退出程序：只处理一次（reason 缓存，防重复弹窗/重复退出）
         self._exit_requested_reason = ""
+        #: 上一次展示的全局结束状态文案：相同快照重复推送时不刷屏
+        self._last_run_finished_text = ""
         #: 截图超限提醒队列（事件型，一次一条地弹）
         self._limit_queue: list = []
         self._limit_dialog = None
@@ -1098,6 +1100,27 @@ class MainWindow(QMainWindow):
             ))
         return rows
 
+    @staticmethod
+    def _format_run_finished_waiting(waiting: dict) -> str:
+        """把全局结束等待原因翻成用户能看懂的短句。
+
+        ``*`` 是协调器内部占位（状态变化中），不能原样展示给用户。
+        """
+        if not waiting:
+            return ""
+        status_labels = {
+            "running": "运行中", "starting": "启动中", "stopping": "停止中",
+            "stopped": "已停止", "error": "错误", "created": "未启动",
+        }
+        parts = []
+        for key, value in waiting.items():
+            if key == "*":
+                parts.append(str(value or "状态变化中，等待下一次检查"))
+            else:
+                label = status_labels.get(str(value), str(value or ""))
+                parts.append(f"{key}（{label}）" if label else str(key))
+        return "，等待：" + "、".join(parts)
+
     def _apply_snapshot(self, snap: dict) -> None:
         cid = str(snap.get("config_id") or "")
         if not cid:
@@ -1112,7 +1135,7 @@ class MainWindow(QMainWindow):
         rf_state = str(run_finished.get("state") or "")
         if rf_state and rf_state != "idle":
             waiting = run_finished.get("waiting") or {}
-            detail = ("，等待：" + "、".join(str(k) for k in waiting)) if waiting else ""
+            detail = self._format_run_finished_waiting(waiting)
             labels = {
                 "waiting": "等待全部配置结束",
                 "ready": "全部配置已结束，准备执行全局动作",
@@ -1120,7 +1143,14 @@ class MainWindow(QMainWindow):
                 "done": "全局结束动作已完成",
                 "failed": "全局结束动作失败",
             }
-            self._status(f"{cid}：{labels.get(rf_state, '全局结束：' + rf_state)}{detail}")
+            text = (f"{cid}：{labels.get(rf_state, '全局结束：' + rf_state)}"
+                    f"{detail}")
+            # 快照是高频推送：同一状态只写一条日志，避免用户看到重复刷屏。
+            if text != self._last_run_finished_text:
+                self._last_run_finished_text = text
+                self._status(text)
+        else:
+            self._last_run_finished_text = ""
         card = next((c for c in self._all_cards if c.id == cid), None)
         if card is None:
             return
