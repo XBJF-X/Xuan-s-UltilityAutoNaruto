@@ -15,6 +15,7 @@ choose_dic = ["天之战场", "地之战场"]
 
 PARAM_HAS_PANREN = "执行结束后是否有叛忍"
 PARAM_PANREN_MINUTE = "本任务执行多少分钟后执行叛忍"
+PARAM_CLOSE_AFTER = "执行结束后关闭模拟器和调度器"
 
 
 def _wednesday_slot(base, ctx):
@@ -195,8 +196,14 @@ class TianDiZhanChang(BaseTask):
 
     
     def on_complete(self, current_time: datetime.datetime):
-        if self.config.get_task_exe_param(self.task_name, "执行结束后是否有叛忍", True):
+        has_panren = self.config.get_task_exe_param(
+            self.task_name, PARAM_HAS_PANREN, False)
+        if has_panren:
             self._activate_another_task("叛忍来袭")
+        if self.config.get_task_exe_param(
+                self.task_name, PARAM_CLOSE_AFTER, False):
+            self._request_task_finish(
+                wait_for_task="叛忍来袭" if has_panren else "")
         return self.get_cycle_execute_time(current_time, completed=True)
 
     def on_timeout(self, current_time: datetime.datetime):

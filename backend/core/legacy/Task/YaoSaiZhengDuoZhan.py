@@ -16,6 +16,7 @@ YS_list = [
 
 PARAM_HAS_PANREN = "执行结束后是否有叛忍"
 PARAM_PANREN_MINUTE = "本任务执行多少分钟后执行叛忍"
+PARAM_CLOSE_AFTER = "执行结束后关闭模拟器和调度器"
 
 
 def _saturday_slot(base, ctx):
@@ -45,6 +46,7 @@ class YaoSaiZhengDuoZhan(BaseTask):
 
     def run(self):
         self.fight_sum = 0
+        self._panren_delay = None
         self.joystick = self.config.get_config("键位")[KEY_INDEX.JoyStick]
         self.operationer.clicker.update_coordinates([
             self.config.get_config("键位")[KEY_INDEX.BasicAttack],
@@ -100,10 +102,13 @@ class YaoSaiZhengDuoZhan(BaseTask):
     # =========================跨服要塞战部分==========================
     @TransitionOn("跨服要塞战")
     def _(self):
-        if self.config.get_task_exe_param(self.task_name, "执行结束后是否有叛忍", False):
+        # 跨服周不在这里直接激活叛忍：统一由 on_complete 发起一次激活，
+        # 避免“延迟激活 + 立即激活”双路径（旧实现会重复登记）。
+        if self.config.get_task_exe_param(self.task_name, PARAM_HAS_PANREN, False):
             running_time = self.config.get_task_exe_param(
-                            self.task_name, "本任务执行多少分钟后执行叛忍", 0)
-            self._activate_another_task("叛忍来袭",delay=datetime.timedelta(running_time if not running_time else 30))
+                self.task_name, PARAM_PANREN_MINUTE, 0)
+            self._panren_delay = datetime.timedelta(
+                minutes=int(running_time or 30))
         raise TaskCompleted("本周为跨服要塞战周且有[叛忍来袭]，跨服要塞战奖励已改为不需要战斗，故激活叛忍来袭后跳过要塞争夺战任务")
     
     @TransitionOn("跨服要塞战-要塞内部")
@@ -164,8 +169,15 @@ class YaoSaiZhengDuoZhan(BaseTask):
         return delta_weeks >= 0 and (delta_weeks % 5) == 0
     
     def on_complete(self, current_time: datetime.datetime):
-        if self.config.get_task_exe_param(self.task_name, "执行结束后是否有叛忍", True):
-            self._activate_another_task("叛忍来袭")
+        has_panren = self.config.get_task_exe_param(
+            self.task_name, PARAM_HAS_PANREN, False)
+        if has_panren:
+            self._activate_another_task(
+                "叛忍来袭", delay=getattr(self, "_panren_delay", None))
+        if self.config.get_task_exe_param(
+                self.task_name, PARAM_CLOSE_AFTER, False):
+            self._request_task_finish(
+                wait_for_task="叛忍来袭" if has_panren else "")
         return self.get_cycle_execute_time(current_time, completed=True)
 
     def on_timeout(self, current_time: datetime.datetime):

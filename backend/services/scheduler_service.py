@@ -15,7 +15,7 @@ from backend.utils import get_real_path
 from backend.core.config_model import Config, ConfigLoadState
 from backend.core.scene_graph import SceneGraph
 from backend.core.scheduler.state import SchedulerStatus
-from backend.core.task_state import TaskStatus
+from backend.core.task_state import TaskStatus, task_status
 # 阶段 3.4：旁路日志 handler 走注册表（services 不再反向 import api.ws）
 from backend.runtime.log_sinks import get_handlers
 # 阶段 4.1：设备/连点引擎运行时协作者
@@ -46,6 +46,7 @@ from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
 from backend.services.scheduler.recovery import RecoveryController
 # 阶段 4.7：任务状态存储（快照读写 + 推送 + 订阅）
 from backend.services.scheduler.task_queue import TaskQueue
+from backend.services.scheduler.task_finish_action import TaskFinishAction
 from backend.services.scheduler.task_state_store import TaskStateStore
 # 批次 A3：停止序列（显式步骤，消除 stop() 内重复清理）
 from backend.services.scheduler.stop_sequence import StopSequence
@@ -78,6 +79,7 @@ _SCREEN_MODE_NAMES = {0: "DroidCastRaw", 1: "WindowCapture", 2: "U2", 3: "MuMu",
 from backend.services.scheduler.constants import (  # noqa: E402,F401
     SOURCE_ACTIVATION,
     SOURCE_MANUAL,
+    TASK_FINISH_STOP_REASON,
 )
 
 if TYPE_CHECKING:  # 仅用于 `state` property 的返回注解（运行时按需局部导入，避免循环导入）
@@ -244,6 +246,9 @@ class SchedulerService:
         # 框架级错误请求停止：由任务/救援线程置位，扫描线程消费后真正 stop()
         # （stop() 会 join 任务线程，在任务线程里直接调会等自己）
         self._framework_stop_reason = ""
+        # 任务级“结束后关闭模拟器和调度器”状态（Q2）
+        self._task_finish_action: Optional[TaskFinishAction] = None
+        self._close_emulator_after_task_finish = False
         # 停止完成事件：request_stop() 清零，stop() 真正收尾（含设备释放/残留清理）后置位。
         # 运行结束动作等“停止完成”而不是轮询 running（STOPPING 时 running 已为 False）。
         self._stop_done_event = threading.Event()
@@ -1235,6 +1240,7 @@ class SchedulerService:
                 activate_another_task_func=self._on_task_activate_request,
                 callback=self._execute_done_callback,
                 parent_logger=self.logger,
+                request_task_finish_func=self._on_task_finish_request,
             ))
             self.task_queue.enqueue(task_instance)
             self._sync_task_state(task_instance)
@@ -1460,7 +1466,12 @@ class SchedulerService:
 
     def stop(self, reason: str = "") -> bool:
         """停止调度器（委托 StopSequence 执行固定收尾步骤）。"""
-        return self.stop_sequence.run(reason)
+        if reason != TASK_FINISH_STOP_REASON:
+            self._cancel_task_finish_action(reason or "调度器停止")
+        ok = self.stop_sequence.run(reason)
+        if ok:
+            self._close_emulator_after_task_finish_if_needed()
+        return ok
 
     def get_status(self) -> dict:
         """直接读内存快照（O(1)，不遍历队列/不读 config）——实现见 TaskStateStore"""
@@ -1672,6 +1683,10 @@ class SchedulerService:
         只有"这一次真的判定为告一段落"（notifier 返回 True）才执行运行结束动作，
         避免每次扫描都重复触发。
         """
+        action = getattr(self, "_task_finish_action", None)
+        if action is not None and action.active:
+            # 任务级结束动作等待/准备中：这不是“自然告一段落”，不能触发全局结束
+            return
         notified = self.idle_notifier.notify_account_idle(now)
         if notified:
             # 只有“账号配置下一小时内无活跃任务”才是结束事件。
@@ -1695,6 +1710,129 @@ class SchedulerService:
     def _mark_active_again(self) -> None:
         """有新任务开始执行：撤销上一轮“自然结束”标记，避免中途手停误触发。"""
         self._finished_naturally = False
+
+    # ================================================================
+    # Q2：任务级“结束后关闭模拟器和调度器”
+    # ================================================================
+
+    def _on_task_finish_request(self, source_task: str,
+                                wait_for_task: str = "") -> None:
+        """任务结束钩子：登记关闭动作（由源任务的 on_complete/on_timeout 调用）。"""
+        if not self.running:
+            self.logger.debug("调度器已停止，忽略任务 %s 的结束关闭请求", source_task)
+            return
+        with self._lock:
+            existing = self._task_finish_action
+            if existing is not None and existing.active:
+                self.logger.warning(
+                    "[%s] 已登记结束后关闭动作（等待=%s），忽略重复请求（来源=%s）",
+                    existing.source_task, existing.wait_for_task or "无", source_task)
+                return
+            action = TaskFinishAction(source_task=source_task,
+                                      wait_for_task=str(wait_for_task or ""))
+            self._task_finish_action = action
+        if action.wait_for_task:
+            self.logger.info(
+                "[%s] 任务结束：等待 [%s] 执行结束，再关闭模拟器和调度器",
+                source_task, action.wait_for_task)
+        else:
+            self.logger.info("[%s] 任务结束：将关闭模拟器和调度器", source_task)
+
+    def _notify_task_finished_for_finish(self, task_name: str) -> None:
+        action = getattr(self, "_task_finish_action", None)
+        if action is None:
+            return
+        if action.mark_target_finished(task_name):
+            self.logger.info("[%s] 已结束，准备关闭模拟器和调度器",
+                             action.wait_for_task)
+
+    def _resolve_task_finish_action(self, activated: set[str] | None = None) -> None:
+        """任务完成回调中推进动作：目标可执行则等待，否则立即关闭。"""
+        action = getattr(self, "_task_finish_action", None)
+        if action is None or action.state != "waiting_target":
+            return
+        target_name = action.wait_for_task
+        if not target_name:
+            action.state = "ready"
+            return
+        target = self.task_queue.get_task(target_name)
+        if target is None:
+            action.resolve_target_unavailable("目标任务不在队列中")
+            self.logger.warning(
+                "[%s] 等待的 [%s] 不存在，直接关闭模拟器和调度器",
+                action.source_task, target_name)
+            return
+        status = task_status(target)
+        if status in (TaskStatus.RUNNING, TaskStatus.READY):
+            return
+        if status is TaskStatus.FAILED:
+            action.resolve_target_unavailable("目标任务本次运行已失败")
+            self.logger.warning(
+                "[%s] 等待的 [%s] 已失败，直接关闭模拟器和调度器",
+                action.source_task, target_name)
+            return
+        if target_name in (activated or set()):
+            return
+        if status is TaskStatus.WAITING:
+            nxt = getattr(target, "next_execute_time", None)
+            now = datetime.now(ZoneInfo("Asia/Shanghai"))
+            try:
+                scheduled_future = nxt is not None and nxt > now
+            except TypeError:
+                scheduled_future = False
+            if scheduled_future or bool(getattr(target, "force_execute_now", False)):
+                return
+        action.resolve_target_unavailable("目标任务未进入可执行队列")
+        self.logger.warning(
+            "[%s] 等待的 [%s] 未进入可执行队列（%s），直接关闭模拟器和调度器",
+            action.source_task, target_name, action.reason)
+
+    def _begin_task_finish_close(self) -> None:
+        action = getattr(self, "_task_finish_action", None)
+        if action is None or not action.ready:
+            return
+        action.mark_executing()
+        self._close_emulator_after_task_finish = True
+        self.logger.warning("[%s] 触发任务结束动作：停止调度器并关闭模拟器",
+                            action.source_task)
+        self.request_stop(TASK_FINISH_STOP_REASON)
+
+    def _cancel_task_finish_action(self, reason: str = "") -> None:
+        action = getattr(self, "_task_finish_action", None)
+        if action is None or not action.active:
+            return
+        action.cancel(reason)
+        self._task_finish_action = None
+        self._close_emulator_after_task_finish = False
+        self.logger.info("[%s] 结束后关闭动作已取消：%s",
+                         action.source_task, reason or "调度器停止")
+
+    def _close_emulator_after_task_finish_if_needed(self) -> None:
+        if not getattr(self, "_close_emulator_after_task_finish", False):
+            return
+        self._close_emulator_after_task_finish = False
+        action = getattr(self, "_task_finish_action", None)
+        self._task_finish_action = None
+        if action is not None:
+            action.mark_done()
+        config = getattr(self, "config", None)
+        if config is None:
+            self.logger.error("任务结束动作：配置不存在，无法关闭模拟器")
+            return
+        try:
+            from backend.services.emulator_control import EmulatorController
+            emulator = EmulatorController.from_config(config)
+            if not emulator.supported:
+                self.logger.warning("任务结束动作：模拟器不支持实例关闭：%s",
+                                    emulator.describe())
+                return
+            ok, message = emulator.stop()
+            if ok:
+                self.logger.info("任务结束动作：已关闭模拟器（%s）", message)
+            else:
+                self.logger.error("任务结束动作：关闭模拟器失败（%s）", message)
+        except Exception as e:
+            self.logger.error("任务结束动作：关闭模拟器异常: %s", e, exc_info=True)
 
     def _execute_done_callback(self, task):
         """任务完成回调（完成 / 停止 / 失败统一出口）。
@@ -1746,8 +1884,16 @@ class SchedulerService:
         task.last_run_time = datetime.now(ZoneInfo("Asia/Shanghai"))
         # 跨任务临时启用的任务：结束后恢复其激活前状态（原本未激活 → 恢复未激活）
         self._restore_temp_activation(task)
+        # 任务级结束后关闭：先记录目标完成，再处理待激活任务
+        self._notify_task_finished_for_finish(task.task_name)
         # 处理其他任务登记的待激活任务（当前任务已结束，激活并立即执行）
-        self._process_pending_activations()
+        activated = self._process_pending_activations() or set()
+        self._resolve_task_finish_action(activated)
+        action = getattr(self, "_task_finish_action", None)
+        if action is not None and action.ready:
+            self._begin_task_finish_close()
+            self._push_snapshot()
+            return
         # 空闲通知判定放在激活回调之后：被激活任务此刻已进入就绪/执行队列，
         # 避免"就绪队列刚空就发通知、下一刻又被替补任务填上"的误报
         self._notify_account_idle(datetime.now(ZoneInfo("Asia/Shanghai")))
@@ -1855,6 +2001,8 @@ class SchedulerService:
         由扫描线程在下一轮 `scan()` 开头消费并真正 `stop()`。
         同时清零 ``stop_done`` 事件，供 ``wait_stop_done()`` 等待真正收尾。
         """
+        if reason != TASK_FINISH_STOP_REASON:
+            self._cancel_task_finish_action(reason or "调度器停止")
         with self._lock:
             self._framework_stop_reason = str(reason or "框架级错误")
         self._reset_stop_done()

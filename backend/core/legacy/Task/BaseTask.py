@@ -334,6 +334,7 @@ class BaseTask(DefaultTransitionHandlers):
         activate_another_task_func = ctx.activate_another_task_func
         callback = ctx.callback
         parent_logger = ctx.parent_logger
+        request_task_finish_func = getattr(ctx, "request_task_finish_func", None)
 
         # 任务信息
         self.create_time = datetime.datetime.now(self.tz_info)
@@ -392,6 +393,7 @@ class BaseTask(DefaultTransitionHandlers):
         self.transition_manager = transition_manager
         self.operationer:Operationer = operationer
         self.activate_another_task_func = activate_another_task_func
+        self.request_task_finish_func = request_task_finish_func
         self.callback = callback
 
     # ---- v0.19：任务状态（唯一源） ----
@@ -1369,6 +1371,22 @@ class BaseTask(DefaultTransitionHandlers):
         # next_execute_time 为 None 时保持原有"立即执行"语义（调度器登记待激活）
         self.activate_another_task_func(task_name,
                                         next_execute_time=next_execute_time)
+
+    def _request_task_finish(self, wait_for_task: str = "") -> None:
+        """请求“本任务结束后关闭模拟器和调度器”。
+
+        Args:
+            wait_for_task: 非空时等该任务执行结束再关闭（例如“叛忍来袭”）。
+                为空表示当前任务结束回调后立即关闭。
+
+        只由任务级参数显式触发；调度器负责停止与关闭模拟器的实际执行。
+        """
+        func = getattr(self, "request_task_finish_func", None)
+        if not callable(func):
+            self.logger.warning(
+                "任务请求结束后关闭，但调度器未注入 request_task_finish_func，忽略")
+            return
+        func(self.task_name, str(wait_for_task or ""))
 
     def _save_next_execute_time(
         self, next_execute_time: datetime.datetime | None

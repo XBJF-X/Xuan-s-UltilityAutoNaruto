@@ -16,4 +16,10 @@ SOURCE_MANUAL = "manual"
 # 任务结束后激活另一任务（`BaseTask._activate_another_task`）：窗口守卫见 skip_expired_activation
 SOURCE_ACTIVATION = "activation"
 
-__all__ = ["IDLE_NOTIFY_THRESHOLD", "SOURCE_MANUAL", "SOURCE_ACTIVATION"]
+#: 任务级“结束后关闭模拟器和调度器”的停止原因；仅此原因会触发 stop 后关闭模拟器。
+TASK_FINISH_STOP_REASON = "任务结束：关闭模拟器和调度器"
+
+__all__ = [
+    "IDLE_NOTIFY_THRESHOLD", "SOURCE_MANUAL", "SOURCE_ACTIVATION",
+    "TASK_FINISH_STOP_REASON",
+]

@@ -225,11 +225,17 @@ class ActivationManager:
         if next_execute_time <= datetime.now(ZoneInfo("Asia/Shanghai")):
             service.scan()
 
-    def process_pending_activations(self) -> None:
-        """任务结束回调中处理待激活列表：激活登记的任务并立即尝试启动。"""
+    def process_pending_activations(self) -> set[str]:
+        """任务结束回调中处理待激活列表：激活登记的任务并立即尝试启动。
+
+        Returns:
+            本次实际发起激活的任务名集合（窗口跳过/任务不存在的不在其中），
+            供任务级结束动作判断“等待的目标是否真的会被执行”。
+        """
         service = self.service
+        activated: set[str] = set()
         if not self.pending_activate_tasks:
-            return
+            return activated
         pending = list(self.pending_activate_tasks)
         self.pending_activate_tasks.clear()
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
@@ -242,14 +248,17 @@ class ActivationManager:
             # 最长执行时长，期间调度器无法执行其它任务，见 skip_expired_activation）
             if self.skip_expired_activation(task, now):
                 continue
-            service.execute_task_now(task_name, enable_if_needed=True,
-                                     source=SOURCE_ACTIVATION)
+            result = service.execute_task_now(task_name, enable_if_needed=True,
+                                              source=SOURCE_ACTIVATION)
+            if isinstance(result, dict) and result.get("ok", True):
+                activated.add(task_name)
             if service.run_once:
                 # 临时预设模式：被激活任务插入待执行列表最前，下一轮扫描优先执行
                 service.preset_runner.move_to_front(task_name)
         # 同步扫描一次：让被激活任务立即进入执行（_scanning 标志防重入，
         # 若扫描线程正在扫描则本次返回，由下一轮扫描兜底）
         service.scan()
+        return activated
 
     def skip_expired_activation(self, task, now: datetime) -> bool:
         """跨任务"立即激活"前的窗口守卫：目标任务当前不可执行则跳过激活。
