@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from backend.services.watchdog_service import is_known_scene
+from backend.services.watchdog_service import is_playable_scene
 
 #: 轮询间隔（秒）：只作为采样频率，不是等待/失败超时
 GAME_READY_INTERVAL = 1.5
@@ -131,7 +131,7 @@ class GameReadyGate:
                 self.hooks.sleep(GAME_READY_INTERVAL)
                 continue
 
-            if name and is_known_scene(name):
+            if name and is_playable_scene(name):
                 self._handle_known_scene(name)
                 if self.confirm >= GAME_READY_CONFIRM:
                     self.state = GameReadyState.READY

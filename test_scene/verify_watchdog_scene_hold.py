@@ -74,6 +74,15 @@ def _watchdog():
     return TimeoutWatchdog(_Config(), _Device(), None, _Logger())
 
 
+class UnknownWithXPlayableTest(unittest.TestCase):
+    def test_unknown_with_x_is_playable_but_plain_unknown_is_not(self):
+        from backend.services.watchdog_service import is_playable_scene
+        self.assertTrue(is_playable_scene("未知含X场景"))
+        self.assertFalse(is_playable_scene("未知场景"))
+        wd = _watchdog()
+        self.assertTrue(wd._is_playable_scene("未知含X场景"))
+
+
 class WatchdogStateObjectTest(unittest.TestCase):
     def test_suspend_and_scene_hold_are_state_objects(self):
         from backend.services.scheduler.watchdog_state import (

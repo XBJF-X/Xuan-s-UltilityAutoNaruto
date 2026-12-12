@@ -170,6 +170,13 @@ class GameReadyGateTest(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("取消", result.message)
 
+    def test_unknown_with_x_scene_is_playable(self):
+        """未知含X场景可点 X 关掉，属于可操作场景，不能一直等。"""
+        gate, _hooks = _make_gate(["未知含X场景", "未知含X场景"])
+        result = gate.ensure_ready()
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(gate.last_name, "未知含X场景")
+
     def test_unknown_scene_does_not_count_as_ready(self):
         gate, _hooks = _make_gate(["未知场景"] * 40, stop_after=5)
         self.assertFalse(gate.ensure_ready().ok)

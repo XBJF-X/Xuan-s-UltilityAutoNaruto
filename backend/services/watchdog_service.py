@@ -66,7 +66,8 @@ SUSPEND_CONFIRM_FRAMES = 2
 """解冻需要连续识别到几帧已知场景（防单帧误识别）。"""
 
 # 未知场景名（两者互换不重置计时）
-UNKNOWN_SCENES = {"未知场景", "未知含X场景"}
+UNKNOWN_WITH_X_SCENE = "未知含X场景"
+UNKNOWN_SCENES = {"未知场景", UNKNOWN_WITH_X_SCENE}
 
 
 from backend.services.scheduler.watchdog_state import (  # noqa: E402
@@ -115,6 +116,13 @@ def is_known_scene(scene) -> bool:
     """是否识别到"已知场景"（未知组/空场景都算未识别）。"""
     name = _scene_name(scene)
     return bool(name) and name not in UNKNOWN_SCENES
+
+
+def is_playable_scene(scene) -> bool:
+    """是否可操作场景：已知场景，或“未知含X场景”（可点 X 关掉，不算卡死）。"""
+    name = _scene_name(scene)
+    return bool(name) and (name == UNKNOWN_WITH_X_SCENE
+                           or name not in UNKNOWN_SCENES)
 
 
 @dataclass
@@ -274,8 +282,9 @@ class TimeoutWatchdog:
         return SceneCategory.NORMAL
 
     def _is_playable_scene(self, name: str) -> bool:
-        """是否“可操作场景”：解冻/恢复只认 NORMAL，登录/更新/加载页不算。"""
-        return self._classify_scene(name) is SceneCategory.NORMAL
+        """是否“可操作场景”：已知可操作场景，或可点 X 的未知场景。"""
+        return (self._classify_scene(name) is SceneCategory.NORMAL
+                or name == UNKNOWN_WITH_X_SCENE)
 
     def _apply_scene_category_locked(self, category: Optional[SceneCategory]) -> None:
         """在锁内更新场景分类并 hold/release（调用方必须持有 self._lock）。"""
@@ -700,5 +709,6 @@ class TimeoutWatchdog:
 __all__ = [
     "T_UNKNOWN", "T_UNKNOWN_HARD", "STATIC_RECENT", "T_SUSPEND_MAX",
     "SUSPEND_CONFIRM_FRAMES", "UNKNOWN_SCENES", "FreezeLevel", "FreezeEvent",
-    "TimeoutWatchdog", "is_known_scene",
+    "TimeoutWatchdog", "is_known_scene", "is_playable_scene",
+    "UNKNOWN_WITH_X_SCENE",
 ]
