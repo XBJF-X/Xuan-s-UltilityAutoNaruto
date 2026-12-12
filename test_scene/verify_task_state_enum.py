@@ -3,7 +3,7 @@
 
 钉住：
 1. TaskRuntimeState/TaskStatus 是唯一事实源，current_status 只是整数兼容协议；
-2. PriorityQueue 写状态后任务 status 与快照 status_name 同步；
+2. TaskQueue 写状态后任务 status 与快照 status_name 同步；
 3. FAILED 任务被 scan 跳过（不依赖 TaskFailureStore 条幅）；
 4. 用户重新启用可把 FAILED 重置为 WAITING。
 """
@@ -107,10 +107,10 @@ class TaskStateTest(unittest.TestCase):
         self.assertFalse(state.snapshot_fields()["failed"])
 
     def test_queue_uses_task_status_enum(self):
-        from backend.services.scheduler_service import PriorityQueue
+        from backend.services.scheduler.task_queue import TaskQueue
 
         task = _Task("A")
-        queue = PriorityQueue()
+        queue = TaskQueue()
         queue.enqueue(task)
         self.assertTrue(queue.update_task_status("A", 0))
         self.assertIs(task.status, TaskStatus.RUNNING)

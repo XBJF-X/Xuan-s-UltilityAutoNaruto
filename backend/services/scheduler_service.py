@@ -1,5 +1,4 @@
 """调度器服务 - 严格遵循原版 Scheduler.py 逻辑，剥离 PySide6，衔接新版前端"""
-import heapq
 import logging
 import os
 import threading
@@ -7,7 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Callable, List, TypeVar, Generic, Dict, TYPE_CHECKING
+from typing import Optional, Callable, List, TypeVar, Dict, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import cv2
@@ -46,6 +45,7 @@ from backend.services.scheduler.freeze_handler import FreezeIncidentHandler
 # v0.18：卡死恢复流程（脱困 → 重启游戏 → 启停模拟器 → 通知）
 from backend.services.scheduler.recovery import RecoveryController
 # 阶段 4.7：任务状态存储（快照读写 + 推送 + 订阅）
+from backend.services.scheduler.task_queue import TaskQueue
 from backend.services.scheduler.task_state_store import TaskStateStore
 # 批次 A3：停止序列（显式步骤，消除 stop() 内重复清理）
 from backend.services.scheduler.stop_sequence import StopSequence
@@ -108,73 +108,6 @@ def peek_shared_scene_graph() -> Optional[SceneGraph]:
     避免为一次轻量操作付出全量解码（~1.3s）的代价。
     """
     return _shared_scene_graph
-
-
-class PriorityQueue(Generic[T]):
-    """基于 heapq 的优先级队列（最小堆：`__lt__` 决定优先级与下次执行时间顺序）
-
-    阶段 3 清理：删除了 4 个全库无调用点的方法（`dequeue` / `peek` / `reheapify` /
-    `refresh_task`）—— 任务出队由"三态扫描"改写 `current_status` 完成，从不真正 pop。
-    """
-
-    def __init__(self):
-        self.heap: List[T] = []
-        self.task_dic: Dict[str, T] = {}
-        # 写者横跨扫描线程、任务完成回调线程、activation_manager；旧实现无锁，
-        # heap.remove/heapify/heappush 并发时会抛 ValueError: list.remove(x)。
-        self._lock = threading.RLock()
-
-    def enqueue(self, item: T):
-        with self._lock:
-            heapq.heappush(self.heap, item)
-            self.task_dic[item.task_name] = item
-
-    def is_empty(self) -> bool:
-        with self._lock:
-            return len(self.heap) == 0
-
-    def clear(self) -> None:
-        """清空队列（新一轮 start 前调用，避免重复 start 把任务堆成两份）。"""
-        with self._lock:
-            self.heap.clear()
-            self.task_dic.clear()
-
-    def get_task(self, task_name: str) -> Optional[T]:
-        with self._lock:
-            return self.task_dic.get(task_name)
-
-    def update_task_status(self, task_name: str, new_status) -> bool:
-        status = TaskStatus.from_value(new_status)
-        with self._lock:
-            if task_name not in self.task_dic:
-                return False
-            task = self.task_dic[task_name]
-            if hasattr(task, "status"):
-                task.status = status
-            else:
-                # 旧测试桩/第三方任务对象：保留整数协议
-                task.current_status = int(status)
-            try:
-                self.heap.remove(task)
-            except ValueError:
-                # 已经被并发移出：不重复报错，按"已更新状态"处理
-                pass
-            heapq.heapify(self.heap)
-            heapq.heappush(self.heap, task)
-            return True
-
-    def get_tasks_by_status(self, status) -> List[T]:
-        wanted = TaskStatus.from_value(status)
-        with self._lock:
-            result = []
-            for task in self.heap:
-                current = getattr(task, "status", None)
-                if isinstance(current, TaskStatus):
-                    if current is wanted:
-                        result.append(task)
-                elif getattr(task, "current_status", None) == int(wanted):
-                    result.append(task)
-            return result
 
 
 # 设备就绪常量/状态机见 backend/services/scheduler/device_readiness.py
@@ -268,8 +201,8 @@ class SchedulerService:
         self.planner = TaskPlanner()
         self.executor = TaskExecutor(logger=self.logger)
 
-        # 原版 PriorityQueue + 三态管理
-        self.task_queue: PriorityQueue = PriorityQueue()
+        # 有序任务池 + 三态管理
+        self.task_queue: TaskQueue = TaskQueue()
 
         # 扫描防重入标志与后台线程自阶段 4.5 起由 ScanLoop 持有（同名 property）
         self._lock = threading.Lock()
@@ -1284,7 +1217,7 @@ class SchedulerService:
         self._set_phase("start", "start:tasks",
                         f"正在加载 {len(self.config.tasks)} 个任务…")
         # 关键：同一服务实例失败后再次 start 时，旧队列里的任务对象必须清空；
-        # 否则同名任务在 heap 里出现两份，状态更新只命中 task_dic 的那一份，
+        # 否则同名任务在队列里出现两份，状态更新只命中其中一份，
         # 扫描会看到旧对象仍是 WAITING，从而反复拉起同一任务（2026-12-12 现场）。
         self.task_queue.clear()
         for task_name, task_info in self.config.tasks.items():
@@ -1306,9 +1239,9 @@ class SchedulerService:
             self.task_queue.enqueue(task_instance)
             self._sync_task_state(task_instance)
 
-        self.logger.info(f"调度器启动完成，共 {len(self.task_queue.heap)} 个任务")
+        self.logger.info(f"调度器启动完成，共 {len(self.task_queue)} 个任务")
         self._set_phase("start", "start:ready",
-                        f"启动完成，共 {len(self.task_queue.heap)} 个任务")
+                        f"启动完成，共 {len(self.task_queue)} 个任务")
         # 先把本配置标记为"活跃"：System.log 只写它一份，避免同一行写进 N 个用户目录
         self._mark_active_config()
         # 登记"本配置在跑"：OCR 资源只有在零活跃调度器时才允许释放（B+F）
@@ -1329,7 +1262,7 @@ class SchedulerService:
         if self.on_status_change:
             self.on_status_change({
                 "running": True,
-                "task_count": len(self.task_queue.heap)
+                "task_count": len(self.task_queue)
             })
         # 任务已装载但门禁尚未通过：保持 STARTING，不能提前显示 RUNNING/空闲。
         self._set_phase("start", "start:gate",
@@ -1361,7 +1294,7 @@ class SchedulerService:
                                 detail=ready_msg)
 
         # 门禁通过：状态机进入 RUNNING，之后才允许前端显示运行/空闲。
-        task_count = len(self.task_queue.heap)
+        task_count = len(self.task_queue)
         self.state.start_succeeded(
             task_count, mode="once" if self.run_once else "persistent")
         # 只有真正进入 RUNNING 才算“启动过”，启动失败/取消的实例不参与全局结束判定。
@@ -1534,7 +1467,7 @@ class SchedulerService:
         return self.task_state_store.get_status()
 
     def get_tasks_status(self) -> list[dict]:
-        """直接读内存快照（O(1)，不遍历 heap/不读 config）——实现见 TaskStateStore"""
+        """直接读内存快照（O(1)，不遍历任务池/不读 config）——实现见 TaskStateStore"""
         return self.task_state_store.get_tasks_status()
 
     # ================================================================

@@ -148,7 +148,7 @@ class ScanLoop:
                 service.on_status_change({
                     "running": False,
                     "status": "error",
-                    "task_count": len(service.task_queue.heap),
+                    "task_count": len(service.task_queue),
                     "error": error,
                 })
         except Exception as e:

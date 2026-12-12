@@ -149,7 +149,7 @@ class _LoopDeathService:
     def __init__(self):
         self.state = SchedulerState()
         self.state.start_succeeded(2)
-        self.task_queue = type("Q", (), {"heap": [1, 2]})()
+        self.task_queue = type("Q", (), {"__len__": lambda _self: 2})()
         self.logger = logging.getLogger("verify_scheduler_state_machine")
         self.on_status_change = None
         self.ocr_notes = []

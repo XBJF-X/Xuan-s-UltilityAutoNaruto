@@ -10,13 +10,12 @@
    - 异常类保留 `legacy/Exceptions.py` 为唯一实现（40 处引用 + STOP_REASON_* 常量），
      已删除零引用的 `core/exceptions.py`（其中 `Stop` 还被重复定义了两次）
 2. **死代码保持删除**（防回退）：`core/recognizer_engine.py`、`legacy/Setting.py`、
-   `PriorityQueue` 的 4 个无调用点方法、`_cancel_scan_loop`、`/api/utils/serial-list`、
+   `TaskQueue` 的旧堆实现、`_cancel_scan_loop`、`/api/utils/serial-list`、
    `/api/configs/{id}/task-priorities` 三层死链、`_RELEASES_URL`、`_BINARY_FIELDS`。
 3. **`_github_pat_configured` 已接线**（不再是被定义却从不调用的死函数）：
    `/api/utils/dependency-check` 返回布尔状态，且**不泄漏 token 本身**。
 """
 import logging
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -87,14 +86,13 @@ class ModuleConsolidationTest(unittest.TestCase):
 
 class DeadCodeRemovedTest(unittest.TestCase):
 
-    def test_priority_queue_dead_methods_removed(self):
-        from backend.services.scheduler_service import PriorityQueue
-        for name in ("dequeue", "peek", "reheapify", "refresh_task"):
-            self.assertFalse(hasattr(PriorityQueue, name),
-                             f"PriorityQueue.{name} 无调用点，应保持删除")
-        for name in ("enqueue", "is_empty", "get_task", "update_task_status",
-                     "get_tasks_by_status"):
-            self.assertTrue(hasattr(PriorityQueue, name), f"{name} 是活跃方法")
+    def test_task_queue_public_api(self):
+        from backend.services.scheduler.task_queue import TaskQueue
+        for name in ("enqueue", "clear", "is_empty", "get_task",
+                     "update_task_status", "get_tasks_by_status",
+                     "ordered_tasks"):
+            self.assertTrue(hasattr(TaskQueue, name), f"{name} 是活跃方法")
+        self.assertFalse(hasattr(TaskQueue, "heap"), "堆实现应已删除")
 
     def test_cancel_scan_loop_removed(self):
         from backend.services.scheduler_service import SchedulerService

@@ -52,7 +52,8 @@ from backend.services.scheduler.failure_store import (  # noqa: E402
 )
 from backend.services.scheduler.scan_loop import ScanLoop  # noqa: E402
 from backend.services.scheduler.task_state_store import TaskStateStore  # noqa: E402
-from backend.services.scheduler_service import PriorityQueue, SchedulerService  # noqa: E402
+from backend.services.scheduler.task_queue import TaskQueue  # noqa: E402
+from backend.services.scheduler_service import SchedulerService  # noqa: E402
 
 
 def _logger(name="verify.task_failure"):
@@ -246,10 +247,11 @@ class ScanFilterTest(unittest.TestCase):
             def __lt__(self, other):
                 return self.task_name < other.task_name
 
-        class _Queue(PriorityQueue):
+        class _Queue(TaskQueue):
             def __init__(self, tasks):
                 super().__init__()
-                self.heap = list(tasks)
+                for task in tasks:
+                    self.enqueue(task)
 
         tasks = [_Task("A"), _Task("B")]
         svc = SimpleNamespace(

@@ -37,7 +37,7 @@ from backend.core.legacy.Control import ControlMode, touch_residue
 from backend.core.legacy.Control import MiniTouch as mt_module
 from backend.core.legacy.Clicker import Clicker
 from backend.core.legacy.Control.ControlManager import ControlManager
-from backend.services.scheduler_service import PriorityQueue, SchedulerService
+from backend.services.scheduler_service import SchedulerService
 
 LOG = logging.getLogger("verify.touch_residue")
 

@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from backend.core.scheduler.executor import RunToken, TaskExecutor  # noqa: E402
 from backend.services.scheduler.scan_loop import ScanLoop  # noqa: E402
-from backend.services.scheduler_service import PriorityQueue  # noqa: E402
+from backend.services.scheduler.task_queue import TaskQueue  # noqa: E402
 
 
 class _FakeTask:
@@ -49,7 +49,7 @@ class RunTokenTest(unittest.TestCase):
 
 class QueueLockTest(unittest.TestCase):
     def test_concurrent_status_updates_do_not_raise(self):
-        queue = PriorityQueue()
+        queue = TaskQueue()
         for i in range(40):
             queue.enqueue(_FakeTask(f"T{i}"))
         errors = []

@@ -183,17 +183,17 @@ class PushAndSubscribeTest(unittest.TestCase):
 
 
 class TaskQueueClearTest(unittest.TestCase):
-    def test_clear_removes_heap_and_index(self):
-        from backend.services.scheduler_service import PriorityQueue
+    def test_clear_removes_items_and_index(self):
+        from backend.services.scheduler.task_queue import TaskQueue
         task = types.SimpleNamespace(
             task_name="任务A", status=2, current_priority=0,
             base_priority=0, is_activated=True, create_time=None,
             next_execute_time=None)
-        queue = PriorityQueue()
+        queue = TaskQueue()
         queue.enqueue(task)
         self.assertIs(queue.get_task("任务A"), task)
         queue.clear()
-        self.assertEqual(len(queue.heap), 0)
+        self.assertEqual(len(queue), 0)
         self.assertIsNone(queue.get_task("任务A"))
 
     def test_start_clears_queue_before_loading(self):
