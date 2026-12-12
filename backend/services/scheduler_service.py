@@ -236,6 +236,9 @@ class SchedulerService:
         self._runtime_generation = 0
         #: 是否真正启动过：只构造未启动的实例不参与全局结束判定。
         self._ever_started = False
+        #: 本轮是否达到“自然结束”条件（预设全结束 / 账号配置 1 小时内无活跃任务）。
+        #: 仅它允许触发全局结束后动作；用户手动停止/框架错误停止不算结束事件。
+        self._finished_naturally = False
         # 显式绑定 config_id：副本配置（Config_N_副本）靠 logger 名正则会被错判成源配置，
         # 导致副本日志面板空白、源面板混入副本日志（见 backend/log_setup.bind_config_id）
         from backend.log_setup import bind_config_id
@@ -857,6 +860,7 @@ class SchedulerService:
             "active_tasks": active,
             "pending_activation": pending,
             "local_finish_action": self.local_finish_action(),
+            "finished_naturally": bool(getattr(self, "_finished_naturally", False)),
             "generation": self.runtime_generation(),
             "participating": bool(
                 getattr(self, "_ever_started", False)
@@ -1362,6 +1366,7 @@ class SchedulerService:
             task_count, mode="once" if self.run_once else "persistent")
         # 只有真正进入 RUNNING 才算“启动过”，启动失败/取消的实例不参与全局结束判定。
         self._ever_started = True
+        self._finished_naturally = False
         if self.on_status_change:
             self.on_status_change({"running": True, "task_count": task_count})
         self._push_snapshot()
@@ -1723,6 +1728,8 @@ class SchedulerService:
         """
         notified = self.idle_notifier.notify_preset_finished()
         if notified:
+            # 只有“预设全结束”才是结束事件，允许全局结束后动作。
+            self._finished_naturally = True
             # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
             self.notify_run_state("finished")
 
@@ -1734,6 +1741,8 @@ class SchedulerService:
         """
         notified = self.idle_notifier.notify_account_idle(now)
         if notified:
+            # 只有“账号配置下一小时内无活跃任务”才是结束事件。
+            self._finished_naturally = True
             # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
             self.notify_run_state("finished")
 
@@ -1749,6 +1758,10 @@ class SchedulerService:
     # ================================================================
     # 回调：任务完成
     # ================================================================
+
+    def _mark_active_again(self) -> None:
+        """有新任务开始执行：撤销上一轮“自然结束”标记，避免中途手停误触发。"""
+        self._finished_naturally = False
 
     def _execute_done_callback(self, task):
         """任务完成回调（完成 / 停止 / 失败统一出口）。

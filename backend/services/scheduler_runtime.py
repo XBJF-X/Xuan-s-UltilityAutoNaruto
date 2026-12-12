@@ -37,6 +37,9 @@ class SchedulerRuntimeSnapshot:
     generation: int
     #: 是否参与全局结束判定：只统计真正启动过的配置；仅构造未启动的实例不参与。
     participating: bool = True
+    #: 是否达到“自然结束”条件（预设全结束 / 账号配置 1 小时内无活跃任务）。
+    #: 手动停止、框架错误停止都为 False，不得触发结束后动作。
+    finished_naturally: bool = False
     error: str = ""
 
     def as_dict(self) -> dict:
@@ -49,6 +52,7 @@ class SchedulerRuntimeSnapshot:
             "local_finish_action": self.local_finish_action,
             "generation": self.generation,
             "participating": self.participating,
+            "finished_naturally": self.finished_naturally,
             "error": self.error,
         }
 

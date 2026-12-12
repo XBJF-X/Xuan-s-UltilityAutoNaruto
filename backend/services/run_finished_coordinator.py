@@ -243,7 +243,13 @@ class RunFinishedCoordinator:
                 self._set_waiting({"*": "检测到新的启动事件，等待其稳定"})
                 return
 
-        busy = {s.config_id: s.status for s in snapshots if not s.quiescent}
+        # 只有“自然结束”的配置才算结束：
+        # - quiescent 也可能是用户手动停止/框架错误停止，不能触发结束后动作；
+        # - natural_end = quiescent 且 finished_naturally。
+        def _natural_end(s) -> bool:
+            return bool(s.quiescent and s.finished_naturally)
+
+        busy = {s.config_id: s.status for s in snapshots if not _natural_end(s)}
         if busy:
             self._cancel_requested = False
             self._action_done = False
@@ -256,7 +262,7 @@ class RunFinishedCoordinator:
         if int(getattr(self.manager, "generation", 0)) != generation_before:
             self._set_waiting({"*": "状态在检查期间发生变化，等待下一次事件"})
             return
-        busy2 = {s.config_id: s.status for s in snapshots2 if not s.quiescent}
+        busy2 = {s.config_id: s.status for s in snapshots2 if not _natural_end(s)}
         if busy2:
             self._set_waiting(busy2)
             return

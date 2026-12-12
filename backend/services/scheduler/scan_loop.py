@@ -272,6 +272,10 @@ class ScanLoop:
                             "status": 0,
                             "action": "start",
                         })
+                    # 有新任务开始执行：撤销上一轮自然结束标记
+                    mark_active = getattr(service, "_mark_active_again", None)
+                    if callable(mark_active):
+                        mark_active()
                     # 通过执行层启动：接管超时监视器 + 开始执行线程
                     service.executor.start_task(task)
                     service._push_snapshot()
@@ -315,6 +319,9 @@ class ScanLoop:
             if status_of(task) is TaskStatus.READY:
                 service._update_task_status(task_name, 0)
                 task.force_execute_now = False  # 预设顺序执行，无需立即执行标记
+                mark_active = getattr(service, "_mark_active_again", None)
+                if callable(mark_active):
+                    mark_active()
                 self.logger.info(f"[预设顺序执行] 开始任务: {task_name}")
                 if service.on_task_state_change:
                     service.on_task_state_change({

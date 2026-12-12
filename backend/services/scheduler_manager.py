@@ -234,6 +234,7 @@ class SchedulerManager:
             local_finish_action=str(raw.get("local_finish_action") or "none"),
             generation=int(raw.get("generation") or 0),
             participating=bool(raw.get("participating", True)),
+            finished_naturally=bool(raw.get("finished_naturally", False)),
             error=str(raw.get("error") or ""),
         )
 

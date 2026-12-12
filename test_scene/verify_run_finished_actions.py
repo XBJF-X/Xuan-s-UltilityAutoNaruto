@@ -34,11 +34,13 @@ from backend.services.scheduler_runtime import (  # noqa: E402
 
 
 class _FakeScheduler:
-    def __init__(self, config_id, *, quiescent=True, action="none", status="stopped"):
+    def __init__(self, config_id, *, quiescent=True, action="none", status="stopped",
+                 finished_naturally=True):
         self.config_id = config_id
         self.quiescent = quiescent
         self.action = action
         self.status = status
+        self.finished_naturally = finished_naturally
         self.stop_calls = []
         self.config = _FakeConfig(config_id)
 
@@ -50,6 +52,7 @@ class _FakeScheduler:
             "active_tasks": 0 if self.quiescent else 1,
             "pending_activation": False,
             "local_finish_action": self.action,
+            "finished_naturally": self.finished_naturally,
             "generation": 1,
             "error": "",
         }
@@ -233,6 +236,17 @@ class GlobalGateTest(CoordinatorTestBase):
         coordinator.evaluate()
         self.assertEqual(len(exits), 1)
 
+    def test_manual_stop_is_not_a_finish_event(self):
+        """用户手动停止（quiescent=True 但 finished_naturally=False）不得触发结束动作。"""
+        s1 = _FakeScheduler("Config_1", quiescent=True,
+                            finished_naturally=False, status="stopped")
+        manager, coordinator, exits, _ = self._make(
+            [s1], action=GLOBAL_CLOSE_PROGRAM)
+        coordinator.evaluate(events=[RunStateEvent("stopped", "Config_1", 1)])
+        self.assertEqual(exits, [], "手动停止不是结束事件")
+        self.assertEqual(manager.stop_calls, [])
+        self.assertEqual(coordinator.snapshot()["state"], "waiting")
+
     def test_new_start_event_cancels_ready_action(self):
         s1 = _FakeScheduler("Config_1")
         manager, coordinator, exits, _ = self._make(
@@ -240,6 +254,18 @@ class GlobalGateTest(CoordinatorTestBase):
         coordinator._on_event(RunStateEvent("started", "Config_1", 1))
         coordinator.evaluate(events=[])
         self.assertEqual(exits, [])
+
+
+class NaturalFinishSourceGuardTest(unittest.TestCase):
+    def test_only_two_natural_events_mark_finished(self):
+        import inspect
+        from backend.services.scheduler_service import SchedulerService
+        preset = inspect.getsource(SchedulerService._notify_preset_finished)
+        idle = inspect.getsource(SchedulerService._notify_account_idle)
+        stop = inspect.getsource(SchedulerService.stop)
+        self.assertIn("_finished_naturally = True", preset)
+        self.assertIn("_finished_naturally = True", idle)
+        self.assertNotIn("_finished_naturally = True", stop)
 
 
 class LocalActionTest(CoordinatorTestBase):
