@@ -51,6 +51,19 @@ def extract_config_id(*, explicit: str = "", logger_name: str = "") -> str:
     return match.group(1) if match else ""
 
 
+class _DropConfigFromMainFilter(logging.Filter):
+    """生产端隔离：配置级记录绝不写入 Main.log。
+
+    配置 logger 正常已 ``propagate=False``；这里再加一道 handler 级保险，
+    防止未来新增/误改 logger 时同一句配置日志同时进入 Main.log 与 Xuan.log。
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, CONFIG_ID_ATTR, ""):
+            return False
+        return not extract_config_id(logger_name=record.name)
+
+
 class _ConfigIdFilter(logging.Filter):
     """给经过该 logger 的记录打上 `config_id` 属性（供 WS 推送与日志归类使用）"""
 
@@ -106,6 +119,8 @@ def setup_backend_logging():
     )
     main_handler.setFormatter(logging.Formatter(DEFAULT_FORMAT, DATE_FORMAT))
     main_handler.setLevel(logging.DEBUG)
+    # 生产端单写：配置级记录只进该配置的 Xuan.log，不允许在 Main.log 再写一份
+    main_handler.addFilter(_DropConfigFromMainFilter())
     root_logger.addHandler(main_handler)
 
     # ---------- 2. 抑制第三方库的冗杂日志 ----------

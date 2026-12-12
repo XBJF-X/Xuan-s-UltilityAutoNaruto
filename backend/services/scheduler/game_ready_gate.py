@@ -2,7 +2,7 @@
 """启动就绪门禁状态机（2026-12 重构批次 A）。
 
 原实现把状态保存在 ``SchedulerService._ensure_game_ready()`` 的局部变量里
-（state/last_name/confirm/clicked/announced_* 等）。本类把同一状态收进显式对象，
+（state/last_name/confirm/clicked 等）。本类把同一状态收进显式对象，
 服务侧只提供设备/识别/生命周期回调。
 
 不使用 wall-clock 失败预算：只按“前台 / 登录页 / 可操作场景”推进，用户取消才退出。
@@ -81,8 +81,6 @@ class GameReadyGate:
         self.confirm = 0
         self.clicks = 0
         self.last_login_click_at = -1e9
-        self.announced_foreground = False
-        self.announced_wait = False
         self.control_warned = False
         self.last_control_recover = 0.0
         self.app_start_attempted = False
@@ -104,13 +102,12 @@ class GameReadyGate:
         self.confirm = 0
         self.clicks = 0
         self.last_login_click_at = -1e9
-        self.announced_foreground = False
-        self.announced_wait = False
         self.control_warned = False
         self.last_control_recover = 0.0
         self.app_start_attempted = False
 
-        self.hooks.set_phase("等待火影进入可识别画面…（登录页会自动点开始游戏）")
+        # 阶段文案由 _handle_* 在实际状态下发（等待前台/登录页/等待可操作画面），
+        # 不再先写一条泛化的"等待火影进入可识别画面"，避免首启出现多条近似日志。
         while True:
             if self.hooks.should_cancel():
                 self.state = GameReadyState.CANCELLED
@@ -163,12 +160,9 @@ class GameReadyGate:
                 self.hooks.app_start()
             except Exception as e:
                 self.logger.warning("启动门禁：拉起游戏失败: %s", e)
-        if self.state is not GameReadyState.WAIT_FOREGROUND:
-            self.state = GameReadyState.WAIT_FOREGROUND
-            self.hooks.set_phase("等待火影回到前台…")
-        if not self.announced_foreground:
-            self.announced_foreground = True
-            self.logger.info("等待火影回到前台…")
+        self.state = GameReadyState.WAIT_FOREGROUND
+        # 每次轮询都下发；SchedulerService._set_phase 负责同文案去重。
+        self.hooks.set_phase("等待火影回到前台…")
 
     def _handle_login(self, name: str, now: float) -> None:
         self.confirm = 0
@@ -200,10 +194,6 @@ class GameReadyGate:
         self.last_name = name
         self.state = GameReadyState.WAIT_SCENE
         self.hooks.set_phase(f"等待可操作画面（当前：{name or '无法识别'}）")
-        if not self.announced_wait:
-            self.announced_wait = True
-            self.logger.info("等待火影进入可识别画面（当前：%s）",
-                             name or "无法识别/截图失败")
 
 
 __all__ = [

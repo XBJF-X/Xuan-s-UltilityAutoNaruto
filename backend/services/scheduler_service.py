@@ -1284,8 +1284,8 @@ class SchedulerService:
                 "task_count": len(self.task_queue)
             })
         # 任务已装载但门禁尚未通过：保持 STARTING，不能提前显示 RUNNING/空闲。
-        self._set_phase("start", "start:gate",
-                        "正在等待火影进入可识别画面…")
+        # 阶段文案由 GameReadyGate 按实际状态（等待前台/登录页/等待可操作画面）下发，
+        # 这里不再先写一条泛化等待日志，避免启动首启多条语义近似 INFO。
 
         # 启动就绪门禁（用户第十二轮）：设备连上了 ≠ 游戏能操作。
         # 「一键启动」刚把火影拉起来时，画面通常还停在加载页/登录页，此时起任务

@@ -115,7 +115,8 @@ def read_log_history(config_id: str = "", limit: int = 500,
     """读取历史日志文件供前端刷新/重连后恢复展示
 
     - config_id 为空或 "__global__"：读取 Main.log*，仅返回无归属(config_id=="")的程序日志
-    - config_id = Config_N：读取 log/<用户名>/<日期>/Xuan.log*(轮转) + Main.log 中该配置行
+    - config_id = Config_N：读取 log/<用户名>/<日期>/Xuan.log*(轮转)；
+      只有配置日志目录不存在时才用 Main.log 兜底（单源读取，不做跨文件补写）
     """
     try:
         limit = max(100, min(int(limit), 5000))
@@ -140,7 +141,8 @@ def read_log_history(config_id: str = "", limit: int = 500,
         entries.sort(key=lambda e: e["ts"])
         return {"ok": True, "config_id": "__global__", "entries": entries[-limit:]}
 
-    # 指定配置：优先读取配置日志目录（今天的 + 轮转），再补 Main.log 中该配置行
+    # 指定配置：配置日志目录是唯一主源；只有目录不存在时才用 Main.log 兜底。
+    # 不在“已有 Xuan.log”时再补 Main.log，避免历史面板出现同一行两份。
     username = get_config_username(config_id)
     candidate_files: list[Path] = []
     if username:
@@ -171,22 +173,9 @@ def read_log_history(config_id: str = "", limit: int = 500,
         return {"ok": True, "config_id": config_id, "entries": entries[-limit:]}
 
     entries = []
-    seen = set()
     for fp in candidate_files[:10]:
         text = read_tail(str(fp), limit)
-        for e in parse_log_lines(text, default_config_id=config_id):
-            key = (e["ts"], e["message"])
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append(e)
-    # main.log 中该配置的行（可能日期目录被清理）
-    for fp in sorted(log_root.glob("Main.log*"), key=lambda p: p.name, reverse=True)[:6]:
-        text = read_tail(str(fp), limit)
-        for e in parse_log_lines(text, default_config_id=""):
-            if e["config_id"] == config_id and (e["ts"], e["message"]) not in seen:
-                seen.add((e["ts"], e["message"]))
-                entries.append(e)
+        entries.extend(parse_log_lines(text, default_config_id=config_id))
     entries = _filter_by_level(entries, level)
     entries.sort(key=lambda e: e["ts"])
     return {"ok": True, "config_id": config_id, "entries": entries[-limit:]}
