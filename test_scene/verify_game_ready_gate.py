@@ -23,6 +23,7 @@ from backend.services.scheduler.game_ready_gate import (  # noqa: E402
     GameReadyGate,
     GameReadyHooks,
 )
+from _factories import bare_new  # noqa: E402
 
 
 class _Logger:
@@ -231,6 +232,17 @@ class StartGateWiringTest(unittest.TestCase):
         self.assertIn("_ensure_game_ready", start_src)
         self.assertLess(start_src.index("_ensure_game_ready"),
                         start_src.index("self.watchdog.start()"))
+
+
+class ServiceFactoryWiringTest(unittest.TestCase):
+    def test_game_ready_gate_property_builds_once(self):
+        """回归：_collaborator 不能再给已绑定 factory 多传一个 self（启动崩溃）。"""
+        import logging
+        svc = bare_new(svc_mod.SchedulerService,
+                       logger=logging.getLogger("verify.gate.factory"))
+        gate = svc.game_ready_gate
+        self.assertIsInstance(gate, GameReadyGate)
+        self.assertIs(gate, svc.game_ready_gate, "协作者必须懒加载且只构造一次")
 
 
 if __name__ == "__main__":

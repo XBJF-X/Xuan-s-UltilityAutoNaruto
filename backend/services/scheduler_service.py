@@ -703,8 +703,11 @@ class SchedulerService:
     @property
     def game_ready_gate(self) -> GameReadyGate:
         """启动就绪门禁（批次 A：独立状态机）"""
+        # 注意：不能直接传 self._build_game_ready_gate（已绑定 self）；
+        # _collaborator 会再调用 factory(self)，导致 "takes 1 positional argument
+        # but 2 were given" 的启动崩溃（2026-12-12 现场）。
         return self._collaborator("_game_ready_gate_instance",
-                                  self._build_game_ready_gate)
+                                  lambda _service: self._build_game_ready_gate())
 
     @property
     def preset_runner(self) -> PresetRunner:
