@@ -6,7 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Callable, List, TypeVar, Dict, TYPE_CHECKING
+from typing import Optional, Callable, List, Dict, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import cv2
@@ -62,7 +62,6 @@ from backend.services.screenshot_quota import (
 # 说明：`STOP_REASON_STUCK` / `STOP_REASON_FROZEN` / `Stop` 的使用点已随卡死处理搬到
 # freeze_handler（阶段 4.6），本模块不再需要这些导入
 
-T = TypeVar('T')
 
 # ===== 配置模式名称映射（用于调度器启动横幅，便于反馈定位） =====
 _CONTROL_MODE_NAMES = {0: "MiniTouch", 1: "U2"}
