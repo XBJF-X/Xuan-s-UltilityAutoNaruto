@@ -15,6 +15,7 @@ from backend.utils import get_real_path
 from backend.core.config_model import Config, ConfigLoadState
 from backend.core.scene_graph import SceneGraph
 from backend.core.scheduler.state import SchedulerStatus
+from backend.core.legacy.Exceptions import STUCK_STOP_REASONS
 from backend.core.task_state import TaskStatus, task_status
 # 阶段 3.4：旁路日志 handler 走注册表（services 不再反向 import api.ws）
 from backend.runtime.log_sinks import get_handlers
@@ -248,6 +249,10 @@ class SchedulerService:
         # 任务级“结束后关闭模拟器和调度器”状态（Q2）
         self._task_finish_action: Optional[TaskFinishAction] = None
         self._close_emulator_after_task_finish = False
+        # 卡死恢复中的任务级关闭意图：任务配置了“结束后关闭模拟器和调度器”且被
+        # 卡死类停止时登记；恢复成功则清除，恢复最终失败、调度器被迫停止时才关闭。
+        self._recovery_close_task = ""
+        self._recovery_close_pending = False
         # 通过 _activate_another_task(delay=...) 明确排到未来时间的任务：
         # 任务级结束动作只有对这些任务才允许“等待未来执行”，
         # 普通等待任务（窗口跳过/正常排期）不等待。
@@ -1219,6 +1224,8 @@ class SchedulerService:
         self._delayed_activation_tasks.clear()
         self._task_finish_action = None
         self._close_emulator_after_task_finish = False
+        self._recovery_close_task = ""
+        self._recovery_close_pending = False
         # 通知去抖标记与执行计数按本轮重置（避免上一轮的“已通知”状态影响本轮）；
         # 计数由 PresetRunner 持有（阶段 4.2），去抖标记由 IdleNotifier 持有（4.3）
         self.idle_notifier.idle_notified = False
@@ -1479,8 +1486,15 @@ class SchedulerService:
 
     def stop(self, reason: str = "") -> bool:
         """停止调度器（委托 StopSequence 执行固定收尾步骤）。"""
+        close_after_recovery = self._consume_recovery_close_before_stop(reason)
         if reason != TASK_FINISH_STOP_REASON:
             self._cancel_task_finish_action(reason or "调度器停止")
+        if close_after_recovery:
+            # 恢复失败、调度器已无自救机会：按任务配置关闭模拟器
+            self._close_emulator_after_task_finish = True
+        elif reason != TASK_FINISH_STOP_REASON:
+            # 手动停止/普通框架错误：不触发任务级关闭
+            self._clear_recovery_close_intent(reason or "调度器停止")
         ok = self.stop_sequence.run(reason)
         if ok:
             self._close_emulator_after_task_finish_if_needed()
@@ -1723,6 +1737,12 @@ class SchedulerService:
     def _mark_active_again(self) -> None:
         """有新任务开始执行：撤销上一轮“自然结束”标记，避免中途手停误触发。"""
         self._finished_naturally = False
+        # 恢复成功后任务已经重新开始：上一轮卡死留下的关闭意图不能继续保留。
+        if getattr(self, "_recovery_close_task", ""):
+            self.logger.info("[%s] 已重新开始执行，清除卡死关闭意图",
+                             self._recovery_close_task)
+        self._recovery_close_task = ""
+        self._recovery_close_pending = False
 
     # ================================================================
     # Q2：任务级“结束后关闭模拟器和调度器”
@@ -1750,6 +1770,57 @@ class SchedulerService:
                 source_task, action.wait_for_task)
         else:
             self.logger.info("[%s] 任务结束：将关闭模拟器和调度器", source_task)
+
+    def _note_stuck_close_intent(self, task) -> None:
+        """任务被卡死类停止时登记关闭意图（只对配置了关闭参数的任务生效）。
+
+        不在卡死当下关闭：恢复流程可能重启游戏/模拟器；等恢复失败、调度器真正
+        停止时再关闭，避免打断自救。
+        """
+        try:
+            reason = str(getattr(task, "stop_reason", "") or "")
+            if reason not in STUCK_STOP_REASONS:
+                return
+            enabled = bool(self.config.get_task_exe_param(
+                task.task_name, "执行结束后关闭模拟器和调度器", False))
+            if not enabled:
+                return
+            self._recovery_close_task = str(task.task_name)
+            self._recovery_close_pending = False
+            self.logger.warning(
+                "[%s] 卡死停止且配置了结束后关闭：先等待恢复结果；"
+                "恢复失败将关闭模拟器", task.task_name)
+        except Exception as e:
+            self.logger.debug("记录卡死关闭意图失败（忽略）: %s", e)
+
+    def _clear_recovery_close_intent(self, reason: str = "") -> None:
+        if getattr(self, "_recovery_close_task", ""):
+            self.logger.info("[%s] 清除卡死关闭意图：%s",
+                             self._recovery_close_task, reason or "调度器停止")
+        self._recovery_close_task = ""
+        self._recovery_close_pending = False
+
+    def _on_recovery_failed_stop_requested(self, reason: str) -> bool:
+        """恢复失败请求停止：若有任务级关闭意图，标记停止后关闭模拟器。"""
+        if not getattr(self, "_recovery_close_task", ""):
+            return False
+        if "自动恢复失败" not in str(reason or ""):
+            return False
+        self._recovery_close_pending = True
+        return True
+
+    def _consume_recovery_close_before_stop(self, reason: str) -> bool:
+        """stop() 收尾前消费恢复失败关闭意图；返回 True 表示停止后应关模拟器。"""
+        if not getattr(self, "_recovery_close_pending", False):
+            return False
+        task_name = getattr(self, "_recovery_close_task", "")
+        self._recovery_close_pending = False
+        self._recovery_close_task = ""
+        if not task_name or "自动恢复失败" not in str(reason or ""):
+            return False
+        self.logger.warning(
+            "[%s] 自动恢复失败，按任务配置在停止后关闭模拟器", task_name)
+        return True
 
     def _notify_task_finished_for_finish(self, task_name: str) -> None:
         action = getattr(self, "_task_finish_action", None)
@@ -1864,6 +1935,9 @@ class SchedulerService:
         if not self.running:
             self.logger.debug(f"调度器已停止，忽略任务 {task.task_name} 的完成信号")
             return
+
+        # 卡死停止且配置了结束关闭：登记意图，等恢复最终结果再决定是否关闭。
+        self._note_stuck_close_intent(task)
 
         # v0.18：先按失败分级处置（关闭任务 / 请求停调度器），再走原有收尾流程
         self._handle_task_failure(task)
@@ -2019,6 +2093,10 @@ class SchedulerService:
         """
         if reason != TASK_FINISH_STOP_REASON:
             self._cancel_task_finish_action(reason or "调度器停止")
+            if self._on_recovery_failed_stop_requested(reason):
+                pass
+            else:
+                self._clear_recovery_close_intent(reason or "调度器停止")
         with self._lock:
             self._framework_stop_reason = str(reason or "框架级错误")
         self._reset_stop_done()

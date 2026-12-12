@@ -96,6 +96,113 @@ def _service():
     return svc
 
 
+class _CloseParamConfig:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def get_task_exe_param(self, task_name, key, default=None):
+        if key == "执行结束后关闭模拟器和调度器":
+            return self.enabled
+        return default
+
+
+def _recovery_service(enabled=True):
+    svc = SimpleNamespace(
+        logger=_Logger(),
+        config=_CloseParamConfig(enabled),
+        _recovery_close_task="",
+        _recovery_close_pending=False,
+        _finished_naturally=False,
+    )
+    for name in ("_note_stuck_close_intent", "_clear_recovery_close_intent",
+                 "_on_recovery_failed_stop_requested",
+                 "_consume_recovery_close_before_stop", "_mark_active_again"):
+        setattr(svc, name, getattr(SchedulerService, name).__get__(svc))
+    return svc
+
+
+class RecoveryFailureCloseTest(unittest.TestCase):
+    def _task(self, reason="frozen"):
+        task = _Task("要塞争夺战")
+        task.stop_reason = reason
+        return task
+
+    def test_stuck_stop_records_intent_only_when_param_true(self):
+        svc = _recovery_service(True)
+        svc._note_stuck_close_intent(self._task("frozen"))
+        self.assertEqual(svc._recovery_close_task, "要塞争夺战")
+
+        svc2 = _recovery_service(False)
+        svc2._note_stuck_close_intent(self._task("frozen"))
+        self.assertEqual(svc2._recovery_close_task, "")
+
+    def test_non_stuck_stop_does_not_record_intent(self):
+        svc = _recovery_service(True)
+        task = self._task("")
+        svc._note_stuck_close_intent(task)
+        self.assertEqual(svc._recovery_close_task, "")
+
+    def test_recovery_failure_stop_closes_after_stop(self):
+        svc = _recovery_service(True)
+        svc._note_stuck_close_intent(self._task("frozen"))
+        self.assertTrue(svc._on_recovery_failed_stop_requested(
+            "自动恢复失败：输入通道不可用"))
+        self.assertTrue(svc._consume_recovery_close_before_stop(
+            "自动恢复失败：输入通道不可用"))
+        self.assertEqual(svc._recovery_close_task, "")
+        self.assertFalse(svc._recovery_close_pending)
+
+    def test_manual_stop_does_not_close(self):
+        svc = _recovery_service(True)
+        svc._note_stuck_close_intent(self._task("frozen"))
+        self.assertFalse(svc._on_recovery_failed_stop_requested("用户停止"))
+        svc._clear_recovery_close_intent("用户停止")
+        self.assertEqual(svc._recovery_close_task, "")
+        self.assertFalse(svc._consume_recovery_close_before_stop("用户停止"))
+
+    def test_stop_consumes_recovery_intent_and_closes(self):
+        svc = _recovery_service(True)
+        svc._task_finish_action = None
+        svc._close_emulator_after_task_finish = False
+        svc.closed = []
+        svc.stop_sequence = SimpleNamespace(run=lambda reason: True)
+        svc._cancel_task_finish_action = (
+            SchedulerService._cancel_task_finish_action.__get__(svc))
+        svc.stop = SchedulerService.stop.__get__(svc)
+        def _close_if_needed():
+            if svc._close_emulator_after_task_finish:
+                svc.closed.append(True)
+        svc._close_emulator_after_task_finish_if_needed = _close_if_needed
+        svc._note_stuck_close_intent(self._task("frozen"))
+        svc._on_recovery_failed_stop_requested("自动恢复失败：输入通道不可用")
+        self.assertTrue(svc.stop("自动恢复失败：输入通道不可用"))
+        self.assertEqual(svc.closed, [True])
+
+    def test_manual_stop_clears_intent_without_close(self):
+        svc = _recovery_service(True)
+        svc._task_finish_action = None
+        svc._close_emulator_after_task_finish = False
+        svc.closed = []
+        svc.stop_sequence = SimpleNamespace(run=lambda reason: True)
+        svc._cancel_task_finish_action = (
+            SchedulerService._cancel_task_finish_action.__get__(svc))
+        svc.stop = SchedulerService.stop.__get__(svc)
+        def _close_if_needed():
+            if svc._close_emulator_after_task_finish:
+                svc.closed.append(True)
+        svc._close_emulator_after_task_finish_if_needed = _close_if_needed
+        svc._note_stuck_close_intent(self._task("frozen"))
+        svc.stop("用户停止")
+        self.assertEqual(svc.closed, [])
+        self.assertEqual(svc._recovery_close_task, "")
+
+    def test_new_task_start_clears_stale_intent(self):
+        svc = _recovery_service(True)
+        svc._note_stuck_close_intent(self._task("frozen"))
+        svc._mark_active_again()
+        self.assertEqual(svc._recovery_close_task, "")
+
+
 class TaskFinishActionTest(unittest.TestCase):
     def test_wait_target_transitions(self):
         action = TaskFinishAction("天地战场", wait_for_task="叛忍来袭")

@@ -282,6 +282,12 @@ class RecoveryController:
                 self.tracker.reset_after_recovered()
                 if watchdog is not None:
                     watchdog.resume("recovery-done")
+                # 恢复成功：上一轮卡死任务留下的“结束后关闭”意图作废，
+                # 避免后续其它恢复失败时误关模拟器。
+                clear_intent = getattr(
+                    self.service, "_clear_recovery_close_intent", None)
+                if callable(clear_intent):
+                    clear_intent("恢复成功")
                 self.logger.info("[恢复] 已恢复，任务将在下一轮扫描继续")
             else:
                 self.tracker.mark_result("failed")
