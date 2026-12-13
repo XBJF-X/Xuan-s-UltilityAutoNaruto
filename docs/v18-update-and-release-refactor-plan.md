@@ -189,6 +189,19 @@ Xuan/
 - 旧 `database.db` 不迁移，V18 安装包自带数据库永远覆盖；
 - 旧用户截图、旧日志、旧更新包全部按清理规则删除。
 
+### 3.3 UI / 前端范围
+
+V18 是 **Qt-only**：
+
+- `ui/`（PySide6 界面、图标资源）属于 **app 制品**；
+- app 更新同时替换 `backend/` 和 `ui/`，保证前后端版本一致；
+- 不再构建、不再携带旧 Vue `frontend/`；
+- 不单独为前端发一个独立制品，避免 API/UI 版本错配；
+- `data/`、`state/` 中的缓存不影响 UI 更新；
+- UI 更新同样经过 `state/update.json` → launcher 事务应用。
+
+如果以后要加 Web 前端，应作为新的显式 artifact 类型设计，不能偷偷混进 app pack。
+
 ---
 
 ## 4. 制品模型
@@ -647,6 +660,37 @@ auto 顺序：
 
 `git push`、远端 tag、Release 上传仍由你执行或显式授权。  
 CI 只负责构建和生成待发布产物；是否自动上传按你的发布流程决定。
+
+### 9.4 V17 遗留客户端与 Release 发布隔离
+
+V18 客户端只读新 manifest；但 V17 客户端仍使用旧逻辑：
+
+```text
+V17 check_update()
+  → v17 分支（热更新）
+  → /releases/latest（大更新）
+```
+
+因此发布 V18 时要注意：
+
+- V17 的热更新默认只看 `v17` 分支。V18 发布流程不能把 V18 改动合并/推送到 `v17` 分支；
+- V17 的 `check_full_update()` 会请求 `releases/latest`，并比较 major/minor；
+- 如果 V18 Release 是 **正式 Release 且含有 `XuanInstaller_V*.exe`**，且 V18 版本高于 V17 的 major/minor，V17 会看到“大更新”并引导下载 V18 安装包；
+- 这不一定都是误判：如果产品希望 V17 用户升级 V18，这是预期行为；如果暂时不希望 V17 用户被提示，则必须做 Release 隔离。
+
+推荐发布策略：
+
+1. **V18 在 V17 仍维护期间，先发布为 GitHub/Gitee Pre-release，不进入 `releases/latest`**；
+2. V18 客户端不使用 `releases/latest`，而使用固定的 V18 manifest 地址：
+   - 独立 `update-manifests` 分支/仓库；
+   - GitHub Pages/Gitee Pages；
+   - 自建静态源；
+   - 或按 tag 的固定 `latest.json` 地址。
+3. **V17 的最后一个正式 Release 保持为 `releases/latest`**，直到决定停止 V17；
+4. 切换时再发布 V18 为正式 latest，并让 V17 用户收到一次预期的完整安装包升级；
+5. 无论哪种方式，都不要把 V18 installer 放到 V17 分支热更新 zipball 里。
+
+Gitee 的 `releases/latest`/pre-release 行为需在发布前实测；如果 Gitee 不提供等价的 pre-release 隔离，使用独立 manifest/静态源或独立仓库作为 V18 发布入口，避免旧客户端误判。
 
 ---
 

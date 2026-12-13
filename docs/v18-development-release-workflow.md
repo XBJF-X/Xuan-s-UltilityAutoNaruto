@@ -211,6 +211,60 @@ manifest 支持：
 
 ---
 
+### 5.4 V17 遗留客户端：Release 会不会误判？
+
+会有一个真实边界，必须显式处理。
+
+### 5.4.1 V17 的旧逻辑
+
+V17 客户端仍然执行：
+
+```text
+check_update()
+  → GET branches/v17
+  → GET releases/latest
+  → 若 latest Release 版本 major/minor 高于本地，且有安装包 asset
+    → update_type=full
+```
+
+它不认识 V18 的签名 manifest。
+
+### 5.4.2 什么时候会误判
+
+满足以下条件时，V17 会看到 V18 大更新：
+
+```text
+V18 Release 不是 draft/pre-release
++ 有 XuanInstaller_V*.exe asset
++ V18 版本 major/minor > V17 本地版本
+```
+
+此时 V17 的提示不是热更新，而是“下载并安装（大更新）”。
+
+如果 V18 本来就希望 V17 用户迁移，这是**预期升级**；  
+如果 V18 还在预览/不准备让 V17 用户收到，就是误判。
+
+### 5.4.3 推荐隔离策略
+
+1. **V17 维护期内，V18 Release 标记为 Pre-release**，不进入 `releases/latest`；
+2. V18 客户端不依赖 `releases/latest`，固定读取 V18 manifest：
+   - 独立 `update-manifests` 分支或小型 manifest 仓库；
+   - GitHub Pages / Gitee Pages；
+   - 自建静态服务器；
+   - 或 V18 固定 tag 下的 `latest.json`；
+3. V17 的最后一个正式 Release 保持为 `releases/latest`；
+4. 决定 V17 EOL 后，再把 V18 正式发布为 latest，让 V17 走一次预期的完整安装包升级；
+5. V18 发布 workflow **不得把 V18 改动合并到 v17 分支**，否则 V17 热更新会误判；
+6. Gitee 的 pre-release/latest 行为发布前实测；若不能隔离，使用独立 manifest 源或独立仓库。
+
+### 5.4.4 结论
+
+- V18 客户端：使用签名 manifest，不会误判；
+- V17 客户端：如果 V18 以普通 Release 发布，会看到大更新提示；
+- 只要采用 Pre-release + 独立 manifest 入口，V17 可以保持“无功能更新”状态，直到我们主动切换。
+
+---
+
 ## 6. 发布检查单
 
 - [ ] `dev` 全量回归通过；
@@ -222,6 +276,9 @@ manifest 支持：
 - [ ] 更新失败回滚通过；
 - [ ] GitHub/Gitee/自建源至少两源可下载；
 - [ ] `latest.json` 已发布；
+- [ ] 若 V17 仍在维护：V18 Release 已标记 Pre-release，未进入 `releases/latest`；
+- [ ] V18 manifest 使用独立入口，不依赖 `releases/latest`；
+- [ ] 未把 V18 改动合并到 `v17` 分支；
 - [ ] 回滚版本保留；
 - [ ] 发布说明/更新日志写好。
 
