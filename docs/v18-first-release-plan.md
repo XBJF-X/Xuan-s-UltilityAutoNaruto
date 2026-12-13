@@ -333,7 +333,7 @@ latest.json?ts=<unix>
 如果不想把私钥放 CI：
 
 - CI 只构建 artifact；
-- 在本地用离线私钥执行 `build/sign_manifest.py`；
+- 在本地用离线私钥执行 `build/make_manifest.py` 的签名流程；
 - 再把签名后的 manifest 交给 Pages 部署/提交。
 
 推荐第一版采用“CI 构建 + 本地离线签名 + Pages 部署”，减少私钥暴露面。
@@ -624,3 +624,48 @@ V18 第一版只有在以下条件同时满足时才算发布成功：
 6. 后续 app-only 更新不抢 latest，V17 仍可升级
 7. 全程不使用 Gitee
 ```
+
+---
+
+## 12. 当前落地状态与本地验证
+
+### 12.1 已落地
+
+```text
+V18 路径/迁移/清理      backend/runtime/app_paths.py
+                        backend/runtime/legacy_migration.py
+                        backend/runtime/legacy_cleanup.py
+签名 manifest 引擎      backend/services/update_v18/
+V18 更新 API            backend/api/update_v18.py
+launcher 应用/回滚      launcher.py
+V18 更新弹窗            ui/dialogs/update_v18.py
+V18 构建布局            build/build_release.py, build/installer.iss
+manifest/制品生成       build/make_manifest.py
+GitHub Pages 发布       .github/workflows/release.yml
+```
+
+### 12.2 本地已验证
+
+```text
+test_scene/_run_verify_batch.py                 156/156 PASS
+build_release.py runtime launcher assemble inno 成功
+build/release/Xuan.exe --selftest               exit 0（后端/Qt/迁移链路）
+V17 同根升级模拟                                 config 迁移成功、setting 保留、
+                                               未知文件保留、旧 config/setting 清理
+Ed25519 签名 manifest                           签名生成 + 验签 + 篡改拒绝通过
+```
+
+### 12.3 需要用户在 GitHub 侧完成
+
+```text
+1. Settings → Pages → Source: GitHub Actions
+2. 配置 secrets.MANIFEST_ED25519_PRIVATE_KEY（离线生成的私钥）
+3. 确认仓库有 bin/ppocrv5 模型（Release 构建机需要）
+4. 合并 dev → v18，打 tag（例如 v18.0.0）并 push
+5. tag 触发 release workflow，首次发布确认 make_latest=true
+6. 发布后验证 Pages latest.json 与 V17 升级
+```
+
+> 说明：本地 `.venv-build` 未安装 cryptography 时无法在本地生成签名
+> manifest；release workflow 会按 requirements 安装后签名。阿里/清华等
+> PyPI 镜像可用于本地安装，但不要把私钥放进仓库。

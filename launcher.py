@@ -649,11 +649,9 @@ def _run_first_v18_migration(base_dir: str) -> dict:
         return {}
     try:
         _ensure_app_on_sys_path(base_dir)
-        import backend.runtime.legacy_migration as _migration
         from backend.runtime.legacy_migration import (
             find_legacy_root, migrate_legacy_data,
         )
-        LOG.info("legacy_migration module=%s", getattr(_migration, "__file__", "?"))
         legacy = find_legacy_root(base_dir, base_dir)
         LOG.info("legacy_root=%s", legacy)
         if legacy is None:
@@ -939,7 +937,8 @@ def _check_v18_update_request(base_dir: str) -> dict:
     if phase == "apply-requested":
         installer = str(update_state.get("installer") or "")
         if installer:
-            return {"mode": "full", "installer": installer, "source": "v18"}
+            return {"mode": "full", "installer": installer, "source": "v18",
+                    "update_state": update_state}
         return {"mode": "v18-update", "source": "v18", "update_state": update_state}
     if phase == "rollback-requested":
         return {"mode": "v18-rollback", "source": "v18", "target": update_state.get("target") or {}}
@@ -1187,7 +1186,18 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
             subprocess.Popen(_relaunch_cmd(base_dir))
         elif mode == "full":
             installer = pending_restart.get("installer")
+            if pending_restart.get("source") == "v18":
+                if not _verify_staged_manifest(
+                        base_dir, pending_restart.get("update_state") or {}):
+                    LOG.error("V18 安装包 manifest 验签失败，拒绝启动安装器")
+                    installer = ""
             if installer and os.path.exists(installer):
+                if pending_restart.get("source") == "v18":
+                    ustate = dict(pending_restart.get("update_state") or {})
+                    ustate.update({"phase": "installing",
+                                   "error": ""})
+                    _write_json_atomic(
+                        os.path.join(base_dir, "state", "update.json"), ustate)
                 LOG.info("大更新：启动安装器静默安装并重启：%s", installer)
                 # Inno Setup 静默参数（替代 NSIS /S）：/VERYSILENT 无界面、/SUPPRESSMSGBOXES
                 # 抑制对话框、/NORESTART 不重启；/AUTOSTART 为自定义参数，安装完成后自动启动 Xuan
