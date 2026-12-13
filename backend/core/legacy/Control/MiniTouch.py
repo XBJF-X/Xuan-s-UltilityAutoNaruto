@@ -155,6 +155,9 @@ class MiniTouch(Control):
                 raise MiniTouchInitError(
                     "等待 adb 设备就绪", self.serial,
                     RuntimeError(describe_serial_problem(self.serial)))
+            # ensure 可能通过 adb connect 恢复了 127.0.0.1:N 候选串口；
+            # 切到实际在线的 serial，后续 forward/minitouch 才能命中同一设备。
+            self._resolve_serial_if_needed()
             step = "检查/清理设备端 minitouch 路径"
             try:
                 # 关键前置检查：/data/local/tmp/minitouch 被其他程序误创建成
@@ -362,8 +365,29 @@ class MiniTouch(Control):
             core.send(f"u {idx}\n")
         core.send("c\n")
 
+    #: Windows socket 断开相关错误码：10053 软件主动中止、10054 对端强制关闭、
+    #: 10055 缓冲区错误、10060/10061 连接超时/拒绝。现场 2026-12-12 的
+    #: “远程主机强迫关闭了一个现有的连接”就是 10054，旧代码只识别 10053，
+    #: 于是每次点击都抛 WARNING、健康总线持续失败，但从不触发控制重建。
+    _DISCONNECT_WINERRORS = (10053, 10054, 10055, 10060, 10061)
+    _DISCONNECT_TEXTS = ("10053", "10054", "远程主机强迫关闭",
+                         "连接已断开", "connection reset", "connection aborted")
+
     def _is_disconnect_error(self, exc: Exception) -> bool:
-        return getattr(exc, "winerror", None) == 10053 or "10053" in str(exc)
+        winerror = getattr(exc, "winerror", None)
+        if winerror in self._DISCONNECT_WINERRORS:
+            return True
+        text = str(exc).lower()
+        return any(marker.lower() in text for marker in self._DISCONNECT_TEXTS)
+
+    def _log_disconnect(self, action: str, exc: Exception) -> None:
+        """断开日志边沿触发：首次 WARNING，重连失败后的连续点击降为 DEBUG。"""
+        streak = int(getattr(self, "_reconnect_streak", 0) or 0)
+        if streak:
+            self.logger.debug("输入连接仍断开（%s，连续重连失败 %d 次）: %s",
+                              action, streak, exc)
+        else:
+            self.logger.warning("输入连接已断开（%s），尝试重建: %s", action, exc)
 
     def _lift_contacts_on(self, core) -> bool:
         """在指定核心上抬起全部触点。
@@ -480,10 +504,16 @@ class MiniTouch(Control):
                 last_error = None
                 for attempt in range(1, _REBUILD_ATTEMPTS + 1):
                     try:
+                        # 第一次重建前也确认 adb 设备：10054 常伴随 adb transport
+                        # 一起断开，直接 build 只会拿到没有上下文的 minidevice 异常。
+                        # 这里允许重启 adb server / connect 候选端口（恢复场景优先）。
+                        # 没有 self.adb 时说明是未完成初始化的替身/离线对象，
+                        # 不能去碰真实 adb（单元回归会因此变慢且产生副作用）。
+                        if getattr(self, "adb", None) is not None:
+                            self._resolve_serial_if_needed()
+                            self._wait_adb_device(timeout=5.0, allow_rescan=True)
+                            self._resolve_serial_if_needed()
                         if attempt > 1:
-                            # 第一次失败常见于 adb forward/socket 竞态；短等后重试，
-                            # 先确认 adb 仍能看到设备（设备刚上线时尤其需要）。
-                            self._wait_adb_device(timeout=3.0)
                             time.sleep(_REBUILD_RETRY_INTERVAL)
                         self._rebuild_core_once()
                         last_error = None
@@ -644,8 +674,8 @@ class MiniTouch(Control):
                 return True
             except Exception as e:
                 if self._is_disconnect_error(e):
-                    self.logger.warning(f"批量连点投递失败（连接断开），尝试重建: {e}")
-                    control_health.report_fail("连接已断开（10053）", "batch", serial=self.serial)
+                    self._log_disconnect("batch", e)
+                    control_health.report_fail("连接已断开（10053/10054）", "batch", serial=self.serial)
                     self._reconnect()
                     return False
                 control_health.report_fail(f"批量投递异常: {e}", "batch", serial=self.serial)
@@ -706,17 +736,19 @@ class MiniTouch(Control):
                     "将在任务边界清理")
         self.logger.info("MiniTouch 已解绑（设备端进程交给新实例接管）")
 
-    def _wait_adb_device(self, timeout: float = 3.0) -> bool:
+    def _wait_adb_device(self, timeout: float = 3.0,
+                         allow_rescan: bool = False) -> bool:
         """短等待 adb 重新发现本设备（释放/重建前的瞬态容错）。
 
         2026-12-09 现场：一次重建失败后 cooldown 期间 gate 仍继续点击/重连，
         但设备偶发从 ``adb devices`` 消失；这里用既有 ``ensure_adb_device``
-        做短等待（不主动重启 adb server，避免影响别的配置）。
+        做短等待。控制失效恢复（10054/重建）允许重启 adb server / connect
+        候选端口；普通释放路径仍保持不主动重扫，避免影响其它配置。
         """
         try:
             return bool(ensure_adb_device(
                 self.serial, self.logger, timeout=max(0.5, float(timeout)),
-                allow_rescan=False, allow_rescan_when_empty=True))
+                allow_rescan=allow_rescan, allow_rescan_when_empty=True))
         except Exception as e:
             self.logger.debug("等待 adb 设备失败: %s", e)
             return False
@@ -789,20 +821,25 @@ class MiniTouch(Control):
             # 以前这里直接 return：任务会一直"点"，屏幕上什么都不发生，
             # 也没有任何人知道。现在上报健康总线，监视器据此停任务。
             control_health.report_fail("控制实例未就绪（已断开或正在重建）", "click", serial=self.serial)
-            return
+            return False
         with self._core_lock:
             core = self._mt_core
             if core is None:
                 control_health.report_fail("控制实例为空", "click", serial=self.serial)
-                return
+                return False
             try:
                 core.click(x, y, duration)
                 self._mark_ok("click")
+                return True
             except Exception as e:
                 if self._is_disconnect_error(e):
-                    control_health.report_fail("连接已断开（10053）", "click", serial=self.serial)
+                    # 10054 常见于 ADB server / minitouch socket 被对端强制关闭。
+                    # 立即触发一次重建（内部有退避），并返回失败让上层快失败；
+                    # 不再把底层 socket 异常一路抛成每帧 WARNING。
+                    self._log_disconnect("click", e)
+                    control_health.report_fail("连接已断开（10053/10054）", "click", serial=self.serial)
                     self._reconnect()
-                    return
+                    return False
                 control_health.report_fail(f"点击异常: {e}", "click", serial=self.serial)
                 raise
 
@@ -818,12 +855,12 @@ class MiniTouch(Control):
         """
         if not self.ready:
             control_health.report_fail("控制实例未就绪（滑动被丢弃）", "swipe", serial=self.serial)
-            return
+            return False
         with self._core_lock:
             core = self._mt_core
             if core is None:
                 control_health.report_fail("控制实例为空（滑动被丢弃）", "swipe", serial=self.serial)
-                return
+                return False
             points = []
             total_ms = 0
             try:
@@ -844,10 +881,14 @@ class MiniTouch(Control):
                 core.swipe(points, total_ms)
                 # self.logger.debug(f"滑动: {start_coordinate} -> {end_coordinate} | 总时长:{duration}s")
                 time.sleep(duration * 1.1)
+                self._mark_ok("swipe")
+                return True
             except Exception as e:
                 if self._is_disconnect_error(e):
+                    self._log_disconnect("swipe", e)
+                    control_health.report_fail("连接已断开（10053/10054）", "swipe", serial=self.serial)
                     self._reconnect()
-                    return
+                    return False
                 raise
 
     # ==================== 复用ADB实现Control其他抽象方法 ====================

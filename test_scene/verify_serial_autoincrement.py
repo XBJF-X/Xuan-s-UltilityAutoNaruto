@@ -34,8 +34,11 @@ class SerialCandidatesTest(unittest.TestCase):
     def test_odd_port_has_no_candidate(self):
         self.assertEqual(serial_candidates("127.0.0.1:16385"), ["127.0.0.1:16385"])
 
-    def test_emulator_serial_has_no_candidate(self):
-        self.assertEqual(serial_candidates("emulator-5560"), ["emulator-5560"])
+    def test_emulator_serial_gets_local_connect_candidate(self):
+        # 2026-12-12 10054 修复：adb 扫描丢失 emulator-N 时，允许 connect
+        # 同端口的 127.0.0.1:N 把它重新加回列表；不尝试 N+1（避免连错实例）。
+        self.assertEqual(serial_candidates("emulator-5560"),
+                         ["emulator-5560", "127.0.0.1:5560"])
 
     def test_fullwidth_colon_normalized(self):
         self.assertEqual(normalize_serial("127.0.0.1：16384"), "127.0.0.1:16384")

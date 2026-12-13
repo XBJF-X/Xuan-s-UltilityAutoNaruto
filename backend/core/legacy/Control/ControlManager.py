@@ -219,10 +219,18 @@ class ControlManager:
                 self._warn_not_ready("点击")
                 return False
             try:
-                self.current_control.click(x, y)
+                ok = self.current_control.click(x, y)
+                # 老控制后端可能返回 None（视为成功）；显式 False 表示连接已断开、
+                # 未就绪等已上报健康总线的失败，无需每帧再打一条 WARNING。
+                if ok is False:
+                    return False
                 self._mark_ready_again()
                 return True
             except Exception as e:
+                # 连接断开已由 MiniTouch 内部转为 False，不会走到这里；
+                # 这里只保留非连接类的真实异常，避免 10054 刷屏。
+                if getattr(e, "winerror", None) in (10053, 10054, 10055, 10060, 10061):
+                    return False
                 self.logger.warning(f"控制点击失败: {e}")
                 return False
 
@@ -232,10 +240,14 @@ class ControlManager:
                 self._warn_not_ready("滑动")
                 return False
             try:
-                self.current_control.swipe(start_coordinate, end_coordinate, duration)
+                ok = self.current_control.swipe(start_coordinate, end_coordinate, duration)
+                if ok is False:
+                    return False
                 self._mark_ready_again()
                 return True
             except Exception as e:
+                if getattr(e, "winerror", None) in (10053, 10054, 10055, 10060, 10061):
+                    return False
                 self.logger.warning(f"控制滑动失败: {e}")
                 return False
 

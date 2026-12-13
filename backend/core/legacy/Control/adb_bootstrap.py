@@ -96,11 +96,20 @@ def normalize_serial(serial) -> str:
 _LOOPBACK_PORT_RE = re.compile(r"^(127\.0\.0\.1|localhost|::1):(\d{2,5})$")
 
 
+#: ``emulator-5560`` 这类 adb 自动发现的串口；端口丢失时可以尝试
+#: ``adb connect 127.0.0.1:5560`` 建立同端口连接（MuMu 端口被占时还会 +1）。
+_EMULATOR_SERIAL_RE = re.compile(r"^emulator-(\d{2,5})$")
+
+
 def serial_candidates(serial) -> list[str]:
     """给出该串口的"可能实际值"候选（第一个永远是原值）。
 
-    只有**本机回环 + 偶数端口**才追加 ``port+1``：MuMu 的端口被占会自动自增，
-    用户配置里留着的还是旧端口，于是表现为"连接失败"。
+    1. **本机回环 + 偶数端口**追加 ``port+1``（MuMu 端口被占会自动自增）；
+    2. **``emulator-N``** 追加 ``127.0.0.1:N``：
+       adb server 重启/端口扫描丢失后，主动 connect 往往能恢复同端口设备，
+       它的 serial 会变成 ``127.0.0.1:N``，由 ``resolve_serial`` 自动切换。
+       这里**不**尝试 N+1：emulator-N 是 adb 自动发现的实际端口，+1 可能
+       连到同机另一个模拟器实例，风险高于收益。
     """
     serial = normalize_serial(serial)
     if not serial:
@@ -112,6 +121,10 @@ def serial_candidates(serial) -> list[str]:
         port = int(port_text)
         if port % 2 == 0:
             out.append(f"{host}:{port + 1}")
+        return out
+    emu = _EMULATOR_SERIAL_RE.match(serial)
+    if emu:
+        out.append(f"127.0.0.1:{int(emu.group(1))}")
     return out
 
 
@@ -171,6 +184,23 @@ def _try_connect(adb, serial: str, log) -> None:
         log.debug(f"adb connect {serial} 未成功: {e}")
 
 
+def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
+    """对候选串口做一次 adb connect（只对 ip:port 候选）。
+
+    设备从 ``adb devices`` 消失但模拟器 ADB 端口还活着时，connect 能把它重新
+    加回列表；connect 本身失败只记 debug，由外层等待/重扫继续兜底。
+    """
+    for candidate in serial_candidates(serial)[1:]:
+        if candidate in attempted or not _IP_PORT_RE.match(candidate):
+            continue
+        attempted.add(candidate)
+        try:
+            adb.connect(candidate, timeout=CONNECT_TIMEOUT)
+            log.info("尝试 adb connect 恢复候选串口: %s", candidate)
+        except Exception as e:
+            log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
+
+
 def _try_rescan_adb_server(adb, serial: str, log) -> None:
     """重启 adb server 以强制重新扫描本机模拟器端口（失败只记日志）。"""
     log.info(f"adb 设备列表中暂未发现 {serial}，重启 adb server 重新扫描本机模拟器端口...")
@@ -218,6 +248,7 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
     attempt = 0
     rescan_done = False
     states: dict = {}
+    connected_candidates: set[str] = set()
 
     while True:
         attempt += 1
@@ -232,10 +263,15 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
             log.debug(f"ADB 设备列表查询失败（第 {attempt} 次）: {e}")
             states = {}
 
-        if states.get(serial) == "device":
-            if attempt > 1:
-                log.info(f"ADB 设备已就绪: {serial}（等待 {time.monotonic() - start:.1f}s）")
-            return True
+        for candidate in serial_candidates(serial):
+            if states.get(candidate) == "device":
+                if attempt > 1 or candidate != serial:
+                    log.info(f"ADB 设备已就绪: {candidate}（等待 {time.monotonic() - start:.1f}s）")
+                return True
+
+        # 目标是 emulator-N 但列表里没有 → 尝试 connect 127.0.0.1:N / N+1；
+        # 成功后下一轮 adb.list() 会以 127.0.0.1:N 的 serial 出现。
+        _try_connect_candidates(adb, serial, log, connected_candidates)
 
         elapsed = time.monotonic() - start
 

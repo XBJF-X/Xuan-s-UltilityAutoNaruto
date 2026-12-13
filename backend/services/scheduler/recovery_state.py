@@ -231,11 +231,17 @@ class RecoveryStateMachine:
 
     # ---------------- CONTROL_LOST：纯状态等待自愈 ----------------
 
-    def wait_control_ready(self) -> bool:
+    def wait_control_ready(
+            self,
+            on_poll: Callable[[], None] | None = None) -> bool:
         """等待输入通道恢复；不设固定自愈窗口，只受总体恢复预算约束。
 
         这是 CONTROL_LOST 专用：不点屏幕、不重启游戏/模拟器，只等
         minitouch/控制实例自己重建成功（控制健康总线 + manager.ready）。
+
+        ``on_poll`` 由 RecoveryController 注入，用于**主动重建**控制实例：
+        旧实现完全被动等待，MiniTouch 在 10054 后虽然失败但没人再触发
+        recover_control，结果一直等到 10 分钟预算耗尽（2026-12-12 现场）。
         """
         from backend.core.control_health import control_health, resolve_control_serial
 
@@ -246,6 +252,10 @@ class RecoveryStateMachine:
         while True:
             self._check_abort()
             try:
+                # 串口可能在恢复过程中从 emulator-N 自动切到 127.0.0.1:N
+                # （adb connect 候选端口），必须每轮重新解析，否则会一直读旧桶。
+                serial = resolve_control_serial(self.controller.device) or serial
+                serial_text = serial or "聚合"
                 snap = control_health.snapshot(serial)
                 manager = getattr(self.controller.device, "control_manager", None)
                 control_ready = (True if manager is None
@@ -262,6 +272,12 @@ class RecoveryStateMachine:
             except Exception as e:
                 self.controller.logger.debug(
                     "[恢复状态] 查询输入通道健康失败: %s", e)
+            if on_poll is not None:
+                try:
+                    on_poll()
+                except Exception as e:
+                    self.controller.logger.debug(
+                        "[恢复状态] 控制主动重建轮询异常: %s", e)
             time.sleep(self.poll_interval)
 
     # ---------------- L2 重启游戏 ----------------

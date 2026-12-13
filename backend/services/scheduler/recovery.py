@@ -31,6 +31,10 @@ from backend.services.scheduler.recovery_state import (
 RECOVERY_TOTAL_BUDGET = 600.0
 # 连续恢复失败达到该次数（且每次都"画面有响应"、从未触发重启）→ 判 XUAN 自身问题
 RECOVERY_STREAK_LIMIT = 3
+# 输入通道失效时主动重建控制的节拍（秒）：完全被动等待会一直耗到 10 分钟预算
+CONTROL_ACTIVE_RECONNECT_INTERVAL = 10.0
+# 主动重建连续失败多少次后，升级为重启模拟器（ADB transport 可能已彻底丢失）
+CONTROL_ACTIVE_RESTART_AFTER = 3
 
 
 @dataclass
@@ -439,8 +443,76 @@ class RecoveryController:
         self.logger.warning(
             "[恢复] 输入通道失效 → 已停止执行中的任务，等待 minitouch 自愈"
             "（串口=%s）", serial_text)
+
+        # 主动恢复：10054 后 MiniTouch 会自己尝试重建，但如果 ADB transport
+        # 一起丢了，单靠点击路径没人再触发重建。这里按节拍调用
+        # ControlManager.recover_control()，连续失败后升级重启模拟器，
+        # 避免旧实现一直被动等到 10 分钟预算耗尽。
+        active_attempts = 0
+        last_active_at = 0.0
+        restart_attempted = False
+
+        def _active_control_reconnect() -> None:
+            nonlocal active_attempts, last_active_at, restart_attempted
+            now = time.monotonic()
+            if now - last_active_at < CONTROL_ACTIVE_RECONNECT_INTERVAL:
+                return
+            last_active_at = now
+            try:
+                if self._shutdown_pending():
+                    return
+            except Exception:
+                pass
+            device = self.device
+            if device is None:
+                return
+            manager = getattr(device, "control_manager", None)
+            current_serial = resolve_control_serial(device) or serial
+            try:
+                snap = control_health.snapshot(current_serial)
+                if snap.ok and manager is not None and bool(getattr(manager, "ready", False)):
+                    return
+            except Exception as e:
+                self.logger.debug("[恢复] 主动重连前读取健康状态失败: %s", e)
+
+            active_attempts += 1
+            self.logger.warning(
+                "[恢复] 主动重建输入通道（第 %d 次，串口=%s）",
+                active_attempts, serial_text)
+            recovered = False
+            try:
+                recover = getattr(manager, "recover_control", None)
+                if not callable(recover):
+                    # 生产 ControlManager 一定提供该入口；测试/旧替身没有时
+                    # 不要退回 device.reconnect()（会重建截图实例并连真实 ADB），
+                    # 只依靠等待/状态总线，避免把测试拖成设备探测。
+                    return
+                recovered = bool(recover())
+            except Exception as e:
+                self.logger.warning("[恢复] 主动重建输入通道异常: %s", e)
+            if recovered:
+                self.logger.info("[恢复] 主动重建输入通道成功（第 %d 次）",
+                                 active_attempts)
+                return
+            self.logger.warning(
+                "[恢复] 主动重建输入通道失败（第 %d/%d 次）",
+                active_attempts, CONTROL_ACTIVE_RESTART_AFTER)
+
+            if (not restart_attempted
+                    and active_attempts >= CONTROL_ACTIVE_RESTART_AFTER):
+                restart_attempted = True
+                self.logger.warning(
+                    "[恢复] 主动重连 %d 次仍未恢复，升级为重启模拟器",
+                    active_attempts)
+                try:
+                    if self._restart_emulator():
+                        self.logger.info("[恢复] 重启模拟器后控制通道已恢复")
+                except Exception as e:
+                    self.logger.warning("[恢复] 升级重启模拟器失败: %s", e)
+
         try:
-            return self._machine().wait_control_ready()
+            return self._machine().wait_control_ready(
+                on_poll=_active_control_reconnect)
         except RecoveryBudgetExceeded:
             try:
                 snap = control_health.snapshot(serial)
