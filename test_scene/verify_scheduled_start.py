@@ -383,7 +383,8 @@ class ScheduleDialogTest(unittest.TestCase):
 
         dialog, _ = self._dialog()
         now = QTime.currentTime()
-        delta = now.secsTo(dialog.time_edit.time())
+        target = dialog.time_edit.time()
+        delta = (now.secsTo(target)) % 86400
         self.assertGreaterEqual(delta, 240, "默认应是稍后一点，而不是整点")
         self.assertLessEqual(delta, 400)
 
