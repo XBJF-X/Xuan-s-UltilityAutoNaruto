@@ -1,0 +1,823 @@
+# V18 发布与更新体系重构方案
+
+> 状态：方案稿，待评审后实施  
+> 范围：V18 全新版本；允许大范围重构。V17 旧版本只需要保证用户配置可迁移，其余旧文件不作为兼容目标。  
+> 关联文档：[V18 旧配置迁移与旧文件清理](v18-legacy-config-migration.md)
+
+---
+
+## 1. 目标与结论
+
+### 1.1 保留的既有优势
+
+- 安装包携带 Python / Qt / 原生依赖，避免用户重复下载和现场装依赖；
+- 业务代码可以热更新，补丁发布快；
+- GitHub / Gitee 可作为主要分发源；
+- 已有 `UpdateState`、更新包本地回滚思路可以复用。
+
+### 1.2 需要改变的核心点
+
+当前链路最大的问题不是“热更新”本身，而是：
+
+> 把 GitHub/Gitee 分支上的源码 zipball 当成了生产更新制品，并由后端在运行中直接覆盖自己的代码。
+
+V18 改为：
+
+```text
+安装包 = bootstrap + runtime + 基础 deps + 基础 assets + 初始 app
+更新   = 签名 manifest 驱动的 app / deps / assets 分层制品
+```
+
+- 安装包负责完整环境兜底；
+- app 包负责业务代码；
+- deps 包负责已锁定的依赖；
+- assets 包负责 OCR 模型/场景资源；
+- runtime/Qt/原生库变化走 runtime pack 或安装包；
+- 更新由 launcher 事务式应用，后端只下载、校验、暂存；
+- GitHub / Gitee / 自建服务器只是 manifest 与 artifact 的镜像源。
+
+### 1.3 非目标
+
+- 不在用户机器上执行 `pip install`；
+- 不允许运行时更新 `PySide6` / Python / Qt / 原生 DLL 这类运行时本体；
+- 不保证 V17 旧安装目录结构继续可用；
+- 不把旧日志、旧截图、旧更新包迁移到 V18。
+
+---
+
+## 2. 当前链路盘点
+
+### 2.1 当前安装包
+
+`build/build_release.py` 当前分四步：
+
+```text
+runtime   → build/runtime（便携 Python + site-packages）
+launcher  → build/dist/Xuan（PyInstaller）
+assemble  → build/release（backend + ui + src + runtime + bin）
+inno      → build/out/XuanInstaller_V*.exe
+```
+
+安装内容大致：
+
+```text
+Xuan.exe
+_internal/venv/
+backend/
+ui/
+src/
+bin/ppocrv5/
+```
+
+### 2.2 当前热更新
+
+```text
+check_update()
+  → GitHub/Gitee branches/{branch}
+  → codeload / archive zipball
+  → 下载整个源码仓库
+  → verify_update_integrity()
+  → backup_for_hot_update() → .update_backup
+  → 后端运行时直接覆盖 backend/、ui/、src/
+  → verify_replaced_files()
+  → version.json / _build_info.py
+  → log/restart_request.json
+  → launcher 重启
+```
+
+### 2.3 当前大更新
+
+```text
+check_full_update()
+  → Release latest + installer asset
+  → 下载到 log/pending_update/
+  → log/restart_request.json(mode=full)
+  → launcher 启动 Inno Setup 静默安装
+```
+
+### 2.4 当前状态文件
+
+| 文件 | 现状问题 |
+|---|---|
+| `_version.py` | 客户端版本 |
+| `version.json` | 代码 SHA/分支 |
+| `_build_info.py` | 构建快照 |
+| `MIN_RELEASE_TAG` | 依赖最低版本，只能粗粒度拦截 |
+| `.update_tmp/` | 下载/解压临时目录 |
+| `.update_backup/` | 热更新前备份 |
+| `update_packages/` | 本地回滚包 |
+| `log/restart_request.json` | 重启请求 |
+| `log/pending_update/` | 大更新安装包暂存 |
+
+没有统一的安装事实源，也没有事务 ID。
+
+---
+
+## 3. 目标架构
+
+### 3.1 安装目录
+
+```text
+Xuan/
+  Xuan.exe                       # bootstrap：启动、迁移、更新事务、回滚
+  _internal/                     # bootstrap 自身的 PyInstaller 运行时
+
+  runtime/                       # 安装包管理的运行时
+    python/                      # 便携 Python + 标准库
+    pyside6/                     # Qt 运行时
+    native/                      # ABI 绑定的原生库
+
+  app/
+    versions/
+      app-0.19.0/                # 一版应用代码：backend/ ui/ src/Default*.json
+      app-0.19.1/
+    # 不做 symlink；活跃版本记录在 state/install.json
+
+  deps/
+    versions/
+      deps-cp312-win_amd64-<hash>/
+    # 不做 symlink；活跃版本记录在 state/install.json
+
+  assets/
+    versions/
+      assets-<hash>/
+        ppocrv5/
+    # 活跃 assets 同样由 state/install.json 指向
+
+  data/
+    config/
+      Config_*.json
+    setting.ini
+    database.db
+    log/
+    screenshots/
+
+  state/
+    install.json                 # 当前安装唯一事实源
+    update.json                  # 当前更新事务
+    sources.json                 # 更新源缓存/优先级
+    migration.json               # 旧版本迁移记录
+
+  cache/
+    manifests/
+    packages/
+    staging/
+```
+
+说明：
+
+- 用户数据全部在 `data/`；
+- app/deps/assets 通过 `state/install.json` 的 active 指针选择，不依赖 symlink；
+- 启动时 launcher 按指针设置：
+  - `XUAN_APP_DIR`
+  - `XUAN_DEPS_DIR`
+  - `XUAN_ASSETS_DIR`
+  - `XUAN_DATA_DIR`
+  - `XUAN_STATE_DIR`
+  - `XUAN_CACHE_DIR`
+- 后端/UI 只通过 `backend/runtime/app_paths.py` 读这些路径，不直接拼安装根。
+
+### 3.2 过渡兼容
+
+如果 V18 第一版不想一次性把 app 改成版本化目录，也可以先做：
+
+```text
+Xuan/
+  app/current/          # 当前 app（仍可直接存放 backend/ui）
+  state/                # 新状态目录
+  cache/                # 下载/暂存
+  data/                 # 新数据目录
+```
+
+第一阶段先解决：
+
+- 签名 manifest；
+- 后端只暂存；
+- launcher 事务应用；
+- 数据目录分离。
+
+第二阶段再做 app/deps 的版本化 slot 与瞬时回滚。
+
+---
+
+## 4. 制品模型
+
+### 4.1 制品类型
+
+| 类型 | 内容 | 更新方式 | 是否重启 |
+|---|---|---|---|
+| `app` | `backend/`、`ui/`、`src/Default*.json` | 应用内更新 | 是 |
+| `deps` | 锁定版本、目标 ABI 的已完成依赖树 | 应用内更新 | 是 |
+| `assets` | OCR 模型、场景资源 | 应用内更新 | 是/视资源 |
+| `runtime` | Python、Qt、原生 DLL | runtime pack 或安装包 | 是 |
+| `installer` | 完整 Inno Setup 安装包 | 大版本/兜底 | 是 |
+
+**app 包使用 allowlist，不用 exclude list。**
+
+允许打包：
+
+```text
+backend/**
+ui/**
+src/DefaultConfig.json
+src/DefaultSetting.ini
+```
+
+禁止打包：
+
+```text
+data/
+config/
+log/
+setting.ini
+database.db
+cache/
+state/
+```
+
+---
+
+## 5. Release Manifest
+
+### 5.1 静态 manifest
+
+每个 channel 一份 `latest.json`：
+
+```json
+{
+  "schema": 1,
+  "channel": "stable",
+  "release": {
+    "version": "0.19.0",
+    "commit": "a1b2c3d",
+    "published_at": "2026-12-14T12:00:00+08:00",
+    "min_launcher": "0.19.0",
+    "min_runtime": "cp312-win-x64-2026.12",
+    "requires_installer": false
+  },
+  "artifacts": {
+    "app": {
+      "id": "app-0.19.0-a1b2c3d",
+      "sha256": "....",
+      "size": 1234567,
+      "urls": [
+        "https://github.com/.../releases/download/v0.19.0/app-0.19.0-a1b2c3d.zip",
+        "https://gitee.com/.../releases/download/v0.19.0/app-0.19.0-a1b2c3d.zip"
+      ]
+    },
+    "deps": {
+      "id": "deps-cp312-win_amd64-<lockhash>",
+      "sha256": "....",
+      "size": 23456789,
+      "urls": ["..."]
+    },
+    "assets": {
+      "id": "assets-<hash>",
+      "sha256": "....",
+      "size": 12345678,
+      "urls": ["..."]
+    }
+  },
+  "installer": {
+    "version": "0.19.0",
+    "sha256": "....",
+    "urls": ["..."]
+  },
+  "rollout": {
+    "percent": 100,
+    "blocked_versions": []
+  }
+}
+```
+
+### 5.2 签名
+
+manifest 使用 **Ed25519 分离签名**：
+
+```json
+{
+  "payload": { ... },
+  "signature": "base64...",
+  "key_id": "release-2026"
+}
+```
+
+- 公钥固化在 `launcher.py` / `Xuan.exe` bootstrap 中；
+- 支持多个 `key_id`，便于轮换；
+- launcher 在应用任何更新前必须验签；
+- backend 可以辅助验签，但最终安全边界在 launcher；
+- 安装包可选增加 Windows Authenticode 签名。
+
+### 5.3 强制校验
+
+1. manifest 签名不通过 → 完全拒绝；
+2. artifact SHA256 不匹配 → 不暂存；
+3. zip 解压前检查路径安全；
+4. 禁止绝对路径 / `..` / 符号链接 / 设备文件；
+5. 限制文件数量、单文件大小、总解压大小；
+6. manifest 带 `expires_at` 或版本单调性，防重放旧版本；
+7. 回滚只使用本地已验签的上一版 slot，不下载任意旧 manifest。
+
+---
+
+## 6. 更新事务
+
+### 6.1 角色
+
+| 角色 | 职责 |
+|---|---|
+| UI | 检查更新、显示进度、触发下载/应用 |
+| backend `UpdateService` | 拉 manifest、验签、下载、校验、暂存、写事务状态 |
+| launcher `UpdateAgent` | 关闭进程、应用暂存、切换 slot、回滚、启动 |
+| `state/` | 唯一持久化事实源 |
+
+**后端绝不直接覆盖运行中的安装文件。**
+
+### 6.2 流程
+
+```text
+1. UI → POST /api/update/check
+2. UpdateService 拉取签名 manifest
+3. 生成计划：
+   - 当前 launcher/runtime 是否满足要求？
+   - 需要 app / deps / assets / installer 哪些制品？
+4. 下载到 cache/staging/<txn>/
+5. 校验签名、SHA256、路径安全
+6. 写 state/update.json：phase=staged
+7. launcher 监听到 staged：
+   - 关闭 UI
+   - 优雅停止 backend
+   - 校验 staging
+   - 创建事务 journal
+   - 切换 app/deps/assets active 指针（或写入新 slot）
+   - 更新 state/install.json
+   - 启动新版本
+8. 启动健康检查：
+   - backend /api/ready
+   - 配置可加载
+   - UI 可打开
+   失败 → 自动切回上一 slot
+9. state/update.json：done / failed / rolled_back
+```
+
+### 6.3 状态文件
+
+`state/install.json`：
+
+```json
+{
+  "schema": 1,
+  "install_id": "uuid",
+  "installer": { "version": "0.19.0" },
+  "runtime": { "id": "cp312-win-x64-2026.12", "abi": "cp312-win_amd64" },
+  "app": {
+    "version": "0.19.0",
+    "commit": "a1b2c3d",
+    "channel": "stable",
+    "slot": "app-0.19.0"
+  },
+  "deps": {
+    "id": "deps-cp312-win_amd64-<hash>",
+    "slot": "deps-..."
+  },
+  "assets": {
+    "id": "assets-<hash>",
+    "slot": "assets-..."
+  },
+  "migrated_from_v17": true,
+  "updated_at": "2026-12-14T12:00:00+08:00"
+}
+```
+
+`state/update.json`：
+
+```json
+{
+  "txn": "uuid",
+  "phase": "idle|checking|downloading|staged|applying|verifying|done|failed|rolled_back",
+  "target": {
+    "version": "0.19.0",
+    "channel": "stable",
+    "app": "app-0.19.0-...",
+    "deps": "deps-..."
+  },
+  "manifest_sha256": "...",
+  "staged_dir": "cache/staging/<txn>",
+  "error": "",
+  "updated_at": "..."
+}
+```
+
+### 6.4 更新状态机
+
+```text
+IDLE
+  → CHECKING
+  → DOWNLOADING
+  → STAGED
+  → APPLYING
+  → VERIFYING
+  → DONE
+
+任一步失败：
+  → ERROR → rollback → ROLLED_BACK
+```
+
+- 只有一个 updater 实例；
+- `state/update.json` 原子写；
+- launcher 启动时检查 `applying`，做崩溃恢复；
+- 旧 `.update_tmp`、`.update_backup`、`log/restart_request.json` 全部淘汰。
+
+---
+
+## 7. 应用内依赖更新
+
+### 7.1 原则
+
+- 不在用户机器上 `pip install`；
+- 依赖包必须在 CI 预构建；
+- 只允许与 app/runtime 兼容的 deps 组合；
+- 依赖和 app 成对更新、成对回滚；
+- 原生运行时（Qt/Python/onnxruntime-directml 等）走 runtime/installer。
+
+### 7.2 锁文件
+
+当前 `backend/requirements.txt` 只有版本，没有哈希。V18 改为：
+
+```text
+backend/requirements.txt     # 人才可读的高层依赖
+backend/requirements.lock    # 精确版本 + sha256 + python/platform
+requirements-dev.txt         # 开发/构建依赖
+```
+
+或使用 `uv.lock`。
+
+锁文件必须记录：
+
+- 包名、版本；
+- wheel 文件名；
+- sha256；
+- Python ABI（`cp312`）；
+- 平台（`win_amd64`）；
+- 依赖来源（PyPI / Git / 本地 wheel）。
+
+### 7.3 deps pack 格式
+
+```text
+deps-cp312-win_amd64-<hash>/
+  deps.json
+  Lib/site-packages/...
+```
+
+`deps.json`：
+
+```json
+{
+  "schema": 1,
+  "id": "deps-cp312-win_amd64-<hash>",
+  "python": "3.12",
+  "abi": "cp312-win_amd64",
+  "packages": [
+    {"name": "fastapi", "version": "0.139.2", "sha256": "..."}
+  ],
+  "lock_hash": "..."
+}
+```
+
+### 7.4 构建方式
+
+CI 中执行：
+
+```text
+uv pip install --target staging/deps \
+  --python-version 3.12 \
+  --only-binary=:all: \
+  --platform win_amd64
+```
+
+或：
+
+```text
+pip download --only-binary=:all: --platform win_amd64 \
+  --python-version 3.12 -d wheelhouse
+```
+
+不使用 sdist 现场编译。
+
+### 7.5 启用方式
+
+```text
+deps/versions/<id>/Lib/site-packages
+```
+
+launcher 启动 backend 时设置：
+
+```text
+PYTHONPATH = <app-dir>;<deps-dir>/Lib/site-packages;<runtime>/Lib/site-packages
+```
+
+或者通过 runtime `sitecustomize.py` 读取 `state/install.json` 的 active deps。  
+必须保证 deps 覆盖优先于 runtime 自带的 base 依赖。
+
+### 7.6 依赖验证
+
+切换前在子进程做：
+
+```text
+python -c "import backend.main, ui.main, fastapi, cv2, numpy, onnxruntime ..."
+```
+
+并检查关键版本。
+
+只有：
+
+- 新 deps 可导入；
+- app 可导入；
+- 关键服务可初始化；
+
+才把 `active.deps` 指针切过去。
+
+### 7.7 依赖/app 成对更新
+
+manifest 中声明：
+
+```json
+"compatible": {
+  "app": "0.19.0",
+  "deps": "deps-...",
+  "runtime": "cp312-win-x64-2026.12"
+}
+```
+
+用户不能任意单独升级依赖。  
+app 更新若要求新 deps，则同时下载两者；任一失败都不切换。
+
+### 7.8 依赖分层
+
+| 类型 | 例子 | 处理 |
+|---|---|---|
+| 纯 Python | fastapi、pydantic、requests | deps pack |
+| 小原生 wheel | pywin32、comtypes | deps pack（ABI 一致） |
+| 大型原生库 | PySide6、onnxruntime-directml、OpenCV、numpy | runtime / installer |
+| 模型资源 | OCR 模型、场景资源 | assets pack |
+
+---
+
+## 8. GitHub / Gitee / 自建服务器
+
+### 8.1 源适配器
+
+```python
+class UpdateSource:
+    name: str
+    def fetch_manifest(self, channel: str) -> bytes: ...
+    def fetch_artifact(self, artifact: dict) -> bytes: ...
+```
+
+实现：
+
+```text
+GitHubReleaseSource
+GiteeReleaseSource
+HttpManifestSource    # 自建服务器 / CDN / 对象存储
+```
+
+业务层只依赖 `UpdateSource` 接口。
+
+### 8.2 地址
+
+```text
+GitHub:
+https://github.com/<owner>/<repo>/releases/latest/download/latest.json
+
+Gitee:
+https://gitee.com/<owner>/<repo>/releases/download/<tag>/latest.json
+
+自建:
+https://updates.example.com/stable/win-x64/latest.json
+```
+
+优先静态文件，不依赖频繁调用 GitHub/Gitee API。  
+`GithubPAT` 只作为 GitHub API 兜底，不再是主流程必需项。
+
+### 8.3 回退
+
+```text
+auto 顺序：
+  自建（若配置）
+  → GitHub
+  → Gitee
+```
+
+- 每个源独立超时；
+- HTML 验证页、限流、404 自动降级；
+- manifest 与 artifact 可来自不同源，但哈希必须一致；
+- 自建服务器只需静态文件服务，后续可加鉴权/灰度。
+
+---
+
+## 9. 发布与 CI
+
+### 9.1 新增 workflow
+
+新增 `.github/workflows/release.yml`：
+
+触发：
+
+- `push tag v*`
+- `workflow_dispatch`（dev/beta）
+
+步骤：
+
+```text
+1. 运行回归
+2. 构建 runtime
+3. 构建 launcher
+4. 构建 app pack
+5. 构建 deps pack
+6. 构建 assets pack
+7. 构建完整安装包
+8. 生成 manifest + SHA256
+9. 签名 manifest
+10. 上传 GitHub Release / Gitee Release / 自建源
+```
+
+### 9.2 构建约束
+
+- 确定性 zip：固定时间戳、排序；
+- 每个 artifact 有独立 SHA256；
+- manifest 单独签名；
+- 安装包建议 Authenticode 签名；
+- Gitee 作为镜像，资产内容与 GitHub 一致；
+- 自建源通过 rsync/S3 同步同一组文件；
+- 保留上一版本 artifact 供回滚。
+
+### 9.3 发布红线
+
+`git push`、远端 tag、Release 上传仍由你执行或显式授权。  
+CI 只负责构建和生成待发布产物；是否自动上传按你的发布流程决定。
+
+---
+
+## 10. API / UI 设计
+
+### 10.1 后端 API
+
+建议：
+
+```text
+GET  /api/update/manifest?channel=stable
+POST /api/update/check
+POST /api/update/stage
+GET  /api/update/status
+POST /api/update/apply       # 写 state/update.json 请求，launcher 执行
+POST /api/update/rollback
+GET  /api/update/sources
+PUT  /api/update/sources
+```
+
+旧 `/api/utils/check-update`、`apply-update`、`apply-release-update` 在 V18 可删除；  
+如需与 V17 共用一段时间，只保留只读兼容 shim。
+
+### 10.2 UI
+
+`ui/dialogs/update.py` 重新设计：
+
+- 显示当前 app/deps/runtime 版本；
+- 支持的更新类型：应用更新 / 依赖更新 / 完整安装包；
+- 显示下载大小、签名状态、来源；
+- 更新失败显示可回滚版本；
+- 通道选择：stable / beta / dev（开发者）。
+
+---
+
+## 11. 安全设计
+
+必须做到：
+
+1. manifest Ed25519 验签；
+2. artifact SHA256 校验；
+3. 安装包 Authenticode（推荐）；
+4. zip 路径穿越/符号链接防护；
+5. 解压大小限制与磁盘空间检查；
+6. launcher 最终验签；
+7. 禁止远程降级，除非用户明确回滚到本地包；
+8. `GithubPAT` 永不进入日志/接口响应；
+9. 更新日志中不记录 token、敏感配置；
+10. 旧版本清理只允许在旧安装根目录内，使用 allowlist。
+
+---
+
+## 12. 代码重构映射
+
+| 当前 | V18 目标 |
+|---|---|
+| `backend/services/update_service.py` | 拆分为 `update/sources.py`、`manifest.py`、`downloader.py`、`stager.py`、`apply.py`、`legacy.py` |
+| `backend/services/update_packages.py` | `cache/packages` + 内容寻址存储 |
+| `backend/services/rollback_service.py` | 切换 app/deps slot；保留独立灾难回滚能力 |
+| `backend/core/update_state.py` | 保留为 UI 运行时状态 |
+| `launcher.py` | 拆出 `UpdateAgent`、`FirstRunMigrator`、`LegacyCleanup` |
+| `version.json` | 迁移到 `state/install.json`，短期兼容读 |
+| `_build_info.py` | 由 `state/install.json` 生成 |
+| `MIN_RELEASE_TAG` | 删除，由 manifest `requires` 替代 |
+| `.update_tmp` / `.update_backup` | `cache/staging/` + `backups/<txn>` 或 slot |
+| `log/restart_request.json` | 删除，统一走 `state/update.json` |
+| `log/pending_update/` | 删除，安装包放 `cache/staging/<txn>/installer` |
+| `update_packages/` | `cache/packages/` |
+| `backend/runtime/paths.py` | 新增 `app_paths.py`，区分 app/data/state/cache/deps |
+| `build/build_release.py` | 增加 app-pack / deps-pack / manifest / sign 步骤 |
+| `.github/workflows/` | 增加 `release.yml` |
+| `scripts/release_check.py` | 增加 manifest/lock/签名检查 |
+| `ui/dialogs/update.py` | 分层更新 UI |
+
+---
+
+## 13. 实施阶段
+
+### Phase 0：基础与兼容桥
+
+- 新增 `state/`、`cache/`、`data/` 路径抽象；
+- 定义 manifest schema、签名工具、artifact 构建；
+- CI 生成 app/deps 制品，但 V18 客户端暂不启用自动应用；
+- 保留 V17 配置迁移读取。
+
+交付：
+
+- `app_paths.py`；
+- `manifest.py` / `manifest.schema.json`；
+- `build_release.py` 新产物；
+- `release.yml` 草案；
+- 配置迁移模块与测试。
+
+### Phase 1：事务式 app 热更新
+
+- backend 只下载/暂存；
+- launcher 事务应用；
+- app slot 切换；
+- 启动健康检查与回滚；
+- 旧 branch zip 更新仅作为兼容读取，逐步关闭。
+
+### Phase 2：应用内依赖更新
+
+- requirements lock/wheelhouse；
+- deps pack 构建；
+- deps overlay 与 ABI 校验；
+- app/deps 成对更新与回滚；
+- 原生运行时仍走安装包。
+
+### Phase 3：运行时、自建源、灰度
+
+- runtime pack 或安装包更新；
+- GitHub/Gitee/自建源统一适配；
+- channel / rollout / blocked_versions；
+- 版本化 app/deps/assets 全部启用。
+
+### Phase 4：清理旧链路
+
+- 删除 `MIN_RELEASE_TAG`；
+- 删除 branch zip updater；
+- 删除 `restart_request` / `pending_update` / `.update_*`；
+- 删除 V17 兼容 API；
+- 迁移文档与发布检查单更新。
+
+---
+
+## 14. 验收清单
+
+- [ ] V18 能读取旧版 `config/Config_*.json` 与 `setting.ini`；
+- [ ] 旧配置迁移后任务顺序、任务参数、下次执行时间、键位、二级密码保留；
+- [ ] 旧配置迁移失败时不删除旧文件，并给出可恢复提示；
+- [ ] 更新下载只写 `cache/`，不在 backend 运行中覆盖安装文件；
+- [ ] launcher 能完成事务应用、健康检查和 slot 回滚；
+- [ ] manifest 签名、artifact SHA256、路径穿越防护通过测试；
+- [ ] deps pack 可更新、可回滚，且不会越权更新运行时；
+- [ ] GitHub / Gitee / 自建源可互相回退；
+- [ ] 所有清理操作限制在 Xuan 安装根目录内；
+- [ ] `test_scene/_run_verify_batch.py` 全量 PASS；
+- [ ] V18 安装包可完整离线安装并启动。
+
+---
+
+## 15. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 旧配置迁移丢失任务状态 | 原始文件全量备份 + 迁移后逐项校验 + 失败不清理 |
+| 更新中断导致半新半旧 | 下载/暂存/应用三阶段 + 事务 journal + slot 回滚 |
+| GitHub/Gitee 限流或验证页 | 静态 manifest + 多源回退 + 自建源 |
+| 依赖 ABI 不匹配 | deps lock 固定 cp312-win_amd64；启动前 import 冒烟 |
+| 旧安装残留占用空间 | 迁移成功后按 allowlist 清理旧程序文件，保留迁移备份 |
+| 清理误删用户文件 | 路径 resolve + `is_relative_to` + allowlist + 不递归扫描磁盘 |
+| 签名密钥泄露 | 离线签名/CI secret + key_id 轮换机制 |
+| 自建服务器不可靠 | GitHub/Gitee 仍作为 fallback，不变成单点 |
+
+---
+
+## 16. 推荐落地顺序
+
+1. **先做配置迁移 + 路径抽象 + state/cache 目录**；
+2. **再做签名 manifest + staging + launcher 事务应用**；
+3. **再做 app slot 和回滚**；
+4. **最后做 deps pack 与自建源/灰度**。
+
+不要第一步就改依赖更新；先把“更新过程中不碰运行中的安装文件”和“配置不丢失”做稳，收益最大、风险最低。
