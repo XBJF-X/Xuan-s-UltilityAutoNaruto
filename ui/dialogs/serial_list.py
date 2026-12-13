@@ -32,6 +32,8 @@ class SerialListDialog(DenseDialog):
         self.resize(px(420), px(380))
         self.config_id = config_id
         self._http = http
+        self._loading = False
+        self._current = normalize_serial(current)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(14), px(16), px(14))
@@ -84,10 +86,34 @@ class SerialListDialog(DenseDialog):
         self.set_serials(serials, current)
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
+            self._http.failed.connect(self._on_http_failed)
         self._refresh_ok_state()
 
     # ---------------------------------------------------------------- 数据
+    def set_loading(self, message: str = "正在获取串口列表…") -> None:
+        """请求进行中：列表显示获取中，而不是先显示 1 个再跳成 4 个。"""
+        self._loading = True
+        self.list.clear()
+        item = QListWidgetItem(message)
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        self.list.addItem(item)
+        self.ok_btn.setEnabled(False)
+        self.status.setText(message)
+
+    def _on_http_failed(self, path: str, err: str) -> None:
+        route = path.split("?")[0]
+        if not route.endswith("/serial-list"):
+            return
+        self._loading = False
+        self.list.clear()
+        item = QListWidgetItem("串口列表获取失败")
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        self.list.addItem(item)
+        self.status.setText(f"获取串口列表失败：{err}；可在上方手动输入串口")
+        self._refresh_ok_state()
+
     def set_serials(self, serials: list[str], current: str = "") -> None:
+        self._loading = False
         self.list.clear()
         for serial in serials or []:
             item = QListWidgetItem(str(serial))
@@ -134,6 +160,8 @@ class SerialListDialog(DenseDialog):
         manual = normalize_serial(self.manual.text())
         if manual:
             return manual
+        if self._loading:
+            return ""
         item = self.list.currentItem()
         return item.text() if item is not None else ""
 
@@ -143,13 +171,16 @@ class SerialListDialog(DenseDialog):
             return
         self.status.setText("正在重启 ADB…")
         self.restart_btn.setEnabled(False)
+        self.set_loading("正在重启 ADB 并刷新串口列表…")
         self._http.post(f"/api/device/{self.config_id}/adb-restart", timeout=60.0)
 
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
         if route.endswith("/serial-list"):
             serials = [str(x) for x in (data or {}).get("serials") or []]
-            self.set_serials(serials, self.selected())
+            current = self.selected() or self._current
+            self._current = ""
+            self.set_serials(serials, current)
             self.status.setText(f"发现 {len(serials)} 个串口")
             return
         if not route.endswith("/adb-restart"):

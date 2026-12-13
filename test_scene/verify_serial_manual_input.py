@@ -148,14 +148,28 @@ class SerialDialogManualInputTest(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_loading_state_before_serial_list_response(self):
+        dialog = self._dialog()
+        try:
+            dialog.set_loading("正在获取串口列表…")
+            self.assertEqual(dialog.list.count(), 1)
+            self.assertIn("获取", dialog.list.item(0).text())
+            self.assertFalse(dialog.ok_btn.isEnabled())
+            self.assertEqual(dialog.selected(), "",
+                             "获取中不能把占位项当串口")
+        finally:
+            dialog.deleteLater()
+
     def test_serial_list_response_refreshes_dialog(self):
         dialog = self._dialog()
         try:
+            dialog.set_loading()
             dialog._on_json("/api/device/Config_1/serial-list",
                             {"serials": ["emulator-5554", "emulator-5560"]})
             self.assertEqual(dialog.list.count(), 2)
             self.assertEqual(dialog.list.item(1).text(), "emulator-5560")
             self.assertIn("2 个串口", dialog.status.text())
+            self.assertTrue(dialog.ok_btn.isEnabled())
         finally:
             dialog.deleteLater()
 

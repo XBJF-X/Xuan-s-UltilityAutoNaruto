@@ -472,12 +472,12 @@ class ConfigSettingsPage(QWidget):
             return
         from ui.dialogs.serial_list import SerialListDialog
 
-        dialog = SerialListDialog(self.config_id, self._serials, self._http,
+        # 不要先把缓存里的“当前串口”当列表打开：请求返回前应显示“获取中”，
+        # 否则用户会看到 1 个串口突然跳成 4 个。当前串口只用于响应后的选中。
+        dialog = SerialListDialog(self.config_id, [], self._http,
                                   self.serial.currentText(), self)
-        # 对话框打开时主动刷新一次 ADB 列表；旧实现只把配置里的当前串口塞进
-        # 列表（从未请求 /serial-list），于是表现为"设备启动了但列表没设备"。
         if self._http is not None:
-            dialog.status.setText("正在刷新串口列表…")
+            dialog.set_loading("正在获取串口列表…")
             self._http.get(
                 f"/api/device/{self.config_id}/serial-list", timeout=20.0)
         if dialog.exec() == dialog.DialogCode.Accepted:
