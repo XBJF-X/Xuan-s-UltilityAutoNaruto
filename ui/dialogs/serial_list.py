@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 from ui.resources.theme import px
+from ui.serial_format import normalize_serial, serial_error
 from ui.widgets.common import text_button
 from ui.widgets.controls import DenseDialog
 
@@ -38,12 +40,26 @@ class SerialListDialog(DenseDialog):
         title = QLabel("选择串口")
         title.setProperty("role", "title")
         root.addWidget(title)
-        hint = QLabel("当前连接的 adb 设备；找不到就先启动模拟器，或点下面的「重启 ADB」")
+        hint = QLabel("当前连接的 adb 设备；列表里没有时可在下方手动输入，"
+                      "或点「重启 ADB」")
         hint.setProperty("role", "tertiary")
         hint.setWordWrap(True)
         root.addWidget(hint)
 
+        self.manual = QLineEdit()
+        self.manual.setPlaceholderText(
+            "手动输入：emulator-5560 或 127.0.0.1:16384")
+        self.manual.textChanged.connect(self._on_manual_changed)
+        self.manual.returnPressed.connect(self._confirm)
+        root.addWidget(self.manual)
+        self.manual_error = QLabel("")
+        self.manual_error.setProperty("role", "error_text")
+        self.manual_error.setWordWrap(True)
+        self.manual_error.setVisible(False)
+        root.addWidget(self.manual_error)
+
         self.list = QListWidget()
+        self.list.itemClicked.connect(lambda _item: self._clear_manual())
         self.list.itemDoubleClicked.connect(lambda _i: self._confirm())
         root.addWidget(self.list, 1)
 
@@ -68,6 +84,7 @@ class SerialListDialog(DenseDialog):
         self.set_serials(serials, current)
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
+        self._refresh_ok_state()
 
     # ---------------------------------------------------------------- 数据
     def set_serials(self, serials: list[str], current: str = "") -> None:
@@ -79,11 +96,44 @@ class SerialListDialog(DenseDialog):
                 self.list.setCurrentItem(item)
         if self.list.count() and self.list.currentRow() < 0:
             self.list.setCurrentRow(0)
-        self.ok_btn.setEnabled(bool(self.list.count()))
-        if not self.list.count():
-            self.status.setText("没有找到设备：请先启动模拟器，或点「重启 ADB」再试")
+        self._refresh_ok_state()
+        if not self.list.count() and not normalize_serial(self.manual.text()):
+            self.status.setText("没有找到设备：请先启动模拟器、重启 ADB，或在下方手动输入串口")
+
+    def _on_manual_changed(self, text: str) -> None:
+        fixed = normalize_serial(text)
+        if fixed != text:
+            self.manual.blockSignals(True)
+            try:
+                pos = self.manual.cursorPosition()
+                self.manual.setText(fixed)
+                self.manual.setCursorPosition(
+                    max(0, pos + len(fixed) - len(text)))
+            finally:
+                self.manual.blockSignals(False)
+        error = serial_error(fixed)
+        self.manual_error.setText(error)
+        self.manual_error.setVisible(bool(error))
+        self._refresh_ok_state()
+
+    def _clear_manual(self) -> None:
+        if self.manual.text():
+            self.manual.clear()
+
+    def _refresh_ok_state(self) -> None:
+        manual = normalize_serial(self.manual.text())
+        self.ok_btn.setEnabled(bool(manual or self.list.count()))
+        if manual:
+            error = serial_error(manual)
+            if error:
+                self.status.setText("手动输入的串口格式不正确，请修正后再确定")
+            else:
+                self.status.setText("将使用手动输入的串口：" + manual)
 
     def selected(self) -> str:
+        manual = normalize_serial(self.manual.text())
+        if manual:
+            return manual
         item = self.list.currentItem()
         return item.text() if item is not None else ""
 
@@ -96,7 +146,13 @@ class SerialListDialog(DenseDialog):
         self._http.post(f"/api/device/{self.config_id}/adb-restart", timeout=60.0)
 
     def _on_json(self, path: str, data) -> None:
-        if not path.split("?")[0].endswith("/adb-restart"):
+        route = path.split("?")[0]
+        if route.endswith("/serial-list"):
+            serials = [str(x) for x in (data or {}).get("serials") or []]
+            self.set_serials(serials, self.selected())
+            self.status.setText(f"发现 {len(serials)} 个串口")
+            return
+        if not route.endswith("/adb-restart"):
             return
         self.restart_btn.setEnabled(True)
         serials = [str(x) for x in (data or {}).get("serials") or []]
@@ -104,8 +160,17 @@ class SerialListDialog(DenseDialog):
         self.status.setText(f"ADB 已重启，发现 {len(serials)} 个设备")
 
     def _confirm(self) -> None:
+        manual = normalize_serial(self.manual.text())
+        if manual:
+            error = serial_error(manual)
+            if error:
+                self.manual_error.setText(error)
+                self.manual_error.setVisible(True)
+                self.status.setText("串口格式不正确，请修正后再确定")
+                return
         value = self.selected()
         if not value:
+            self.status.setText("请选择列表中的设备，或手动输入串口")
             return
         self.chosen.emit(value)
         self.accept()

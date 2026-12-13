@@ -248,7 +248,8 @@ class PrecheckClassificationTest(unittest.TestCase):
     def _precheck(self, serials, mode=2, serial="emulator-5560"):
         from backend.api import scheduler as sched_api
         cfg = _FakeCfg({"串口": serial, "截图模式": mode})
-        with mock.patch("backend.api.device.get_adb_serials", lambda: list(serials)), \
+        with mock.patch("backend.api.device.get_adb_serials",
+                        lambda **kwargs: list(serials)), \
                 mock.patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
                            lambda *a, **k: False):
             return sched_api._precheck_serial(cfg)

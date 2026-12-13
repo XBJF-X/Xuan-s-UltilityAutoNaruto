@@ -171,6 +171,7 @@ QLabel#BrandText { font-size: 23px; font-weight: bold; }
 QLabel[role="title"] { font-size: 17px; font-weight: 600; }
 QLabel[role="secondary"] { color: %(text_secondary)s; }
 QLabel[role="tertiary"] { color: %(text_tertiary)s; font-size: 13px; }
+QLabel[role="error_text"] { color: %(danger)s; font-size: 12px; }
 QLabel[role="section"] { color: %(text_secondary)s; font-weight: 600; font-size: 14px; }
 /* 面板标题（任务分类 / 任务队列 / 日志标题）：比正文大一号、加粗 */
 QLabel[role="panel_title"] { color: %(text)s; font-weight: 700; font-size: 16px; }

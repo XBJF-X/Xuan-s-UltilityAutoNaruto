@@ -21,11 +21,9 @@
 
 from __future__ import annotations
 
-import re
-
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QAbstractItemView, QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QProgressBar, QScrollArea, QVBoxLayout, QWidget,
 )
 
@@ -35,8 +33,10 @@ from ui.widgets.common import (
 )
 from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.spin import NoWheelSpinBox
-
-SERIAL_RE = re.compile(r"^((\d{1,3}\.){3}\d{1,3}:\d+$|emulator-\d+$)", re.IGNORECASE)
+from ui.serial_format import (
+    SERIAL_RE, normalize_serial as normalize_serial_value,
+    serial_error,
+)
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
 #: 配置级“结束后执行”：只影响本配置；关闭模拟器包含关闭调度器。
@@ -162,9 +162,12 @@ class ConfigSettingsPage(QWidget):
     def _build_connection(self) -> QFrame:
         panel, form = _panel("连接")
         self.serial = NoWheelComboBox()
-        self.serial.setEditable(False)
+        self.serial.setEditable(True)
+        self.serial.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.serial.lineEdit().setPlaceholderText(
+            "手动输入：emulator-5560 或 127.0.0.1:16384")
         fit_combo(self.serial)
-        current = str(self.fields.get("串口") or "")
+        current = normalize_serial_value(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
         serial_row = QWidget()
         serial_layout = QHBoxLayout(serial_row)
@@ -175,12 +178,21 @@ class ConfigSettingsPage(QWidget):
         pick.clicked.connect(self._open_serial_list)
         serial_layout.addWidget(pick)
         form.addRow(QLabel("串口"), serial_row)
+        self.serial_error = QLabel("")
+        self.serial_error.setProperty("role", "error_text")
+        self.serial_error.setWordWrap(True)
+        self.serial_error.setVisible(False)
+        form.addRow(self.serial_error)
+        self.serial.currentTextChanged.connect(self._on_serial_text_changed)
+        self._validate_serial_inline()
 
         control = QLabel("MiniTouch（唯一可用）")
         form.addRow(QLabel("控制模式"), control)
 
         # 说明文本整行横跨两列（窄列里换行会被裁掉）
-        self.serial_hint = hint_label("点「串口列表」可以查看当前 adb 设备，并重启 ADB")
+        self.serial_hint = hint_label(
+            "可直接手动输入；仅支持 emulator-数字（如 emulator-5560）"
+            "或 127.0.0.1:端口（如 127.0.0.1:16384）")
         form.addRow(self.serial_hint)
         return panel
 
@@ -412,16 +424,47 @@ class ConfigSettingsPage(QWidget):
     # ---------------------------------------------------------------- 动作
     def _fill_serials(self, serials: list[str]) -> None:
         self._serials = [str(x) for x in serials if str(x)]
-        current = self.serial.currentText() if self.serial.count() else ""
-        self.serial.clear()
-        for serial in self._serials:
-            self.serial.addItem(serial)
-        if current and current in self._serials:
-            self.serial.setCurrentText(current)
-        elif self._serials:
-            self.serial.setCurrentIndex(0)
-        elif current:
-            self.serial.addItem(current)      # 保留旧值，别让用户以为被清空了
+        current = normalize_serial_value(
+            self.serial.currentText() if self.serial.count()
+            else self.fields.get("串口") or "")
+        self.serial.blockSignals(True)
+        try:
+            self.serial.clear()
+            for serial in self._serials:
+                self.serial.addItem(serial)
+            if current:
+                # 手动输入值必须保留，不能因为设备列表里没有就清掉。
+                if self.serial.findText(current) < 0:
+                    self.serial.addItem(current)
+                self.serial.setCurrentText(current)
+            elif self._serials:
+                self.serial.setCurrentIndex(0)
+        finally:
+            self.serial.blockSignals(False)
+        self._validate_serial_inline()
+
+    def _on_serial_text_changed(self, text: str) -> None:
+        """输入时自动把全角冒号换成半角，并实时显示格式提示。"""
+        fixed = normalize_serial_value(text)
+        if fixed != text:
+            line = self.serial.lineEdit()
+            if line is not None:
+                pos = line.cursorPosition()
+                self.serial.blockSignals(True)
+                try:
+                    self.serial.setEditText(fixed)
+                    line.setCursorPosition(max(0, pos + len(fixed) - len(text)))
+                finally:
+                    self.serial.blockSignals(False)
+        self._validate_serial_inline(fixed)
+
+    def _validate_serial_inline(self, text: str | None = None) -> bool:
+        value = self.serial.currentText() if text is None else text
+        error = serial_error(value)
+        if hasattr(self, "serial_error"):
+            self.serial_error.setText(error)
+            self.serial_error.setVisible(bool(error))
+        return not error
 
     def _open_serial_list(self) -> None:
         if self._http is None:
@@ -431,6 +474,12 @@ class ConfigSettingsPage(QWidget):
 
         dialog = SerialListDialog(self.config_id, self._serials, self._http,
                                   self.serial.currentText(), self)
+        # 对话框打开时主动刷新一次 ADB 列表；旧实现只把配置里的当前串口塞进
+        # 列表（从未请求 /serial-list），于是表现为"设备启动了但列表没设备"。
+        if self._http is not None:
+            dialog.status.setText("正在刷新串口列表…")
+            self._http.get(
+                f"/api/device/{self.config_id}/serial-list", timeout=20.0)
         if dialog.exec() == dialog.DialogCode.Accepted:
             chosen = dialog.selected()
             if chosen:
@@ -522,6 +571,9 @@ class ConfigSettingsPage(QWidget):
     def _on_save(self) -> None:
         if self._http is None:
             return
+        if not self._validate_serial_inline():
+            self.hint.setText(serial_error(self.serial.currentText()))
+            return
         changes = self.changes()
         if not changes:
             self.hint.setText("没有改动")
@@ -556,9 +608,10 @@ class ConfigSettingsPage(QWidget):
         if mode == MODE_MUMU and self.mumu_index.value() != int(
                 self._original.get("MuMu实例索引") or 0):
             out.append(("MuMu实例索引", self.mumu_index.value()))
-        if self.serial.currentText() and self.serial.currentText() != str(
+        serial_text = normalize_serial_value(self.serial.currentText())
+        if serial_text and serial_text != normalize_serial_value(
                 self._original.get("串口") or ""):
-            out.append(("串口", self.serial.currentText()))
+            out.append(("串口", serial_text))
         if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
             out.append(("扫描间隔", self.scan_interval.value()))
         finish_action = str(self.finish_action.currentData() or "none")
@@ -578,8 +631,10 @@ class ConfigSettingsPage(QWidget):
     @staticmethod
     def validate(changes: list) -> str:
         for key, value in changes:
-            if key == "串口" and not SERIAL_RE.match(str(value)):
-                return "串口格式不正确：应为 emulator-5560 或 127.0.0.1:16384"
+            if key == "串口":
+                error = serial_error(str(value))
+                if error:
+                    return error
             if key == "二级密码" and value and len(str(value)) != 6:
                 return "二级密码必须是六位数字（留空表示没有）"
         return ""

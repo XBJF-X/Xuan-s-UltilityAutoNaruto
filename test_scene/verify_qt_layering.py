@@ -22,7 +22,11 @@ if str(ROOT) not in sys.path:
 UI_DIR = ROOT / "ui"
 CLIENT = UI_DIR / "api" / "client.py"
 #: 用户提示文案里的示例串，不是网络出口（允许名单必须写明理由）
-TEXT_ONLY_ALLOW = {UI_DIR / "views" / "config_page.py"}
+TEXT_ONLY_ALLOW = {
+    UI_DIR / "views" / "config_page.py",
+    UI_DIR / "serial_format.py",          # 用户提示文案里的示例串
+    UI_DIR / "dialogs" / "serial_list.py",  # 手动输入 placeholder
+}
 
 
 def _ui_files():

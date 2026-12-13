@@ -239,7 +239,9 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
                               allow_rescan=False, allow_rescan_when_empty=True)
         except Exception as e:
             _logger.debug(f"adb 就绪等待失败（继续按当前设备列表判断）: {e}")
-        serials = get_adb_serials()
+        # ensure_adb_device 已做过冷启动等待，这里再给一个很短的稳定窗口即可，
+        # 不能把启动预检拖到 3s（串口列表弹窗才需要完整等待）。
+        serials = get_adb_serials(wait_seconds=0.5)
         if serial not in serials:
             from backend.core.legacy.Control.adb_bootstrap import describe_serial_problem
             msg = describe_serial_problem(

@@ -103,24 +103,89 @@ def _capture_frame(config_id: str, cfg=None):
     return frame
 
 
-def get_adb_serials() -> list[str]:
-    """通过 adbutils 获取已连接的 ADB 设备序列号列表"""
+#: adb server 冷启动/多开模拟器扫描需要时间：刚启动时第一批 devices 可能只包含
+#: 部分实例，其余在 0.5~3s 内陆续从 offline 变为 device。这里等待列表稳定后再返回，
+#: 避免"模拟器明明启动了，串口列表却少几个"。
+_ADB_SERIAL_WAIT_SECONDS = 3.0
+_ADB_SERIAL_POLL_SECONDS = 0.25
+#: 全部设备都 device 后还要稳定观察多久，避免 adb server 刚启动时"先返回 2 个、
+#: 其余实例随后才被发现"的中间态被当成最终列表。
+_ADB_SERIAL_SETTLE_SECONDS = 1.0
+
+
+def _wait_adb_serials(fetch_states, wait_seconds: float,
+                      poll_seconds: float,
+                      settle_seconds: float = _ADB_SERIAL_SETTLE_SECONDS
+                      ) -> list[str]:
+    """等待 adb 设备状态稳定并返回在线 serials。
+
+    ``fetch_states`` 必须返回 ``[(serial, state), ...]``。
+    不能只看 adb.device_list()：它只返回当前 online 的实例，adb server 冷启动时
+    其余实例还在 offline，会被直接漏掉（现场两个雷电实例只列出前两个的根因）。
+    这里等所有可见设备都变成 device；若有设备长期 offline，则超时后返回已在线项。
+    """
+    # deadline 从**第一次查询返回后**开始算：adb server 冷启动时第一次
+    # adb.list() 可能自己就阻塞 4s，若从调用开始计时会在拿到第一批设备后
+    # 立刻超时返回，仍然只列出部分实例。
+    deadline: float | None = None
+    last_online: list[str] = []
+    all_ready_since: float | None = None
+    last_count = -1
+    while True:
+        try:
+            rows = list(fetch_states())
+        except Exception:
+            rows = []
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + max(0.0, float(wait_seconds))
+        online = [str(serial) for serial, state in rows if state == "device"]
+        if online:
+            last_online = online
+        all_ready = bool(rows) and all(
+            state == "device" for _serial, state in rows)
+        if all_ready:
+            # 设备数量变化说明 server 还在陆续发现实例，重新开始稳定计时。
+            if len(online) != last_count:
+                last_count = len(online)
+                all_ready_since = now
+            elif (all_ready_since is not None
+                  and now - all_ready_since >= max(
+                      0.0, float(settle_seconds))):
+                return online
+        else:
+            all_ready_since = None
+            last_count = -1
+        if now >= deadline:
+            return last_online
+        time.sleep(max(0.05, float(poll_seconds)))
+
+
+
+
+def get_adb_serials(wait_seconds: float = _ADB_SERIAL_WAIT_SECONDS) -> list[str]:
+    """通过 adbutils 获取已连接的 ADB 设备序列号列表。
+
+    不能只查一次：adb server 冷启动时先返回部分实例，剩余 LD/MuMu 实例
+    0.5~3s 后才上线；旧实现会让串口列表少设备。
+    """
     try:
         from adbutils import adb, AdbError
     except ImportError:
         logger.warning("adbutils 未安装，无法枚举设备")
         return []
+
+    def _fetch_states() -> list[tuple[str, str]]:
+        rows: list[tuple[str, str]] = []
+        # adb.list() 包含 offline/unauthorized 状态；device_list() 会过滤掉它们，
+        # 冷启动时只看 device_list 会少设备。
+        for item in adb.list():
+            rows.append((str(item.serial), str(item.state)))
+        return rows
+
     try:
-        devices = adb.device_list()
-        serials = []
-        for device in devices:
-            try:
-                state = device.get_state()
-            except Exception:
-                state = "unknown"
-            if state == "device":
-                serials.append(device.serial)
-        return serials
+        return _wait_adb_serials(
+            _fetch_states, wait_seconds, _ADB_SERIAL_POLL_SECONDS)
     except AdbError as e:
         logger.error(f"ADB命令执行失败: {e}")
         return []
