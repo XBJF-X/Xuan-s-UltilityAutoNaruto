@@ -51,6 +51,7 @@ class FeedbackDialog(DenseDialog):
         self.config_id = config_id
         self._username = username
         self._dates: list[dict] = []
+        self._screenshots: dict[str, list[str]] = {}
         self._tasks: list[str] = []
         self._log_dir = ""
         self._date_dirs: dict[str, str] = {}
@@ -181,6 +182,10 @@ class FeedbackDialog(DenseDialog):
             return
         self._username = str(data.get("username") or self._username)
         self._dates = list(data.get("dates") or [])
+        self._screenshots = {
+            str(k): [str(x) for x in (v or [])]
+            for k, v in (data.get("screenshots") or {}).items()
+        }
         self._log_dir = str(data.get("log_dir") or "")
         self._date_dirs = {
             str(k): str(v) for k, v in (data.get("date_dirs") or {}).items()
@@ -207,6 +212,9 @@ class FeedbackDialog(DenseDialog):
             if str(item.get("date") or "") == date:
                 tasks = [str(x) for x in item.get("tasks") or []]
                 break
+        if not tasks:
+            # 兼容旧后端/字段缺失：从 screenshots 映射兜底
+            tasks = list(self._screenshots.get(date) or [])
         self._tasks = tasks
         self.tasks.clear()
         if not tasks:

@@ -82,8 +82,23 @@ class MemoryProbe:
         text = (f"[MEM] phase={phase} rss={rss}MB baseline={baseline}MB "
                 f"delta={delta}MB since_last={since_last}MB"
                 + (f" {extra}" if extra else ""))
-        (logger_ or logger).info(text)
+        self._write(text)
         return entry
+
+    @staticmethod
+    def _write(text: str) -> None:
+        """[MEM] 是程序级内存事件，写日期目录下的 System.log，不写配置 Xuan.log。"""
+        try:
+            from backend.log_setup import get_program_file_handler
+            system_logger = logging.getLogger("SystemMonitor.Memory")
+            system_logger.setLevel(logging.INFO)
+            system_logger.propagate = False
+            handler = get_program_file_handler("System.log")
+            if handler not in system_logger.handlers:
+                system_logger.addHandler(handler)
+            system_logger.info(text)
+        except Exception as e:
+            logger.debug("写入程序级 System.log 失败: %s", e)
 
     # ---------------------------------------------------------------- 截图
     def note_screenshot(self, config_id: str = "", *,

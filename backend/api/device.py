@@ -257,13 +257,10 @@ def save_screenshot(config_id: str):
         from datetime import datetime
         import os
 
-        from backend.utils import get_real_path
-
+        from backend.runtime.log_paths import user_screenshot_dir
         username = cfg.get_config("用户名", "unknown") or "unknown"
-        date_str = datetime.now().strftime("%Y-%m-%d")
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        safe_name = username.replace("/", "_").replace("\\", "_")
-        save_dir = os.path.join(get_real_path("log"), safe_name, date_str, "screenshot","用户截图")
+        save_dir = str(user_screenshot_dir(username))
         os.makedirs(save_dir, exist_ok=True)
         filepath = os.path.join(save_dir, f"{ts}.png")
         import cv2

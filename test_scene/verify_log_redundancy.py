@@ -152,10 +152,11 @@ class LogHistorySingleSourceTest(unittest.TestCase):
                 "等待可操作画面（当前：未知场景）")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            date_dir = root / "VerifyUser" / "2026-12-12"
+            date_root = root / "2026-12-12"
+            date_dir = date_root / "VerifyUser"
             date_dir.mkdir(parents=True)
             (date_dir / "Xuan.log").write_text(line + "\n", encoding="utf-8")
-            (root / "Main.log").write_text(line + "\n", encoding="utf-8")
+            (date_root / "Main.log").write_text(line + "\n", encoding="utf-8")
             with mock.patch.object(log_service, "get_real_path",
                                    return_value=str(root)), \
                     mock.patch.object(log_service, "get_config_username",

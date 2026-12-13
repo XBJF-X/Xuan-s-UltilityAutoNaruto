@@ -162,7 +162,7 @@ class SampleAndEventTest(unittest.TestCase):
 
     def _patched(self):
         return [mock.patch.object(sm, "psutil", self.fake),
-                mock.patch.object(sm, "get_config_system_handler", return_value=self.handler)]
+                mock.patch.object(sm, "get_program_file_handler", return_value=self.handler)]
 
     def test_sample_writes_breakdown(self):
         rs.note_ocr(203, 756)

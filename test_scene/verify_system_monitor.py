@@ -182,17 +182,17 @@ class EmitAndDedupeTest(unittest.TestCase):
 
     def test_writes_to_system_handler_only(self):
         with mock.patch.object(sm, "psutil", self.fake), \
-                mock.patch.object(sm, "get_config_system_handler", return_value=self.handler):
+                mock.patch.object(sm, "get_program_file_handler", return_value=self.handler):
             self.monitor.sample("periodic")
-        logger = self.monitor._writers["Config_1"]["logger"]
-        self.assertEqual(logger.handlers, [self.handler])
+        logger = self.monitor._system_logger
+        self.assertIn(self.handler, logger.handlers)
         self.assertFalse(logger.propagate, "System.log 不得传播到 root（不进 Main.log/日志面板）")
         self.assertEqual(len(self.handler.records), 1)
         self.assertIn("tag=periodic", self.handler.records[0].getMessage())
 
     def test_event_dedupe_same_second(self):
         with mock.patch.object(sm, "psutil", self.fake), \
-                mock.patch.object(sm, "get_config_system_handler", return_value=self.handler):
+                mock.patch.object(sm, "get_program_file_handler", return_value=self.handler):
             self.monitor.sample("watchdog:SCENE_STUCK")
             second = self.monitor.sample("watchdog:SCENE_STUCK")
         self.assertEqual(second, {}, "同一秒内的第二次事件快照应被丢弃")
@@ -207,31 +207,33 @@ class EmitAndDedupeTest(unittest.TestCase):
 
 
 class HandlerPairTest(unittest.TestCase):
-    def test_paired_handlers_same_dir_and_created(self):
+    def test_program_system_log_is_separate_from_user_xuan_log(self):
         with tempfile.TemporaryDirectory() as td:
             log_root = Path(td) / "log"
-            with mock.patch.object(log_setup, "get_real_path", return_value=str(log_root)):
+            with mock.patch("backend.runtime.log_paths.log_root", return_value=log_root):
                 xuan, system = log_setup.get_config_log_handlers("verify_user")
-                # 第二次调用必须复用同一对 handler（按路径缓存）
                 xuan2, system2 = log_setup.get_config_log_handlers("verify_user")
-            self.assertIs(xuan, xuan2)
-            self.assertIs(system, system2)
-            self.assertEqual(Path(xuan.baseFilename).parent,
-                             Path(system.baseFilename).parent,
-                             "Xuan.log 与 System.log 必须同目录")
-            self.assertTrue(xuan.baseFilename.endswith("Xuan.log"))
-            self.assertTrue(system.baseFilename.endswith("System.log"))
-            self.assertTrue(Path(xuan.baseFilename).exists(), "Xuan.log 应已创建")
-            self.assertTrue(Path(system.baseFilename).exists(),
-                            "System.log 必须与 Xuan.log 成对创建")
-            self.assertEqual(system.maxBytes, xuan.maxBytes,
-                             "System.log 轮转参数必须与 Xuan.log 一致")
-            self.assertEqual(system.backupCount, xuan.backupCount)
-            self.assertEqual(system.encoding, xuan.encoding)
-            # Windows 下 handler 持有句柄，临时目录删除前必须先 close 再清缓存
-            system.close()
-            xuan.close()
-            log_setup._config_file_handler_cache.clear()
+                self.assertIs(xuan, xuan2)
+                self.assertIs(system, system2)
+                # 触发一次写入，确保文件创建
+                lg = logging.getLogger("verify.xuan")
+                lg.addHandler(xuan)
+                lg.setLevel(logging.DEBUG)
+                lg.propagate = False
+                lg.info("x")
+                lg.removeHandler(xuan)
+                self.assertTrue(any(p.startswith("202") for p in
+                                    Path(xuan.baseFilename).parts))
+                self.assertTrue(str(Path(xuan.baseFilename)).endswith("Xuan.log"))
+                self.assertIn("verify_user", str(Path(xuan.baseFilename)))
+                self.assertEqual(Path(xuan.baseFilename).parent.parent.name,
+                                 Path(system.baseFilename).parent.name)
+                self.assertTrue(Path(system.baseFilename).name == "System.log")
+                self.assertEqual(system.maxBytes, 100 * 1024 * 1024)
+                system.close()
+                xuan.close()
+                log_setup._config_file_handler_cache.clear()
+                log_setup._program_handler_cache.clear()
 
     def test_interval_clamped(self):
         self.assertEqual(sm.SystemMonitor(interval=0).interval,
@@ -239,7 +241,6 @@ class HandlerPairTest(unittest.TestCase):
         self.assertEqual(sm.SystemMonitor(interval="bad").interval,
                          sm.DEFAULT_INTERVAL_SECONDS)
         self.assertEqual(sm.SystemMonitor(interval=60).interval, 60.0)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -353,31 +353,31 @@ class ActiveConfigTest(unittest.TestCase):
         self.monitor.register_writer("Config_2", "user2")
 
     def _emit_once(self, line="hello"):
-        with mock.patch.object(sm, "get_config_system_handler",
-                               side_effect=lambda user: self.h1 if user == "user1" else self.h2):
+        with mock.patch.object(sm, "get_program_file_handler",
+                               return_value=self.h1):
             self.monitor._emit(line)
 
     def test_defaults_to_first_registered(self):
         self.assertEqual(self.monitor.active_config(), "Config_1")
         self._emit_once()
         self.assertEqual(len(self.h1.records), 1)
-        self.assertEqual(len(self.h2.records), 0, "默认只写一份")
+        self.assertEqual(len(self.h2.records), 0)
 
-    def test_set_active_switches_target(self):
+    def test_set_active_switches_metadata_not_file(self):
         self.monitor.set_active("Config_2")
+        self.assertEqual(self.monitor.active_config(), "Config_2")
         self._emit_once()
-        self.assertEqual(len(self.h1.records), 0)
-        self.assertEqual(len(self.h2.records), 1)
+        self.assertEqual(len(self.h1.records), 1, "System.log 程序级只有一份")
 
     def test_unknown_active_ignored(self):
         self.monitor.set_active("Config_404")
-        self.assertEqual(self.monitor.active_config(), "Config_1", "未注册的配置不得成为活跃目标")
+        self.assertEqual(self.monitor.active_config(), "Config_1",
+                         "未注册的配置不得成为活跃目标")
 
     def test_unregister_active_falls_back(self):
         self.monitor.set_active("Config_2")
         self.monitor.unregister_writer("Config_2")
         self.assertEqual(self.monitor.active_config(), "Config_1")
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

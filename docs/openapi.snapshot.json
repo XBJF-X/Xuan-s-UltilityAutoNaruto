@@ -3931,7 +3931,7 @@
     },
     "/api/utils/open-log-dir": {
       "get": {
-        "description": "在系统文件管理器中打开本地日志目录（Windows os.startfile）\n\n- config_id 为空或 __global__：打开 log/ 根目录\n- config_id = Config_N：打开 log/<用户名>/ 下最近含日志的日期目录（YYYY-MM-DD）；\n  无日期目录时退回 log/<用户名>/（不存在则创建），取不到用户名则退回 log/",
+        "description": "在系统文件管理器中打开本地日志目录（Windows os.startfile）\n\n- config_id 为空或 __global__：打开 log/ 根目录\n- config_id = Config_N：打开 log/<日期>/<用户名>/ 中最近的用户目录；\n  不存在则退回 log/",
         "operationId": "open_log_dir_api_utils_open_log_dir_get",
         "parameters": [
           {

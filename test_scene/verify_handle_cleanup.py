@@ -14,12 +14,11 @@
 本脚本钉住修复后的行为：过期日期目录的 handler 引用会被丢弃、但**不 close**
 （同日期/同用户仍可能在被写）；配置删除时摘除写入目标且不影响其他配置。
 """
-import logging
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -30,60 +29,51 @@ from backend.services import system_monitor as sm  # noqa: E402
 
 
 class LogHandlerCacheEvictionTest(unittest.TestCase):
+    """新结构：handler 按用户名/程序名缓存，日期由 DailyFolder handler 切换。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self._saved = dict(log_setup._config_file_handler_cache)
-        log_setup._config_file_handler_cache.clear()
-        self.addCleanup(self._restore)
+        self.addCleanup(self._tmp.cleanup)
+        self._patchers = [
+            mock.patch("backend.runtime.log_paths.log_root",
+                       return_value=self.root),
+        ]
+        for p in self._patchers:
+            p.start()
 
-    def _restore(self):
+    def tearDown(self):
         for handler in log_setup._config_file_handler_cache.values():
             try:
                 handler.close()
             except Exception:
                 pass
+        for handler in log_setup._program_handler_cache.values():
+            try:
+                handler.close()
+            except Exception:
+                pass
         log_setup._config_file_handler_cache.clear()
-        log_setup._config_file_handler_cache.update(self._saved)
-        self._tmp.cleanup()
+        log_setup._program_handler_cache.clear()
+        log_setup._path_handler_cache.clear()
+        for p in self._patchers:
+            p.stop()
 
-    def test_stale_date_dir_dropped_from_cache(self):
-        old_dir = self.root / "user" / "2020-01-01"
-        old_dir.mkdir(parents=True)
-        old_handler = log_setup._get_rotating_handler(old_dir / "Xuan.log")
-        self.assertIn(str(old_dir / "Xuan.log"), log_setup._config_file_handler_cache)
+    def test_same_user_reuses_handler_and_daily_date_path(self):
+        xuan, system = log_setup.get_config_log_handlers("user")
+        xuan2, system2 = log_setup.get_config_log_handlers("user")
+        self.assertIs(xuan, xuan2)
+        self.assertIs(system, system2)
+        self.assertTrue(Path(xuan.baseFilename).name == "Xuan.log")
+        self.assertTrue(Path(system.baseFilename).name == "System.log")
+        self.assertEqual(Path(xuan.baseFilename).parent.parent,
+                         Path(system.baseFilename).parent)
 
-        today_dir = self.root / "user" / time.strftime("%Y-%m-%d")
-        today_dir.mkdir(parents=True)
-        log_setup._get_rotating_handler(today_dir / "Xuan.log")  # 触发一次清理
-
-        keys = log_setup._config_file_handler_cache
-        self.assertNotIn(str(old_dir / "Xuan.log"), keys,
-                         "过期日期目录的 handler 引用必须被丢掉（否则句柄只增不减）")
-        self.assertIn(str(today_dir / "Xuan.log"), keys,
-                      "当天的 handler 不能被误清")
-        # 只丢引用、不 close：handler 可能仍挂在某个在跑的 logger 上
-        self.assertFalse(old_handler.stream.closed,
-                         "清理只丢缓存引用，不得 close（可能仍挂在 logger 上）")
-        old_handler.close()
-
-    def test_recent_date_dir_kept(self):
-        yesterday_dir = self.root / "user" / time.strftime("%Y-%m-%d")
-        yesterday_dir.mkdir(parents=True)
-        log_setup._get_rotating_handler(yesterday_dir / "Xuan.log")
-        log_setup._get_rotating_handler(yesterday_dir / "System.log")
-        self.assertEqual(len(log_setup._config_file_handler_cache), 2)
-        self.assertGreaterEqual(log_setup._CONFIG_HANDLER_KEEP_DAYS, 3,
-                                "保留窗口不应小于日志目录的 3 天保留策略")
-
-    def test_non_date_dir_untouched(self):
+    def test_custom_path_handler_reused(self):
         custom = self.root / "custom" / "Xuan.log"
-        custom.parent.mkdir(parents=True)
-        log_setup._get_rotating_handler(custom)
-        log_setup._drop_stale_handler_refs_locked()
-        self.assertIn(str(custom), log_setup._config_file_handler_cache,
-                      "非日期目录（自定义路径/测试）不能被当成过期项清掉")
+        handler = log_setup._get_rotating_handler(custom)
+        self.assertIs(handler, log_setup._get_rotating_handler(custom))
+        self.assertIn(str(custom), log_setup._path_handler_cache)
 
 
 class SystemMonitorUnregisterTest(unittest.TestCase):
@@ -102,23 +92,13 @@ class SystemMonitorUnregisterTest(unittest.TestCase):
         monitor.unregister_writer("")
         self.assertEqual(monitor.registered_configs(), ["Config_2"])
 
-    def test_unregister_keeps_other_configs_handlers(self):
+    def test_unregister_only_metadata(self):
         monitor = sm.SystemMonitor()
         monitor.register_writer("Config_1", "同一用户")
         monitor.register_writer("Config_2", "同一用户")
-        logger_a = logging.getLogger("SystemMonitor.Config_1")
-        logger_b = logging.getLogger("SystemMonitor.Config_2")
-        handler = logging.StreamHandler()
-        logger_a.addHandler(handler)
-        logger_b.addHandler(handler)  # 同一用户的另一个配置共用同一 handler
-
         monitor.unregister_writer("Config_1")
-        self.assertNotIn(handler, logger_a.handlers)
-        self.assertIn(handler, logger_b.handlers,
-                      "摘除一个配置不能影响共用同一 handler 的其他配置")
-        self.assertFalse(handler.stream is None)
-        logger_b.removeHandler(handler)
-        handler.close()
+        self.assertEqual(monitor.registered_configs(), ["Config_2"],
+                         "System.log 为程序级，摘除只影响元数据")
 
     def test_delete_config_api_cleans_writer(self):
         src = (_PROJECT_ROOT / "backend" / "api" / "config.py").read_text(encoding="utf-8")

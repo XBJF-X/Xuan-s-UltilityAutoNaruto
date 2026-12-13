@@ -20,7 +20,6 @@ import os
 import re
 import threading
 import zipfile
-from datetime import datetime
 from pathlib import Path
 
 from backend.runtime.paths import is_within, safe_component
@@ -67,17 +66,12 @@ def _config_username(config_id: str) -> str:
 
 
 def collect_options(config_id: str = "", date: str = "") -> dict:
-    """根据当前配置用户名的日志目录结构，生成反馈选择项
+    """根据新日志结构生成反馈选择项。
 
-    进入反馈流程先强制 flush 所有日志 handler，确保实时日志写回本地硬盘，
-    避免打包时遗漏尚未落盘的部分。
-
-    返回：
-      - dates: [{date, label, has_screenshot}]
-      - screenshots: {date: [任务名, ...]}
-      - date 不为空时额外返回 tasks: 该日期下的任务列表（无 screenshot 则为空）
+    新结构：log/<日期>/<用户名>/{Xuan.log,screenshot/}；程序级日志在日期根层。
+    返回的每个 date 项必须带 ``tasks``，否则前端选日期后拿不到截图任务
+    （旧实现只返回 screenshots 映射，UI 读 item["tasks"] 永远为空）。
     """
-    # 点击反馈按键时先写回一次日志，保证后续打包内容完整
     _flush_logs()
     if not config_id:
         logger.warning("反馈选项请求缺少 config_id")
@@ -87,56 +81,55 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
         logger.warning("反馈选项请求配置不存在（config_id=%s），无法定位日志目录", config_id)
         return {"ok": False, "message": "配置不存在，无法定位日志目录"}
     log_root = Path(get_real_path("log"))
-    # 用户名进路径前统一清洗（防 `PUT /api/configs/{id}/rename` 写入越界名）
     username = safe_component(username, fallback="unknown")
-    user_dir = log_root / username
-    if not is_within(log_root, user_dir):
+    from backend.runtime.log_paths import iter_day_dirs
+
+    if not is_within(log_root, log_root / username):
         logger.warning("反馈选项请求的用户名越界（config_id=%s）", config_id)
         return {"ok": False, "message": "配置用户名非法"}
-    log_dir = str(user_dir.resolve())
-    if not user_dir.exists():
-        return {"ok": True, "username": username, "dates": [], "screenshots": {},
-                "log_dir": log_dir, "date_dirs": {}}
 
     dates = []
     screenshots: dict[str, list[str]] = {}
     date_dirs: dict[str, str] = {}
-    for date_dir in sorted(user_dir.iterdir(), key=lambda d: d.name, reverse=True):
-        if not date_dir.is_dir():
+    latest_log_dir = ""
+    for day_dir in iter_day_dirs(log_root):
+        user_dir = day_dir / username
+        if not user_dir.is_dir():
             continue
-        try:
-            datetime.strptime(date_dir.name, "%Y-%m-%d")
-        except ValueError:
-            continue
-        shot_dir = date_dir / "screenshot"
+        latest_log_dir = str(user_dir.resolve())
+        shot_dir = user_dir / "screenshot"
         task_names: list[str] = []
-        if shot_dir.exists() and shot_dir.is_dir():
+        if shot_dir.is_dir():
             task_names = sorted(
-                (d.name for d in shot_dir.iterdir() if d.is_dir()),
+                (d.name for d in shot_dir.iterdir()
+                 if d.is_dir() and not d.name.startswith(".")),
                 key=str,
             )
-        screenshots[date_dir.name] = task_names
-        date_dirs[date_dir.name] = str(date_dir.resolve())
+        date_name = day_dir.name
+        screenshots[date_name] = task_names
+        date_dirs[date_name] = str(user_dir.resolve())
         dates.append({
-            "date": date_dir.name,
-            "label": date_dir.name[5:],  # MM-DD
+            "date": date_name,
+            "label": date_name[5:],  # MM-DD
             "has_screenshot": bool(task_names),
+            "tasks": task_names,
         })
 
     result: dict = {"ok": True, "username": username, "dates": dates,
-                    "screenshots": screenshots, "log_dir": log_dir,
+                    "screenshots": screenshots,
+                    "log_dir": latest_log_dir or str(log_root.resolve()),
                     "date_dirs": date_dirs}
     if date:
         result["tasks"] = screenshots.get(date, [])
     return result
 
-
 def start_package(config_id: str, date: str, task_names: list[str], save_path: str,
                   include_system_log: bool = False) -> dict:
     """启动后台打包（原 `POST /feedback/package` 的逻辑）
 
-    打包内容：Main.log* + launcher.log* + backend.log* + log/<用户名>/<日期>/Xuan.log* +
-    screenshot/<任务名>/*；``include_system_log=True`` 时额外包含同目录的 System.log*
+    打包内容：log/<日期>/Main.log* + launcher.log* + backend.log* +
+    log/<日期>/<用户名>/Xuan.log* + screenshot/<任务名>/*；
+    ``include_system_log=True`` 时额外包含日期根层的 System.log*
     （含进程名与内存占用，需用户显式勾选并二次确认）。
     输出：XuanFeedBook_{用户名}_{YYYYMMDD}.zip
     """
@@ -179,36 +172,35 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
             set_status(phase="error", percent=0, running=False,
                        message=f"日期格式非法: {date}", error="bad_date")
             return
-        user_dir = log_root / username
-        date_dir = user_dir / date
+        # 新结构：日期目录根层放程序日志，用户目录放 Xuan.log + screenshot
+        day_dir = log_root / date
+        user_dir = day_dir / username
+        if not user_dir.is_dir():
+            set_status(phase="error", percent=0, running=False,
+                       message=f"该日期没有该用户的日志目录: {date}/{username}",
+                       error="no_user_dir")
+            return
 
-        # 收集要打包的文件
         files: list[tuple[Path, str]] = []  # (绝对路径, zip内相对路径)
 
-        # 1. Main.log*
-        for fp in sorted(log_root.glob("Main.log*"), key=lambda p: p.name):
-            files.append((fp, fp.name))
+        # 1. 程序级日志：Main/launcher/backend/System（System 需显式勾选）
+        for log_name in ("Main.log", "launcher.log", "backend.log"):
+            for fp in sorted(day_dir.glob(f"{log_name}*"), key=lambda p: p.name):
+                if fp.is_file():
+                    files.append((fp, fp.name))
+        if include_system_log:
+            for fp in sorted(day_dir.glob("System.log*"), key=lambda p: p.name):
+                if fp.is_file():
+                    files.append((fp, fp.name))
 
-        # 1-1. launcher.log* / backend.log*（引导器与后端原始输出，排查启动/崩溃/访问日志）
-        for log_name in ("launcher.log", "backend.log"):
-            for fp in sorted(log_root.glob(f"{log_name}*"), key=lambda p: p.name):
-                files.append((fp, fp.name))
+        # 2. 用户 Xuan.log*
+        for fp in sorted(user_dir.glob("Xuan.log*"), key=lambda p: p.name):
+            if fp.is_file():
+                files.append((fp, f"{username}/{fp.name}"))
 
-        # 2. 所选日期的 Xuan.log*
-        if date_dir.exists():
-            for fp in sorted(date_dir.glob("Xuan.log*"), key=lambda p: p.name):
-                files.append((fp, f"{username}/{date}/{fp.name}"))
-
-        # 2-1. 系统资源日志 System.log*（v0.18，需用户显式勾选：含进程名/内存占用）
-        if include_system_log and date_dir.exists():
-            for fp in sorted(date_dir.glob("System.log*"), key=lambda p: p.name):
-                files.append((fp, f"{username}/{date}/{fp.name}"))
-
-        # 3. screenshot/<任务名>/*
-        shot_root = date_dir / "screenshot" if date_dir.exists() else None
-        if shot_root and shot_root.exists():
-            # 只接受"目录里真实存在"的任务名：客户端传 `..\..` 之类越界名时，
-            # safe_component 清洗后已不可能逃出 shot_root，这里再与目录枚举求交集
+        # 3. screenshot/<任务名>/*；只接受真实存在的目录，防越界
+        shot_root = user_dir / "screenshot"
+        if shot_root.is_dir():
             existing_tasks = {d.name for d in shot_root.iterdir() if d.is_dir()}
             for raw_name in task_names:
                 task_name = safe_component(raw_name, fallback="")
@@ -218,8 +210,10 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                 if not is_within(shot_root, task_dir):
                     continue
                 for fp in sorted(task_dir.rglob("*")):
-                    if fp.is_file():
-                        files.append((fp, f"{username}/{date}/screenshot/{task_name}/{fp.name}"))
+                    if fp.is_file() and is_within(shot_root, fp):
+                        rel = fp.relative_to(shot_root).as_posix()
+                        files.append(
+                            (fp, f"{username}/screenshot/{rel}"))
 
         # 3-1. 兜底断言：所有待打包文件必须位于 log/ 之内
         files = [(fp, arc) for fp, arc in files if is_within(log_root, fp)]

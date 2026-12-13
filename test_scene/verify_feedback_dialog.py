@@ -95,6 +95,16 @@ class FeedbackDialogTest(unittest.TestCase):
         self.assertEqual(dialog.selected_tasks(), ["任务集会所", "忍界指引"],
                          "默认全选该日期下的截图任务")
 
+    def test_options_without_tasks_falls_back_to_screenshots(self):
+        dialog, _ = self._dialog()
+        dialog._on_json("/api/utils/feedback/options?config_id=Config_1", {
+            **OPTIONS,
+            "dates": [{"date": "2026-12-07", "label": "2026-12-07"}],
+            "screenshots": {"2026-12-07": ["任务A"]},
+        })
+        self.assertEqual(dialog.selected_tasks(), ["任务A"],
+                         "旧后端/字段缺失时也必须显示当天截图任务")
+
     def test_switching_date_updates_tasks(self):
         dialog, _ = self._opened()
         dialog.date_box.setCurrentIndex(1)

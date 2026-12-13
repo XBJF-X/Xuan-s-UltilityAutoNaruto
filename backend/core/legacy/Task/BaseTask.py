@@ -1335,11 +1335,9 @@ class BaseTask(DefaultTransitionHandlers):
             import os
             import cv2
             from datetime import datetime
+            from backend.runtime.log_paths import task_screenshot_dir
             username = self.config.get_config("用户名", "unknown") or "unknown"
-            safe_name = str(username).replace("/", "_").replace("\\", "_")
-            date_str = datetime.now().strftime("%Y-%m-%d")
-            save_dir = os.path.join(get_real_path("log"), safe_name, date_str,
-                                    "screenshot", self.task_name)
+            save_dir = str(task_screenshot_dir(username, self.task_name or "unknown"))
             os.makedirs(save_dir, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
             filepath = os.path.join(save_dir, f"{ts}_{reason}.png")

@@ -27,35 +27,36 @@ class _Collect(logging.Handler):
 class MemoryProbeTest(unittest.TestCase):
     def setUp(self):
         self.probe = mp.MemoryProbe()
-        self.logger = logging.getLogger("test-memory-probe")
-        self.logger.setLevel(logging.DEBUG)
-        self.handler = _Collect()
-        self.logger.addHandler(self.handler)
-        self.addCleanup(self.logger.removeHandler, self.handler)
+        self.messages = []
+
+    def _capture(self):
+        return mock.patch.object(
+            mp.MemoryProbe, "_write",
+            staticmethod(lambda text: self.messages.append(text)))
 
     def test_baseline_and_delta(self):
-        with mock.patch.object(mp, "_rss_mb", side_effect=[100.0, 160.0, 170.0]):
-            first = self.probe.mark("p1", logger_=self.logger)
-            second = self.probe.mark("p2", logger_=self.logger)
-            third = self.probe.mark("p3", logger_=self.logger)
+        with mock.patch.object(mp, "_rss_mb", side_effect=[100.0, 160.0, 170.0]),                 self._capture():
+            first = self.probe.mark("p1")
+            second = self.probe.mark("p2")
+            third = self.probe.mark("p3")
         self.assertEqual(first["baseline_mb"], 100.0)
         self.assertEqual(second["delta_mb"], 60.0)
         self.assertEqual(third["since_last_mb"], 10.0)
-        self.assertTrue(any("phase=p1" in m for m in self.handler.records))
+        self.assertTrue(any("phase=p1" in m for m in self.messages))
 
     def test_screenshot_first_and_throttled(self):
-        with mock.patch.object(mp, "_rss_mb", return_value=100.0):
+        with mock.patch.object(mp, "_rss_mb", return_value=100.0), self._capture():
             with mock.patch.object(mp.time, "monotonic", side_effect=[100.0, 101.0, 102.0]):
-                self.probe.note_screenshot("Config_1", logger_=self.logger)
-                self.probe.note_screenshot("Config_1", logger_=self.logger)
-                self.probe.note_screenshot("Config_1", logger_=self.logger)
-        messages = self.handler.records
+                self.probe.note_screenshot("Config_1")
+                self.probe.note_screenshot("Config_1")
+                self.probe.note_screenshot("Config_1")
+        messages = self.messages
         self.assertEqual(sum("screenshot:first" in m for m in messages), 1)
         self.assertEqual(self.probe.snapshot()["screenshot_frames"], 3)
 
     def test_reset_clears(self):
-        with mock.patch.object(mp, "_rss_mb", return_value=100.0):
-            self.probe.mark("p1", logger_=self.logger)
+        with mock.patch.object(mp, "_rss_mb", return_value=100.0), self._capture():
+            self.probe.mark("p1")
         self.probe.reset()
         snap = self.probe.snapshot()
         self.assertEqual(snap["history"], [])

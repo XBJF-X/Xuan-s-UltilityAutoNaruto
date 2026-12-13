@@ -1,8 +1,8 @@
 """System.log 资源监控（CPU / 内存 / 进程）—— v0.18。
 
 用途：排查"程序/电脑卡死"这类事后没有日志线索的问题。每 30s 采样一次，写入
-`log/<用户名>/<日期>/System.log`（与 `Xuan.log` **完全同构**：同目录、同 100MB×10
-轮转、同 3 天目录清理），并且**不进日志面板**（独立 logger + propagate=False）。
+`log/<日期>/System.log`（程序级唯一一份，日期目录根层，100MB×10 轮转），
+并且**不进日志面板**（独立 logger + propagate=False）。
 
 采样内容（用户指定范围）：
 - 系统 CPU 使用率 / 内存占用；
@@ -12,6 +12,8 @@
 
 另外提供 `sample(tag)` 供事件触发：卡死告警、任务失败、调度器启停、程序退出时立刻落一行
 （同一秒内的事件只落一条，避免一次事故刷出十几行）。
+
+System.log 不再按配置复制；`_writers` 只保留 config_id→username 诊断元数据。
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - 发行包必装（backend/requirements.txt），本地缺库时降级
     psutil = None
 
-from backend.log_setup import get_config_system_handler
+from backend.log_setup import get_program_file_handler
 from backend.services import process_groups as proc_groups
 from backend.runtime import runtime_stats
 
@@ -84,8 +86,12 @@ class SystemMonitor:
         self._missing_warned = False
         self._last_event_at = 0.0
         self._warmed = False
-        # 当前活跃配置（有调度器在跑的那个）：System.log 只写这一份，避免同一行写 6 遍
+        # 当前活跃配置（仅用于 UI/诊断；System.log 是程序级唯一文件）
         self._active_id: Optional[str] = None
+        self._system_handler: Optional[logging.Handler] = None
+        self._system_logger = logging.getLogger("SystemMonitor.File")
+        self._system_logger.setLevel(logging.INFO)
+        self._system_logger.propagate = False
 
     # ---------------- 生命周期 ----------------
 
@@ -99,6 +105,7 @@ class SystemMonitor:
         if psutil is None:
             self._warn_missing()
             return
+        self._ensure_system_logger()
         self._warm_up()
         self._thread = threading.Thread(target=self._loop, name="SystemMonitor",
                                         daemon=True)
@@ -116,68 +123,42 @@ class SystemMonitor:
             self._thread = None
         if thread is not None:
             thread.join(timeout=3.0)
-        for writer in self._writers.values():
-            for handler in list(writer["logger"].handlers):
-                try:
-                    handler.flush()
-                except Exception as e:
-                    self.logger.debug("flush System.log 失败: %s", e)
+        if self._system_handler is not None:
+            try:
+                self._system_handler.flush()
+            except Exception as e:
+                self.logger.debug("flush System.log 失败: %s", e)
         self.logger.info("系统资源监控已停止")
 
     def register_writer(self, config_id: str, username: str) -> None:
-        """注册一个配置（由 Config 挂载日志 handler 时调用，幂等）。
+        """记录配置元数据（兼容旧调用）。
 
-        与 `Xuan.log` 同一时刻创建（`Config._attach_config_log_handler` 里成对创建），
-        因此"有 Xuan.log 就有 System.log"。
+        新结构下 System.log 是程序级唯一文件，不再为每个配置创建 logger/handler；
+        这里只保留 config_id -> username 用于诊断/活跃标记。
         """
         config_id = str(config_id or "")
         if not config_id:
             return
         with self._lock:
             writer = self._writers.get(config_id)
-            if writer is not None and writer.get("username") == username:
-                self._active_id = self._active_id or config_id
-                return
-            logger = logging.getLogger(f"SystemMonitor.{config_id}")
-            logger.setLevel(logging.INFO)
-            logger.propagate = False  # 不进 Main.log、不进 WS 日志面板
             if writer is None:
-                self._writers[config_id] = {"username": username, "logger": logger}
+                self._writers[config_id] = {"username": username}
             else:
                 writer["username"] = username
-            # 首个注册的配置作为默认写入目标（有调度器启动时会被 set_active 覆盖）
             self._active_id = self._active_id or config_id
-        self.logger.debug("System.log 写入已注册: config=%s user=%s", config_id, username)
+        self.logger.debug("System.log 配置元数据已登记: config=%s user=%s",
+                          config_id, username)
 
     def unregister_writer(self, config_id: str) -> None:
-        """摘除某个配置的 System.log 写入目标（配置被删除时调用）。
-
-        注册表以 config_id 为键且从不自动移除：用户反复增删配置时，旧 logger
-        （以及它身上挂的 System.log handler）会一直留在进程里。
-        这里只摘除 **本 logger 上的 handler 引用**，不关闭 handler —— 同一用户的
-        另一个配置可能还在用同一个 handler 对象（按 (用户名, 日期) 缓存）。
-        """
+        """摘除配置元数据（不再持有每配置 logger/handler）。"""
         config_id = str(config_id or "")
         if not config_id:
             return
         with self._lock:
-            writer = self._writers.pop(config_id, None)
+            self._writers.pop(config_id, None)
             if self._active_id == config_id:
-                # 活跃配置被删除：回退到任意一个已注册配置（保持"只写一份"）
                 self._active_id = next(iter(self._writers), None)
-        if writer is None:
-            return
-        logger = writer.get("logger")
-        for handler in list(getattr(logger, "handlers", []) or []):
-            try:
-                handler.flush()
-            except Exception as e:
-                self.logger.debug("flush 被摘除配置的 System.log 失败（忽略）: %s", e)
-            try:
-                logger.removeHandler(handler)
-            except Exception as e:
-                self.logger.debug("移除 System.log handler 失败（忽略）: %s", e)
-        self.logger.debug("System.log 写入已摘除: config=%s", config_id)
+        self.logger.debug("System.log 配置元数据已摘除: config=%s", config_id)
 
     # ---------------- 采样 ----------------
 
@@ -472,30 +453,24 @@ class SystemMonitor:
         with self._lock:
             return self._active_id
 
-    def _emit(self, line: str) -> None:
-        with self._lock:
-            active = self._active_id
-            if active and active in self._writers:
-                writers = [self._writers[active]]
-            else:
-                writers = list(self._writers.values())
-        for writer in writers:
+    def _ensure_system_logger(self) -> None:
+        handler = get_program_file_handler("System.log")
+        if handler is self._system_handler:
+            return
+        for old in list(self._system_logger.handlers):
             try:
-                handler = get_config_system_handler(writer["username"])
-                logger = writer["logger"]
-                # 跨天/改用户名时换 handler：同一个 logger 只保留当前日期的 System.log
-                for existing in list(logger.handlers):
-                    if (getattr(existing, "_xuan_system_handler", False)
-                            and existing is not handler):
-                        logger.removeHandler(existing)
-                if handler not in logger.handlers:
-                    handler._xuan_system_handler = True
-                    logger.addHandler(handler)
-                logger.info(line)
-            except Exception as e:
-                self.logger.warning(
-                    "写入 System.log 失败（config 用户=%s）: %s",
-                    writer.get("username"), e)
+                self._system_logger.removeHandler(old)
+            except Exception:
+                pass
+        self._system_handler = handler
+        self._system_logger.addHandler(handler)
+
+    def _emit(self, line: str) -> None:
+        try:
+            self._ensure_system_logger()
+            self._system_logger.info("%s", line)
+        except Exception as e:
+            self.logger.warning("写入程序级 System.log 失败: %s", e)
 
     # ---------------- 供测试/诊断 ----------------
 
@@ -504,14 +479,11 @@ class SystemMonitor:
             return sorted(self._writers)
 
     def flush(self) -> None:
-        with self._lock:
-            writers = list(self._writers.values())
-        for writer in writers:
-            for handler in list(writer["logger"].handlers):
-                try:
-                    handler.flush()
-                except Exception as e:
-                    self.logger.debug("flush System.log 失败: %s", e)
+        if self._system_handler is not None:
+            try:
+                self._system_handler.flush()
+            except Exception as e:
+                self.logger.debug("flush System.log 失败: %s", e)
 
 
 _singleton: Optional[SystemMonitor] = None

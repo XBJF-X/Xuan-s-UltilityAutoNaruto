@@ -13,7 +13,6 @@ import subprocess
 import sys
 import threading
 import traceback
-from datetime import datetime
 from pathlib import Path
 
 # 将项目根目录加入 sys.path，以便直接引用现有代码
@@ -123,8 +122,8 @@ async def lifespan(app: FastAPI):
     from backend.runtime.memory_probe import memory_probe
     memory_probe.mark("backend:lifespan:ready")
 
-    # 1-0. v0.18：系统资源监控（每 30s 写 log/<用户名>/<日期>/System.log；
-    #      只写文件、不进日志面板；写入目标由各 Config 挂载日志时注册）
+    # 1-0. 系统资源监控（每 30s 写 log/<日期>/System.log，程序级唯一一份；
+    #      只写文件、不进日志面板）
     from backend.services.system_monitor import get_system_monitor
     try:
         get_system_monitor().start()
@@ -374,36 +373,71 @@ async def _api_unhandled_exception_handler(request: Request, exc: Exception):
 
 
 def _clean_old_logs():
-    """清理 log/ 下每个用户目录中超过 3 天的日期文件夹"""
-    import shutil
-    from datetime import timedelta
-    from backend.utils import get_real_path
+    """清理日志：删除过期日期目录 + 删除旧结构日志（不做迁移）。
 
-    log_root = Path(get_real_path("log"))
-    if not log_root.exists():
+    新结构只认 log/<YYYY-MM-DD>/；旧结构（log/<用户名>/<日期>/）直接视为不存在，
+    启动时删除。旧根目录 Main.log / launcher.log / backend.log 等也一并删除。
+    """
+    import shutil
+
+    from backend.runtime.log_paths import is_day_name, log_root
+
+    root = log_root()
+    if not root.exists():
         return
 
+    from datetime import datetime, timedelta
     now = datetime.now()
-    cutoff = now - timedelta(days=3)
+    cutoff = (now - timedelta(days=3)).date()
     removed = 0
+    legacy_removed = 0
 
-    for user_dir in log_root.iterdir():
-        if not user_dir.is_dir():
+    # 1) 新结构：删除超过 3 天的整个日期目录
+    for path in list(root.iterdir()):
+        if not path.is_dir() or not is_day_name(path.name):
             continue
-        for date_dir in user_dir.iterdir():
-            if not date_dir.is_dir():
+        try:
+            dir_date = datetime.strptime(path.name, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if dir_date < cutoff:
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+
+    # 2) 旧结构：非日期目录视为旧的用户名目录，直接删除
+    legacy_files = ("Main.log", "System.log", "launcher.log", "backend.log",
+                    "Xuan.log", "ocr_worker.stderr.log")
+    for path in list(root.iterdir()):
+        if path.is_dir():
+            if is_day_name(path.name):
                 continue
-            # 尝试将目录名解析为日期
+            # 旧用户名目录（含 <用户名>/<日期>/Xuan.log、screenshot）直接删
+            if path.name == "__pycache__":
+                shutil.rmtree(path, ignore_errors=True)
+                legacy_removed += 1
+                continue
+            children = list(path.iterdir())
+            is_legacy_user = (
+                any(child.is_dir() and is_day_name(child.name)
+                    for child in children)
+                or any(child.name.startswith("Xuan.log")
+                       or child.name == "screenshot"
+                       for child in children)
+            )
+            if is_legacy_user:
+                shutil.rmtree(path, ignore_errors=True)
+                legacy_removed += 1
+            continue
+        if path.name.startswith(legacy_files):
             try:
-                dir_date = datetime.strptime(date_dir.name, "%Y-%m-%d")
-                if dir_date.date() < cutoff.date():
-                    shutil.rmtree(date_dir, ignore_errors=True)
-                    removed += 1
-            except (ValueError, OSError):
+                path.unlink()
+                legacy_removed += 1
+            except OSError:
                 continue
 
-    if removed:
-        logging.getLogger("WebSocket").info(f"已清理 {removed} 个过期日志目录")
+    if removed or legacy_removed:
+        logging.getLogger("WebSocket").info(
+            "日志清理：过期日期目录 %d 个，旧结构 %d 项", removed, legacy_removed)
 
 
 # CORS - 仅放行本地开发服务器（Vite dev server 直连场景）。

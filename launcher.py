@@ -37,12 +37,24 @@ MAX_PORT_ATTEMPTS = 10
 LOG = logging.getLogger("Launcher")
 
 def _setup_logging(log_path: str):
+    from logging.handlers import RotatingFileHandler
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+        handlers=[RotatingFileHandler(
+            log_path, maxBytes=10 * 1024 * 1024, backupCount=5,
+            encoding="utf-8")],
     )
+
+
+def _day_log_dir(log_dir: str) -> str:
+    """程序级日志按日期目录：log/<YYYY-MM-DD>/。"""
+    day = datetime.now().strftime("%Y-%m-%d")
+    path = os.path.join(log_dir, day)
+    os.makedirs(path, exist_ok=True)
+    return path
 
 
 def _read_project_file(base_dir: str, name: str) -> str:
@@ -546,8 +558,14 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
     if hasattr(subprocess, "CREATE_NO_WINDOW"):
         flags |= getattr(subprocess, "CREATE_NO_WINDOW")
 
-    backend_log = os.path.join(log_dir, "backend.log")
-    log_file = open(backend_log, "w", encoding="utf-8", buffering=1)
+    backend_log = os.path.join(_day_log_dir(log_dir), "backend.log")
+    log_file = open(backend_log, "a", encoding="utf-8", buffering=1)
+    log_file.write(
+        "\n==================== Xuan Backend 进程启动 ====================\n"
+        f"启动时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"日志目录: {backend_log}\n"
+        "===============================================================\n")
+    log_file.flush()
 
     LOG.info("启动后端: %s -m uvicorn backend.main:app --port %d (cwd=%s)", py_exe, used_port, base_dir)
     proc = subprocess.Popen(
@@ -698,7 +716,7 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
     base_dir = get_base_dir()
     log_dir = os.path.join(base_dir, "log")
     os.makedirs(log_dir, exist_ok=True)
-    _setup_logging(os.path.join(log_dir, "launcher.log"))
+    _setup_logging(os.path.join(_day_log_dir(log_dir), "launcher.log"))
 
     # 启动横幅（启动时间 / 客户端版本 / Commit），便于在 launcher.log 中快速定位每次运行
     LOG.info("%s", _startup_banner(base_dir))
@@ -744,7 +762,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
     # 等待端口就绪（后端进程提前退出时立即失败，避免干等满超时）
     if not wait_ready(used_port, timeout=BACKEND_TIMEOUT, proc=proc):
         LOG.error("后端在 %s 秒内未能就绪 (端口 %d)，请查看 %s 获取详细错误",
-                  BACKEND_TIMEOUT, used_port, os.path.join(log_dir, "backend.log"))
+                  BACKEND_TIMEOUT, used_port,
+                  os.path.join(_day_log_dir(log_dir), "backend.log"))
         proc.terminate()
         try:
             proc.wait(timeout=5)

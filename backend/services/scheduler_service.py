@@ -416,15 +416,13 @@ class SchedulerService:
                 # M5：与上一张逐像素完全相同的画面跳过写盘（错误/超时/卡死截图永不跳过）
                 if self.screenshot_guard.should_skip(task_name, arr, reason=reason):
                     return
+                from backend.runtime.log_paths import (
+                    screenshot_root as _shot_root, task_screenshot_dir,
+                )
                 username = self.config.get_config("用户名", "unknown")
-                date_str = datetime.now().strftime("%Y-%m-%d")
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-                safe_name = task_name.replace("/", "_").replace(
-                    "\\", "_") if task_name else "unknown"
-                screenshot_root = os.path.join(
-                    get_real_path("log"), username, date_str, "screenshot")
-                save_dir = os.path.join(screenshot_root, safe_name)
-                os.makedirs(save_dir, exist_ok=True)
+                save_dir = str(task_screenshot_dir(username, task_name or "unknown"))
+                screenshot_root = str(_shot_root(username))
                 filepath = os.path.join(
                     save_dir, f"{ts}{('_' + reason) if reason else ''}.png")
                 filepath = self._unique_screenshot_path(filepath)

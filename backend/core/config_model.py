@@ -57,7 +57,7 @@ class Config:
         """为 Config 挂载 config 专属文件 handler + WebSocket handler，并切断向 root 的传播。
 
         配置对象的日志（加载/保存/设置参数等）应归入该配置专属日志
-        （log/<用户名>/<日期>/Xuan.log），而非写入 Main.log。
+        （log/<日期>/<用户名>/Xuan.log），而非写入 Main.log。
         logger 名含 Config_N（parent_logger.getChild(config_id)），
         供 WebSocketLogHandler 按 config_id 归类。
         """
@@ -68,9 +68,8 @@ class Config:
         # 源配置；绑定后 WebSocket 推送直接读 record.config_id，正则仅作兜底）
         bind_config_id(self.logger, self.config_path.stem)
         username = self.setting_dics.get("用户名") or "unknown"
-        # v0.18：Xuan.log 与 System.log 成对创建（"有 Xuan.log 就有 System.log"）。
-        # 写入注册由 services 层完成（core 不得反向依赖 services，见 verify_layering_rules）
-        file_handler, _system_handler = get_config_log_handlers(username)
+        # System.log 是程序级唯一文件，不再随配置创建。
+        file_handler, _program_system_handler = get_config_log_handlers(username)
         if file_handler not in self.logger.handlers:
             self.logger.addHandler(file_handler)
         # 旁路 handler（前端实时日志推送）由组合根 main.py 注册到 runtime.log_sinks；

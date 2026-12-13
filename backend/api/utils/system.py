@@ -8,7 +8,6 @@ import os
 import logging
 
 from backend.api.utils.common import (
-    _DATE_DIR_RE,
     _browse_folder,
     _get_config_username,
 )
@@ -49,28 +48,53 @@ def browse_folder(payload: dict):
 
 
 def _latest_log_date_dir(user_dir: Path) -> Optional[Path]:
-    """在 log/<用户名>/ 下定位最近一个含日志文件的日期目录（YYYY-MM-DD）"""
+    """兼容旧测试/调用的“最近日期目录”查找（程序主流程已改用新结构）。
+
+    仅当传入目录仍是旧结构 ``log/<用户名>/<日期>/`` 时使用；新代码不会调用。
+    """
     try:
-        date_dirs = sorted(
+        from datetime import datetime
+        candidates = sorted(
             (d for d in user_dir.iterdir()
-             if d.is_dir() and _DATE_DIR_RE.match(d.name)),
+             if d.is_dir()
+             and len(d.name) == 10
+             and d.name[4] == "-" and d.name[7] == "-"),
             key=lambda d: d.name, reverse=True,
         )
-        for date_dir in date_dirs:
-            if any(date_dir.glob("*.log*")):
-                return date_dir
-    except Exception:
-        pass
+        for date_dir in candidates:
+            try:
+                datetime.strptime(date_dir.name, "%Y-%m-%d")
+                if any(date_dir.glob("*.log*")):
+                    return date_dir
+            except ValueError:
+                continue
+    except Exception as e:
+        logger.debug("旧结构日期目录查找失败: %s", e)
     return None
 
+
+def _latest_user_log_dir(username: str) -> Optional[Path]:
+    """定位新结构 log/<日期>/<用户名>/ 中最近一个含日志的用户目录。"""
+    try:
+        from backend.runtime.log_paths import iter_day_dirs, log_root
+        from backend.runtime.paths import safe_component
+        safe_user = safe_component(username, fallback="unknown")
+        for day_dir in iter_day_dirs(log_root()):
+            user_dir = day_dir / safe_user
+            if user_dir.is_dir() and (any(user_dir.glob("*.log*"))
+                                      or (user_dir / "screenshot").is_dir()):
+                return user_dir
+    except Exception as e:
+        logger.debug("定位最近日志目录失败: %s", e)
+    return None
 
 @router.get("/open-log-dir")
 def open_log_dir(config_id: str = ""):
     """在系统文件管理器中打开本地日志目录（Windows os.startfile）
 
     - config_id 为空或 __global__：打开 log/ 根目录
-    - config_id = Config_N：打开 log/<用户名>/ 下最近含日志的日期目录（YYYY-MM-DD）；
-      无日期目录时退回 log/<用户名>/（不存在则创建），取不到用户名则退回 log/
+    - config_id = Config_N：打开 log/<日期>/<用户名>/ 中最近的用户目录；
+      不存在则退回 log/
     """
     if os.name != "nt":
         logger.warning("打开日志目录请求被拒绝：仅支持 Windows 系统")
@@ -82,9 +106,7 @@ def open_log_dir(config_id: str = ""):
         if config_id and config_id != "__global__":
             username = _get_config_username(config_id)
             if username:
-                user_dir = log_root / username
-                user_dir.mkdir(parents=True, exist_ok=True)
-                target = _latest_log_date_dir(user_dir) or user_dir
+                target = _latest_user_log_dir(username) or log_root
         os.startfile(str(target))
         return {"ok": True, "path": str(target)}
     except Exception as e:

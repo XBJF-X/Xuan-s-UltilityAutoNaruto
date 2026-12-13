@@ -257,8 +257,8 @@ class OcrWorkerClient:
         root = str(Path(__file__).resolve().parents[2])
         stderr_target = None
         try:
-            log_dir = Path(root) / "log"
-            log_dir.mkdir(parents=True, exist_ok=True)
+            from backend.runtime.log_paths import day_dir
+            log_dir = day_dir()
             self._stderr_path = str(log_dir / WORKER_STDERR_FILE)
             mode = "ab"
             try:

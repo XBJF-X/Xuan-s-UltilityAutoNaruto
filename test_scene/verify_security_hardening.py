@@ -196,7 +196,7 @@ class FeedbackPathTest(unittest.TestCase):
         """越界任务名被清洗后不会进入打包列表（这里只验证不抛异常 + 状态可读）"""
         self.utils._do_feedback_package("Config_404", "2026-09-17", ["../../.."], "")
         self.assertIn(self.utils._FEEDBACK_STATUS.get("error"),
-                      {"bad_save_path", "empty"})
+                      {"bad_save_path", "empty", "no_user_dir"})
 
 
 if __name__ == "__main__":

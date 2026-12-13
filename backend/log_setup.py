@@ -2,8 +2,9 @@
 后端日志系统配置 - 分层日志 + 文件轮转 + WebSocket 推送
 
 日志层级:
-  1. Main.log（根）       — 程序全局日志，含启动/崩溃/退出，最大 10MB
-  2. log/<用户名>/<日期>/Xuan.log — 每个 config 的日志，最大 100MB
+  1. log/<日期>/Main.log   — 程序全局日志，含启动/崩溃/退出，最大 10MB
+  2. log/<日期>/<用户名>/Xuan.log — 每个配置的日志，最大 100MB
+  3. log/<日期>/System.log — 程序级资源/内存采样（唯一一份）
 
 传播规则:
   - SchedulerService_Config_* / Config_* → **仅**写 config 专属文件（propagate=False），
@@ -19,9 +20,10 @@ import time
 logger = logging.getLogger(__name__)
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from datetime import datetime, timedelta
 
-from backend.utils import get_real_path
+from backend.runtime.log_paths import (
+    log_root as log_path_root, program_log_path, user_log_path, today_str,
+)
 from backend.runtime.paths import safe_component
 
 
@@ -90,8 +92,10 @@ def bind_config_id(logger: logging.Logger, config_id: str) -> None:
             return
     logger.addFilter(_ConfigIdFilter(config_id))
 
-# config 专属文件处理器缓存（log/<用户>/<日期>/Xuan.log -> handler）
-_config_file_handler_cache: dict[str, RotatingFileHandler] = {}
+# 配置 Xuan.log / 程序级日志 handler 缓存（按用户名/文件名复用，日期由 handler 切换）
+_config_file_handler_cache: dict[str, logging.Handler] = {}
+_program_handler_cache: dict[str, logging.Handler] = {}
+_path_handler_cache: dict[str, logging.Handler] = {}
 # 多线程首次并发创建会得到两个 handler（同文件双写、句柄泄漏），故加锁
 _CONFIG_HANDLER_LOCK = threading.Lock()
 # 过期 handler 缓存引用的保留天数：与 log/<用户>/<日期> 目录 3 天保留策略对齐
@@ -99,23 +103,100 @@ _CONFIG_HANDLER_LOCK = threading.Lock()
 _CONFIG_HANDLER_KEEP_DAYS = 3
 
 
+class DailyFolderRotatingFileHandler(logging.Handler):
+    """按日期目录自动切换的 RotatingFileHandler 包装。
+
+    `path_factory(date)` 返回目标文件；每条日志写入前检查日期，跨天自动
+    close 旧文件、打开 `log/<新日期>/<name>`。
+    """
+
+    def __init__(self, path_factory, max_bytes: int, backup_count: int,
+                 level: int = logging.DEBUG) -> None:
+        super().__init__(level=level)
+        self._path_factory = path_factory
+        self._max_bytes = int(max_bytes)
+        self._backup_count = int(backup_count)
+        self._date = ""
+        self._delegate: RotatingFileHandler | None = None
+
+    @property
+    def baseFilename(self) -> str:  # 兼容 logging 常见 introspection
+        self._ensure_delegate()
+        return self._delegate.baseFilename if self._delegate else ""
+
+    @property
+    def maxBytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def backupCount(self) -> int:
+        return self._backup_count
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+    def _ensure_delegate(self) -> None:
+        date = today_str()
+        if self._delegate is not None and date == self._date:
+            return
+        if self._delegate is not None:
+            try:
+                self._delegate.close()
+            except Exception:
+                pass
+        path = Path(self._path_factory(date))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        delegate = RotatingFileHandler(
+            filename=str(path), maxBytes=self._max_bytes,
+            backupCount=self._backup_count, encoding="utf-8")
+        delegate.setFormatter(self.formatter or logging.Formatter(
+            DEFAULT_FORMAT, DATE_FORMAT))
+        delegate.setLevel(self.level)
+        self._delegate = delegate
+        self._date = date
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.acquire()
+        try:
+            self._ensure_delegate()
+            self._delegate.emit(record)
+        finally:
+            self.release()
+
+    def flush(self) -> None:
+        self.acquire()
+        try:
+            if self._delegate is not None:
+                self._delegate.flush()
+        finally:
+            self.release()
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            if self._delegate is not None:
+                self._delegate.close()
+                self._delegate = None
+        finally:
+            self.release()
+            super().close()
+
+
 def setup_backend_logging():
     """
     初始化后端日志系统（由 lifespan 启动时调用一次）。
     返回 root logger，供后续添加 WebSocket handler。
     """
-    log_root = Path(get_real_path("log"))
-    log_root.mkdir(exist_ok=True)
+    log_path_root().mkdir(parents=True, exist_ok=True)
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.DEBUG)
 
-    # ---------- 1. Main.log：程序全局日志（10MB 轮转） ----------
-    main_handler = RotatingFileHandler(
-        filename=str(log_root / "Main.log"),
-        maxBytes=10 * 1024 * 1024,   # 10MB
-        backupCount=5,
-        encoding="utf-8",
+    # ---------- 1. Main.log：程序全局日志（log/<日期>/Main.log，10MB 轮转） ----------
+    main_handler = DailyFolderRotatingFileHandler(
+        lambda date: program_log_path("Main.log", date),
+        max_bytes=10 * 1024 * 1024, backup_count=5,
     )
     main_handler.setFormatter(logging.Formatter(DEFAULT_FORMAT, DATE_FORMAT))
     main_handler.setLevel(logging.DEBUG)
@@ -149,13 +230,9 @@ def flush_all_handlers():
 
 
 def get_config_file_handler(username: str) -> RotatingFileHandler:
-    """获取/创建 config 专属的文件处理器（按日期缓存，同日同文件复用同一实例）。
+    """获取/创建配置专属 Xuan.log 处理器（按用户名复用，日期自动切换）。
 
-    路径: log/<用户名>/<日期>/Xuan.log，100MB 轮转。
-    缓存可避免 SchedulerService 重复实例化时向同一 logger 重复挂接 handler。
-
-    用户名来自配置（可经 `PUT /api/configs/{id}/rename` 改动）→ 进路径前统一清洗，
-    否则 `..\\..` 之类的名字会把日志写到 log/ 之外。
+    路径: log/<日期>/<用户名>/Xuan.log，100MB 轮转。
     """
     return get_config_log_handlers(username)[0]
 
@@ -204,76 +281,70 @@ def reset_debug_config_cache() -> None:
         _debug_ids_cache.update({"at": 0.0, "ids": frozenset()})
 
 
-def get_config_system_handler(username: str) -> RotatingFileHandler:
-    """获取/创建 config 专属的 System.log 处理器（与 Xuan.log **完全同构**）。
-
-    v0.18 起 System.log 记录 CPU/内存/进程采样：同目录、同 100MB×10 轮转、同日期目录，
-    因此"有 Xuan.log 就有 System.log"，3 天目录清理（main._clean_old_logs）会一起删。
-    """
-    return get_config_log_handlers(username)[1]
-
-
-def _get_rotating_handler(path: Path) -> RotatingFileHandler:
-    """按绝对路径获取/创建 100MB×10 的轮转 handler（线程安全，同路径复用）。"""
-    key = str(path)
+def get_program_file_handler(name: str, *, max_bytes: int = 100 * 1024 * 1024,
+                             backup_count: int = 10) -> DailyFolderRotatingFileHandler:
+    """获取/创建程序级日志处理器（log/<日期>/<name>）。"""
+    safe_name = safe_component(name, fallback="program.log")
     with _CONFIG_HANDLER_LOCK:
-        _drop_stale_handler_refs_locked()
-        handler = _config_file_handler_cache.get(key)
+        handler = _program_handler_cache.get(safe_name)
         if handler is None:
-            handler = RotatingFileHandler(
-                filename=key,
-                maxBytes=100 * 1024 * 1024,  # 100MB
-                backupCount=10,
-                encoding="utf-8",
-            )
+            handler = DailyFolderRotatingFileHandler(
+                lambda date, n=safe_name: program_log_path(n, date),
+                max_bytes=max_bytes, backup_count=backup_count)
             handler.setFormatter(logging.Formatter(DEFAULT_FORMAT, DATE_FORMAT))
             handler.setLevel(logging.DEBUG)
-            _config_file_handler_cache[key] = handler
+            _program_handler_cache[safe_name] = handler
+    return handler
+
+
+def get_config_system_handler(username: str) -> logging.Handler:  # noqa: ARG001
+    """兼容旧调用：System.log 现在是程序级，返回同一个程序级 handler。"""
+    return get_program_file_handler("System.log")
+
+
+def get_config_log_handlers(username: str):
+    """兼容旧 API：返回 (Xuan.log handler, 程序级 System.log handler)。
+
+    新结构下 System.log 不再是配置级；第二个返回值仅供旧调用点过渡，
+    不再按用户名创建文件。
+    """
+    safe_name = safe_component(username, fallback="unknown")
+    with _CONFIG_HANDLER_LOCK:
+        handler = _config_file_handler_cache.get(safe_name)
+        if handler is None:
+            handler = DailyFolderRotatingFileHandler(
+                lambda date, u=safe_name: user_log_path(u, date),
+                max_bytes=100 * 1024 * 1024, backup_count=10)
+            handler.setFormatter(logging.Formatter(DEFAULT_FORMAT, DATE_FORMAT))
+            handler.setLevel(logging.DEBUG)
+            _config_file_handler_cache[safe_name] = handler
+    return handler, get_program_file_handler("System.log")
+
+
+def _get_rotating_handler(path: Path) -> logging.Handler:
+    """旧测试/兼容入口：按完整路径返回一个每日目录 handler。
+
+    新代码不应再直接使用它；保留是为了逐步迁移。
+    """
+    return _get_handler_for_path(Path(path))
+
+
+def _get_handler_for_path(path: Path) -> logging.Handler:
+    with _CONFIG_HANDLER_LOCK:
+        key = str(path)
+        handler = _path_handler_cache.get(key)
+        if handler is None:
+            # 固定路径：使用普通 RotatingFileHandler，不跨日期切换
+            Path(key).parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                filename=key, maxBytes=100 * 1024 * 1024,
+                backupCount=10, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(DEFAULT_FORMAT, DATE_FORMAT))
+            handler.setLevel(logging.DEBUG)
+            _path_handler_cache[key] = handler
     return handler
 
 
 def _drop_stale_handler_refs_locked() -> int:
-    """丢掉"日期目录已过保留期"的 handler 缓存引用（**不 close**）。
-
-    缓存以 ``log/<用户名>/<日期>/Xuan.log`` 为键，用户改名/跨天后旧键只增不减 →
-    进程活很多天时会一直持有早已没人写的文件句柄（每项 ≈ 一个句柄 + 8KB 缓冲）。
-
-    这里只**移除缓存引用**、不 ``close()``：handler 可能仍挂在某个还在运行的
-    `SchedulerService` logger 上，close 会让那个 logger 之后的每条日志都报
-    "I/O operation on closed file"。移除引用后，只要没人再引用它，GC 会负责关文件。
-
-    调用方必须持有 ``_CONFIG_HANDLER_LOCK``。
-    """
-    cutoff = datetime.now() - timedelta(days=_CONFIG_HANDLER_KEEP_DAYS)
-    cutoff_date = cutoff.date()
-    dropped = 0
-    for key in list(_config_file_handler_cache):
-        try:
-            # key 形如 <log>/<用户名>/<YYYY-MM-DD>/Xuan.log（或 System.log）
-            date_dir = Path(key).parent.name
-            day = datetime.strptime(date_dir, "%Y-%m-%d").date()
-        except (ValueError, OSError, TypeError):
-            continue  # 非日期目录（自定义路径/测试）不动它
-        if day >= cutoff_date:
-            continue
-        _config_file_handler_cache.pop(key, None)
-        dropped += 1
-    if dropped:
-        logging.getLogger("LogSetup").debug(
-            "已释放 %d 个过期日志 handler 缓存引用（保留最近 %d 天）",
-            dropped, _CONFIG_HANDLER_KEEP_DAYS)
-    return dropped
-
-
-def get_config_log_handlers(username: str):
-    """成对返回 ``(Xuan.log handler, System.log handler)``（同目录、同轮转参数）。
-
-    两者一起创建，保证 "有 Xuan.log 就有 System.log"（用户的明确要求）。
-    """
-    log_root = Path(get_real_path("log"))
-    user_dir = log_root / safe_component(username, fallback="unknown")
-    date_str = datetime.now().strftime("%Y-%m-%d")
-    date_dir = user_dir / date_str
-    date_dir.mkdir(parents=True, exist_ok=True)
-    return (_get_rotating_handler(date_dir / "Xuan.log"),
-            _get_rotating_handler(date_dir / "System.log"))
+    """旧缓存清理兼容函数；新结构按用户名缓存，不再按日期累积。"""
+    return 0
