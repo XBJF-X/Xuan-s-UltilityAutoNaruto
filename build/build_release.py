@@ -812,14 +812,14 @@ def _sync_iss_version(iss: Path, version: str):
 def _find_iscc() -> str:
     """定位 Inno Setup 编译器 ISCC.exe。
 
-    查找顺序：环境变量 ISCC → 项目内 del/bin/InnoSetup6 → 系统默认安装路径 → PATH。
+    查找顺序：环境变量 ISCC → 项目内 toolchain/InnoSetup6 → 系统默认安装路径 → PATH。
     """
     candidates = []
     env = os.environ.get("ISCC")
     if env:
         candidates.append(env)
     candidates.extend([
-        str(ROOT / "del" / "bin" / "InnoSetup6" / "ISCC.exe"),
+        str(ROOT / "toolchain" / "InnoSetup6" / "ISCC.exe"),
         r"D:\Program Files (x86)\Inno Setup 6\ISCC.exe",
         r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
         r"C:\Program Files\Inno Setup 6\ISCC.exe",
@@ -833,7 +833,7 @@ def _find_iscc() -> str:
     raise SystemExit(
         "未找到 Inno Setup 编译器（ISCC.exe）。\n"
         "请安装 Inno Setup 6（https://jrsoftware.org/isdl.php），\n"
-        "或设置环境变量 ISCC 指向 ISCC.exe，或将便携版放入 del/bin/InnoSetup6/。"
+        "或设置环境变量 ISCC 指向 ISCC.exe，或将便携版放入 toolchain/InnoSetup6/。"
     )
 
 
