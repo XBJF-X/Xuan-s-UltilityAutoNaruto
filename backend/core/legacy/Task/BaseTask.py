@@ -224,6 +224,10 @@ def handle_task_exceptions(func):
             self._log_execute_error(
                 "窗口超时（已到达可执行窗口截止时间）", e,
                 self._auto_screenshot(SCREENSHOT_REASON_DEADLINE))
+            if getattr(self, "_deadline_on_entry", False):
+                self.logger.info(
+                    "任务进入时已过可执行窗口截止时间，本次未执行任何步骤，"
+                    "不触发结束后关闭模拟器/调度器")
             self._cleanup_on_timeout()
             self.schedule_next_on_timeout_deadline()
         except Exception as e:
@@ -359,6 +363,11 @@ class BaseTask(DefaultTransitionHandlers):
             config.get_task_base_config(self.task_name, "是否临时", False))
 
         self.bool_click = False
+        # 本次运行是否"进入任务时窗口就已经截止"：
+        # 用于区分「还没真正执行就被窗口拦住」与「执行中途到达 DDL」。
+        # 前者不能触发任务级的“结束后关闭模拟器/调度器”，因为任务并未生效。
+        self._deadline_on_entry = False
+        self._window_check_round = 0
         # 立即执行标记：被请求"立即执行"后置 True，扫描选择时就绪队列中优先执行
         self.force_execute_now = False
         self.last_unregistered_scene_time = None
@@ -903,6 +912,9 @@ class BaseTask(DefaultTransitionHandlers):
         # 每次执行重新开始：清空上一轮遗留的「跳转未推进」计数与渲染重启标记
         self._clear_jump_stall()
         self._render_restarted = False
+        # 窗口校验轮次：第 1 轮就撞 DDL = 任务进入时已过期，不算真正执行过
+        self._deadline_on_entry = False
+        self._window_check_round = 0
         # 是否跳过窗口校验、排期规则已由"开始日志"统一输出，循环内不再重复
         while True:
             # 检查停止信号
@@ -911,7 +923,15 @@ class BaseTask(DefaultTransitionHandlers):
 
             current_time = datetime.datetime.now(self.tz_info)
             if not self._should_skip_window_check():
-                self._check_execute_window(current_time)
+                self._window_check_round += 1
+                try:
+                    self._check_execute_window(current_time)
+                except TimeOutDeadLineError:
+                    # 第 1 轮窗口校验就过期：任务在“进入阶段”就已被挡住，
+                    # 本轮没有执行任何业务步骤；标记后由异常处理决定是否关闭。
+                    if self._window_check_round == 1:
+                        self._deadline_on_entry = True
+                    raise
             if self._check_timeout(current_time):
                 raise TimeOutMaxDurationError(
                     f"[MaxDuration]任务执行超时:{_format_datetime(current_time)}")
@@ -1381,6 +1401,12 @@ class BaseTask(DefaultTransitionHandlers):
 
         只由任务级参数显式触发；调度器负责停止与关闭模拟器的实际执行。
         """
+        if getattr(self, "_deadline_on_entry", False):
+            # 进入任务时窗口已经截止：任务没有真正执行，不应把"结束后关闭"
+            # 当成用户可见的完成事件（2026-12-12 要塞争夺战现场）。
+            self.logger.info(
+                "任务进入时窗口已截止，忽略结束后关闭模拟器/调度器请求")
+            return
         func = getattr(self, "request_task_finish_func", None)
         if not callable(func):
             self.logger.warning(
