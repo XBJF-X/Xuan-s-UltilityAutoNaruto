@@ -592,7 +592,7 @@ HttpManifestSource    # 自建服务器 / CDN / 对象存储
 
 ```text
 GitHub:
-https://github.com/<owner>/<repo>/releases/latest/download/latest.json
+https://raw.githubusercontent.com/<owner>/<repo>/update-manifests/stable/win-x64/latest.json
 
 Gitee:
 https://gitee.com/<owner>/<repo>/releases/download/<tag>/latest.json
@@ -602,6 +602,7 @@ https://updates.example.com/stable/win-x64/latest.json
 ```
 
 优先静态文件，不依赖频繁调用 GitHub/Gitee API。  
+V18 manifest 使用固定地址，不能使用 `releases/latest/download/latest.json`，否则 V17 的 latest 语义会与 V18 manifest 互相干扰。  
 `GithubPAT` 只作为 GitHub API 兜底，不再是主流程必需项。
 
 ### 8.3 回退
@@ -661,36 +662,55 @@ auto 顺序：
 `git push`、远端 tag、Release 上传仍由你执行或显式授权。  
 CI 只负责构建和生成待发布产物；是否自动上传按你的发布流程决定。
 
-### 9.4 V17 遗留客户端与 Release 发布隔离
+### 9.4 V17 遗留客户端与 V18 Release 发布策略
 
-V18 客户端只读新 manifest；但 V17 客户端仍使用旧逻辑：
+V18 发布即允许 V17 升级，因此不需要 Pre-release 隔离。  
+但必须保证：**V17 查询到的 `releases/latest` 对应的 Release 必须带安装包 asset**。
+
+V17 旧逻辑：
 
 ```text
-V17 check_update()
+check_update()
   → v17 分支（热更新）
-  → /releases/latest（大更新）
+  → releases/latest（大更新）
+  → 从 latest Release 的 assets 中找 XuanInstaller_V*.exe
 ```
 
-因此发布 V18 时要注意：
+关键事实：
 
-- V17 的热更新默认只看 `v17` 分支。V18 发布流程不能把 V18 改动合并/推送到 `v17` 分支；
-- V17 的 `check_full_update()` 会请求 `releases/latest`，并比较 major/minor；
-- 如果 V18 Release 是 **正式 Release 且含有 `XuanInstaller_V*.exe`**，且 V18 版本高于 V17 的 major/minor，V17 会看到“大更新”并引导下载 V18 安装包；
-- 这不一定都是误判：如果产品希望 V17 用户升级 V18，这是预期行为；如果暂时不希望 V17 用户被提示，则必须做 Release 隔离。
+- 如果 latest Release 没有任何 `XuanInstaller_V*.exe`，V17 的 `check_full_update()` 返回 `has_update=False`；
+- 它不是报错，而是**静默不提示 V18 升级**，用户也就找不到安装包入口；
+- V17 不会去更早的 Release 里找安装包；
+- 因此“latest 必须是带安装包的 Release”是 V17 升级成功的前提。
 
 推荐发布策略：
 
-1. **V18 在 V17 仍维护期间，先发布为 GitHub/Gitee Pre-release，不进入 `releases/latest`**；
-2. V18 客户端不使用 `releases/latest`，而使用固定的 V18 manifest 地址：
-   - 独立 `update-manifests` 分支/仓库；
-   - GitHub Pages/Gitee Pages；
+1. V18 首个正式 Release（如 `v18.0.0`）必须包含：
+   - `XuanInstaller_V18.0.0.exe`
+   - V18 签名 manifest / latest.json
+   并设为 `releases/latest`，让 V17 能直接升级。
+2. 后续 V18 app/deps/assets 热更新发布时：
+   - V18 客户端只读签名 manifest，不依赖 `releases/latest`；
+   - 不要让一个**没有 installer asset** 的 V18 Release 成为 GitHub `releases/latest`；
+   - GitHub 使用 `make_latest=false` 发布纯 app 更新，保留 installer-bearing Release 作为 latest；
+   - Gitee 发布前实测 latest 规则；若不能排除无安装包的 Release，则：
+     - 只把带 installer 的 Release 发布到 Gitee Releases；
+     - V18 app/deps 资产放在独立 manifest/静态源；
+     - 或保持 Gitee latest 为 installer Release。
+3. V18 manifest 使用固定入口，不要依赖 `releases/latest`：
+   - 独立 manifest 分支/小仓库；
+   - GitHub/Gitee Pages；
    - 自建静态源；
-   - 或按 tag 的固定 `latest.json` 地址。
-3. **V17 的最后一个正式 Release 保持为 `releases/latest`**，直到决定停止 V17；
-4. 切换时再发布 V18 为正式 latest，并让 V17 用户收到一次预期的完整安装包升级；
-5. 无论哪种方式，都不要把 V18 installer 放到 V17 分支热更新 zipball 里。
+   - 或固定 tag 下的 `latest.json`。
+4. V18 发布流程不得把 V18 改动合并到 `v17` 分支；V17 热更新只看 `v17`。
+5. 若未来某个 V18 Release 包含新安装包/运行时，则它可以成为 latest，V17 用户会看到一次预期的大更新。
 
-Gitee 的 `releases/latest`/pre-release 行为需在发布前实测；如果 Gitee 不提供等价的 pre-release 隔离，使用独立 manifest/静态源或独立仓库作为 V18 发布入口，避免旧客户端误判。
+结论：
+
+- V17 不会因为“V18 app-only release”自动提示升级；
+- 也不会出现“点了大更新却找不到安装包”的链路，因为旧逻辑在 asset 缺失时直接判定无大更新；
+- 真正的风险是：**latest 被无安装包的 V18 Release 占用，导致 V17 用户静默失去升级入口**；
+- 解决方式不是 Pre-release，而是让 latest 始终对应一个带 installer 的 Release，V18 客户端使用独立 manifest。
 
 ---
 
