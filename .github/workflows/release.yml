@@ -73,7 +73,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           XUAN_THEME_MODE: light
         run: |
-          python -X utf8 test_scene\_run_verify_batch.py
+          .\.venv-build\Scripts\python.exe -X utf8 test_scene\_run_verify_batch.py
         shell: pwsh
 
       - name: 构建 runtime / app / deps / assets
