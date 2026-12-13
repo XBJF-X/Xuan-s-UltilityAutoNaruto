@@ -1,10 +1,11 @@
 ﻿; =========================================================
 ; Xuan Inno Setup installer script (UTF-8, 需带 BOM 编译)
 ; - Installs build/release/* -> {app} (default %LOCALAPPDATA%\Xuan)
-; - Upgrade: enumerates the old-version leftovers that will be deleted and
-;   explicitly lists them on a confirmation page (user data config/log/setting.ini kept)
-; - Uninstall: asks whether to keep user data (log/config/setting.ini);
-;   src (incl. database.db) is always removed (developer-maintained data)
+; - V18 layout: Xuan.exe + _internal + runtime + app/versions + deps/versions
+;   + assets/versions + data + state + cache
+; - Upgrade: enumerates old-version leftovers that will be deleted and explicitly
+;   lists them; preserves data/ and state/ (user config/database/settings + active pointers)
+; - Uninstall: asks whether to keep user data (data/); state/cache always removed
 ; - Install path registry key HKCU\Software\Xuan\Xuan\InstallLocation is inherited
 ;   (same key as the previous NSIS installer)
 ; - Version & release dir passed by build_release.py via /DMyAppVersion /DReleaseDir
@@ -60,8 +61,17 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; 整个 release 目录（Xuan.exe + _internal(portable venv) + backend + ui + src + bin/ppocrv5；v0.18 起不含 frontend）
-Source: "{#ReleaseDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; V18 程序文件（bootstrap/runtime/app/deps/assets）
+Source: "{#ReleaseDir}\Xuan.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ReleaseDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\deps\*"; DestDir: "{app}\deps"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 用户数据/状态：仅首次安装创建，升级不覆盖
+Source: "{#ReleaseDir}\data\*"; DestDir: "{app}\data"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
+Source: "{#ReleaseDir}\state\install.json"; DestDir: "{app}\state"; Flags: onlyifdoesntexist
+Source: "{#ReleaseDir}\state\migration.json"; DestDir: "{app}\state"; Flags: onlyifdoesntexist skipifsourcedoesntexist
 
 [Icons]
 ; 开始菜单 Xuan\Xuan.lnk、Xuan\Uninstall Xuan.lnk、桌面 Xuan.lnk（与 NSIS 一致）
@@ -79,13 +89,14 @@ Root: HKCU; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}"; ValueType: string
 Filename: "{app}\{#MyAppExeName}"; Description: "运行 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; 程序文件兜底删除（含热更新新增内容），卸载器会先删自身安装的文件
-; 用户数据 config/log/setting.ini 按卸载时选择处理（见 [Code] usPostUninstall）
+; 程序文件兜底删除（含更新新增 slot）；data 按卸载时选择处理（见 [Code] usPostUninstall）
 Type: filesandordirs; Name: "{app}\_internal"
-Type: filesandordirs; Name: "{app}\venv"
-Type: filesandordirs; Name: "{app}\backend"
-Type: filesandordirs; Name: "{app}\bin"
-Type: filesandordirs; Name: "{app}\src"
+Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\deps"
+Type: filesandordirs; Name: "{app}\assets"
+Type: filesandordirs; Name: "{app}\state"
+Type: filesandordirs; Name: "{app}\cache"
 Type: files; Name: "{app}\{#MyAppExeName}"
 
 ; 取消/中止安装的中文确认消息（安装过程中 Cancel 按钮始终可用，允许用户中断）
@@ -165,8 +176,6 @@ end;
 const
   InstallRegKey = 'Software\Xuan\Xuan';
   InstallValueName = 'InstallLocation';
-  WebView2Key1 = 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
-  WebView2Key2 = 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 
 var
   CleanupPage: TWizardPage;
@@ -183,16 +192,6 @@ begin
   Result := (Pos(' ' + Param + ' ', CmdLine) > 0);
 end;
 
-function WebView2Present(): Boolean;
-var
-  Pv: String;
-begin
-  Result := True;
-  if RegQueryStringValue(HKLM, WebView2Key1, 'pv', Pv) then Exit;
-  if RegQueryStringValue(HKLM, WebView2Key2, 'pv', Pv) then Exit;
-  Result := False;
-end;
-
 // 枚举目标目录顶层（排除用户数据 config/log/setting.ini），返回将被删除的文件/目录清单
 function BuildCleanupList(const Dir: String): String;
 var
@@ -203,8 +202,9 @@ begin
   try
     repeat
       if (FindRec.Name = '.') or (FindRec.Name = '..') or
-         (FindRec.Name = 'config') or (FindRec.Name = 'log') or
-         (FindRec.Name = 'setting.ini') then
+         (FindRec.Name = 'data') or (FindRec.Name = 'state') or
+         (FindRec.Name = 'cache') or (FindRec.Name = 'config') or
+         (FindRec.Name = 'log') or (FindRec.Name = 'setting.ini') then
         Continue;
       if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
         Result := Result + '[目录] ' + FindRec.Name + #13#10
@@ -233,8 +233,9 @@ begin
       if not WizardForm.CancelButton.Enabled then
         Break;
       if (FindRec.Name = '.') or (FindRec.Name = '..') or
-         (FindRec.Name = 'config') or (FindRec.Name = 'log') or
-         (FindRec.Name = 'setting.ini') then
+         (FindRec.Name = 'data') or (FindRec.Name = 'state') or
+         (FindRec.Name = 'cache') or (FindRec.Name = 'config') or
+         (FindRec.Name = 'log') or (FindRec.Name = 'setting.ini') then
         Continue;
       ItemPath := AddBackslash(Dir) + FindRec.Name;
       if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
@@ -270,7 +271,7 @@ begin
 
   // 升级清理确认页（插在 wpReady 之后，仅升级安装时进入）
   CleanupPage := CreateCustomPage(wpReady, '升级清理确认',
-    '检测到旧版本文件，请核对将清理的内容。除用户数据（config、log、setting.ini）外，旧版本文件将被移入回收站（可从回收站恢复），确认后点击"下一步"继续。');
+    '检测到旧版本文件，请核对将清理的内容。data/、state/、cache/ 与旧 config/log/setting.ini 不会被删除；旧程序文件将移入回收站，确认后点击"下一步"继续。');
   CleanupMemo := TNewMemo.Create(WizardForm);
   with CleanupMemo do
   begin
@@ -302,18 +303,6 @@ begin
 
   if CurPageID = wpReady then
   begin
-    // WebView2 Runtime 检查（缺失仅警告，允许继续）
-    if not WebView2Present() then
-    begin
-      if MsgBox('未检测到 WebView2 Runtime，应用界面可能无法正常显示。' + #13#10 + #13#10 +
-                '是否仍要继续安装？',
-                mbConfirmation, MB_YESNO) = IDNO then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end;
-
     // 升级安装：目标目录存在旧版本（Xuan.exe）时，列出将被删除的文件并让用户确认
     AppDir := ExpandConstant('{app}');
     if FileExists(AppDir + '\Xuan.exe') then
@@ -382,11 +371,11 @@ begin
     end;
   end;
 
-  // 询问是否保留用户数据（config/log/setting.ini），默认保留
+  // 询问是否保留 V18 用户数据（data/），默认保留
   KeepUserData := True;
-  if MsgBox('是否保留用户数据（config、log、setting.ini）？' + #13#10 + #13#10 +
+  if MsgBox('是否保留用户数据（配置、设置、数据库、日志、截图）？' + #13#10 + #13#10 +
             '选择"是"保留（推荐），下次安装可继续使用；' + #13#10 +
-            '选择"否"将同时删除用户数据。',
+            '选择"否"将同时删除 data/ 目录。',
             mbConfirmation, MB_YESNO) = IDNO then
     KeepUserData := False;
 end;
@@ -406,13 +395,15 @@ begin
   // 卸载完成：按选择处理用户数据；清理旧版 NSIS 安装遗留的注册表键
   if CurUninstallStep = usPostUninstall then
   begin
+    AppDir := ExpandConstant('{app}');
     if not KeepUserData then
     begin
-      AppDir := ExpandConstant('{app}');
-      DelTree(AppDir + '\config', True, True, True);
-      DelTree(AppDir + '\log', True, True, True);
-      DeleteFile(AppDir + '\setting.ini');
+      DelTree(AppDir + '\data', True, True, True);
     end;
+    // 兼容 V17 旧目录：仅卸载时清理，且都在安装根内
+    DelTree(AppDir + '\config', True, True, True);
+    DelTree(AppDir + '\log', True, True, True);
+    DeleteFile(AppDir + '\setting.ini');;
     // 兼容旧 NSIS 安装器：删除其写入/使用的注册表键（本安装器的键由 [Registry] uninsdeletekey 自动清理）
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Xuan');
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\App Paths\Xuan.exe');

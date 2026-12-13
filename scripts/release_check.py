@@ -40,7 +40,7 @@ REQUIRED_DOCS = (
 
 #: 构建脚本里必须保留的 M8 关键动作（防止回归成"安装包没有 Qt UI"）
 BUILD_SCRIPT_MARKERS = (
-    ("复制 ui 源码（Qt 界面）", "step_assemble 必须把 ui/ 源码复制进安装包"),
+    ("复制 app/", "step_assemble 必须把 app slot（backend/ui）复制进安装包"),
     ("_prune_pyside6", "运行时必须做 Qt 瘦身"),
     ("_check_runtime_pyside", "构建必须自检运行时 PySide6"),
     ("_check_release_ui", "组装产物必须自检 Qt UI 可导入"),

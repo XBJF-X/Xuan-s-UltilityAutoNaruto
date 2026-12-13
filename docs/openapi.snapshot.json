@@ -3474,6 +3474,217 @@
         ]
       }
     },
+    "/api/update/apply": {
+      "post": {
+        "operationId": "apply_update_api_update_apply_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Apply Update",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/check": {
+      "get": {
+        "operationId": "check_update_api_update_check_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "channel",
+            "required": false,
+            "schema": {
+              "default": "stable",
+              "title": "Channel",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check Update",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/manifest-urls": {
+      "get": {
+        "operationId": "manifest_urls_api_update_manifest_urls_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Manifest Urls",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/rollback": {
+      "post": {
+        "operationId": "rollback_api_update_rollback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rollback",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/rollback-packages": {
+      "get": {
+        "operationId": "rollback_packages_api_update_rollback_packages_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Rollback Packages",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/stage": {
+      "post": {
+        "operationId": "stage_update_api_update_stage_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage Update",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
+    "/api/update/status": {
+      "get": {
+        "operationId": "update_status_api_update_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Update Status",
+        "tags": [
+          "V18 更新"
+        ]
+      }
+    },
     "/api/utils/apply-release-update": {
       "post": {
         "description": "大更新：下载最新 Release 安装包并请求程序自动重启安装（后台执行）",

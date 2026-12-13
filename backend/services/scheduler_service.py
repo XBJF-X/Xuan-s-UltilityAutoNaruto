@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 import cv2
 
-from backend.utils import get_real_path
 from backend.core.config_model import Config, ConfigLoadState
 from backend.core.scene_graph import SceneGraph
 from backend.core.scheduler.state import SchedulerStatus
@@ -96,9 +95,9 @@ _shared_resource_db = None
 def get_shared_scene_graph() -> SceneGraph:
     global _shared_scene_graph, _shared_resource_db
     if _shared_scene_graph is None:
-        from pathlib import Path
         from backend.tools.resource_db import ResourceDBManager
-        _shared_resource_db = ResourceDBManager(Path(get_real_path("src")))
+        from backend.runtime import app_paths
+        _shared_resource_db = ResourceDBManager(app_paths.database_path().parent)
         _shared_scene_graph = SceneGraph(_shared_resource_db)
     return _shared_scene_graph
 

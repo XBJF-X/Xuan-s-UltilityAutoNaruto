@@ -66,7 +66,7 @@ def _make_project(root: Path) -> Path:
            'excludes=[\n    "PySide6", "PySide6_Addons",\n]')
     build_script = (
         "# fake build script\n"
-        "# 复制 ui 源码（Qt 界面）\n"
+        "# 复制 app/\n"
         "def _prune_pyside6(): ...\n"
         "def _check_runtime_pyside(): ...\n"
         "def _check_release_ui(): ...\n"

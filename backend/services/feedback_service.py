@@ -22,8 +22,8 @@ import threading
 import zipfile
 from pathlib import Path
 
+from backend.runtime import app_paths
 from backend.runtime.paths import is_within, safe_component
-from backend.utils import get_real_path
 from backend.runtime.events import job_registry
 
 logger = logging.getLogger("FeedbackService")
@@ -66,11 +66,11 @@ def _config_username(config_id: str) -> str:
 
 
 def collect_options(config_id: str = "", date: str = "") -> dict:
-    """根据新日志结构生成反馈选择项。
+    """根据 V18 新结构生成反馈选择项。
 
-    新结构：log/<日期>/<用户名>/{Xuan.log,screenshot/}；程序级日志在日期根层。
-    返回的每个 date 项必须带 ``tasks``，否则前端选日期后拿不到截图任务
-    （旧实现只返回 screenshots 映射，UI 读 item["tasks"] 永远为空）。
+    - Xuan.log：data/log/<日期>/<用户名>/
+    - 截图：data/screenshots/<日期>/<用户名>/
+    - 程序日志：data/log/<日期>/Main.log 等
     """
     _flush_logs()
     if not config_id:
@@ -80,44 +80,48 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
     if not username:
         logger.warning("反馈选项请求配置不存在（config_id=%s），无法定位日志目录", config_id)
         return {"ok": False, "message": "配置不存在，无法定位日志目录"}
-    log_root = Path(get_real_path("log"))
+    log_root = Path(app_paths.log_root())
+    screens_root = Path(app_paths.screenshots_root())
     username = safe_component(username, fallback="unknown")
-    from backend.runtime.log_paths import iter_day_dirs
+    from backend.runtime.log_paths import is_day_name
 
-    if not is_within(log_root, log_root / username):
-        logger.warning("反馈选项请求的用户名越界（config_id=%s）", config_id)
-        return {"ok": False, "message": "配置用户名非法"}
-
-    dates = []
+    dates: list[dict] = []
     screenshots: dict[str, list[str]] = {}
     date_dirs: dict[str, str] = {}
-    latest_log_dir = ""
-    for day_dir in iter_day_dirs(log_root):
-        user_dir = day_dir / username
-        if not user_dir.is_dir():
+    latest_user_dir = ""
+    date_names: set[str] = set()
+    for base in (log_root, screens_root):
+        try:
+            date_names.update(p.name for p in base.iterdir()
+                              if p.is_dir() and is_day_name(p.name))
+        except OSError:
+            pass
+    for date_name in sorted(date_names, reverse=True):
+        log_user = log_root / date_name / username
+        shot_user = screens_root / date_name / username
+        if not log_user.is_dir() and not shot_user.is_dir():
             continue
-        latest_log_dir = str(user_dir.resolve())
-        shot_dir = user_dir / "screenshot"
+        selected_dir = log_user if log_user.is_dir() else shot_user
+        latest_user_dir = str(selected_dir.resolve())
         task_names: list[str] = []
-        if shot_dir.is_dir():
+        if shot_user.is_dir():
             task_names = sorted(
-                (d.name for d in shot_dir.iterdir()
+                (d.name for d in shot_user.iterdir()
                  if d.is_dir() and not d.name.startswith(".")),
                 key=str,
             )
-        date_name = day_dir.name
         screenshots[date_name] = task_names
-        date_dirs[date_name] = str(user_dir.resolve())
+        date_dirs[date_name] = str(selected_dir.resolve())
         dates.append({
             "date": date_name,
-            "label": date_name[5:],  # MM-DD
+            "label": date_name[5:],
             "has_screenshot": bool(task_names),
             "tasks": task_names,
         })
 
     result: dict = {"ok": True, "username": username, "dates": dates,
                     "screenshots": screenshots,
-                    "log_dir": latest_log_dir or str(log_root.resolve()),
+                    "log_dir": latest_user_dir or str(log_root.resolve()),
                     "date_dirs": date_dirs}
     if date:
         result["tasks"] = screenshots.get(date, [])
@@ -162,26 +166,24 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
         _flush_logs()
 
         username = _config_username(config_id)
-        log_root = Path(get_real_path("log"))
-        # 路径安全：username 可经 PUT /api/configs/{id}/rename 被写成 `..\..` 之类，
-        # date/task_names/save_path 也全部来自客户端 → 旧实现直接当路径分量，
-        # 可收集 log/ 之外的文件（task_name="..\.."）并把 zip 写到任意位置。
+        log_root = Path(app_paths.log_root())
+        screens_root = Path(app_paths.screenshots_root())
         username = safe_component(username, fallback="unknown")
         date = safe_component(date, fallback="")
         if not _DATE_DIR_RE.match(date):
             set_status(phase="error", percent=0, running=False,
                        message=f"日期格式非法: {date}", error="bad_date")
             return
-        # 新结构：日期目录根层放程序日志，用户目录放 Xuan.log + screenshot
         day_dir = log_root / date
-        user_dir = day_dir / username
-        if not user_dir.is_dir():
+        log_user_dir = day_dir / username
+        shot_root = screens_root / date / username
+        if not log_user_dir.is_dir() and not shot_root.is_dir():
             set_status(phase="error", percent=0, running=False,
-                       message=f"该日期没有该用户的日志目录: {date}/{username}",
+                       message=f"该日期没有该用户的日志/截图目录: {date}/{username}",
                        error="no_user_dir")
             return
 
-        files: list[tuple[Path, str]] = []  # (绝对路径, zip内相对路径)
+        files: list[tuple[Path, str]] = []
 
         # 1. 程序级日志：Main/launcher/backend/System（System 需显式勾选）
         for log_name in ("Main.log", "launcher.log", "backend.log"):
@@ -194,12 +196,12 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                     files.append((fp, fp.name))
 
         # 2. 用户 Xuan.log*
-        for fp in sorted(user_dir.glob("Xuan.log*"), key=lambda p: p.name):
-            if fp.is_file():
-                files.append((fp, f"{username}/{fp.name}"))
+        if log_user_dir.is_dir():
+            for fp in sorted(log_user_dir.glob("Xuan.log*"), key=lambda p: p.name):
+                if fp.is_file():
+                    files.append((fp, f"{username}/{fp.name}"))
 
-        # 3. screenshot/<任务名>/*；只接受真实存在的目录，防越界
-        shot_root = user_dir / "screenshot"
+        # 3. data/screenshots/<date>/<user>/<任务名>/*
         if shot_root.is_dir():
             existing_tasks = {d.name for d in shot_root.iterdir() if d.is_dir()}
             for raw_name in task_names:
@@ -212,11 +214,11 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                 for fp in sorted(task_dir.rglob("*")):
                     if fp.is_file() and is_within(shot_root, fp):
                         rel = fp.relative_to(shot_root).as_posix()
-                        files.append(
-                            (fp, f"{username}/screenshot/{rel}"))
+                        files.append((fp, f"{username}/screenshot/{rel}"))
 
-        # 3-1. 兜底断言：所有待打包文件必须位于 log/ 之内
-        files = [(fp, arc) for fp, arc in files if is_within(log_root, fp)]
+        # 3-1. 兜底断言：日志文件必须位于 log/，截图必须位于 screenshots/
+        files = [(fp, arc) for fp, arc in files
+                 if is_within(log_root, fp) or is_within(screens_root, fp)]
 
         if not files:
             set_status(phase="error", percent=0, running=False,

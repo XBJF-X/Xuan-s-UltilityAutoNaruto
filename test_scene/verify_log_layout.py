@@ -44,13 +44,16 @@ class _CaptureHandler(logging.Handler):
 class LogPathsTest(unittest.TestCase):
     def test_paths_match_new_layout(self):
         with tempfile.TemporaryDirectory() as td, \
-                mock.patch.object(log_paths, "log_root", return_value=Path(td) / "log"):
+                mock.patch.object(log_paths, "log_root",
+                                  return_value=Path(td) / "log"), \
+                mock.patch.object(log_paths, "screenshot_root",
+                                  return_value=Path(td) / "screenshots" / DATE / "玄不救非"):
             self.assertEqual(log_paths.program_log_path("Main.log", DATE),
                              Path(td) / "log" / DATE / "Main.log")
             self.assertEqual(log_paths.user_log_path("玄不救非", DATE),
                              Path(td) / "log" / DATE / "玄不救非" / "Xuan.log")
             self.assertEqual(log_paths.task_screenshot_dir("玄不救非", "任务A", DATE),
-                             Path(td) / "log" / DATE / "玄不救非" / "screenshot" / "任务A")
+                             Path(td) / "screenshots" / DATE / "玄不救非" / "任务A")
 
 
 class ProgramLogHandlerTest(unittest.TestCase):
@@ -159,11 +162,14 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         self.log_root = self.root / "log"
         date_root = self.log_root / DATE
         user = date_root / "验证用户"
-        (user / "screenshot" / "任务A").mkdir(parents=True)
+        user.mkdir(parents=True)
         (user / "Xuan.log").write_text("xuan\n", encoding="utf-8")
-        (user / "screenshot" / "任务A" / "a.png").write_bytes(b"png")
-        (user / "screenshot" / "用户截图").mkdir()
-        (user / "screenshot" / "用户截图" / "u.png").write_bytes(b"png")
+        self.screens_root = self.root / "data" / "screenshots"
+        shot_user = self.screens_root / DATE / "验证用户"
+        (shot_user / "任务A").mkdir(parents=True)
+        (shot_user / "任务A" / "a.png").write_bytes(b"png")
+        (shot_user / "用户截图").mkdir()
+        (shot_user / "用户截图" / "u.png").write_bytes(b"png")
         (date_root / "Main.log").write_text("main\n", encoding="utf-8")
         (date_root / "System.log").write_text("sys\n", encoding="utf-8")
         (date_root / "launcher.log").write_text("launcher\n", encoding="utf-8")
@@ -173,8 +179,10 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_collect_options_has_tasks_for_each_date(self):
-        with mock.patch.object(fs, "get_real_path",
-                               return_value=str(self.log_root)), \
+        with mock.patch("backend.runtime.app_paths.log_root",
+                        return_value=self.log_root), \
+                mock.patch("backend.runtime.app_paths.screenshots_root",
+                           return_value=self.screens_root), \
                 mock.patch.object(fs, "_config_username", return_value="验证用户"), \
                 mock.patch.object(fs, "_flush_logs", lambda: None):
             data = fs.collect_options("Config_1")
@@ -190,8 +198,10 @@ class FeedbackNewLayoutTest(unittest.TestCase):
 
     def test_package_uses_new_paths(self):
         save_dir = self.root / "out"
-        with mock.patch.object(fs, "get_real_path",
-                               return_value=str(self.log_root)), \
+        with mock.patch("backend.runtime.app_paths.log_root",
+                        return_value=self.log_root), \
+                mock.patch("backend.runtime.app_paths.screenshots_root",
+                           return_value=self.screens_root), \
                 mock.patch.object(fs, "_config_username", return_value="验证用户"), \
                 mock.patch.object(fs, "_flush_logs", lambda: None):
             fs.run_package("Config_1", DATE, ["任务A"], str(save_dir),

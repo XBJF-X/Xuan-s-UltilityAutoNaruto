@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import threading
 import time
 import signal
 from datetime import datetime
+from pathlib import Path
 
 DEFAULT_PORT = 4199
 BACKEND_TIMEOUT = 60
@@ -213,6 +215,11 @@ def get_python_and_internal(base_dir: str):
     兜底：冻结环境自身（仅打包错误时，无法运行外部源码）。
     """
     if getattr(sys, "frozen", False):
+        # V18: 应用运行时独立在安装根 runtime/，不嵌入 _internal/venv
+        runtime_py = os.path.join(base_dir, "runtime", "python.exe")
+        if os.path.exists(runtime_py):
+            return runtime_py, os.path.join(base_dir, "runtime", "Lib", "site-packages")
+        # 兼容旧安装/开发
         internal = getattr(sys, "_MEIPASS", None) or os.path.join(base_dir, "_internal")
         venv_py = os.path.join(internal, "venv", "python.exe")
         if os.path.exists(venv_py):
@@ -533,6 +540,133 @@ def wait_ready(port: int, timeout: float = BACKEND_TIMEOUT,
     return False
 
 
+def _load_install_state(base_dir: str) -> dict:
+    """读取 V18 state/install.json（不存在返回空 dict）。"""
+    path = os.path.join(base_dir, "state", "install.json")
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        LOG.debug("读取 V18 install.json 失败（按未初始化处理）: %s", e)
+        return {}
+
+
+def _v18_app_dir(base_dir: str, state: dict) -> str:
+    app_state = state.get("app") if isinstance(state.get("app"), dict) else {}
+    slot = str(state.get("active", {}).get("app")
+               if isinstance(state.get("active"), dict) else "")
+    slot = slot or str(app_state.get("slot") or "")
+    if not slot:
+        return ""
+    path = os.path.join(base_dir, "app", "versions", slot)
+    return path if os.path.isdir(path) else ""
+
+
+def _v18_deps_dir(base_dir: str, state: dict) -> str:
+    deps_state = state.get("deps") if isinstance(state.get("deps"), dict) else {}
+    slot = str(state.get("active", {}).get("deps")
+               if isinstance(state.get("active"), dict) else "")
+    slot = slot or str(deps_state.get("slot") or "")
+    if not slot:
+        return ""
+    path = os.path.join(base_dir, "deps", "versions", slot)
+    return path if os.path.isdir(path) else ""
+
+
+def _v18_assets_dir(base_dir: str, state: dict) -> str:
+    assets_state = state.get("assets") if isinstance(state.get("assets"), dict) else {}
+    slot = str(state.get("active", {}).get("assets")
+               if isinstance(state.get("active"), dict) else "")
+    slot = slot or str(assets_state.get("slot") or "")
+    if not slot:
+        return ""
+    path = os.path.join(base_dir, "assets", "versions", slot)
+    return path if os.path.isdir(path) else ""
+
+
+def _apply_v18_env(env: dict, base_dir: str, state: dict) -> None:
+    """把 V18 安装布局注入后端子进程环境；未初始化时保持旧开发布局。"""
+    app_dir = _v18_app_dir(base_dir, state)
+    if not app_dir:
+        return
+    env["XUAN_INSTALL_ROOT"] = base_dir
+    env["XUAN_APP_DIR"] = app_dir
+    env["XUAN_DATA_ROOT"] = os.path.join(base_dir, "data")
+    env["XUAN_STATE_DIR"] = os.path.join(base_dir, "state")
+    env["XUAN_CACHE_DIR"] = os.path.join(base_dir, "cache")
+    env["XUAN_RUNTIME_DIR"] = os.path.join(base_dir, "runtime")
+    deps_dir = _v18_deps_dir(base_dir, state)
+    if deps_dir:
+        env["XUAN_DEPS_DIR"] = deps_dir
+    assets_dir = _v18_assets_dir(base_dir, state)
+    if assets_dir:
+        env["XUAN_ASSETS_DIR"] = assets_dir
+
+
+def _v18_python_paths(base_dir: str, internal: str, state: dict) -> list[str]:
+    """V18 子进程 sys.path 顺序：app → deps → 旧 runtime → bootstrap internal。"""
+    paths: list[str] = []
+    app_dir = _v18_app_dir(base_dir, state)
+    if app_dir:
+        paths.append(app_dir)
+        deps_dir = _v18_deps_dir(base_dir, state)
+        if deps_dir:
+            paths.append(os.path.join(deps_dir, "Lib", "site-packages"))
+            paths.append(deps_dir)
+    paths.append(base_dir)
+    if internal and os.path.isdir(internal):
+        paths.append(internal)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in paths:
+        key = os.path.normcase(os.path.abspath(item))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def _run_first_v18_migration(base_dir: str) -> dict:
+    """安装版首次启动：迁移 V17 config/setting.ini（不碰旧 database/截图）。"""
+    if not getattr(sys, "frozen", False) and os.environ.get("XUAN_V18_MIGRATE") != "1":
+        return {}
+    try:
+        from backend.runtime.legacy_migration import (
+            find_legacy_root, migrate_legacy_data,
+        )
+        legacy = find_legacy_root(base_dir, base_dir)
+        if legacy is None:
+            return {}
+        result = migrate_legacy_data(base_dir, legacy)
+        LOG.info("V18 旧配置迁移结果: status=%s configs=%s",
+                 result.get("status"), result.get("config_files"))
+        return result
+    except Exception as e:
+        LOG.exception("V18 旧配置迁移失败（保留旧文件）: %s", e)
+        return {"ok": False, "status": "failed", "errors": [str(e)]}
+
+
+def _run_legacy_cleanup_after_ready(base_dir: str, state: dict) -> None:
+    """配置加载成功后清理旧程序文件；只在 V18 app 已切到 app/versions 时执行。"""
+    app_dir = _v18_app_dir(base_dir, state)
+    if not app_dir:
+        return
+    try:
+        from backend.runtime.legacy_cleanup import cleanup_legacy
+        from backend.runtime.legacy_migration import (
+            load_migration_state, mark_cleaned,
+        )
+        migration_state = load_migration_state(base_dir)
+        if str(migration_state.get("status") or "") not in ("validated", "loaded"):
+            return
+        result = cleanup_legacy(base_dir, base_dir)
+        LOG.info("V18 旧文件清理完成: removed=%s failed=%s",
+                 result.get("removed"), result.get("failed"))
+        mark_cleaned(base_dir)
+    except Exception as e:
+        LOG.warning("V18 旧文件清理失败（不影响启动）: %s", e)
+
+
 def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
                   shutdown_token: str = ""):
     """隐藏窗口启动后端子进程，自动选择空闲端口，将 stdout/stderr 重定向到日志文件。"""
@@ -542,9 +676,9 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
         return None, None, None
 
     env = dict(os.environ)
-    paths = [base_dir]
-    if internal and os.path.isdir(internal):
-        paths.append(internal)
+    install_state = _load_install_state(base_dir)
+    _apply_v18_env(env, base_dir, install_state)
+    paths = _v18_python_paths(base_dir, internal, install_state)
     env["PYTHONPATH"] = os.pathsep.join(paths)
     # 强制后端子进程 stdout/stderr 以 UTF-8 输出（backend.log 以 utf-8 打开），
     # 否则子进程按系统 ANSI 代码页（如 GBK）编码，中文日志（如启动横幅）在文件中乱码
@@ -638,6 +772,132 @@ def stop_adb_server(base_dir: str = ""):
         LOG.warning("adb kill-server 执行异常: %s", e)
 
 
+def _read_json(path: str) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def _apply_staged_v18_update(base_dir: str) -> bool:
+    """应用 backend 暂存的 app/deps/assets；只由 launcher 在进程停止后调用。"""
+    state_path = os.path.join(base_dir, "state", "update.json")
+    update_state = _read_json(state_path)
+    if str(update_state.get("phase") or "") not in ("apply-requested", "staged"):
+        return False
+    staging = Path(str(update_state.get("staged_dir") or ""))
+    if not staging.is_dir():
+        LOG.error("V18 更新暂存目录不存在: %s", staging)
+        update_state.update({"phase": "failed", "error": "staging missing"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    install_path = os.path.join(base_dir, "state", "install.json")
+    install_state = _read_json(install_path)
+    backups = Path(base_dir) / "state" / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    if Path(install_path).is_file():
+        shutil.copy2(install_path,
+                     backups / ("install-" + datetime.now().strftime("%Y%m%d%H%M%S") + ".json"))
+    target = update_state.get("target") or {}
+    version = str(target.get("version") or "")
+    try:
+        for kind in ("app", "deps", "assets"):
+            artifact_id = str(target.get(f"{kind}_id") or "")
+            if not artifact_id:
+                continue
+            source = staging / kind / "unpacked"
+            if not source.is_dir():
+                source = staging / kind
+            if not source.is_dir():
+                raise RuntimeError(f"缺少 {kind} 暂存目录")
+            target_dir = Path(base_dir) / kind / "versions" / artifact_id
+            target_dir.parent.mkdir(parents=True, exist_ok=True)
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            # 同一卷内优先 rename；失败则 copy
+            try:
+                os.replace(str(source), str(target_dir))
+            except OSError:
+                shutil.copytree(source, target_dir)
+            install_state.setdefault("active", {})[kind] = artifact_id
+            if kind == "app":
+                install_state["app"] = {
+                    "version": version,
+                    "commit": str(target.get("commit") or ""),
+                    "channel": str(target.get("channel") or "stable"),
+                    "slot": artifact_id,
+                }
+            elif kind in ("deps", "assets"):
+                install_state[kind] = {"id": artifact_id, "slot": artifact_id}
+        install_state.setdefault("schema", 1)
+        install_state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        _write_json_atomic(install_path, install_state)
+        update_state.update({"phase": "done", "error": ""})
+        _write_json_atomic(state_path, update_state)
+        LOG.info("V18 更新已应用: version=%s", version)
+        return True
+    except Exception as e:
+        LOG.exception("V18 更新应用失败: %s", e)
+        update_state.update({"phase": "failed", "error": str(e)})
+        _write_json_atomic(state_path, update_state)
+        return False
+
+
+def _check_v18_update_request(base_dir: str) -> dict:
+    """返回需要 launcher 处理的更新/回滚请求。"""
+    update_state = _read_json(os.path.join(base_dir, "state", "update.json"))
+    phase = str(update_state.get("phase") or "")
+    if phase == "apply-requested":
+        installer = str(update_state.get("installer") or "")
+        if installer:
+            return {"mode": "full", "installer": installer, "source": "v18"}
+        return {"mode": "v18-update", "source": "v18", "update_state": update_state}
+    if phase == "rollback-requested":
+        return {"mode": "v18-rollback", "source": "v18", "target": update_state.get("target") or {}}
+    return {}
+
+
+def _apply_v18_rollback(base_dir: str) -> bool:
+    """把 active.app 切到指定 app slot（回滚只需改指针）。"""
+    state_path = os.path.join(base_dir, "state", "update.json")
+    update_state = _read_json(state_path)
+    target_version = str((update_state.get("target") or {}).get("version") or "")
+    install_path = os.path.join(base_dir, "state", "install.json")
+    install_state = _read_json(install_path)
+    app_root = Path(base_dir) / "app" / "versions"
+    candidates = [p.name for p in app_root.iterdir() if p.is_dir()] if app_root.is_dir() else []
+    slot = ""
+    for name in candidates:
+        if target_version and name == f"app-{target_version}":
+            slot = name
+            break
+    if not slot and candidates:
+        # 不限版本：优先选择不是当前 active 的最新 slot
+        current = str((install_state.get("active") or {}).get("app") or "")
+        slot = next((name for name in sorted(candidates, reverse=True)
+                     if name != current), "")
+    if not slot:
+        LOG.error("V18 回滚失败：没有可用的 app slot")
+        return False
+    install_state.setdefault("active", {})["app"] = slot
+    _write_json_atomic(install_path, install_state)
+    update_state.update({"phase": "done", "error": "",
+                         "message": f"已回滚到 {slot}"})
+    _write_json_atomic(state_path, update_state)
+    LOG.info("V18 已回滚到 app slot=%s", slot)
+    return True
+
+
 def _poll_restart_request(window, base_dir: str, pending_restart: dict):
     """后台线程轮询 log/restart_request.json，检测到更新重启请求后关闭 UI。
 
@@ -646,6 +906,12 @@ def _poll_restart_request(window, base_dir: str, pending_restart: dict):
     req_path = os.path.join(base_dir, "log", "restart_request.json")
     while True:
         try:
+            v18_request = _check_v18_update_request(base_dir)
+            if v18_request:
+                LOG.info("检测到 V18 更新/回滚请求: %s", v18_request.get("mode"))
+                pending_restart.update(v18_request)
+                _close_ui(window)
+                return
             if os.path.exists(req_path):
                 with open(req_path, "r", encoding="utf-8") as f:
                     req = json.load(f)
@@ -697,14 +963,15 @@ def _ui_mode(base_dir: str = "") -> str:
 def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
     """以子进程启动 Qt UI（``python -m ui.main --port N``），返回 Popen 或 None。"""
     env = dict(os.environ)
-    paths = [base_dir]
-    if internal and os.path.isdir(internal):
-        paths.append(internal)
+    install_state = _load_install_state(base_dir)
+    _apply_v18_env(env, base_dir, install_state)
+    paths = _v18_python_paths(base_dir, internal, install_state)
     env["PYTHONPATH"] = os.pathsep.join(paths)
     env["PYTHONIOENCODING"] = "utf-8"
+    cwd = _v18_app_dir(base_dir, install_state) or base_dir
     cmd = [py_exe, "-X", "utf8", "-m", "ui.main", "--port", str(port)]
     try:
-        proc = subprocess.Popen(cmd, cwd=base_dir, env=env)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env)
     except Exception as e:
         LOG.error("启动 Qt UI 失败: %s", e)
         return None
@@ -714,7 +981,11 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
 
 def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> int:
     base_dir = get_base_dir()
-    log_dir = os.path.join(base_dir, "log")
+    # V18 布局下 launcher 日志也进 data/log；升级前/开发模式仍用根 log
+    if _load_install_state(base_dir):
+        log_dir = os.path.join(base_dir, "data", "log")
+    else:
+        log_dir = os.path.join(base_dir, "log")
     os.makedirs(log_dir, exist_ok=True)
     _setup_logging(os.path.join(_day_log_dir(log_dir), "launcher.log"))
 
@@ -751,6 +1022,10 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, f"启动失败：Qt UI 不可用（{qt_error}）")
     LOG.info("UI 后端: %s", ui_mode)
 
+    # V18 首次启动：迁移 V17 用户配置（仅 config/setting.ini；失败保留旧文件）
+    _run_first_v18_migration(base_dir)
+    install_state = _load_install_state(base_dir)
+
     # 启动后端（临时关闭 token 只传给后端子进程；launcher 退出时用它请求优雅关闭）
     shutdown_token = secrets.token_urlsafe(24)
     proc, log_file, used_port = start_backend(
@@ -774,6 +1049,9 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, f"启动失败：后端在 {BACKEND_TIMEOUT} 秒内未就绪（端口 {used_port}）")
 
     LOG.info("后端已就绪 http://127.0.0.1:%d", used_port)
+    # 配置加载成功后才清理旧程序文件；未初始化 V18 app slot 时不清理
+    install_state = _load_install_state(base_dir)
+    _run_legacy_cleanup_after_ready(base_dir, install_state)
 
     if not show_window:
         proc.terminate()
@@ -833,11 +1111,22 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
                 subprocess.Popen([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART"])
             else:
                 LOG.error("大更新安装包缺失，跳过自动重启（%s）", installer)
+        elif mode == "v18-update":
+            ok = _apply_staged_v18_update(base_dir)
+            LOG.info("V18 更新应用%s，自动重启程序", "成功" if ok else "失败")
+            subprocess.Popen(_relaunch_cmd(base_dir))
+        elif mode == "v18-rollback":
+            _apply_v18_rollback(base_dir)
+            subprocess.Popen(_relaunch_cmd(base_dir))
     LOG.info("已退出")
     if mode == "hot":
         return _finish(0, "热更新完成，自动重启程序")
     if mode == "full":
         return _finish(0, "大更新完成，自动重启程序")
+    if mode == "v18-update":
+        return _finish(0, "V18 更新完成，自动重启程序")
+    if mode == "v18-rollback":
+        return _finish(0, "V18 回滚完成，自动重启程序")
     return _finish(0, "窗口关闭，正常退出")
 
 

@@ -323,7 +323,8 @@ class BuildWiringTest(unittest.TestCase):
         self.assertRegex(text, r"(?m)^SolidCompression=yes\r?$")
         # 流程不变：整目录递归安装 + 静默升级自启动钩子都还在（断言失败只报缺失项，
         # 不要把整份 .iss 打出来）
-        for needle in ('Source: "{#ReleaseDir}\\*"',
+        for needle in ('Source: "{#ReleaseDir}\\Xuan.exe"',
+                       'Source: "{#ReleaseDir}\\runtime\\*"',
                        "recursesubdirs createallsubdirs",
                        "/AUTOSTART",
                        "PrepareToInstall",

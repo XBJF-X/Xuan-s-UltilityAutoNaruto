@@ -27,3 +27,5 @@ tzdata==2025.2
 # 注意：热更新只替换代码、不安装依赖，因此升到 v0.18 必须走安装包；
 # build/build_release.py 会在构造运行时后自检该版本是否装进 .venv-build。
 psutil==7.2.2
+# V18 manifest signature verification (Ed25519)
+cryptography==43.0.3

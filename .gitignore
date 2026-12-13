@@ -123,3 +123,6 @@ docs/pr7-review-and-test-report.md
 
 test_scene/
 docs/
+
+# V18 发布 manifest（GitHub Pages 产物，构建生成）
+/build/pages/

@@ -1,0 +1,140 @@
+name: V18 Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      make_latest:
+        description: "是否把本次 Release 设为 latest（仅带完整 installer 的首发/大版本更新设为 true）"
+        required: false
+        default: "true"
+      publish_pages:
+        description: "是否用本次 manifest 覆盖 GitHub Pages stable 入口"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: v18-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建 / 签名 / 发布
+    runs-on: windows-latest
+    environment:
+      name: release
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 校验版本与 tag
+        shell: pwsh
+        run: |
+          python -X utf8 build/gen_version_file.py
+          $version = (python -X utf8 -c "import _version; print(_version.__version__)").Trim()
+          $tag = "${{ github.ref_name }}"
+          if ("$tag" -ne "v$version") { throw "tag=$tag 与 _version.py=$version 不一致" }
+          "V18_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: 安装构建环境
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m venv .venv-build
+          .\.venv-build\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv-build\Scripts\python.exe -m pip install -r requirements.txt -r backend/requirements.txt
+          .\.venv-build\Scripts\python.exe -m pip install pyinstaller
+          .\.venv-build\Scripts\python.exe -m pip install ruff
+          choco install innosetup -y --no-progress
+
+      - name: 回归
+        env:
+          QT_QPA_PLATFORM: offscreen
+          XUAN_THEME_MODE: light
+        run: |
+          python -X utf8 test_scene\_run_verify_batch.py
+        shell: pwsh
+
+      - name: 构建 runtime / app / deps / assets
+        shell: pwsh
+        run: |
+          if (-not (Test-Path bin\ppocrv5\det.onnx)) { throw "缺少 bin/ppocrv5 OCR 模型，无法构建安装包" }
+          .\.venv-build\Scripts\python.exe -X utf8 build\build_release.py runtime launcher assemble
+
+      - name: 准备签名私钥
+        shell: pwsh
+        env:
+          MANIFEST_KEY: ${{ secrets.MANIFEST_ED25519_PRIVATE_KEY }}
+        run: |
+          if (-not $env:MANIFEST_KEY) { throw "缺少 secrets.MANIFEST_ED25519_PRIVATE_KEY" }
+          $path = Join-Path $env:RUNNER_TEMP "manifest-key.pem"
+          [IO.File]::WriteAllText($path, $env:MANIFEST_KEY)
+          "MANIFEST_KEY_PATH=$path" >> $env:GITHUB_ENV
+
+      - name: 写入 manifest 公钥并打包安装程序
+        shell: pwsh
+        run: |
+          .\.venv-build\Scripts\python.exe -X utf8 build\make_manifest.py `
+            --version $env:V18_VERSION --base-url "https://example.invalid" `
+            --private-key $env:MANIFEST_KEY_PATH --key-id release-2026 `
+            --print-public-key | ForEach-Object { [IO.File]::WriteAllText("$PWD\build\release\data\manifest_public_key.txt", $_) }
+          .\.venv-build\Scripts\python.exe -X utf8 build\build_release.py inno
+
+      - name: 生成签名 manifest / 分层制品
+        shell: pwsh
+        run: |
+          $installer = "build\out\XuanInstaller_V$env:V18_VERSION.exe"
+          $base = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
+          .\.venv-build\Scripts\python.exe -X utf8 build\make_manifest.py `
+            --version $env:V18_VERSION `
+            --channel stable `
+            --base-url $base `
+            --installer $installer `
+            --private-key $env:MANIFEST_KEY_PATH `
+            --key-id release-2026 `
+            --commit "${{ github.sha }}"
+          if (-not (Test-Path build\pages\updates\stable\win-x64\latest.json)) { throw "manifest 未生成" }
+
+      - name: 上传 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Xuan V18 ${{ env.V18_VERSION }}
+          draft: false
+          prerelease: false
+          make_latest: ${{ (github.event_name == 'workflow_dispatch' && inputs.make_latest == 'false') && 'false' || 'true' }}
+          files: |
+            build/out/XuanInstaller_V${{ env.V18_VERSION }}.exe
+            build/out/app-*.zip
+            build/out/deps-*.zip
+            build/out/assets-*.zip
+            build/pages/updates/stable/win-x64/latest.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 配置 GitHub Pages
+        if: github.event_name == 'push' || inputs.publish_pages != 'false'
+        uses: actions/configure-pages@v5
+
+      - name: 上传 Pages 产物
+        if: github.event_name == 'push' || inputs.publish_pages != 'false'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/pages
+
+      - name: 部署 GitHub Pages
+        id: deploy
+        if: github.event_name == 'push' || inputs.publish_pages != 'false'
+        uses: actions/deploy-pages@v4

@@ -13,6 +13,7 @@ Xuan Release 构建脚本
 
 注意：long-running，建议以分离后台方式运行并轮询 build/release.log。
 """
+import json
 import os
 import re
 import shutil
@@ -113,7 +114,38 @@ def step_runtime():
     #    往上两级正好是发行根目录（单独构建时 build/runtime 往上两级是项目根）。
     #    没有这一行，装出来的程序会 ModuleNotFoundError: backend（M8 实测踩到）。
     (RUNTIME / "python312._pth").write_text(
-        "Lib\nLib/site-packages\nDLLs\n..\\..\nimport site\n", encoding="utf-8")
+        "Lib\nLib/site-packages\nDLLs\n.\n..\\..\nimport site\n",
+        encoding="utf-8")
+    # V18：sitecustomize 读取 state/install.json，把 active app/deps 路径注入
+    # 隔离模式的 _pth；这样 deps 覆盖包可以更新，而 runtime 仍是基础环境。
+    # V18 路径 bootstrap 追加到 site-packages/sitecustomize.py（保留构建机
+    # 已有的 WMI 兜底内容），让隔离解释器按 state/install.json 注入 active
+    # app/deps 路径。sitecustomize 必须放在 site-packages（优先于 runtime 根）。
+    sitecustomize = RUNTIME / "Lib" / "site-packages" / "sitecustomize.py"
+    existing = sitecustomize.read_text(encoding="utf-8") if sitecustomize.exists() else ""
+    marker = "# ===== V18 runtime path bootstrap ====="
+    if marker not in existing:
+        existing += (
+            "\n" + marker + "\n"
+            "try:\n"
+            "    import json as _v18_json, os as _v18_os, sys as _v18_sys\n"
+            "    _v18_root = _v18_os.path.abspath(_v18_os.path.join(_v18_os.path.dirname(__file__), '..', '..', '..'))\n"
+            "    with open(_v18_os.path.join(_v18_root, 'state', 'install.json'), 'r', encoding='utf-8') as _v18_f:\n"
+            "        _v18_state = _v18_json.load(_v18_f)\n"
+            "    _v18_active = _v18_state.get('active') or {}\n"
+            "    _v18_deps = str(_v18_active.get('deps') or '')\n"
+            "    _v18_app = str(_v18_active.get('app') or '')\n"
+            "    if _v18_deps:\n"
+            "        _v18_p = _v18_os.path.join(_v18_root, 'deps', 'versions', _v18_deps, 'Lib', 'site-packages')\n"
+            "        if _v18_os.path.isdir(_v18_p): _v18_sys.path.insert(0, _v18_p)\n"
+            "    if _v18_app:\n"
+            "        _v18_p = _v18_os.path.join(_v18_root, 'app', 'versions', _v18_app)\n"
+            "        if _v18_os.path.isdir(_v18_p): _v18_sys.path.insert(0, _v18_p)\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
+        sitecustomize.write_text(existing, encoding="utf-8")
+
     # 7. v0.18 起 System.log 依赖 psutil：运行时缺库时直接让构建失败，
     #    避免把「装完就 ImportError」的包发出去（热更新不携带依赖）
     _check_runtime_psutil()
@@ -631,64 +663,7 @@ def step_launcher():
     log("引导器打包完成 -> build/dist/Xuan")
 
 
-def step_assemble():
-    log("[2/4] 组装安装内容 -> build/release ...")
-    if RELEASE.exists():
-        shutil.rmtree(RELEASE, ignore_errors=True)
-    RELEASE.mkdir(parents=True, exist_ok=True)
-
-    src_xuan = BUILD / "dist" / "Xuan"
-    if not (src_xuan / "Xuan.exe").exists():
-        raise SystemExit("缺少引导器产物，请先执行 launcher 步骤")
-
-    # 1. 引导器产物（Xuan.exe + _internal，其中 _internal/venv 为可移植 Python 运行时）
-    for item in src_xuan.iterdir():
-        dst = RELEASE / item.name
-        if item.is_dir():
-            shutil.copytree(item, dst)
-        else:
-            shutil.copy2(item, dst)
-    log("  复制引导器产物（含 _internal/venv 可移植运行时）")
-
-    # 2. 后端源码（热更新）
-    shutil.copytree(ROOT / "backend", RELEASE / "backend",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
-    log("  复制 backend 源码")
-
-    # 2-1. Qt UI 源码（热更新）：v0.18 起 launcher 用 `python -m ui.main` 起界面，
-    #      模块 + ui/resources/icons/*.svg 必须随包分发。
-    shutil.copytree(ROOT / "ui", RELEASE / "ui",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
-    log("  复制 ui 源码（Qt 界面）")
-
-    # 3. src 必要文件（热更新）
-    dst_src = RELEASE / "src"
-    dst_src.mkdir(parents=True, exist_ok=True)
-    for name in SRC_FILES:
-        p = ROOT / "src" / name
-        if p.exists():
-            shutil.copy2(p, dst_src / name)
-    log("  复制 src 必要文件")
-
-    # 5. OCR 模型（随包分发，避免热更新重复下载；不纳入 git）
-    #    模型文件不在版本库里，缺失时必须在构建阶段就失败 —— 否则会发出
-    #    「装完 OCR 全挂」的安装包（热更新也不携带模型，用户无法自救）。
-    ocr_src = _check_ocr_models()
-    shutil.copytree(ocr_src, RELEASE / "bin" / "ppocrv5")
-    log(f"  复制 OCR 模型（{_ocr_models_size_text(ocr_src)}）")
-
-    # 6. 版本号随包分发（大更新/版本对比用，后端读取 _version.py）
-    src_version = ROOT / "_version.py"
-    if src_version.exists():
-        shutil.copy2(src_version, RELEASE / "_version.py")
-        log("  复制 _version.py（版本号）")
-    # 6-1. 最小依赖库随包分发（大更新/版本对比用，后端读取 MIN_RELEASE_TAG）
-    src_min_release_tag = ROOT / "MIN_RELEASE_TAG"
-    if src_min_release_tag.exists():
-        shutil.copy2(src_min_release_tag, RELEASE / "MIN_RELEASE_TAG")
-        log("  复制 MIN_RELEASE_TAG（最小依赖库ReleaseTag）")
-
-    # 6-2. 构建信息随包分发（日志启动横幅显示 commit/构建时间，launcher/backend 运行时读取 _build_info.py）
+def _git_info() -> tuple[str, str]:
     try:
         def _git(*args):
             return subprocess.run(
@@ -696,29 +671,115 @@ def step_assemble():
                 timeout=10, encoding="utf-8", errors="ignore",
             )
         commit_res = _git("rev-parse", "--short", "HEAD")
-        commit_short = (commit_res.stdout.strip()[:12]
-                        if commit_res.returncode == 0 and commit_res.stdout.strip() else "unknown")
+        commit = (commit_res.stdout.strip()[:12]
+                  if commit_res.returncode == 0 and commit_res.stdout.strip() else "unknown")
         branch_res = _git("rev-parse", "--abbrev-ref", "HEAD")
         branch = (branch_res.stdout.strip()
                   if branch_res.returncode == 0 and branch_res.stdout.strip() else "")
     except Exception:
-        commit_short, branch = "unknown", ""
+        commit, branch = "unknown", ""
+    return commit, branch
+
+
+def step_assemble():
+    log("[2/4] 组装 V18 安装内容 -> build/release ...")
+    if RELEASE.exists():
+        shutil.rmtree(RELEASE, ignore_errors=True)
+    RELEASE.mkdir(parents=True, exist_ok=True)
+
+    version = _read_version()
+    commit, branch = _git_info()
     from datetime import datetime as _dt
     build_time = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
-    (RELEASE / "_build_info.py").write_text(
+    app_slot = f"app-{version}"
+    deps_slot = "deps-cp312-win_amd64-base"
+    assets_slot = "assets-ppocrv5-base"
+
+    src_xuan = BUILD / "dist" / "Xuan"
+    if not (src_xuan / "Xuan.exe").exists():
+        raise SystemExit("缺少引导器产物，请先执行 launcher 步骤")
+    # 1. bootstrap（Xuan.exe + 自身 _internal，不再携带运行时）
+    for item in src_xuan.iterdir():
+        dst = RELEASE / item.name
+        if item.is_dir():
+            shutil.copytree(item, dst)
+        else:
+            shutil.copy2(item, dst)
+    log("  复制 bootstrap（Xuan.exe + _internal）")
+
+    # 2. runtime（Python + PySide6/原生基础运行环境）
+    if not RUNTIME.is_dir():
+        raise SystemExit("缺少 build/runtime，请先执行 runtime 步骤")
+    shutil.copytree(RUNTIME, RELEASE / "runtime")
+    log("  复制 runtime/")
+
+    # 3. app slot
+    app_dir = RELEASE / "app" / "versions" / app_slot
+    app_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(ROOT / "backend", app_dir / "backend",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+    shutil.copytree(ROOT / "ui", app_dir / "ui",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
+    src_dir = app_dir / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    for name in SRC_FILES:
+        src = ROOT / "src" / name
+        if src.exists() and name != "database.db":
+            shutil.copy2(src, src_dir / name)
+    shutil.copy2(ROOT / "_version.py", app_dir / "_version.py")
+    (app_dir / "_build_info.py").write_text(
         "# 由 build_release.py 自动生成，请勿手动修改\n"
         f'__build_time__ = "{build_time}"\n'
-        f'__commit__ = "{commit_short}"\n'
+        f'__commit__ = "{commit}"\n'
         f'__branch__ = "{branch}"\n',
         encoding="utf-8",
     )
-    log("  生成 _build_info.py（commit/构建时间）")
+    log(f"  复制 app/{app_slot}")
 
-    # 7. 用户数据目录（首次为空，运行后生成）
-    (RELEASE / "config").mkdir(exist_ok=True)
-    (RELEASE / "log").mkdir(exist_ok=True)
-    # 8. 组装产物自检：安装包里必须同时有「Qt UI 源码 + 运行时 PySide6」，
-    #    且不能携带 frontend（v0.18 Qt-only，无 Vue 回退）。
+    # 4. deps slot（V18 首批基础包仍在 runtime；后续依赖更新写入此 slot 覆盖）
+    deps_dir = RELEASE / "deps" / "versions" / deps_slot
+    (deps_dir / "Lib" / "site-packages").mkdir(parents=True, exist_ok=True)
+    (deps_dir / "deps.json").write_text(json.dumps({
+        "schema": 1, "id": deps_slot, "python": "3.12",
+        "abi": "cp312-win_amd64", "packages": [],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 5. assets slot（OCR 模型）
+    ocr_src = _check_ocr_models()
+    assets_dir = RELEASE / "assets" / "versions" / assets_slot / "ppocrv5"
+    shutil.copytree(ocr_src, assets_dir)
+    log(f"  复制 assets/{assets_slot}（{_ocr_models_size_text(ocr_src)}）")
+
+    # 6. data：用户数据与开发者 database
+    (RELEASE / "data" / "config").mkdir(parents=True)
+    (RELEASE / "data" / "log").mkdir()
+    (RELEASE / "data" / "screenshots").mkdir()
+    default_setting = ROOT / "src" / "DefaultSetting.ini"
+    if default_setting.is_file():
+        shutil.copy2(default_setting, RELEASE / "data" / "setting.ini")
+    db = ROOT / "src" / "database.db"
+    if db.is_file():
+        shutil.copy2(db, RELEASE / "data" / "database.db")
+    else:
+        raise SystemExit("缺少 src/database.db（V18 developer database）")
+
+    # 7. state/install.json（V18 唯一安装事实源）
+    (RELEASE / "state").mkdir()
+    (RELEASE / "cache").mkdir()
+    install_state = {
+        "schema": 1,
+        "installer": {"version": version},
+        "runtime": {"id": "cp312-win-x64-base", "abi": "cp312-win_amd64"},
+        "app": {"version": version, "commit": commit, "channel": "stable",
+                "slot": app_slot},
+        "deps": {"id": deps_slot, "slot": deps_slot},
+        "assets": {"id": assets_slot, "slot": assets_slot},
+        "active": {"app": app_slot, "deps": deps_slot, "assets": assets_slot},
+        "updated_at": build_time,
+    }
+    (RELEASE / "state" / "install.json").write_text(
+        json.dumps(install_state, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"  V18 布局组装完成（app={app_slot}, version={version}）")
     _check_release_no_frontend()
     _check_release_ui()
     log("组装完成 -> build/release")
@@ -734,46 +795,34 @@ def _check_release_no_frontend() -> None:
 
 
 def _check_release_ui() -> None:
-    """组装产物自检：Qt UI 可用的最后一道闸（漏了就是"装完没界面"）。
-
-    * 源码：``release/ui/main.py`` + ``ui/resources/icons`` 必须在；
-    * 运行时：``_internal/venv/Lib/site-packages/PySide6`` 必须在；
-    * 用 release 里的运行时 python 实际 import 一次 ``ui.main``（PYTHONPATH=release）。
-    """
-    if not (RELEASE / "ui" / "main.py").is_file():
-        raise SystemExit(
-            "组装产物缺少 Qt UI 源码：release/ui/main.py 不存在。\n"
-            "修复：build_release.py 的 step_assemble 必须包含『复制 ui 源码』（M8）。")
-    icons = RELEASE / "ui" / "resources" / "icons"
+    """V18 组装自检：app slot 的 Qt UI + runtime 的 PySide6 必须匹配。"""
+    install_state = json.loads((RELEASE / "state" / "install.json").read_text(encoding="utf-8"))
+    app_slot = str((install_state.get("active") or {}).get("app") or "")
+    app_dir = RELEASE / "app" / "versions" / app_slot
+    if not (app_dir / "ui" / "main.py").is_file():
+        raise SystemExit(f"组装产物缺少 Qt UI 源码: {app_dir / 'ui' / 'main.py'}")
+    icons = app_dir / "ui" / "resources" / "icons"
     if not icons.is_dir() or not any(icons.glob("*.svg")):
-        raise SystemExit(
-            f"组装产物缺少 Qt 图标资源：{icons} 为空。\n"
-            "修复：确认 ui/resources/icons/*.svg 在版本库里（被 .gitignore 误删过）。")
-    runtime_py = RELEASE / "_internal" / "venv" / "python.exe"
+        raise SystemExit(f"组装产物缺少 Qt 图标资源: {icons}")
+    pyside = RELEASE / "runtime" / "Lib" / "site-packages" / "PySide6"
+    if not pyside.is_dir():
+        raise SystemExit(f"runtime 缺少 PySide6: {pyside}")
+    runtime_py = RELEASE / "runtime" / "python.exe"
     if not runtime_py.is_file():
-        raise SystemExit(f"组装产物缺少内置运行时：{runtime_py}")
-    app_dir = RELEASE / "_internal" / "venv" / "Lib" / "site-packages"
-    if not (app_dir / "PySide6").is_dir():
-        raise SystemExit(
-            "组装产物运行时缺少 PySide6：安装包将没有界面（v0.18 无 Vue 回退）。\n"
-            "修复：.venv-build\\Scripts\\pip install PySide6-Essentials==%s shiboken6==%s "
-            "后重跑 runtime 步骤。" % (_pinned_pyside_version(), _pinned_pyside_version()))
+        raise SystemExit("runtime 缺少 python.exe")
     env = dict(os.environ)
-    env["PYTHONPATH"] = str(RELEASE)
-    env["PYTHONIOENCODING"] = "utf-8"
+    env.pop("PYTHONPATH", None)
     result = subprocess.run(
-        [str(runtime_py), "-X", "utf8", "-B", "-c",
-         "import ui.main, PySide6; print('RELEASE_UI_OK', PySide6.__version__)"],
-        cwd=str(RELEASE), env=env, capture_output=True, text=True,
+        [str(runtime_py), "-B", "-c",
+         "import backend.main, ui.main; print('V18_IMPORT_OK')"],
+        cwd=str(RELEASE), env=env, capture_output=True, text=True, timeout=120,
         encoding="utf-8", errors="ignore",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    out = (result.stdout or "") + (result.stderr or "")
-    if result.returncode != 0 or "RELEASE_UI_OK" not in out:
+    if result.returncode != 0 or "V18_IMPORT_OK" not in (result.stdout or ""):
         raise SystemExit(
-            "组装产物 Qt UI 自检失败（release 里 import ui.main 不通过）：\n"
-            f"stdout: {(result.stdout or '')[:1200]}\n"
-            f"stderr: {(result.stderr or '')[:2000]}")
-    log("  Qt UI 组装自检通过（ui 源码 + PySide6 + release 内 import ui.main）")
+            "V18 runtime import 自检失败：\n"
+            f"stdout={result.stdout[-2000:]}\nstderr={result.stderr[-4000:]}")
 
 
 def _read_version() -> str:

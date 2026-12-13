@@ -13,7 +13,6 @@ from sqlalchemy import create_engine, exc, inspect
 from sqlalchemy.orm import defer, joinedload, selectinload
 from sqlmodel import SQLModel, Session, select
 
-from backend.utils import get_real_path
 from backend.tools.resource_model import Scene, Element, SceneEdge
 
 
@@ -40,7 +39,8 @@ class ResourceDBManager:
             self.logger = parent_logger.getChild("ResourceDBManager")
 
         if db_dir is None:
-            db_dir = Path(get_real_path("src"))
+            from backend.runtime import app_paths
+            db_dir = app_paths.database_path().parent
         self.db_dir = db_dir
         self.db_file_path = db_dir / "database.db"
         self.sqlite_url = f"sqlite:///{self.db_file_path}"

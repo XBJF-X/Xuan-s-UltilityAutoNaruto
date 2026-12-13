@@ -11,9 +11,11 @@
         ocr_worker.stderr.log
         <用户名>/
             Xuan.log
-            screenshot/
-                <任务名>/
-                用户截图/
+
+截图单独存放于 data/screenshots/<日期>/<用户名>/：
+
+    <任务名>/
+    用户截图/
 
 旧结构（log/<用户名>/<日期>/...）不再读取；启动清理时删除。
 """
@@ -78,7 +80,10 @@ def user_log_path(username: str, date: str | None = None) -> Path:
 
 
 def screenshot_root(username: str, date: str | None = None) -> Path:
-    path = user_dir(username, date) / "screenshot"
+    """任务/用户截图根：data/screenshots/<date>/<username>。"""
+    from backend.runtime import app_paths
+    safe_name = safe_component(username, fallback="unknown")
+    path = app_paths.screenshots_root() / (date or today_str()) / safe_name
     path.mkdir(parents=True, exist_ok=True)
     return path
 
