@@ -26,6 +26,9 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        # V18 bootstrap 只做进程管理；backend/ui 必须从 app/versions/<slot> 加载，
+        # 否则 PyInstaller 会把构建机源码打进 _internal，更新后运行旧代码。
+        "backend", "ui",
         # 后端运行时依赖由内置 venv 提供，引导器不需要（排除以减小体积、加快打包）
         "fastapi", "uvicorn", "websockets", "python_multipart", "pydantic",
         "sqlmodel", "sqlalchemy", "cv2", "numpy", "aiofiles",

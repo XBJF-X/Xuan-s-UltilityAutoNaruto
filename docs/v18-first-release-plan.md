@@ -43,12 +43,13 @@ V18 客户端可通过 GitHub Pages manifest 更新
 
 ### 2.1 路径与数据迁移
 
-新增：
+已落地：
 
 ```text
-backend/runtime/app_paths.py
-backend/runtime/legacy_migration.py
-backend/runtime/legacy_cleanup.py
+backend/runtime/app_paths.py        安装/数据/state/cache/assets 路径
+backend/runtime/legacy_migration.py  V17 config + setting.ini 迁移
+backend/runtime/legacy_cleanup.py    旧文件 allowlist 清理
+launcher.py                         首次迁移 + 后端就绪后清理接线
 ```
 
 目标布局：
@@ -83,16 +84,17 @@ Xuan/
 
 ### 2.2 更新引擎
 
-新增：
+已落地：
 
 ```text
-backend/services/update/manifest.py
-backend/services/update/sources.py
-backend/services/update/downloader.py
-backend/services/update/stager.py
-backend/services/update/apply.py
-backend/services/update/legacy.py
-launcher.py 内拆出 UpdateAgent / FirstRunMigrator / LegacyCleanup
+backend/services/update_v18/manifest.py   schema / 验签 / 更新计划
+backend/services/update_v18/sources.py    GitHub Pages / 自建静态源
+backend/services/update_v18/stager.py     下载 / SHA256 / 安全解压
+backend/services/update_v18/state.py      state/update.json 事务状态
+backend/services/update_v18/service.py    检查 / 暂存 / 应用请求
+backend/api/update_v18.py                 /api/update/*
+launcher.py                               轮询 state/update.json 应用/回滚
+ui/dialogs/update_v18.py                  V18 更新弹窗
 ```
 
 核心：
@@ -183,15 +185,27 @@ manifest 内容示例：
 
 ### 2.5 发布工程
 
-新增/修改：
+已落地/修改：
 
 ```text
-build/build_release.py
-build/installer.iss
-build/make_manifest.py
-build/sign_manifest.py
-.github/workflows/release.yml
+build/build_release.py       V18 runtime/app/deps/assets/data/state 布局
+build/installer.iss          V18 安装/升级/卸载与 data/state 保护
+build/make_manifest.py       分层 zip + Ed25519 manifest 签名
+build/launcher.spec          bootstrap 不再内嵌完整 runtime
+.github/workflows/release.yml 构建 → 签名 → GitHub Release → Pages
 ```
+
+本地构建顺序：
+
+```text
+1. build_release.py runtime launcher assemble
+2. 用私钥导出公钥，写入 build/release/data/manifest_public_key.txt
+3. build_release.py inno
+4. make_manifest.py --installer ... --private-key ... --key-id ... --min-launcher ...
+```
+
+签名公钥由安装包携带到 `data/manifest_public_key.txt`，后端验签时读取；
+私钥只存在离线环境或 GitHub Actions Secret。
 
 构建产物：
 
@@ -206,7 +220,7 @@ latest.json.sig（如果用分离签名）
 
 ### 2.6 删除 V17 旧链路
 
-V18 第一版发布前删除：
+V18 第一版发布前删除/停用：
 
 ```text
 MIN_RELEASE_TAG
@@ -404,12 +418,23 @@ assets-<hash>.zip
 ### 6.4 阶段 3：本地构建与签名
 
 ```text
-1. 构建完整安装包
-2. 构建 app/deps/assets
-3. 生成本地 manifest
-4. 用离线私钥签名 manifest
-5. 验证签名与 SHA256
+1. .venv-build\Scripts\python.exe build\build_release.py runtime launcher assemble
+2. .venv-build\Scripts\python.exe build\make_manifest.py `
+     --version <VERSION> --base-url <RELEASE_DOWNLOAD_BASE> `
+     --private-key <KEY> --key-id release-2026 `
+     --public-key-out build\release\data\manifest_public_key.txt
+3. .venv-build\Scripts\python.exe build\build_release.py inno
+4. .venv-build\Scripts\python.exe build\make_manifest.py `
+     --version <VERSION> --base-url <RELEASE_DOWNLOAD_BASE> `
+     --installer build\out\XuanInstaller_V<VERSION>.exe `
+     --private-key <KEY> --key-id release-2026 `
+     --min-launcher <MIN_LAUNCHER>
+5. 检查 build/pages/updates/stable/win-x64/latest.json
+6. 用公钥验证签名 + 核对每个 zip 的 SHA256
 ```
+
+`--min-launcher` 规则：首发/大版本更新填本次版本；后续纯 app 更新沿用
+min_launcher（否则 V18 客户端会误判为必须走完整安装包）。
 
 ### 6.5 阶段 4：提交与打 tag（用户执行）
 
@@ -427,14 +452,23 @@ git push origin v18.0.0
 
 ```text
 1. tag v18.0.0 触发 .github/workflows/release.yml
-2. 构建 runtime/launcher/app/deps/assets/installer
-3. 上传 artifact 到 GitHub Release v18.0.0
-4. 生成 manifest + SHA256
-5. 签名 manifest（CI Secret 或本地离线）
-6. 部署 signed latest.json 到 GitHub Pages
-7. 确认 Release 包含 XuanInstaller_V18.0.0.exe
-8. 确认 Release 设置为 latest
+2. 安装 .venv-build + 构建 runtime/launcher/app
+3. 从 Actions Secret 导出公钥 -> build/release/data/manifest_public_key.txt
+4. 构建 installer（公钥随包分发）
+5. 上传 app/deps/assets/installer 到 GitHub Release v18.0.0
+6. 生成并签名 latest.json（Ed25519；私钥来自 Secret）
+7. 部署 build/pages 到 GitHub Pages
+8. 确认 Release 包含 XuanInstaller_V18.0.0.exe
+9. 确认 Release 设置为 latest（首发必须）
 ```
+
+manifest 固定 URL：
+
+```text
+https://xbjf-x.github.io/Xuan-s-UltilityAutoNaruto/updates/stable/win-x64/latest.json
+```
+
+V18 客户端只认这个 URL；`releases/latest` 仅用于 V17 旧客户端发现 installer。
 
 ### 6.7 阶段 6：发布后验证
 
@@ -484,8 +518,9 @@ Release v18.0.0:
 2. 上传新 Release v18.0.1
 3. Release 设置 make_latest=false（不要抢占 v18.0.0 latest）
 4. 更新 Pages stable/win-x64/latest.json，指向 18.0.1 app
-5. V18 客户端从 Pages 获取 18.0.1
-6. V17 仍然看到 latest v18.0.0 installer，能正常升级
+5. min_launcher 继续填首次 V18 版本（例如 18.0.0），不要填 18.0.1
+6. V18 客户端从 Pages 获取 18.0.1（app/deps/assets 分层）
+7. V17 仍然看到 latest v18.0.0 installer，能正常升级
 ```
 
 ### 7.3 什么时候更新 latest

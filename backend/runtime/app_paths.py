@@ -35,6 +35,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -89,8 +90,24 @@ def deps_root() -> Path:
     return _env_path("XUAN_DEPS_DIR") or install_root() / "deps"
 
 
+def _active_slot(kind: str) -> str:
+    try:
+        data = json.loads((install_root() / "state" / V18_STATE_MARKER)
+                          .read_text(encoding="utf-8"))
+        active = data.get("active") or {}
+        return str(active.get(kind) or "")
+    except Exception:
+        return ""
+
+
 def assets_root() -> Path:
-    return _env_path("XUAN_ASSETS_DIR") or install_root() / "assets"
+    env = _env_path("XUAN_ASSETS_DIR")
+    if env is not None:
+        return env
+    slot = _active_slot("assets")
+    if slot:
+        return install_root() / "assets" / "versions" / slot
+    return install_root() / "assets"
 
 
 def _deployed_or_env_data() -> bool:

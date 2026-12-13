@@ -68,6 +68,7 @@ def stage_update(channel: str = "stable") -> dict:
                 target={"version": plan.get("version"), "mode": "installer"},
                 staged_dir=staged["staging_dir"],
                 installer=staged.get("installer", ""),
+                manifest_envelope=manifest.get("_envelope") or {},
                 message="安装包已暂存，等待 launcher 应用",
             )
             return {"ok": True, "mode": "installer", "txn": txn, **staged}
@@ -88,6 +89,7 @@ def stage_update(channel: str = "stable") -> dict:
             },
             staged_dir=staged["staging_dir"],
             manifest_url=manifest.get("_manifest_url", ""),
+            manifest_envelope=manifest.get("_envelope") or {},
             message="更新已暂存，等待 launcher 应用",
         )
         return {"ok": True, "mode": "app", "txn": txn, **staged}

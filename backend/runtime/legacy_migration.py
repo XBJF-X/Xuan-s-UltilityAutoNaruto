@@ -61,24 +61,17 @@ def _load_legacy_config(path: Path) -> tuple[dict | None, str]:
 
 def find_legacy_root(install_root: Path | None = None,
                      explicit: str | Path | None = None) -> Path | None:
-    """定位 V17 安装根（只看给定目录/注册表，不递归扫描磁盘）。"""
+    """定位 V17 安装根。
+
+    默认只检查当前安装根（V18 约定同根升级），不读取注册表指向的其他目录：
+    否则在另一个目录全新安装 V18 时，会把旧 V17 的用户配置意外复制过来。
+    ``explicit`` 仅用于迁移工具/测试显式指定。
+    """
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
     base = Path(install_root) if install_root else app_paths.install_root()
     candidates.append(base)
-    # 旧安装器注册表键（用户级）
-    if os.name == "nt":
-        try:
-            import winreg
-            with winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Xuan\Xuan") as key:
-                value, _ = winreg.QueryValueEx(key, "InstallLocation")
-                if value:
-                    candidates.append(Path(str(value)))
-        except OSError:
-            pass
     seen: set[str] = set()
     for candidate in candidates:
         try:
@@ -98,10 +91,10 @@ def _merge_setting(old_path: Path, default_path: Path, target: Path) -> dict:
     """旧设置优先，V18 默认值补齐；未知旧键保留。"""
     merged = configparser.ConfigParser()
     if default_path.is_file():
-        merged.read(default_path, encoding="utf-8")
+        merged.read(default_path, encoding="utf-8-sig")
     if old_path.is_file():
         old = configparser.ConfigParser()
-        old.read(old_path, encoding="utf-8")
+        old.read(old_path, encoding="utf-8-sig")
         for section in old.sections():
             if not merged.has_section(section):
                 merged.add_section(section)

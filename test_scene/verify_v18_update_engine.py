@@ -15,6 +15,8 @@ if str(ROOT) not in sys.path:
 
 from backend.services.update_v18 import manifest as mf  # noqa: E402
 from backend.services.update_v18 import stager  # noqa: E402
+from backend.runtime import app_paths  # noqa: E402
+from backend.utils import get_real_path  # noqa: E402
 
 
 def _payload(version="18.0.0", app_id="app-18.0.0-a1b2c3d"):
@@ -35,6 +37,41 @@ def _payload(version="18.0.0", app_id="app-18.0.0-a1b2c3d"):
     }
 
 
+class V18PathsTest(unittest.TestCase):
+    def test_data_and_assets_paths(self):
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "state").mkdir()
+            (root / "app" / "versions" / "app-18.0.0").mkdir(parents=True)
+            (root / "assets" / "versions" / "assets-abc" / "ppocrv5").mkdir(parents=True)
+            (root / "state" / "install.json").write_text(json.dumps({
+                "schema": 1,
+                "active": {"app": "app-18.0.0", "assets": "assets-abc"},
+                "assets": {"slot": "assets-abc"},
+            }), encoding="utf-8")
+            env = {
+                "XUAN_INSTALL_ROOT": str(root),
+                "XUAN_APP_DIR": str(root / "app" / "versions" / "app-18.0.0"),
+                "XUAN_DATA_ROOT": str(root / "data"),
+                "XUAN_STATE_DIR": str(root / "state"),
+                "XUAN_CACHE_DIR": str(root / "cache"),
+                "XUAN_ASSETS_DIR": str(root / "assets" / "versions" / "assets-abc"),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                self.assertEqual(app_paths.config_dir(), root / "data" / "config")
+                self.assertEqual(app_paths.database_path(), root / "data" / "database.db")
+                self.assertEqual(Path(get_real_path("config/Config_1.json")),
+                                 root / "data" / "config" / "Config_1.json")
+                self.assertEqual(Path(get_real_path("log/x.log")),
+                                 root / "data" / "log" / "x.log")
+                self.assertEqual(Path(get_real_path("bin/ppocrv5/det.onnx")),
+                                 root / "assets" / "versions" / "assets-abc"
+                                 / "ppocrv5" / "det.onnx")
+
+
 class ManifestTest(unittest.TestCase):
     def test_validate_and_plan(self):
         payload = mf.validate_payload(_payload())
@@ -46,6 +83,12 @@ class ManifestTest(unittest.TestCase):
         plan2 = mf.build_update_plan({"installer": {"version": "18.0.0"}}, payload)
         self.assertEqual([a["kind"] for a in plan2["artifacts"]],
                          ["app", "deps"])
+        # launcher 已满足 min_launcher -> app-only 更新，不应强制安装包
+        plan3 = mf.build_update_plan(
+            {"installer": {"version": "18.0.1"}, "app": {"version": "18.0.0",
+                                                        "id": "old"}}, payload)
+        self.assertEqual(plan3["mode"], "app")
+        self.assertFalse(plan3["requires_installer"])
 
     def test_bad_schema_rejected(self):
         bad = _payload()
@@ -99,6 +142,47 @@ class SafeZipTest(unittest.TestCase):
             self.assertTrue((out / "ui" / "main.py").is_file())
 
 
+class ServiceStageTest(unittest.TestCase):
+    def test_stage_writes_state_without_touching_install(self):
+        import os
+        from unittest.mock import patch
+        from backend.services.update_v18 import service, state as st
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = {
+                "XUAN_INSTALL_ROOT": str(root),
+                "XUAN_DATA_ROOT": str(root / "data"),
+                "XUAN_STATE_DIR": str(root / "state"),
+                "XUAN_CACHE_DIR": str(root / "cache"),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                manifest = {
+                    "channel": "stable", "_manifest_url": "https://example/latest.json",
+                    "release": {"version": "18.0.1", "commit": "abc",
+                                "min_launcher": "18.0.0"},
+                    "artifacts": {
+                        "app": {"id": "app-18.0.1", "sha256": "a" * 64,
+                                "size": 1, "urls": ["https://example/app.zip"]},
+                    },
+                    "installer": None,
+                }
+                install = {"schema": 1, "installer": {"version": "18.0.0"},
+                           "app": {"version": "18.0.0", "id": "app-18.0.0"}}
+                st.save_install_state(install)
+                staged = {"txn": "txn", "staging_dir": str(root / "cache" / "staging" / "txn"),
+                          "artifacts": [], "installer": ""}
+                with patch.object(service.src, "load_manifest", return_value=manifest), \
+                        patch.object(service.stager, "stage_update", return_value=staged):
+                    result = service.stage_update("stable")
+                self.assertTrue(result["ok"], result)
+                update = st.load_update_state()
+                self.assertEqual(update["phase"], "staged")
+                self.assertEqual(update["target"]["version"], "18.0.1")
+                self.assertEqual(update["target"]["app_id"], "app-18.0.1")
+                self.assertFalse((root / "app").exists(), "暂存阶段不能生成 install app slot")
+
+
 class LauncherApplyTest(unittest.TestCase):
     def test_apply_staged_update_switches_active_slot(self):
         import launcher
@@ -111,6 +195,8 @@ class LauncherApplyTest(unittest.TestCase):
             (staging / "app" / "unpacked" / "backend").mkdir(parents=True)
             (staging / "app" / "unpacked" / "backend" / "main.py").write_text(
                 "x", encoding="utf-8")
+            (staging / "app" / "unpacked" / "src").mkdir(parents=True)
+            (staging / "app" / "unpacked" / "src" / "database.db").write_bytes(b"new-db")
             install = {"schema": 1, "active": {"app": "app-17"},
                        "app": {"version": "17.0.0"}}
             (state / "install.json").write_text(json.dumps(install), encoding="utf-8")
@@ -125,6 +211,8 @@ class LauncherApplyTest(unittest.TestCase):
             self.assertEqual(new_install["app"]["version"], "18.0.0")
             self.assertTrue((base / "app" / "versions" / "app-18.0.0"
                              / "backend" / "main.py").is_file())
+            self.assertEqual((base / "data" / "database.db").read_bytes(), b"new-db",
+                             "app 更新必须覆盖开发者 database")
             self.assertEqual(json.loads((state / "update.json")
                                         .read_text(encoding="utf-8"))["phase"], "done")
 

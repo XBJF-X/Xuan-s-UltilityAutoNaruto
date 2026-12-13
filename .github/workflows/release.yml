@@ -13,6 +13,10 @@ on:
         description: "是否用本次 manifest 覆盖 GitHub Pages stable 入口"
         required: false
         default: "true"
+      min_launcher:
+        description: "最低 launcher 版本；纯 app 更新沿用首次 V18 版本（例如 18.0.0）"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -104,7 +108,8 @@ jobs:
             --installer $installer `
             --private-key $env:MANIFEST_KEY_PATH `
             --key-id release-2026 `
-            --commit "${{ github.sha }}"
+            --commit "${{ github.sha }}" `
+            --min-launcher "${{ inputs.min_launcher }}"
           if (-not (Test-Path build\pages\updates\stable\win-x64\latest.json)) { throw "manifest 未生成" }
 
       - name: 上传 GitHub Release
@@ -114,7 +119,7 @@ jobs:
           name: Xuan V18 ${{ env.V18_VERSION }}
           draft: false
           prerelease: false
-          make_latest: ${{ (github.event_name == 'workflow_dispatch' && inputs.make_latest == 'false') && 'false' || 'true' }}
+          make_latest: ${{ inputs.make_latest != 'false' }}
           files: |
             build/out/XuanInstaller_V${{ env.V18_VERSION }}.exe
             build/out/app-*.zip

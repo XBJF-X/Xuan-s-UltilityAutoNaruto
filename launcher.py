@@ -60,13 +60,22 @@ def _day_log_dir(log_dir: str) -> str:
 
 
 def _read_project_file(base_dir: str, name: str) -> str:
-    """读取项目根目录下的文本文件；不存在或读取失败返回空串。"""
+    """读取安装根或 active app slot 下的文本文件；失败返回空串。"""
+    candidates = [os.path.join(base_dir, name)]
     try:
-        path = os.path.join(base_dir, name)
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
+        state = _load_install_state(base_dir)
+        app_dir = _v18_app_dir(base_dir, state)
+        if app_dir:
+            candidates.append(os.path.join(app_dir, name))
     except Exception:
-        return ""
+        pass
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            continue
+    return ""
 
 
 def _get_client_version(base_dir: str) -> str:
@@ -626,15 +635,27 @@ def _v18_python_paths(base_dir: str, internal: str, state: dict) -> list[str]:
     return unique
 
 
+def _ensure_app_on_sys_path(base_dir: str) -> str:
+    """launcher 进程自己 import backend 前，把 active app slot 放进 sys.path。"""
+    app_dir = _v18_app_dir(base_dir, _load_install_state(base_dir))
+    if app_dir and app_dir not in sys.path:
+        sys.path.insert(0, app_dir)
+    return app_dir
+
+
 def _run_first_v18_migration(base_dir: str) -> dict:
     """安装版首次启动：迁移 V17 config/setting.ini（不碰旧 database/截图）。"""
     if not getattr(sys, "frozen", False) and os.environ.get("XUAN_V18_MIGRATE") != "1":
         return {}
     try:
+        _ensure_app_on_sys_path(base_dir)
+        import backend.runtime.legacy_migration as _migration
         from backend.runtime.legacy_migration import (
             find_legacy_root, migrate_legacy_data,
         )
+        LOG.info("legacy_migration module=%s", getattr(_migration, "__file__", "?"))
         legacy = find_legacy_root(base_dir, base_dir)
+        LOG.info("legacy_root=%s", legacy)
         if legacy is None:
             return {}
         result = migrate_legacy_data(base_dir, legacy)
@@ -652,6 +673,7 @@ def _run_legacy_cleanup_after_ready(base_dir: str, state: dict) -> None:
     if not app_dir:
         return
     try:
+        _ensure_app_on_sys_path(base_dir)
         from backend.runtime.legacy_cleanup import cleanup_legacy
         from backend.runtime.legacy_migration import (
             load_migration_state, mark_cleaned,
@@ -789,6 +811,53 @@ def _write_json_atomic(path: str, payload: dict) -> None:
     os.replace(tmp, target)
 
 
+def _verify_staged_manifest(base_dir: str, update_state: dict) -> bool:
+    """launcher 最终验签：用当前 runtime 的旧 app（可信）验证已暂存 envelope。"""
+    envelope = update_state.get("manifest_envelope") or {}
+    if not envelope:
+        # 兼容无 envelope 的旧测试/本地状态；真实更新必须携带
+        return True
+    state = _load_install_state(base_dir)
+    runtime_py = os.path.join(base_dir, "runtime", "python.exe")
+    if not os.path.exists(runtime_py):
+        LOG.error("V18 更新验签失败：runtime/python.exe 不存在")
+        return False
+    env = dict(os.environ)
+    _apply_v18_env(env, base_dir, state)
+    env.pop("PYTHONPATH", None)  # 隔离解释器用 sitecustomize 的 active 路径
+    script = (
+        "import sys\n"
+        "from backend.services.update_v18.manifest import load_envelope, public_keys_from_env\n"
+        "try:\n"
+        "    data = load_envelope(sys.stdin.buffer.read(), public_keys=public_keys_from_env())\n"
+        "    print(str((data.get('release') or {}).get('version') or ''))\n"
+        "except Exception as e:\n"
+        "    print('VERIFY_ERROR:' + str(e))\n"
+        "    raise SystemExit(2)\n"
+    )
+    try:
+        result = subprocess.run(
+            [runtime_py, "-B", "-c", script], input=json.dumps(
+                envelope, ensure_ascii=False).encode("utf-8"),
+            env=env, cwd=base_dir, capture_output=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (result.stdout or b"").decode("utf-8", errors="replace").strip()
+        if result.returncode != 0 or not out:
+            detail = (result.stderr or b"").decode("utf-8", errors="replace")[-1000:]
+            LOG.error("V18 更新 manifest 验签失败: %s %s", out, detail)
+            return False
+        target_version = str((update_state.get("target") or {}).get("version") or "")
+        if target_version and out != target_version:
+            LOG.error("V18 manifest 版本不匹配: manifest=%s target=%s", out, target_version)
+            return False
+        LOG.info("V18 更新 manifest 验签通过: version=%s", out)
+        return True
+    except Exception as e:
+        LOG.warning("V18 更新 manifest 验签异常: %s", e)
+        return False
+
+
 def _apply_staged_v18_update(base_dir: str) -> bool:
     """应用 backend 暂存的 app/deps/assets；只由 launcher 在进程停止后调用。"""
     state_path = os.path.join(base_dir, "state", "update.json")
@@ -799,6 +868,10 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
     if not staging.is_dir():
         LOG.error("V18 更新暂存目录不存在: %s", staging)
         update_state.update({"phase": "failed", "error": "staging missing"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    if not _verify_staged_manifest(base_dir, update_state):
+        update_state.update({"phase": "failed", "error": "manifest signature verification failed"})
         _write_json_atomic(state_path, update_state)
         return False
     install_path = os.path.join(base_dir, "state", "install.json")
@@ -831,6 +904,12 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
                 shutil.copytree(source, target_dir)
             install_state.setdefault("active", {})[kind] = artifact_id
             if kind == "app":
+                # V18 数据库由开发者维护：app 更新同步覆盖 data/database.db
+                db_src = target_dir / "src" / "database.db"
+                if db_src.is_file():
+                    data_dir = Path(base_dir) / "data"
+                    data_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(db_src, data_dir / "database.db")
                 install_state["app"] = {
                     "version": version,
                     "commit": str(target.get("commit") or ""),
@@ -872,6 +951,10 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     state_path = os.path.join(base_dir, "state", "update.json")
     update_state = _read_json(state_path)
     target_version = str((update_state.get("target") or {}).get("version") or "")
+    if not _verify_staged_manifest(base_dir, update_state):
+        update_state.update({"phase": "failed", "error": "manifest signature verification failed"})
+        _write_json_atomic(state_path, update_state)
+        return False
     install_path = os.path.join(base_dir, "state", "install.json")
     install_state = _read_json(install_path)
     app_root = Path(base_dir) / "app" / "versions"

@@ -2,10 +2,11 @@
 """
 Xuan Release 构建脚本
 
-流程（v0.18 起 Qt-only，不再构建/携带 frontend）：
-  1. 可移植运行时 -> build/runtime（.venv-build site-packages + PySide6 瘦身）
-  2. 引导器打包 PyInstaller(launcher.spec) -> build/dist/Xuan（exe + _internal）
-  3. 组装安装内容 -> build/release/（venv 内置环境 + backend + ui + src）
+流程（V18 安装布局）：
+  1. 可移植运行时 -> build/runtime（Python + site-packages + PySide6 瘦身）
+  2. bootstrap PyInstaller(launcher.spec) -> build/dist/Xuan（薄引导器，不再内嵌 runtime）
+  3. 组装 -> build/release/（Xuan.exe/_internal + runtime + app/versions
+     + deps/versions + assets/versions + data + state）
   4. Inno Setup 安装包  build/installer.iss -> build/out/XuanInstaller_<version>.exe
 
 用法（在项目根执行）：
@@ -651,7 +652,7 @@ def _check_runtime_pyside() -> None:
 
 
 def step_launcher():
-    log("[1/4] PyInstaller 打包引导器 ...")
+    log("[1/4] PyInstaller 打包 V18 薄引导器 ...")
     if not RUNTIME.exists():
         raise SystemExit("缺少 build/runtime，请先执行 runtime 步骤")
     for d in (BUILD / "dist", BUILD / "work"):
@@ -724,7 +725,7 @@ def step_assemble():
     src_dir.mkdir(parents=True, exist_ok=True)
     for name in SRC_FILES:
         src = ROOT / "src" / name
-        if src.exists() and name != "database.db":
+        if src.exists():
             shutil.copy2(src, src_dir / name)
     shutil.copy2(ROOT / "_version.py", app_dir / "_version.py")
     (app_dir / "_build_info.py").write_text(
@@ -930,9 +931,9 @@ USAGE = """\
 Xuan Release 构建脚本
 用法:  python build_release.py [steps...]
 steps:
-  runtime   构造可移植 Python 运行时 -> build/runtime（PyInstaller datas 来源）
-  launcher  PyInstaller 打包引导器 -> build/dist/Xuan（exe + _internal/venv）
-  assemble  组装安装内容 -> build/release/
+  runtime   构造可移植 Python 运行时 -> build/runtime
+  launcher  PyInstaller 打包薄引导器 -> build/dist/Xuan（exe + _internal）
+  assemble  组装 V18 布局 -> build/release/
   inno      Inno Setup 打包安装程序 -> build/out/XuanInstaller_<version>.exe
   all       以上全部（默认）
 示例:

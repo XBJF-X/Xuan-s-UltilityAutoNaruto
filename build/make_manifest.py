@@ -154,7 +154,8 @@ def sign_payload(payload: dict, private_key_path: Path, key_id: str) -> dict:
 
 def build_manifest(version: str, channel: str, base_url: str,
                    installer: Path | None, private_key: Path | None,
-                   key_id: str, commit: str = "") -> dict:
+                   key_id: str, commit: str = "",
+                   min_launcher: str = "") -> dict:
     packs = build_packs(version, commit or "local", installer, base_url, OUT)
     payload = {
         "schema": 1,
@@ -163,7 +164,7 @@ def build_manifest(version: str, channel: str, base_url: str,
             "version": version,
             "commit": commit or "local",
             "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "min_launcher": version,
+            "min_launcher": min_launcher or version,
             "min_runtime": "cp312-win-x64-base",
         },
         "artifacts": packs["artifacts"],
@@ -185,6 +186,8 @@ def main() -> int:
     parser.add_argument("--private-key", default="")
     parser.add_argument("--key-id", default="release")
     parser.add_argument("--commit", default="")
+    parser.add_argument("--min-launcher", default="",
+                        help="要求的最低 launcher 版本；app-only 更新应沿用旧值")
     parser.add_argument("--output", default="")
     parser.add_argument("--public-key-out", default="",
                         help="把私钥对应的 Ed25519 公钥写到该文件（供安装包携带）")
@@ -205,7 +208,8 @@ def main() -> int:
         out_key.parent.mkdir(parents=True, exist_ok=True)
         out_key.write_text(public_key_b64(key), encoding="utf-8")
     envelope = build_manifest(args.version, args.channel, args.base_url,
-                              installer, key, args.key_id, args.commit)
+                              installer, key, args.key_id, args.commit,
+                              args.min_launcher)
     out = Path(args.output) if args.output else (
         PAGES / "updates" / args.channel / "win-x64" / "latest.json")
     out.parent.mkdir(parents=True, exist_ok=True)

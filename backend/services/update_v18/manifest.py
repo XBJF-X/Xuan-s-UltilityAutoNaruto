@@ -168,7 +168,8 @@ def load_envelope(data: str | bytes | dict,
         if env_key:
             keys = {"": env_key}
     if used_key_id:
-        public_key = keys.get(used_key_id, "")
+        # 单 key 发行包可能只在 data/ 放了公钥（无 key_id 映射），此时回退空 key
+        public_key = keys.get(used_key_id, "") or keys.get("", "")
     else:
         # 只有一个 key 时允许不指定 key_id
         public_key = next(iter(keys.values()), "")
@@ -183,6 +184,16 @@ def artifact_is_current(install_state: dict, kind: str, artifact_id: str) -> boo
     if not isinstance(current, dict):
         return False
     return str(current.get("id") or "") == str(artifact_id or "")
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    parts = []
+    for part in str(value or "").lstrip("vV").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
 
 
 def build_update_plan(install_state: dict, manifest: dict) -> dict:
@@ -201,8 +212,9 @@ def build_update_plan(install_state: dict, manifest: dict) -> dict:
         "requires_installer": False,
         "noop": False,
     }
-    if min_launcher and current_launcher and current_launcher != min_launcher:
-        # 简单比较：不同则走安装包（完整语义版本比较交给 release 流程）
+    if (min_launcher and current_launcher
+            and _version_tuple(current_launcher) < _version_tuple(min_launcher)):
+        # launcher 低于 manifest 要求的最小版本 -> 必须走安装包
         plan["requires_installer"] = True
     if plan["requires_installer"]:
         if not plan["installer"]:
@@ -260,4 +272,5 @@ __all__ = [
     "ManifestError", "SCHEMA_VERSION", "canonical_json", "verify_ed25519",
     "validate_payload", "load_envelope", "load_manifest_from_text",
     "build_update_plan", "artifact_is_current", "public_keys_from_env",
+    "_version_tuple",
 ]

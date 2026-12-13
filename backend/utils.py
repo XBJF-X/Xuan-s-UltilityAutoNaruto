@@ -45,6 +45,9 @@ def get_real_path(relative_path: str = "") -> str:
         elif rel in ("src/database.db", "src\\database.db"):
             root = app_paths.database_path().parent
             rel = app_paths.database_path().name
+        elif rel == "bin" or rel.startswith("bin/ppocrv5"):
+            root = app_paths.assets_root()
+            rel = rel[len("bin"):].lstrip("/")
     return os.path.normpath(os.path.join(str(root), rel))
 
 

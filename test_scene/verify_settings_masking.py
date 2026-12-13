@@ -223,10 +223,10 @@ class SettingsPageMaskTest(unittest.TestCase):
         page = self._page()
         emitted = []
         page.save_requested.connect(emitted.append)
-        page._rows[1].widget.setCurrentText("gitee")   # 「更新源」是下拉框
+        page._rows[1].widget.setCurrentText("github")   # 「更新源」是下拉框
         page._on_save()
         self.assertEqual(emitted, [[{"section": "助手设置", "key": "更新源",
-                                     "value": "gitee"}]])
+                                     "value": "github"}]])
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")

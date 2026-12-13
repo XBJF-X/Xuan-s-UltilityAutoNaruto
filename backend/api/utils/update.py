@@ -38,9 +38,20 @@ from backend.services.update_service import (
     UPDATE_VERIFY_TLS as _UPDATE_VERIFY_TLS,
 )
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException
 
 logger = logging.getLogger("backend.api.utils")
+
+
+def _v18_layout() -> bool:
+    from backend.runtime import app_paths
+    return app_paths.is_v18_layout()
+
+
+def _v18_deprecated() -> None:
+    raise HTTPException(
+        status_code=410,
+        detail="V18 已移除分支热更新；请使用 /api/update/check 与签名 manifest。")
 
 router = APIRouter()
 
@@ -86,11 +97,13 @@ async def get_local_version():
 
 @router.get("/check-update")
 def check_update(branch: str = ""):
-    """检查更新：对比本地 version.json 与更新源分支（默认 v17），返回云端提交历史。
+    """旧分支更新接口（V18 已停用；仅保留给旧测试/迁移诊断）。
 
     ``branch`` 可选：前端更新窗口可显式指定 dev 等测试分支（非法分支名由服务层拒绝）。
     实现见 update_service.check_update。
     """
+    if _v18_layout():
+        _v18_deprecated()
     return _service_check_update(branch or None)
 
 
@@ -107,6 +120,8 @@ async def apply_update(payload: dict | None = Body(default=None)):
     - ``branch``：拉取的分支，默认 ``v17``（稳定分支）；开发者可显式指定 dev
       等测试分支，非法分支名由服务层拒绝。
     """
+    if _v18_layout():
+        _v18_deprecated()
     target = ""
     branch = ""
     if isinstance(payload, dict):
@@ -117,7 +132,9 @@ async def apply_update(payload: dict | None = Body(default=None)):
 
 @router.post("/apply-release-update")
 async def apply_release_update():
-    """大更新：下载最新 Release 安装包并请求程序自动重启安装（后台执行）"""
+    """大更新：V18 已停用，改走签名 manifest。"""
+    if _v18_layout():
+        _v18_deprecated()
     return start_apply_release_update()
 
 

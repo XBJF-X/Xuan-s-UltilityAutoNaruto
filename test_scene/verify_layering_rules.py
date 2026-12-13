@@ -374,7 +374,8 @@ class ServiceLayerSinkingTest(unittest.TestCase):
             with self.subTest(moved=moved):
                 self.assertNotIn(moved, code, f"{moved} 应已下沉到 update_service")
         # import 列表（含再导出）+ logger + router + 6 个路由（依赖检查那段是编排）
-        self.assertLessEqual(len(code.splitlines()), 110,
+        # V18 增加旧分支更新接口的 410 停用守卫；仍保持薄适配层。
+        self.assertLessEqual(len(code.splitlines()), 130,
                              f"路由仍偏厚：{len(code.splitlines())} 行代码")
 
     def test_update_reexports_match_service(self):

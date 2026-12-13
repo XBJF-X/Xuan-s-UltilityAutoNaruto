@@ -70,7 +70,10 @@ Source: "{#ReleaseDir}\deps\*"; DestDir: "{app}\deps"; Flags: ignoreversion recu
 Source: "{#ReleaseDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 用户数据/状态：仅首次安装创建，升级不覆盖
 Source: "{#ReleaseDir}\data\*"; DestDir: "{app}\data"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
-Source: "{#ReleaseDir}\state\install.json"; DestDir: "{app}\state"; Flags: onlyifdoesntexist
+; V18 数据库由开发者维护：安装/升级始终覆盖（用户没有编辑权）
+Source: "{#ReleaseDir}\data\database.db"; DestDir: "{app}\data"; Flags: ignoreversion
+; install.json 是安装事务事实源：完整安装包始终写入新的 active slot
+Source: "{#ReleaseDir}\state\install.json"; DestDir: "{app}\state"; Flags: ignoreversion
 Source: "{#ReleaseDir}\state\migration.json"; DestDir: "{app}\state"; Flags: onlyifdoesntexist skipifsourcedoesntexist
 
 [Icons]
@@ -192,6 +195,22 @@ begin
   Result := (Pos(' ' + Param + ' ', CmdLine) > 0);
 end;
 
+// 只清理已知旧版本程序文件；未知文件一律保留（用户可能放在安装根下）
+function IsKnownLegacy(Name: String): Boolean;
+begin
+  Result := (Name = 'backend') or (Name = 'ui') or (Name = 'bin') or
+    (Name = 'src') or (Name = 'frontend') or (Name = 'venv') or
+    (Name = 'update_packages') or (Name = '.update_backup') or
+    (Name = '.update_tmp') or (Name = '.venv') or (Name = '.venv-build') or
+    (Name = 'build') or (Name = 'del') or (Name = 'archive') or
+    (Name = 'node_modules') or (Name = '_internal') or
+    (Name = 'Xuan.exe') or (Name = '_version.py') or
+    (Name = '_build_info.py') or (Name = 'version.json') or
+    (Name = 'MIN_RELEASE_TAG') or (Name = 'launcher.py') or
+    (Name = 'start_backend.bat') or (Name = 'start_frontend.bat') or
+    (Name = 'rollback.bat');
+end;
+
 // 枚举目标目录顶层（排除用户数据 config/log/setting.ini），返回将被删除的文件/目录清单
 function BuildCleanupList(const Dir: String): String;
 var
@@ -205,6 +224,8 @@ begin
          (FindRec.Name = 'data') or (FindRec.Name = 'state') or
          (FindRec.Name = 'cache') or (FindRec.Name = 'config') or
          (FindRec.Name = 'log') or (FindRec.Name = 'setting.ini') then
+        Continue;
+      if not IsKnownLegacy(FindRec.Name) then
         Continue;
       if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
         Result := Result + '[目录] ' + FindRec.Name + #13#10
@@ -236,6 +257,8 @@ begin
          (FindRec.Name = 'data') or (FindRec.Name = 'state') or
          (FindRec.Name = 'cache') or (FindRec.Name = 'config') or
          (FindRec.Name = 'log') or (FindRec.Name = 'setting.ini') then
+        Continue;
+      if not IsKnownLegacy(FindRec.Name) then
         Continue;
       ItemPath := AddBackslash(Dir) + FindRec.Name;
       if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then

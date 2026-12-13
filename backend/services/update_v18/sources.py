@@ -7,6 +7,7 @@ V18 不依赖 GitHub branches API，也不依赖 releases/latest：
 """
 from __future__ import annotations
 
+import json
 import os
 
 import requests
@@ -58,7 +59,9 @@ def load_manifest(channel: str = "stable") -> dict:
     for url in manifest_urls():
         try:
             text = fetch_manifest(url)
+            raw = json.loads(text)
             data = load_manifest_from_text(text, public_keys=keys)
+            data["_envelope"] = raw
             if channel and str(data.get("channel") or "") != channel:
                 errors.append(f"{url}: channel={data.get('channel')!r} != {channel!r}")
                 continue

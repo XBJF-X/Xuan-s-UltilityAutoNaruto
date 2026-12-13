@@ -53,10 +53,10 @@ SETTING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 #: 唯一设置声明表（新增设置只改这里 + DefaultSetting.ini）
 SETTING_FIELDS: tuple[SettingField, ...] = (
     SettingField("自动更新", "自动更新", KIND_BOOL, "False",
-                 group="更新", hint="启动时检查 GitHub/Gitee 是否有新版本"),
+                 group="更新", hint="启动时检查签名更新 manifest 是否有新版本"),
     SettingField("更新源", "更新源", KIND_CHOICE, "auto",
-                 choices=("auto", "github", "gitee"), group="更新",
-                 hint="auto=GitHub 优先、Gitee 兜底"),
+                 choices=("auto", "github"), group="更新",
+                 hint="auto=GitHub 签名 manifest，自建源后续加入"),
     SettingField("GithubPAT", "GithubPAT", KIND_SECRET, "",
                  allow_empty=True, sensitive=True, group="更新",
                  hint="提高 GitHub 接口限额；留空也可以，属于敏感信息，不会写进日志"),

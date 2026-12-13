@@ -3687,7 +3687,7 @@
     },
     "/api/utils/apply-release-update": {
       "post": {
-        "description": "大更新：下载最新 Release 安装包并请求程序自动重启安装（后台执行）",
+        "description": "大更新：V18 已停用，改走签名 manifest。",
         "operationId": "apply_release_update_api_utils_apply_release_update_post",
         "responses": {
           "200": {
@@ -3797,7 +3797,7 @@
     },
     "/api/utils/check-update": {
       "get": {
-        "description": "检查更新：对比本地 version.json 与更新源分支（默认 v17），返回云端提交历史。\n\n``branch`` 可选：前端更新窗口可显式指定 dev 等测试分支（非法分支名由服务层拒绝）。\n实现见 update_service.check_update。",
+        "description": "旧分支更新接口（V18 已停用；仅保留给旧测试/迁移诊断）。\n\n``branch`` 可选：前端更新窗口可显式指定 dev 等测试分支（非法分支名由服务层拒绝）。\n实现见 update_service.check_update。",
         "operationId": "check_update_api_utils_check_update_get",
         "parameters": [
           {
