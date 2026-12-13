@@ -1,8 +1,9 @@
 # V18 旧配置迁移与旧文件清理方案
 
-> 状态：方案稿，待评审后实施  
+> 状态：产品决策已确认，按 V18 一次性重构实施  
 > 关联文档：[V18 发布与更新体系重构方案](v18-update-and-release-refactor-plan.md)  
-> 核心约束：**新版本必须能读取 V17 的 `config/Config_*.json` 与 `setting.ini`；清理只能发生在旧 Xuan 安装根目录内部，绝不允许删除安装目录以外的任何文件。**
+> 核心约束：**新版本必须能读取 V17 的 `config/Config_*.json` 与 `setting.ini`；清理只能发生在旧 Xuan 安装根目录内部，绝不允许删除安装目录以外的任何文件。**  
+> 已确认：旧用户截图不保留；旧 database 不迁移，V18 database 永远覆盖；同根目录升级。
 
 ---
 
@@ -14,7 +15,7 @@
 4. **旧程序文件可删除**：旧 `backend/`、`ui/`、`_internal/`、旧日志、旧更新包等属于旧版本程序文件，迁移成功后可清理；
 5. **只删已知项**：清理使用 allowlist；未知文件保留并记录，禁止 `rmtree(整个安装目录)`；
 6. **不碰安装目录外**：所有删除路径 resolve 后必须位于旧 Xuan 安装根目录内；
-7. **留迁移备份**：将旧配置、设置、数据库备份到 `data/migration/v17/`，至少保留一个 V18 周期。
+7. **留迁移备份**：将旧配置、设置备份到 `data/migration/v17/`，至少保留一个 V18 周期；旧 database 不备份、不迁移。
 
 ---
 
@@ -104,11 +105,12 @@ V18 的 `ConfigService` 读取 `data/config/`，`SettingsService` 读取 `data/s
 | `config/Config_N.json` | `data/config/Config_N.json` | 原样复制，保留配置 ID 和用户名 |
 | `config/Config_N.json.bak` | `data/migration/v17/config/Config_N.json.bak` | 只作为恢复备份，不自动加载 |
 | `setting.ini` | `data/setting.ini` | 合并到 V18 设置；旧键值优先，未知键保留 |
-| `src/database.db` | `data/migration/v17/database.db` | 先备份；是否导入 V18 由数据库迁移策略决定 |
+| `src/database.db` | 不迁移 | 旧库随旧 `src/` 清理；V18 database 永远覆盖 |
 
 V18 **不迁移**：
 
-- 旧 `log/`、旧任务截图、旧用户截图（默认清理；可在迁移向导中选择保留用户截图）；
+- 旧 `log/`、旧任务截图、旧用户截图（全部清理，不保留）；
+- 旧 `src/database.db`（不迁移；V18 安装包自带 database 永远覆盖）；
 - 旧 `update_packages/`、`.update_backup/`、`.update_tmp/`；
 - `version.json`、`_build_info.py`、`_version.py`、`MIN_RELEASE_TAG`；
 - 旧 `backend/`、`ui/`、`_internal/`、`bin/`（V18 安装包自带新版本）。
@@ -172,21 +174,15 @@ ocr子进程
 
 ### 4.4 用户数据库
 
-`src/database.db` 不是 `config`，但可能是用户通过场景编辑器修改过的资源库。
+`src/database.db` 是开发者维护的资源库，用户没有编辑权，只能以开发者版本为准。
 
 V18 策略：
 
-1. 始终把旧文件复制到：
-   ```text
-   data/migration/v17/database.db
-   ```
-2. 不自动覆盖 V18 安装包自带的新默认 `data/database.db`；
-3. 如果检测到旧库有用户修改，提供迁移选项：
-   - “保留旧场景资源” → 尝试 V18 schema 迁移；
-   - “使用 V18 新资源” → 旧库仅作为备份；
-4. schema 不兼容时不得强行打开，保留备份并提示用户。
-
-配置迁移成功与否不依赖数据库迁移。
+1. **不迁移旧 database**；
+2. V18 安装包自带的 `data/database.db` 永远覆盖旧库；
+3. 旧 `src/database.db` 作为旧版本文件清理；
+4. 不提供用户导入旧数据库的入口，避免旧 schema 破坏 V18；
+5. 配置迁移成功与否不依赖数据库。
 
 ---
 
@@ -237,7 +233,8 @@ runtime/
 
 V18 安装器安装新文件，但**不删除旧 user 数据**：
 
-- 保留旧 `config/`、`setting.ini`、`src/database.db`；
+- 必须保留旧 `config/`、`setting.ini` 直到迁移验证完成；
+- 旧 `src/database.db` 不保留、不迁移，V18 安装包自带 database 永远覆盖；
 - 允许覆盖旧 `Xuan.exe`、旧 `_internal/`、旧 `backend/` 等程序文件；
 - 新目录 `app/`、`runtime/`、`deps/`、`data/`、`state/`、`cache/` 创建。
 
@@ -251,7 +248,7 @@ launcher 启动
   → 将旧用户数据复制到 data/migration/v17/
   → 复制 config → data/config/
   → 合并 setting.ini → data/setting.ini
-  → 备份 database.db
+  → 旧 database 直接丢弃（V18 自带 database 覆盖）
   → 校验 JSON/INI
   → 写 state/migration.json（status=validated）
   → 启动 backend/UI
@@ -371,7 +368,6 @@ _internal/（新 bootstrap）
   "cleaned_at": "...",
   "config_files": 6,
   "setting_migrated": true,
-  "database_backup": "data/migration/v17/database.db",
   "backup_dir": "data/migration/v17",
   "errors": []
 }
@@ -457,7 +453,7 @@ PROTECTED_TOP_LEVEL = {"app", "runtime", "deps", "assets", "data", "state", "cac
 旧 ui/
 旧 _internal/
 旧 bin/（V18 会安装新的 assets/ppocrv5）
-旧 src/（database 已备份）
+旧 src/（旧 database 直接丢弃；V18 database 覆盖）
 旧 config/（已迁移 + 备份）
 旧 setting.ini（已迁移 + 备份）
 旧 log/（旧日志、旧截图）
@@ -493,14 +489,9 @@ V18 保护目录
 
 ### 9.4 旧截图策略
 
-- 默认：旧日志和旧截图随旧日志目录清理；
-- 若用户/迁移向导选择“保留用户截图”，只复制：
-  ```text
-  旧 log/**/screenshot/用户截图/
-  → data/migration/v17/user-screenshots/
-  ```
-- 任务截图不保留；
-- 不复制整个旧日志目录。
+- 旧日志、旧任务截图、旧用户截图全部随旧 `log/` 清理；
+- 不复制用户截图，不提供保留选项；
+- V18 只保留新的 `data/screenshots/`。
 
 ---
 
@@ -513,8 +504,9 @@ V18 installer：
 1. 读取旧注册表路径；
 2. 记录 `legacy_root` 到临时文件供首次启动迁移；
 3. 安装 V18 新文件；
-4. **不主动删除旧 config/setting/database**；
-5. 启动 V18 后由 launcher 完成迁移和清理。
+4. **不主动删除旧 config/setting**（迁移前必须保留）；
+5. 旧 `src/database.db` 由 V18 安装包覆盖，随后随旧 `src/` 清理；
+6. 启动 V18 后由 launcher 完成配置迁移和旧文件清理。
 
 ### 10.2 从 V17 在线升级
 
@@ -605,13 +597,15 @@ docs/v18-legacy-config-migration.md
 - [ ] 未知文件保留并记录；
 - [ ] 安装目录外文件未被访问/删除；
 - [ ] V18 新安装、卸载保留 data 的行为符合预期；
-- [ ] 旧 `database.db` 有备份，不会被静默覆盖；
+- [ ] 旧 `database.db` 不迁移，V18 自带 database 覆盖且可正常解析；
 - [ ] 完整回归 PASS。
 
 ---
 
 ## 13. 需要你确认的产品决策
 
-1. 旧用户截图是否默认保留？（建议：默认不保留，迁移向导可选保留）
-2. 旧 `src/database.db` 是否尝试导入 V18，还是仅备份、默认使用 V18 新库？（建议：仅备份，默认新库）
-3. V18 installer 是否默认安装到旧根目录，还是新目录并保留旧目录到迁移完成？（建议：同根安装 + 迁移后清理，旧目录以备份兜底）
+已确认：
+
+1. 旧用户截图不保留；
+2. 旧 `src/database.db` 不迁移，V18 database 永远覆盖；
+3. V18 installer 同根目录升级，迁移后清理旧程序文件。

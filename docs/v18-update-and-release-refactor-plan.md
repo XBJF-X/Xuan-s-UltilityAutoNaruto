@@ -1,7 +1,8 @@
 # V18 发布与更新体系重构方案
 
-> 状态：方案稿，待评审后实施  
+> 状态：产品决策已确认，按 V18 一次性重构实施  
 > 范围：V18 全新版本；允许大范围重构。V17 旧版本只需要保证用户配置可迁移，其余旧文件不作为兼容目标。  
+> 已确认：旧用户截图不保留；旧 database 不迁移，V18 database 永远覆盖；V18 同根目录升级。  
 > 关联文档：[V18 旧配置迁移与旧文件清理](v18-legacy-config-migration.md)
 
 ---
@@ -177,26 +178,16 @@ Xuan/
   - `XUAN_CACHE_DIR`
 - 后端/UI 只通过 `backend/runtime/app_paths.py` 读这些路径，不直接拼安装根。
 
-### 3.2 过渡兼容
+### 3.2 一次性实施要求
 
-如果 V18 第一版不想一次性把 app 改成版本化目录，也可以先做：
+本方案按**一次性 V18 重构**实施，不保留“先扁平结构、再版本化”的过渡形态：
 
-```text
-Xuan/
-  app/current/          # 当前 app（仍可直接存放 backend/ui）
-  state/                # 新状态目录
-  cache/                # 下载/暂存
-  data/                 # 新数据目录
-```
-
-第一阶段先解决：
-
-- 签名 manifest；
-- 后端只暂存；
-- launcher 事务应用；
-- 数据目录分离。
-
-第二阶段再做 app/deps 的版本化 slot 与瞬时回滚。
+- V18 安装包直接采用目标目录结构；
+- V17 → V18 只做用户配置迁移 + 旧程序文件清理；
+- V17 的更新 API、分支更新逻辑、`MIN_RELEASE_TAG`、`.update_*`、`restart_request` 等不在 V18 保留；
+- V18 不再读取 V17 的 `version.json`，只读取旧 `config/` 与 `setting.ini`；
+- 旧 `database.db` 不迁移，V18 安装包自带数据库永远覆盖；
+- 旧用户截图、旧日志、旧更新包全部按清理规则删除。
 
 ---
 
@@ -732,55 +723,49 @@ PUT  /api/update/sources
 
 ---
 
-## 13. 实施阶段
+## 13. 一次性实施工作流
 
-### Phase 0：基础与兼容桥
+V18 只有一次正式重构，不再分多个兼容阶段。下列工作全部在 V18 发布前完成：
 
-- 新增 `state/`、`cache/`、`data/` 路径抽象；
-- 定义 manifest schema、签名工具、artifact 构建；
-- CI 生成 app/deps 制品，但 V18 客户端暂不启用自动应用；
-- 保留 V17 配置迁移读取。
+### 13.1 工作流 A：路径与配置迁移
 
-交付：
+- 新增 `backend/runtime/app_paths.py`；
+- 新布局：`app/`、`runtime/`、`deps/`、`assets/`、`data/`、`state/`、`cache/`；
+- V17 `config/Config_*.json`、`setting.ini` 迁移；
+- 旧 database 直接丢弃，V18 database 覆盖；
+- 旧程序文件 allowlist 清理；
+- 迁移失败不清理旧文件。
 
-- `app_paths.py`；
-- `manifest.py` / `manifest.schema.json`；
-- `build_release.py` 新产物；
-- `release.yml` 草案；
-- 配置迁移模块与测试。
+### 13.2 工作流 B：更新引擎
 
-### Phase 1：事务式 app 热更新
-
-- backend 只下载/暂存；
+- 签名 manifest；
+- `state/install.json`、`state/update.json`；
+- 后端只下载/校验/暂存；
 - launcher 事务应用；
-- app slot 切换；
-- 启动健康检查与回滚；
-- 旧 branch zip 更新仅作为兼容读取，逐步关闭。
+- app/deps/assets 分层；
+- 启动健康检查与 slot 回滚。
 
-### Phase 2：应用内依赖更新
+### 13.3 工作流 C：发布工程
 
-- requirements lock/wheelhouse；
-- deps pack 构建；
-- deps overlay 与 ABI 校验；
-- app/deps 成对更新与回滚；
-- 原生运行时仍走安装包。
+- `build/build_release.py` 生成新布局安装包；
+- app pack / deps pack / assets pack / manifest / 签名；
+- `.github/workflows/release.yml`；
+- GitHub/Gitee/自建源发布脚本；
+- release checklist 更新。
 
-### Phase 3：运行时、自建源、灰度
+### 13.4 工作流 D：清理
 
-- runtime pack 或安装包更新；
-- GitHub/Gitee/自建源统一适配；
-- channel / rollout / blocked_versions；
-- 版本化 app/deps/assets 全部启用。
+- 删除 V17 分支更新器；
+- 删除 `.update_tmp`、`.update_backup`、`update_packages`、`restart_request`、`pending_update`；
+- 删除 `MIN_RELEASE_TAG`、`version.json`、`_build_info.py` 旧状态；
+- 删除 V17 更新 API 与 UI 入口；
+- 更新文档和测试。
 
-### Phase 4：清理旧链路
+### 13.5 工作流 E：开发流程
 
-- 删除 `MIN_RELEASE_TAG`；
-- 删除 branch zip updater；
-- 删除 `restart_request` / `pending_update` / `.update_*`；
-- 删除 V17 兼容 API；
-- 迁移文档与发布检查单更新。
-
----
+- 分支只用于开发/CI，不再作为生产更新源；
+- `dev` → PR → CI → `v18` → tag → release workflow → 签名 manifest；
+- 详见 [V18 开发与发布流程](v18-development-release-workflow.md)。
 
 ## 14. 验收清单
 
