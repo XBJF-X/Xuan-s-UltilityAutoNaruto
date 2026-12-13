@@ -17,6 +17,10 @@ on:
         description: "最低 launcher 版本；纯 app 更新沿用首次 V18 版本（例如 18.0.0）"
         required: false
         default: ""
+      release_tag:
+        description: "workflow_dispatch 发布标签（如 v18.0.1）；tag push 时留空"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -48,9 +52,10 @@ jobs:
         run: |
           python -X utf8 build/gen_version_file.py
           $version = (python -X utf8 -c "import _version; print(_version.__version__)").Trim()
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ inputs.release_tag || github.ref_name }}"
           if ("$tag" -ne "v$version") { throw "tag=$tag 与 _version.py=$version 不一致" }
           "V18_VERSION=$version" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
 
       - name: 安装构建环境
         shell: pwsh
@@ -100,7 +105,7 @@ jobs:
         shell: pwsh
         run: |
           $installer = "build\out\XuanInstaller_V$env:V18_VERSION.exe"
-          $base = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
+          $base = "https://github.com/${{ github.repository }}/releases/download/$env:RELEASE_TAG"
           .\.venv-build\Scripts\python.exe -X utf8 build\make_manifest.py `
             --version $env:V18_VERSION `
             --channel stable `
@@ -115,7 +120,7 @@ jobs:
       - name: 上传 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Xuan V18 ${{ env.V18_VERSION }}
           draft: false
           prerelease: false

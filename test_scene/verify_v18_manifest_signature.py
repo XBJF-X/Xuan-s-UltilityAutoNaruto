@@ -22,6 +22,45 @@ except ImportError:  # pragma: no cover
 
 @unittest.skipUnless(HAS_CRYPTO, "未安装 cryptography，跳过签名测试")
 class ManifestSignatureTest(unittest.TestCase):
+    def test_public_key_file_and_source_loader(self):
+        import os
+        from unittest.mock import patch
+
+        from build.make_manifest import sign_payload
+        from backend.services.update_v18 import sources
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "data"
+            data.mkdir()
+            key_path = root / "key.pem"
+            key = Ed25519PrivateKey.generate()
+            key_path.write_bytes(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ))
+            payload = {
+                "schema": 1, "channel": "stable",
+                "release": {"version": "18.0.0", "commit": "a1b2c3d",
+                            "min_launcher": "18.0.0"},
+                "artifacts": {"app": {
+                    "id": "app-18.0.0", "sha256": "a" * 64, "size": 1,
+                    "urls": ["https://example.com/app.zip"],
+                }},
+            }
+            envelope = sign_payload(payload, key_path, "release-2026")
+            (data / "manifest_public_key.txt").write_text(
+                envelope["public_key"], encoding="utf-8")
+            env = {"XUAN_DATA_ROOT": str(data), "XUAN_INSTALL_ROOT": str(root),
+                   "XUAN_APP_DIR": str(root)}
+            text = json.dumps(envelope, ensure_ascii=False)
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(sources, "fetch_manifest", return_value=text):
+                manifest = sources.load_manifest("stable")
+                self.assertEqual(manifest["release"]["version"], "18.0.0")
+                self.assertIn("_envelope", manifest)
+
     def test_sign_then_verify_and_reject_tamper(self):
         from build.make_manifest import sign_payload
         from backend.services.update_v18 import manifest as mf

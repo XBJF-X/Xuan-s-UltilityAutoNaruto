@@ -214,7 +214,63 @@ class LauncherApplyTest(unittest.TestCase):
             self.assertEqual((base / "data" / "database.db").read_bytes(), b"new-db",
                              "app 更新必须覆盖开发者 database")
             self.assertEqual(json.loads((state / "update.json")
+                                        .read_text(encoding="utf-8"))["phase"], "applied")
+            launcher._mark_v18_healthy(str(base))
+            marked = json.loads((state / "install.json").read_text(encoding="utf-8"))
+            self.assertFalse(marked["pending_health"])
+            self.assertEqual(json.loads((state / "update.json")
                                         .read_text(encoding="utf-8"))["phase"], "done")
+
+    def test_recover_pending_health_switches_back(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "state").mkdir()
+            install = {
+                "schema": 1,
+                "active": {"app": "app-18.0.0", "deps": "deps-new"},
+                "app": {"version": "18.0.0", "slot": "app-18.0.0"},
+                "deps": {"id": "deps-new"},
+                "pending_health": True,
+                "health_attempted": True,
+                "previous": {
+                    "active": {"app": "app-17.0.0", "deps": "deps-old"},
+                    "app": {"version": "17.0.0", "slot": "app-17.0.0"},
+                    "deps": {"id": "deps-old"},
+                    "assets": {},
+                },
+            }
+            (base / "state" / "install.json").write_text(json.dumps(install),
+                                                         encoding="utf-8")
+            self.assertTrue(launcher._recover_pending_v18_update(str(base)))
+            recovered = json.loads((base / "state" / "install.json")
+                                   .read_text(encoding="utf-8"))
+            self.assertEqual(recovered["active"]["app"], "app-17.0.0")
+            self.assertFalse(recovered["pending_health"])
+
+    def test_first_health_attempt_does_not_prematurely_rollback(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "state").mkdir()
+            install = {
+                "schema": 1, "active": {"app": "app-18.1.0"},
+                "app": {"version": "18.1.0"}, "pending_health": True,
+                "health_attempted": False,
+                "previous": {"active": {"app": "app-18.0.0"},
+                             "app": {"version": "18.0.0"}},
+            }
+            path = base / "state" / "install.json"
+            path.write_text(json.dumps(install), encoding="utf-8")
+            self.assertFalse(launcher._recover_pending_v18_update(str(base)))
+            first = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(first["active"]["app"], "app-18.1.0")
+            self.assertTrue(first["health_attempted"])
+            self.assertTrue(launcher._recover_pending_v18_update(str(base)))
+            second = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(second["active"]["app"], "app-18.0.0")
 
     def test_check_v18_request(self):
         import launcher

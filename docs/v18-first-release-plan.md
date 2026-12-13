@@ -513,15 +513,20 @@ Release v18.0.0:
 
 ### 7.2 V18.0.1 纯 app 更新
 
+使用 `.github/workflows/release.yml` 的 workflow_dispatch：
+
 ```text
-1. 构建 app/...zip
-2. 上传新 Release v18.0.1
-3. Release 设置 make_latest=false（不要抢占 v18.0.0 latest）
-4. 更新 Pages stable/win-x64/latest.json，指向 18.0.1 app
-5. min_launcher 继续填首次 V18 版本（例如 18.0.0），不要填 18.0.1
+1. 在 v18 分支（或已合并的发布提交）触发 V18 Release
+2. release_tag 填 v18.0.1
+3. make_latest=false（不要抢占 v18.0.0 latest）
+4. min_launcher 继续填首次 V18 版本（例如 18.0.0），不要填 v18.0.1
+5. workflow 构建 install/app/deps/assets、上传 Release v18.0.1、
+   发布 Pages stable/latest.json
 6. V18 客户端从 Pages 获取 18.0.1（app/deps/assets 分层）
 7. V17 仍然看到 latest v18.0.0 installer，能正常升级
 ```
+
+不要把纯 app 更新当作普通 `push tag` 发布，否则 tag 事件默认 `make_latest=true`，会抢走 V17 的升级入口。
 
 ### 7.3 什么时候更新 latest
 

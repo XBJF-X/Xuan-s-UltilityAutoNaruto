@@ -809,6 +809,55 @@ def _write_json_atomic(path: str, payload: dict) -> None:
     os.replace(tmp, target)
 
 
+def _mark_v18_healthy(base_dir: str) -> None:
+    install_path = os.path.join(base_dir, "state", "install.json")
+    install_state = _read_json(install_path)
+    if not install_state.get("pending_health"):
+        return
+    install_state["pending_health"] = False
+    install_state["health_attempted"] = False
+    install_state["healthy_at"] = datetime.now().isoformat(timespec="seconds")
+    _write_json_atomic(install_path, install_state)
+    state_path = os.path.join(base_dir, "state", "update.json")
+    update_state = _read_json(state_path)
+    if update_state:
+        update_state.update({"phase": "done", "error": ""})
+        _write_json_atomic(state_path, update_state)
+
+
+def _recover_pending_v18_update(base_dir: str) -> bool:
+    """上次应用后未通过健康检查：启动时切回 previous active slot。"""
+    install_path = os.path.join(base_dir, "state", "install.json")
+    install_state = _read_json(install_path)
+    if not install_state.get("pending_health"):
+        return False
+    if not install_state.get("health_attempted"):
+        # 应用后的第一次启动：先尝试新 slot；失败/崩溃后下一次启动才回滚
+        install_state["health_attempted"] = True
+        _write_json_atomic(install_path, install_state)
+        return False
+    previous = install_state.get("previous") or {}
+    if not previous:
+        return False
+    for key in ("app", "deps", "assets"):
+        if previous.get(key):
+            install_state[key] = previous[key]
+    if previous.get("active"):
+        install_state["active"] = previous["active"]
+    install_state["pending_health"] = False
+    install_state["health_attempted"] = False
+    install_state["recovered_at"] = datetime.now().isoformat(timespec="seconds")
+    _write_json_atomic(install_path, install_state)
+    state_path = os.path.join(base_dir, "state", "update.json")
+    update_state = _read_json(state_path)
+    if update_state:
+        update_state.update({"phase": "failed",
+                             "error": "new slot failed health check; rolled back"})
+        _write_json_atomic(state_path, update_state)
+    LOG.warning("V18 上次更新未通过健康检查，已切回 previous slot")
+    return True
+
+
 def _verify_staged_manifest(base_dir: str, update_state: dict) -> bool:
     """launcher 最终验签：用当前 runtime 的旧 app（可信）验证已暂存 envelope。"""
     envelope = update_state.get("manifest_envelope") or {}
@@ -881,6 +930,12 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
                      backups / ("install-" + datetime.now().strftime("%Y%m%d%H%M%S") + ".json"))
     target = update_state.get("target") or {}
     version = str(target.get("version") or "")
+    previous = {
+        "active": dict(install_state.get("active") or {}),
+        "app": dict(install_state.get("app") or {}),
+        "deps": dict(install_state.get("deps") or {}),
+        "assets": dict(install_state.get("assets") or {}),
+    }
     try:
         for kind in ("app", "deps", "assets"):
             artifact_id = str(target.get(f"{kind}_id") or "")
@@ -918,8 +973,10 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
                 install_state[kind] = {"id": artifact_id, "slot": artifact_id}
         install_state.setdefault("schema", 1)
         install_state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        install_state["pending_health"] = True
+        install_state["previous"] = previous
         _write_json_atomic(install_path, install_state)
-        update_state.update({"phase": "done", "error": ""})
+        update_state.update({"phase": "applied", "error": ""})
         _write_json_atomic(state_path, update_state)
         LOG.info("V18 更新已应用: version=%s", version)
         return True
@@ -1104,6 +1161,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, f"启动失败：Qt UI 不可用（{qt_error}）")
     LOG.info("UI 后端: %s", ui_mode)
 
+    # V18 上次应用后若未完成健康检查，先回滚 active slot
+    _recover_pending_v18_update(base_dir)
     # V18 首次启动：迁移 V17 用户配置（仅 config/setting.ini；失败保留旧文件）
     _run_first_v18_migration(base_dir)
     install_state = _load_install_state(base_dir)
@@ -1131,6 +1190,7 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, f"启动失败：后端在 {BACKEND_TIMEOUT} 秒内未就绪（端口 {used_port}）")
 
     LOG.info("后端已就绪 http://127.0.0.1:%d", used_port)
+    _mark_v18_healthy(base_dir)
     # 配置加载成功后才清理旧程序文件；未初始化 V18 app slot 时不清理
     install_state = _load_install_state(base_dir)
     _run_legacy_cleanup_after_ready(base_dir, install_state)
