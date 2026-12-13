@@ -13,8 +13,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+from backend.core.legacy.Control.adb_bootstrap import (
+    normalize_serial,
+    serial_aliases,
+)
 from backend.services.scheduler_runtime import (
     RunStateEvent,
     SchedulerRuntimeSnapshot,
@@ -27,6 +32,36 @@ SHUTDOWN_TIMEOUT = 5.0
 
 #: 构造 SchedulerService 的工厂：config_id -> SchedulerService
 SchedulerFactory = Callable[[str], Any]
+
+#: 串口租约检查/释放的 watcher 轮询间隔（秒）
+SERIAL_LEASE_WATCH_INTERVAL = 1.0
+
+
+@dataclass
+class SerialLease:
+    """一个配置对某个设备串口的启动租约（Manager 内部状态）。"""
+
+    config_id: str
+    serial: str
+    aliases: frozenset[str]
+    state: str = "starting"
+    acquired_at: float = field(default_factory=time.monotonic)
+
+
+@dataclass(frozen=True)
+class SerialConflict:
+    """同一串口已被另一个调度器占用时的结构化结果。"""
+
+    serial: str
+    owner_config_id: str
+    owner_serial: str
+    owner_state: str
+
+    def as_detail(self) -> str:
+        owner = self.owner_config_id or "未知配置"
+        state = self.owner_state or "占用中"
+        return (f"串口 {self.serial} 已被配置 {owner} 的调度器占用"
+                f"（状态={state}），不能同时启动两个调度器")
 
 
 class SchedulerManager:
@@ -43,6 +78,9 @@ class SchedulerManager:
         self._exit_lock = threading.Lock()
         self._run_finished_snapshot: dict = {}
         self._global_action_pending = False
+        # 串口租约：config_id -> SerialLease。检查/预占/释放全部在 _lock 内。
+        self._serial_leases: dict[str, SerialLease] = {}
+        self._lease_watcher: Optional[threading.Thread] = None
 
     # ---------------------------------------------------------------- 配置
     def configure(self, factory: SchedulerFactory) -> None:
@@ -249,6 +287,287 @@ class SchedulerManager:
         items = self.items()
         return [self._snapshot_instance(cid, inst) for cid, inst in items]
 
+    # ---------------------------------------------------------------- 串口租约
+    #
+    # 多配置同时启动必须互斥：同一个设备串口只允许一个调度器占用。
+    # 检查与预占在 Manager._lock 内完成，避免两个启动请求同时看到“空闲”。
+    # ----------------------------------------------------------------
+    @staticmethod
+    def _instance_status(instance: Any) -> str:
+        try:
+            status = instance.get_status().get("status", "")
+            if status:
+                return str(status)
+        except Exception:
+            pass
+        try:
+            status = instance.runtime_snapshot().get("status", "")
+            if status:
+                return str(status)
+        except Exception:
+            pass
+        return ""
+
+    def _instance_active(self, instance: Any) -> bool:
+        """实例是否仍可能持有设备（starting/running/stopping 都算）。"""
+        status = self._instance_status(instance)
+        if status in ("starting", "running", "stopping"):
+            return True
+        if bool(getattr(instance, "running", False)):
+            return True
+        for attr in ("_start_thread", "_stop_thread"):
+            thread = getattr(instance, attr, None)
+            try:
+                if thread is not None and thread.is_alive():
+                    return True
+            except Exception:
+                pass
+        # device 还在 = 停止收尾未完成，仍然占用串口
+        return getattr(instance, "device", None) is not None
+
+    def _instance_serial_text(self, instance: Any) -> str:
+        """实例当前用于冲突比较的串口（优先配置串口）。"""
+        for attr in ("configured_serial", "_device_serial"):
+            getter = getattr(instance, attr, None)
+            if callable(getter):
+                try:
+                    text = normalize_serial(getter())
+                    if text:
+                        return text
+                except Exception:
+                    pass
+        try:
+            runtime = getattr(instance, "device_runtime", None)
+            text = normalize_serial(runtime.device_serial() if runtime else "")
+            if text:
+                return text
+        except Exception:
+            pass
+        try:
+            text = normalize_serial(instance.config.get_config("串口", ""))
+            if text:
+                return text
+        except Exception:
+            pass
+        return ""
+
+    def _instance_aliases(self, instance: Any) -> set[str]:
+        """配置串口 + 实际控制串口的全部别名。"""
+        texts: list[str] = []
+        configured = self._instance_serial_text(instance)
+        if configured:
+            texts.append(configured)
+        for attr in ("active_serial",):
+            getter = getattr(instance, attr, None)
+            if callable(getter):
+                try:
+                    text = normalize_serial(getter())
+                    if text:
+                        texts.append(text)
+                except Exception:
+                    pass
+        try:
+            from backend.core.control_health import resolve_control_serial
+            text = normalize_serial(resolve_control_serial(
+                getattr(instance, "device", None)))
+            if text:
+                texts.append(text)
+        except Exception:
+            pass
+        aliases: set[str] = set()
+        for text in texts:
+            aliases |= serial_aliases(text)
+        return aliases
+
+    def _prune_leases_locked(self) -> None:
+        """清理实例已停止/不存在但仍残留的租约。"""
+        for config_id, lease in list(self._serial_leases.items()):
+            instance = self._instances.get(config_id)
+            if instance is None:
+                self._serial_leases.pop(config_id, None)
+                logger.info("释放配置 %s 的串口租约（实例不存在，串口=%s）",
+                            config_id, lease.serial)
+                continue
+            if not self._instance_active(instance):
+                self._serial_leases.pop(config_id, None)
+                logger.info("释放配置 %s 的串口租约（调度器已停止，串口=%s）",
+                            config_id, lease.serial)
+                continue
+            aliases = self._instance_aliases(instance)
+            if aliases:
+                lease.aliases = frozenset(set(lease.aliases) | aliases)
+            state = self._instance_status(instance)
+            if state:
+                lease.state = state
+
+    def _conflict_locked(self, config_id: str, serial: str,
+                         aliases: set[str]) -> Optional[SerialConflict]:
+        for owner, lease in self._serial_leases.items():
+            if owner == config_id:
+                continue
+            if set(lease.aliases) & aliases:
+                return SerialConflict(serial=serial, owner_config_id=owner,
+                                      owner_serial=lease.serial,
+                                      owner_state=lease.state)
+        for owner, instance in self._instances.items():
+            if owner == config_id:
+                continue
+            if not self._instance_active(instance):
+                continue
+            other = self._instance_aliases(instance)
+            if other & aliases:
+                return SerialConflict(
+                    serial=serial, owner_config_id=owner,
+                    owner_serial=self._instance_serial_text(instance),
+                    owner_state=self._instance_status(instance) or "active")
+        return None
+
+    def check_serial_conflict(self, config_id: str,
+                              serial: str) -> Optional[SerialConflict]:
+        """只读检查串口是否被其他调度器占用（供启动预检/UI）。"""
+        text = normalize_serial(serial)
+        if not text:
+            return None
+        aliases = serial_aliases(text)
+        with self._lock:
+            self._prune_leases_locked()
+            return self._conflict_locked(str(config_id or ""), text, aliases)
+
+    def reserve_serial(self, config_id: str,
+                       serial: str) -> Optional[SerialConflict]:
+        """原子检查并预占串口；成功返回 None，冲突返回 SerialConflict。"""
+        key = str(config_id or "")
+        text = normalize_serial(serial)
+        if not text:
+            return None
+        aliases = serial_aliases(text)
+        with self._lock:
+            self._prune_leases_locked()
+            existing = self._serial_leases.get(key)
+            if existing is not None:
+                if set(existing.aliases) == aliases:
+                    return None
+                self._serial_leases.pop(key, None)
+            conflict = self._conflict_locked(key, text, aliases)
+            if conflict is not None:
+                return conflict
+            self._serial_leases[key] = SerialLease(
+                config_id=key, serial=text, aliases=frozenset(aliases))
+            self._ensure_lease_watcher_locked()
+            logger.info("配置 %s 已预占串口 %s", key, text)
+        return None
+
+    def release_serial(self, config_id: str, reason: str = "") -> bool:
+        """释放配置的串口租约（幂等）。"""
+        key = str(config_id or "")
+        with self._lock:
+            lease = self._serial_leases.pop(key, None)
+        if lease is not None:
+            logger.info("释放配置 %s 的串口租约（串口=%s%s）", key, lease.serial,
+                        f"，原因={reason}" if reason else "")
+            return True
+        return False
+
+    def serial_leases(self) -> dict[str, dict]:
+        """当前租约快照（诊断/UI 用）。"""
+        with self._lock:
+            return {
+                cid: {"serial": lease.serial,
+                      "state": lease.state,
+                      "aliases": sorted(lease.aliases),
+                      "acquired_at": lease.acquired_at}
+                for cid, lease in self._serial_leases.items()
+            }
+
+    def _ensure_lease_watcher_locked(self) -> None:
+        thread = self._lease_watcher
+        if thread is not None and thread.is_alive():
+            return
+        self._lease_watcher = threading.Thread(
+            target=self._lease_watch_loop, name="scheduler-serial-leases",
+            daemon=True)
+        self._lease_watcher.start()
+
+    def _lease_watch_loop(self) -> None:
+        while True:
+            time.sleep(SERIAL_LEASE_WATCH_INTERVAL)
+            try:
+                with self._lock:
+                    self._prune_leases_locked()
+            except Exception as e:
+                logger.warning("串口租约 watcher 异常（继续运行）: %s", e)
+
+    def _spawn_lease_release_waiter(self, config_id: str) -> None:
+        key = str(config_id or "")
+        instance = self.peek(key)
+
+        def _wait() -> None:
+            try:
+                wait = getattr(instance, "wait_stop_done", None)
+                if callable(wait):
+                    wait()
+            except Exception as e:
+                logger.debug("等待配置 %s 停止完成失败: %s", key, e)
+            finally:
+                self.release_serial(key, "停止收尾完成")
+
+        threading.Thread(target=_wait, name=f"serial-release-{key}",
+                         daemon=True).start()
+
+    def start_scheduler(self, config_id: str):
+        """Manager 统一启动入口：先做串口互斥，再启动。"""
+        from backend.services.scheduler_service import (
+            START_CODE_ALREADY_RUNNING, START_CODE_SERIAL_CONFLICT,
+            START_CODE_SERIAL_MISSING, StartOutcome,
+        )
+
+        key = str(config_id or "")
+        with self.config_lock(key):
+            sched = self.ensure(key)
+            serial = self._instance_serial_text(sched)
+            if not serial:
+                return StartOutcome(
+                    ok=False, code=START_CODE_SERIAL_MISSING,
+                    detail="配置未填写串口，无法检查串口占用，已拒绝启动")
+            conflict = self.reserve_serial(key, serial)
+            if conflict is not None:
+                detail = conflict.as_detail()
+                logger.warning("配置 %s 启动被串口互斥拦截：%s", key, detail)
+                return StartOutcome(
+                    ok=False, code=START_CODE_SERIAL_CONFLICT, detail=detail)
+            try:
+                outcome = sched.start_async()
+            except Exception:
+                self.release_serial(key, "启动异常")
+                raise
+            if outcome.ok:
+                with self._lock:
+                    lease = self._serial_leases.get(key)
+                    if lease is not None:
+                        lease.state = "starting"
+                return outcome
+            # 同一配置已经在启动/运行/停止中：保留租约，交给已活跃实例；
+            # 其它失败（版本/环境/设备等）立即释放，允许用户重试。
+            if outcome.code not in (START_CODE_ALREADY_RUNNING,
+                                    "already_stopping"):
+                self.release_serial(key, f"启动未受理:{outcome.code}")
+            return outcome
+
+    def stop_scheduler(self, config_id: str, reason: str = "用户手动停止"):
+        """Manager 统一停止入口：停止完成后释放串口租约。"""
+        key = str(config_id or "")
+        sched = self.peek(key)
+        if sched is None:
+            self.release_serial(key, "调度器不存在")
+            return None
+        outcome = sched.stop_async(reason)
+        if outcome.ok:
+            self._spawn_lease_release_waiter(key)
+        elif outcome.code not in ("already_stopping",):
+            # 未在运行/未受理：租约不应继续占着
+            self.release_serial(key, f"停止未受理:{outcome.code}")
+        return outcome
+
     # ---------------------------------------------------------------- 写
     def ensure(self, config_id: str) -> Any:
         """取已有实例；没有则用 factory 构造并登记（每配置互斥）。"""
@@ -309,6 +628,10 @@ class SchedulerManager:
             logger.info("已销毁配置 %s 的调度器实例", key)
         except Exception as e:
             logger.error("销毁配置 %s 的调度器实例失败: %s", key, e, exc_info=e)
+        finally:
+            # 停完（或实例已摘除导致 watcher 会清理）后再释放，避免停止过程中
+            # 另一个配置抢到同一串口。
+            self.release_serial(key, "配置已销毁")
         return True
 
     # ---------------------------------------------------------------- 停机
@@ -337,6 +660,8 @@ class SchedulerManager:
             logger.warning("以下调度器未在 %.1fs 内完成收尾: %s", timeout, failed)
         else:
             logger.info("已停止 %d 个调度器实例", len(items))
+        with self._lock:
+            self._serial_leases.clear()
         return failed
 
 
@@ -364,5 +689,6 @@ def get_scheduler_manager() -> SchedulerManager:
 
 __all__ = [
     "SchedulerManager", "SchedulerFactory", "SHUTDOWN_TIMEOUT",
+    "SerialConflict", "SerialLease", "SERIAL_LEASE_WATCH_INTERVAL",
     "configure_scheduler_manager", "get_scheduler_manager",
 ]

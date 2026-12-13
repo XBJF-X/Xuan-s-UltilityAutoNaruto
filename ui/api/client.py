@@ -41,6 +41,22 @@ V1_TO_LEGACY = {
 KNOWN_TYPES = {"hello", "log.batch", "error", "log.truncated", *V1_TO_LEGACY}
 
 
+def error_text(exc: Exception) -> str:
+    """HTTP 失败提示：优先取 FastAPI 的 detail，避免页面只看到 409。"""
+    text = str(exc)
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            data = response.json()
+            if isinstance(data, dict):
+                detail = data.get("detail")
+                if isinstance(detail, str) and detail:
+                    return detail
+        except Exception:
+            pass
+    return text
+
+
 def base_url(port: int = DEFAULT_PORT) -> str:
     return f"http://{DEFAULT_HOST}:{port}"
 
@@ -187,7 +203,7 @@ class HttpClient(QObject):
             self.json_tagged.emit(path, tag, data)
 
         def err(exc):
-            self.failed.emit(path, str(exc))
+            self.failed.emit(path, error_text(exc))
 
         self._pool.start(_HttpJob(call, ok, err))
 
@@ -206,7 +222,7 @@ class HttpClient(QObject):
             self.bytes_ready.emit(path, bytes(data or b""))
 
         def err(exc):
-            self.failed.emit(path, str(exc))
+            self.failed.emit(path, error_text(exc))
 
         self._pool.start(_HttpJob(call, ok, err))
 
@@ -228,7 +244,7 @@ class HttpClient(QObject):
             self.json_tagged.emit(path, tag, data)
 
         def err(exc):
-            self.failed.emit(path, str(exc))
+            self.failed.emit(path, error_text(exc))
 
         self._pool.start(_HttpJob(call, ok, err))
 

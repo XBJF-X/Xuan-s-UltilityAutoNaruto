@@ -323,7 +323,7 @@ class StartOutcomeTest(unittest.TestCase):
         src = (_PROJECT_ROOT / "backend" / "api" / "scheduler.py").read_text(
             encoding="utf-8")
         self.assertIn("status_code=409", src)
-        self.assertIn("start_with_outcome()", src)
+        self.assertIn("scheduler_manager.start_scheduler(", src)
 
 
 class StartOutcomeApiTest(unittest.TestCase):
@@ -335,18 +335,14 @@ class StartOutcomeApiTest(unittest.TestCase):
         from backend.api import scheduler as api
         from backend.services.scheduler_service import StartOutcome
 
-        class _FakeScheduler:
-            def start_async(self_inner):
-                return outcome
-
-        api.scheduler_manager.instances["Config_unittest"] = _FakeScheduler()
         try:
-            # v0.18 M4：路由改成 async 受理（202），这里直接跑协程
-            return asyncio.run(api.start_scheduler("Config_unittest"))
+            # 串口租约在 Manager 内；这里只验证路由的状态码映射，不碰设备。
+            with mock.patch.object(api.scheduler_manager,
+                                   "start_scheduler", return_value=outcome):
+                return asyncio.run(api.start_scheduler("Config_unittest"))
         except HTTPException as e:
             return ("http_error", e.status_code, e.detail)
         finally:
-            api.scheduler_manager.instances.pop("Config_unittest", None)
             assert StartOutcome is not None
 
     def test_success_returns_ok(self):
@@ -370,6 +366,15 @@ class StartOutcomeApiTest(unittest.TestCase):
         self.assertEqual(result[0], "http_error")
         self.assertEqual(result[1], 400)
         self.assertIn("设备未就绪", result[2])
+
+    def test_serial_conflict_maps_to_409_with_detail(self):
+        from backend.services.scheduler_service import StartOutcome
+        result = self._call(StartOutcome(
+            ok=False, code="serial_conflict",
+            detail="串口 emulator-5560 已被配置 Config_2 的调度器占用"))
+        self.assertEqual(result[0], "http_error")
+        self.assertEqual(result[1], 409)
+        self.assertIn("串口", result[2])
 
 
 # ------------------------------------------------------------------ Device

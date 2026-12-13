@@ -301,8 +301,8 @@ class RouteContractTest(unittest.TestCase):
     def test_start_and_stop_are_async(self):
         self.assertIn("async def start_scheduler", self.src)
         self.assertIn("async def stop_scheduler", self.src)
-        self.assertIn("sched.start_async()", self.src)
-        self.assertIn("sched.stop_async(", self.src)
+        self.assertIn("scheduler_manager.start_scheduler(", self.src)
+        self.assertIn("scheduler_manager.stop_scheduler(", self.src)
         self.assertNotIn("sched.start_with_outcome()\n", self.src,
                          "路由里不该再同步调用 start_with_outcome")
 

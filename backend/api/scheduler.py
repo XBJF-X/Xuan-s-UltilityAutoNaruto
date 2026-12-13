@@ -334,6 +334,15 @@ def precheck_scheduler(config_id: str):
         raise HTTPException(status_code=404, detail="配置不存在")
 
     serial_errors, warnings = _precheck_serial(cfg)
+    # 串口互斥预检：Manager 是唯一权威来源；这里只做 UX 提前提示，
+    # 真正启动时 Manager.start_scheduler 还会原子复查一次。
+    try:
+        serial_text = str(cfg.get_config("串口", "") or "")
+        conflict = scheduler_manager.check_serial_conflict(config_id, serial_text)
+        if conflict is not None:
+            serial_errors.append(conflict.as_detail())
+    except Exception as e:
+        warnings.append(f"串口占用检查失败（启动时仍会复查）: {e}")
     path_errors = _precheck_screenshot_path(cfg)
     errors = serial_errors + path_errors
     if errors:
@@ -387,8 +396,8 @@ async def start_scheduler(config_id: str):
         raise HTTPException(
             status_code=409,
             detail="正在执行全局结束动作（关闭程序/关机），已拒绝启动请求")
-    sched = _get_scheduler(config_id)
-    outcome = sched.start_async()
+    # Manager 统一入口：先原子检查串口互斥，再启动；冲突时不进入设备初始化。
+    outcome = scheduler_manager.start_scheduler(config_id)
     if outcome.ok:
         # 启动受理成功后失效预检缓存：下次启动应重新检查（例如换了串口/模拟器）
         _precheck_cache.pop(config_id, None)
@@ -399,6 +408,13 @@ async def start_scheduler(config_id: str):
         )
     if outcome.already_running or outcome.code in ("already_stopping",):
         raise HTTPException(status_code=409, detail=outcome.detail or "调度器正在启动中，请稍候")
+    from backend.services.scheduler_service import (
+        START_CODE_SERIAL_CONFLICT, START_CODE_SERIAL_MISSING,
+    )
+    if outcome.code == START_CODE_SERIAL_CONFLICT:
+        raise HTTPException(status_code=409, detail=outcome.detail)
+    if outcome.code == START_CODE_SERIAL_MISSING:
+        raise HTTPException(status_code=400, detail=outcome.detail)
     raise HTTPException(
         status_code=400,
         detail=outcome.detail or "启动失败，请检查设备连接")
@@ -413,11 +429,10 @@ async def stop_scheduler(config_id: str):
     - 正在停止 → 202 ``{"state": "stopping"}``；
     - 受理成功 → 202 ``{"ok": true, "accepted": true, "state": "stopping"}``。
     """
-    sched = peek_scheduler(config_id)
-    if sched is None:
+    if peek_scheduler(config_id) is None:
         return {"ok": True, "state": "stopped"}
-    outcome = sched.stop_async("用户手动停止")
-    if not outcome.ok:
+    outcome = scheduler_manager.stop_scheduler(config_id, "用户手动停止")
+    if outcome is None or not outcome.ok:
         return {"ok": True, "state": "stopped"}
     return JSONResponse(
         status_code=202,

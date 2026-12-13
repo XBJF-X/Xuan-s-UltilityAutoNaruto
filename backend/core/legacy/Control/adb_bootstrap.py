@@ -128,6 +128,35 @@ def serial_candidates(serial) -> list[str]:
     return out
 
 
+def serial_aliases(serial) -> set[str]:
+    """返回用于"是否同一设备"比较的规范化串口集合。
+
+    规则（只做明确等价，不做 MuMu +1 猜测，避免把相邻实例误判成同一台）：
+    - 去空白、全角冒号转半角、统一小写；
+    - ``emulator-N`` ↔ ``127.0.0.1:N``；
+    - ``localhost:N`` ↔ ``127.0.0.1:N``；
+    - ``::1:N`` 归一为 ``127.0.0.1:N``。
+    """
+    text = normalize_serial(serial)
+    if not text:
+        return set()
+    text = text.lower()
+    aliases = {text}
+    emu = _EMULATOR_SERIAL_RE.match(text)
+    if emu:
+        aliases.add(f"127.0.0.1:{int(emu.group(1))}")
+        return aliases
+    loop = _LOOPBACK_PORT_RE.match(text)
+    if loop:
+        host, port_text = loop.group(1), loop.group(2)
+        port = int(port_text)
+        if host in ("127.0.0.1", "localhost", "::1"):
+            canonical = f"127.0.0.1:{port}"
+            aliases.add(canonical)
+            aliases.add(f"emulator-{port}")
+    return aliases
+
+
 def resolve_serial(serial, states: dict | None = None,
                    logger=None) -> tuple[str, str]:
     """把"配置里的串口"解析成"当前实际在线的串口"。

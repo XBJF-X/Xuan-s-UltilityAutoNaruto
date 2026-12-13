@@ -60,18 +60,18 @@ class EndpointLoopSafetyTest(unittest.TestCase):
     def test_start_stop_are_acceptors(self):
         """start/stop 是受理型 async：**不得**在路由体内直接跑阻塞原语。"""
         cases = (
-            ("start_scheduler", "sched.start_with_outcome("),   # 调用式，不是文档里的提及
-            ("stop_scheduler", "sched.stop("),
+            ("start_scheduler", "scheduler_manager.start_scheduler("),
+            ("stop_scheduler", "scheduler_manager.stop_scheduler("),
         )
-        for name, blocking in cases:
+        for name, acceptor in cases:
             with self.subTest(endpoint=name):
                 fn = getattr(sched_api, name)
                 self.assertTrue(inspect.iscoroutinefunction(fn), f"{name} 应为 async")
                 source = inspect.getsource(fn)
-                self.assertNotIn(
-                    blocking, source,
-                    f"{name} 不该直接调用阻塞原语（应交给 start_async/stop_async 的后台线程）")
-                self.assertIn("_async(", source, f"{name} 应调用 *_async 受理接口")
+                self.assertIn(acceptor, source,
+                              f"{name} 应交给 Manager 的受理入口")
+                self.assertNotIn("sched.start_with_outcome()", source,
+                                 f"{name} 不该在路由里同步跑启动流程")
 
     def test_device_blocking_endpoints_are_sync(self):
         """设备层端点（截图/adb/环境检测）同样不得跑在事件循环线程上"""

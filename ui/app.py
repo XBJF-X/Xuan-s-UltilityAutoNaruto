@@ -873,6 +873,13 @@ class MainWindow(QMainWindow):
         if self._on_setting_failed(route, err):
             return
         if ("/scheduler/start" in route or "/scheduler/stop" in route) and "409" in err:
+            # 串口互斥冲突：不是普通“已在运行”，明确指出占用方。
+            if "串口" in err or "占用" in err:
+                config_id = route.rstrip("/").rsplit("/", 1)[-1]
+                self._status(f"{config_id}：串口被其他调度器占用，不能同时启动")
+                self.toast(f"{config_id}：串口被其他调度器占用，不能同时启动",
+                           "error", 6000)
+                return
             # 后端语义：已在启动/运行中（或正在停止中）——不是错误，别吓用户
             self._status(f"{route.rsplit('/', 2)[-2]}：已在启动/运行中，请稍候")
             return

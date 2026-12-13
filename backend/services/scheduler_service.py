@@ -127,6 +127,10 @@ START_CODE_PRESET_EMPTY = "preset_empty"
 START_CODE_GAME_NOT_READY = "game_not_ready"
 #: 启动就绪门禁等待期间被用户取消（不是失败，UI 不应显示错误条）
 START_CODE_CANCELLED = "cancelled"
+#: 串口被另一个正在启动/运行的调度器占用（绝对不允许同一串口双开）
+START_CODE_SERIAL_CONFLICT = "serial_conflict"
+#: 配置未填写串口，无法做互斥校验
+START_CODE_SERIAL_MISSING = "serial_missing"
 
 # 启动就绪门禁常量/状态机见 backend/services/scheduler/game_ready_gate.py
 
@@ -906,6 +910,24 @@ class SchedulerService:
     def _device_serial(self) -> str:
         """当前配置的串口（供残留触点自检/清理使用，取不到时返回空串）。"""
         return self.device_runtime.device_serial()
+
+    def configured_serial(self) -> str:
+        """配置里填写的串口（启动前可用；不依赖 Device 已初始化）。"""
+        try:
+            return self.device_runtime.device_serial()
+        except Exception as e:
+            self.logger.debug("读取配置串口失败（按空串处理）: %s", e)
+            return ""
+
+    def active_serial(self) -> str:
+        """当前实际控制通道串口；设备未初始化时回退到配置串口。"""
+        configured = self.configured_serial()
+        try:
+            from backend.core.control_health import resolve_control_serial
+            return resolve_control_serial(getattr(self, "device", None)) or configured
+        except Exception as e:
+            self.logger.debug("读取实际控制串口失败（回退配置串口）: %s", e)
+            return configured
 
     def _ensure_no_stale_contacts(self, reason: str) -> bool:
         """设备端残留触点自检 + 裸 evdev 兜底清理（v0.17.46）"""
