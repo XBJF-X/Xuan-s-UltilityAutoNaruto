@@ -10,7 +10,7 @@
 现有策略：
 
 ```text
-客户端 → GitHub/Gitee 分支 API → 分支 zipball → 直接替换代码
+客户端 → GitHub/Gitee 分支 API → 分支 zipball → 直接替换代码（V17 旧链路）
 ```
 
 本质上是把 Git 分支当成了更新通道。它适合小团队临时热修，不适合作为正式分发机制。
@@ -20,7 +20,7 @@
 | 问题 | 说明 |
 |---|---|
 | 内容可变 | 分支 HEAD 每天变化，同一个 URL 不是稳定制品 |
-| 无制品签名 | 只有 TLS；GitHub 目录名 SHA 在 Gitee 上不一定存在 |
+| 无制品签名 | 只有 TLS；Gitee 等源归档目录名不保证带 SHA |
 | 无发布门禁 | 分支上任何合并都会立即触达用户，测试/构建结果不可绑定 |
 | 包内容过宽 | 下载整个仓库，容易混入测试、文档、构建文件 |
 | 体积大 | 每次全量下载；没有 delta |
@@ -35,7 +35,7 @@
   dev / feature-* → PR → CI → v18 发布分支
 
 发布：
-  tag vX.Y.Z → CI 构建 artifact + manifest → 签名 → 上传 GitHub/Gitee
+  tag vX.Y.Z → CI 构建 artifact + manifest → 签名 → 上传 GitHub Release / 发布 manifest
 
 客户端：
   manifest → 下载 app/deps/assets → launcher 事务应用
@@ -137,8 +137,8 @@ PR 回 dev（以及 v18）
   10. build installer
   11. 生成 manifest + sha256
   12. 签名 manifest
-  13. 上传 GitHub Release
-  14. 同步 Gitee / 自建源（可人工确认）
+  13. 上传 artifact 到 GitHub Release
+  14. 发布签名 manifest 到 GitHub Pages / 自建源（可人工确认）
 ```
 
 ### 4.1 产物命名
@@ -157,7 +157,8 @@ latest.json.sig
 - **AI 不执行 `git push`、远端 tag、Release 上传**；
 - 用户手动 push/tag/上传，或显式授权 CI 发布；
 - CI 只构建和生成待发布产物；
-- Gitee/自建源同步由用户执行或授权。
+- manifest 部署到 GitHub Pages / 自建源由用户执行或授权；
+- V18 不使用 Gitee。
 
 ### 4.3 签名
 
@@ -202,21 +203,45 @@ manifest 支持：
 "force": false
 ```
 
-### 5.3 Gitee 镜像
+### 5.3 不使用 Gitee 时的发布结构
 
-- GitHub Release 为主；
-- Gitee Release 作为中国大陆镜像；
-- 两个源必须提供同一组 artifact 的相同 SHA256；
-- 自建服务器使用同一 manifest schema，只是 URL 不同。
+V18 不依赖 Gitee：
+
+```text
+manifest：GitHub Pages / 自建静态源
+artifact：GitHub Release / 自建对象存储
+```
+
+- GitHub 负责托管 artifact 与作为 manifest 的过渡托管；
+- 自建服务器未来作为国内第一源；
+- 不要求两源提供相同文件，但 manifest 中的 SHA256 必须与 artifact 一致；
+- 旧 V17 客户端如果被用户设置为“仅 Gitee”，不会被 V18 自动升级；发布说明提示用户切换 GitHub 或下载安装包。
+
+### 5.4 为什么 manifest 不需要依赖 Release 或 Branch
+
+Manifest 只是一个普通 JSON 文件，放在固定 HTTPS 地址即可：
+
+```text
+GET https://<owner>.github.io/<repo>/updates/stable/win-x64/latest.json
+```
+
+- 不使用 GitHub branches API；
+- 不读取 `releases/latest`；
+- artifact 可以是 GitHub Release 下载链接，也可以是自建 URL；
+- 更新 manifest 文件 = 发布新版本指针；
+- 自建服务器只需静态文件服务，不需要写后端 API；
+- GitHub Pages 可以用 Actions 直接部署静态产物，不必维护 `gh-pages` 分支。
+
+注意：客户端总要从某个 HTTPS 地址获取 manifest/artifact。Release 和 Branch 只是两种存储方式；V18 可以不用它们的“更新语义”，但不能没有托管。若不用 GitHub Pages，就应使用自建静态服务器/对象存储/CDN，或退化为 GitHub Release 固定资产 URL。
 
 ---
 
-### 5.4 V17 遗留客户端：Release 会不会误判？
+### 5.5 V17 遗留客户端：Release 会不会误判？
 
 V18 发布即允许 V17 升级，不需要 Pre-release。  
 需要保证的是：**V17 查询到的 `releases/latest` 对应的 Release 必须带安装包 asset**。
 
-### 5.4.1 V17 的旧逻辑
+### 5.5.1 V17 的旧逻辑
 
 ```text
 check_update()
@@ -227,7 +252,7 @@ check_update()
   → 找到 asset 且版本 major/minor 更高：update_type=full
 ```
 
-### 5.4.2 用户担心的场景
+### 5.5.2 用户担心的场景
 
 ```text
 V18 发布了只有 app/deps 的 Release
@@ -250,26 +275,26 @@ V17 check_full_update()
 
 V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `releases/latest`。
 
-### 5.4.3 发布策略
+### 5.5.3 发布策略
 
 1. **V18 首个正式 Release 必须带 installer asset**：
    ```text
    XuanInstaller_V18.0.0.exe
    ```
-   并设置为 GitHub/Gitee latest，让 V17 能正常升级。
+   并设置为 GitHub latest，让 V17 能正常升级。
 2. **后续纯 app/deps 更新不要让无安装包的 Release 成为 latest**：
    - GitHub：发布时 `make_latest=false`；
-   - Gitee：发布前实测 latest 规则，若不能排除无安装包 Release，则只把带 installer 的 Release 放到 Gitee Releases；
+   - V18 不使用 Gitee；
    - V18 客户端使用独立签名 manifest，不依赖 `releases/latest`。
 3. **V18 manifest 固定入口**：
    - 独立 manifest 分支/小仓库；
-   - GitHub Pages/Gitee Pages；
+   - GitHub Pages / 自建静态源；
    - 自建静态源；
    - 固定 tag 下的 `latest.json`。
 4. **不要把 V18 改动合入 v17 分支**，否则 V17 热更新会误判。
 5. 当 V18 发布新安装包/新运行时，可以更新 latest 的 installer Release；V17 用户会看到一次预期的大更新。
 
-### 5.4.4 结论
+### 5.5.4 结论
 
 | 场景 | V17 行为 |
 |---|---|
@@ -291,12 +316,13 @@ V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `relea
 - [ ] V17 配置迁移验证通过；
 - [ ] 旧文件清理只发生在旧安装根内；
 - [ ] 更新失败回滚通过；
-- [ ] GitHub/Gitee/自建源至少两源可下载；
+- [ ] GitHub Release 与自建源至少两源可下载；
 - [ ] `latest.json` 已发布；
 - [ ] V17 使用的 `releases/latest` 是带 `XuanInstaller_V*.exe` 的 V18 Release；
-- [ ] 纯 app/deps Release 没有抢占 `releases/latest`（GitHub `make_latest=false`；Gitee 已实测）；
+- [ ] 纯 app/deps Release 没有抢占 `releases/latest`（GitHub `make_latest=false`）；
 - [ ] V18 manifest 使用固定入口，不依赖 `releases/latest`；
 - [ ] 未把 V18 改动合并到 `v17` 分支；
+- [ ] 未使用 Gitee 作为 V18 依赖源；
 - [ ] 回滚版本保留；
 - [ ] 发布说明/更新日志写好。
 

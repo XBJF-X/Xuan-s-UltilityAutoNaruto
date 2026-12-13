@@ -13,14 +13,14 @@
 
 - 安装包携带 Python / Qt / 原生依赖，避免用户重复下载和现场装依赖；
 - 业务代码可以热更新，补丁发布快；
-- GitHub / Gitee 可作为主要分发源；
+- GitHub 可作为主要分发源，未来可增加自建静态源；
 - 已有 `UpdateState`、更新包本地回滚思路可以复用。
 
 ### 1.2 需要改变的核心点
 
 当前链路最大的问题不是“热更新”本身，而是：
 
-> 把 GitHub/Gitee 分支上的源码 zipball 当成了生产更新制品，并由后端在运行中直接覆盖自己的代码。
+> 把 GitHub/Gitee 分支上的源码 zipball 当成了生产更新制品（V17 旧链路），并由后端在运行中直接覆盖自己的代码。
 
 V18 改为：
 
@@ -35,7 +35,7 @@ V18 改为：
 - assets 包负责 OCR 模型/场景资源；
 - runtime/Qt/原生库变化走 runtime pack 或安装包；
 - 更新由 launcher 事务式应用，后端只下载、校验、暂存；
-- GitHub / Gitee / 自建服务器只是 manifest 与 artifact 的镜像源。
+- GitHub / 自建服务器只是 manifest 与 artifact 的托管/镜像源；V18 不依赖 Gitee。
 
 ### 1.3 非目标
 
@@ -74,7 +74,7 @@ bin/ppocrv5/
 
 ```text
 check_update()
-  → GitHub/Gitee branches/{branch}
+  → GitHub/Gitee branches/{branch}（V17 旧链路）
   → codeload / archive zipball
   → 下载整个源码仓库
   → verify_update_integrity()
@@ -266,7 +266,7 @@ state/
       "size": 1234567,
       "urls": [
         "https://github.com/.../releases/download/v0.19.0/app-0.19.0-a1b2c3d.zip",
-        "https://gitee.com/.../releases/download/v0.19.0/app-0.19.0-a1b2c3d.zip"
+        "https://github.com/.../releases/download/v18.0.0/app-18.0.0-a1b2c3d.zip"
       ]
     },
     "deps": {
@@ -567,57 +567,104 @@ app 更新若要求新 deps，则同时下载两者；任一失败都不切换�
 
 ---
 
-## 8. GitHub / Gitee / 自建服务器
+## 8. Manifest 托管与更新源
 
-### 8.1 源适配器
+### 8.1 先明确：更新不需要依赖 branch API 或 releases/latest
+
+V18 客户端只需要一个**固定的 HTTPS manifest 地址**：
+
+```text
+GET https://<manifest-host>/stable/win-x64/latest.json
+→ 验签
+→ 读取 artifact URLs / SHA256
+→ 下载 artifact
+→ launcher 应用
+```
+
+README 容易误解为“更新必须靠 Release 或 Branch”。准确说法是：
+
+- Release / Branch 只是文件托管方式；
+- V18 不使用 GitHub branches API 拉代码；
+- V18 不依赖 `releases/latest` 发现更新；
+- manifest 是普通静态 JSON 文件，放在任何 HTTPS 静态托管上都可以。
+
+### 8.2 Manifest 放哪里
+
+| 方式 | 优点 | 缺点 |
+|---|---|---|
+| **GitHub Pages（Actions 部署）** | 静态 HTTPS、无需 API、固定 URL，可直接由 Actions 产物发布，不必维护 gh-pages 分支 | 国内访问可能慢；需开启 Pages |
+| **自建静态服务器 / 对象存储 / CDN** | 最可控、国内速度好、可灰度 | 需维护域名/证书/存储 |
+| **GitHub Release 固定 tag 资产** | artifact 同平台 | manifest 更新要替换 Release asset，管理麻烦 |
+| GitHub raw（`update-manifests` 分支） | 最简单 | raw 有缓存/限流/国内访问问题，仅临时 |
+
+推荐：
+
+1. **过渡期**：GitHub Pages 托管 manifest，artifact 放 GitHub Release；
+2. **有自建服务器后**：自建静态源作为第一源，GitHub 作为镜像/兜底；
+3. **不把 `releases/latest` 作为 V18 manifest 入口**，因为它和 V17 的 latest 语义会冲突。
+
+示例 URL：
+
+```text
+manifest：
+https://<owner>.github.io/<repo>/updates/stable/win-x64/latest.json
+https://updates.example.com/stable/win-x64/latest.json   # 未来自建
+
+artifact：
+https://github.com/<owner>/<repo>/releases/download/v18.0.0/app-18.0.0.zip
+https://github.com/<owner>/<repo>/releases/download/v18.0.0/deps-....zip
+https://github.com/<owner>/<repo>/releases/download/v18.0.0/XuanInstaller_V18.0.0.exe
+```
+
+### 8.3 发布时 manifest 如何更新
+
+1. release workflow 构建 app/deps/assets/installer；
+2. 上传 artifact 到 GitHub Release；
+3. 生成 `latest.json` 与签名；
+4. 将 `latest.json` 部署到 GitHub Pages/自建源；
+5. V18 客户端读取固定 URL，立即看到新 manifest。
+
+这样：
+
+- 不需要客户端调用 GitHub API；
+- 不需要客户端读 `releases/latest`；
+- 不需要把代码合并到某个“更新分支”；
+- GitHub Pages 可由 Actions 直接部署静态产物，不要求服务端有 `gh-pages` 分支；
+- 只要 manifest 地址稳定，托管方式可以随时从 Pages 换成自建源。
+
+如果连 GitHub Pages 也不想用，那么必须有另一个静态 HTTPS 托管（自建服务器、对象存储或 CDN）。更新系统不可能在没有“某个地方存放 manifest/artifact”的情况下工作；区别只是用谁做存储，以及客户端是否依赖其 API 语义。
+
+### 8.4 源适配器
 
 ```python
-class UpdateSource:
-    name: str
+class ManifestSource:
     def fetch_manifest(self, channel: str) -> bytes: ...
+class ArtifactSource:
     def fetch_artifact(self, artifact: dict) -> bytes: ...
 ```
 
 实现：
 
 ```text
-GitHubReleaseSource
-GiteeReleaseSource
-HttpManifestSource    # 自建服务器 / CDN / 对象存储
+StaticManifestSource   # GitHub Pages / 自建静态源
+GitHubReleaseSource    # artifact 下载
+SelfHostedSource       # 未来自建服务器 / CDN
 ```
 
-业务层只依赖 `UpdateSource` 接口。
+V18 不包含 Gitee 适配器。代码中旧的 `PLATFORM_GITEE`、Gitee API、Gitee archive 下载逻辑在重构时删除。
 
-### 8.2 地址
-
-```text
-GitHub:
-https://raw.githubusercontent.com/<owner>/<repo>/update-manifests/stable/win-x64/latest.json
-
-Gitee:
-https://gitee.com/<owner>/<repo>/releases/download/<tag>/latest.json
-
-自建:
-https://updates.example.com/stable/win-x64/latest.json
-```
-
-优先静态文件，不依赖频繁调用 GitHub/Gitee API。  
-V18 manifest 使用固定地址，不能使用 `releases/latest/download/latest.json`，否则 V17 的 latest 语义会与 V18 manifest 互相干扰。  
-`GithubPAT` 只作为 GitHub API 兜底，不再是主流程必需项。
-
-### 8.3 回退
+### 8.5 回退
 
 ```text
 auto 顺序：
-  自建（若配置）
-  → GitHub
-  → Gitee
+  自建 manifest/artifact（若配置）
+  → GitHub Pages manifest + GitHub Release artifact
 ```
 
+- 所有源共用 manifest 签名/哈希校验；
 - 每个源独立超时；
-- HTML 验证页、限流、404 自动降级；
-- manifest 与 artifact 可来自不同源，但哈希必须一致；
-- 自建服务器只需静态文件服务，后续可加鉴权/灰度。
+- 自建源不可用时回退 GitHub；
+- 旧 V17 客户端若设置为“仅 Gitee”，V18 不保证其自动升级，需在发布说明中提示下载安装包或切换更新源。
 
 ---
 
@@ -644,7 +691,7 @@ auto 顺序：
 7. 构建完整安装包
 8. 生成 manifest + SHA256
 9. 签名 manifest
-10. 上传 GitHub Release / Gitee Release / 自建源
+10. 上传 GitHub Release artifact / 将签名 manifest 部署到 Pages 或自建源
 ```
 
 ### 9.2 构建约束
@@ -653,9 +700,10 @@ auto 顺序：
 - 每个 artifact 有独立 SHA256；
 - manifest 单独签名；
 - 安装包建议 Authenticode 签名；
-- Gitee 作为镜像，资产内容与 GitHub 一致；
+- Gitee 不纳入 V18 发布链路；
 - 自建源通过 rsync/S3 同步同一组文件；
-- 保留上一版本 artifact 供回滚。
+- 保留上一版本 artifact 供回滚；
+- manifest 与 artifact 可以是不同 host，但 SHA256 必须一致。
 
 ### 9.3 发布红线
 
@@ -693,13 +741,11 @@ check_update()
    - V18 客户端只读签名 manifest，不依赖 `releases/latest`；
    - 不要让一个**没有 installer asset** 的 V18 Release 成为 GitHub `releases/latest`；
    - GitHub 使用 `make_latest=false` 发布纯 app 更新，保留 installer-bearing Release 作为 latest；
-   - Gitee 发布前实测 latest 规则；若不能排除无安装包的 Release，则：
-     - 只把带 installer 的 Release 发布到 Gitee Releases；
-     - V18 app/deps 资产放在独立 manifest/静态源；
-     - 或保持 Gitee latest 为 installer Release。
+   - V18 不发布到 Gitee，因此只需要管理好 GitHub Release 的 latest 语义；
+   - 如果未来重新引入 Gitee，重新按上述 latest 规则验证（V18 当前不引入）。
 3. V18 manifest 使用固定入口，不要依赖 `releases/latest`：
    - 独立 manifest 分支/小仓库；
-   - GitHub/Gitee Pages；
+   - GitHub Pages / 自建静态源；
    - 自建静态源；
    - 或固定 tag 下的 `latest.json`。
 4. V18 发布流程不得把 V18 改动合并到 `v17` 分支；V17 热更新只看 `v17`。
@@ -814,7 +860,7 @@ V18 只有一次正式重构，不再分多个兼容阶段。下列工作全部�
 - `build/build_release.py` 生成新布局安装包；
 - app pack / deps pack / assets pack / manifest / 签名；
 - `.github/workflows/release.yml`；
-- GitHub/Gitee/自建源发布脚本；
+- GitHub Pages/自建源 manifest 发布脚本；
 - release checklist 更新。
 
 ### 13.4 工作流 D：清理
@@ -840,7 +886,7 @@ V18 只有一次正式重构，不再分多个兼容阶段。下列工作全部�
 - [ ] launcher 能完成事务应用、健康检查和 slot 回滚；
 - [ ] manifest 签名、artifact SHA256、路径穿越防护通过测试；
 - [ ] deps pack 可更新、可回滚，且不会越权更新运行时；
-- [ ] GitHub / Gitee / 自建源可互相回退；
+- [ ] GitHub Pages / 自建源可互相回退；
 - [ ] 所有清理操作限制在 Xuan 安装根目录内；
 - [ ] `test_scene/_run_verify_batch.py` 全量 PASS；
 - [ ] V18 安装包可完整离线安装并启动。
@@ -853,12 +899,12 @@ V18 只有一次正式重构，不再分多个兼容阶段。下列工作全部�
 |---|---|
 | 旧配置迁移丢失任务状态 | 原始文件全量备份 + 迁移后逐项校验 + 失败不清理 |
 | 更新中断导致半新半旧 | 下载/暂存/应用三阶段 + 事务 journal + slot 回滚 |
-| GitHub/Gitee 限流或验证页 | 静态 manifest + 多源回退 + 自建源 |
+| GitHub 访问不稳定 | 静态 manifest + 自建源回退 |
 | 依赖 ABI 不匹配 | deps lock 固定 cp312-win_amd64；启动前 import 冒烟 |
 | 旧安装残留占用空间 | 迁移成功后按 allowlist 清理旧程序文件，保留迁移备份 |
 | 清理误删用户文件 | 路径 resolve + `is_relative_to` + allowlist + 不递归扫描磁盘 |
 | 签名密钥泄露 | 离线签名/CI secret + key_id 轮换机制 |
-| 自建服务器不可靠 | GitHub/Gitee 仍作为 fallback，不变成单点 |
+| 自建服务器不可靠 | GitHub Pages/Release 仍作为 fallback，不变成单点 |
 
 ---
 
