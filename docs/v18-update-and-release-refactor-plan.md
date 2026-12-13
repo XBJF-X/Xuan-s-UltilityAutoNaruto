@@ -3,7 +3,7 @@
 > 状态：产品决策已确认，按 V18 一次性重构实施  
 > 范围：V18 全新版本；允许大范围重构。V17 旧版本只需要保证用户配置可迁移，其余旧文件不作为兼容目标。  
 > 已确认：旧用户截图不保留；旧 database 不迁移，V18 database 永远覆盖；V18 同根目录升级。  
-> 关联文档：[V18 旧配置迁移与旧文件清理](v18-legacy-config-migration.md)
+> 关联文档：[V18 第一版发布方案（GitHub Pages）](v18-first-release-plan.md)；[V18 旧配置迁移与旧文件清理](v18-legacy-config-migration.md)
 
 ---
 

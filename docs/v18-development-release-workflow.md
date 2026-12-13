@@ -1,6 +1,6 @@
 # V18 开发、分支与发布流程
 
-> 关联：[V18 发布与更新体系重构方案](v18-update-and-release-refactor-plan.md)  
+> 关联：[V18 发布与更新体系重构方案](v18-update-and-release-refactor-plan.md)；[V18 第一版发布方案（GitHub Pages）](v18-first-release-plan.md)  
 > 原则：**分支只用于开发与 CI，不作为生产更新源。生产更新只读取签名 release manifest。**
 
 ---
