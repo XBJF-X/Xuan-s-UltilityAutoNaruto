@@ -303,7 +303,8 @@ class MuMu(Screen):
         try:
             result = subprocess.run(
                 [str(manager), "info", "-v", str(index)],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=30)
             raw = (result.stdout or "").strip()
             data = {}
             try:

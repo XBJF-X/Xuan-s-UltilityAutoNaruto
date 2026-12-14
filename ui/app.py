@@ -17,8 +17,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFont, QGuiApplication, QLinearGradient, QPainter, QPen,
-    QPixmap, QPixmapCache,
+    QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QLinearGradient,
+    QPainter, QPen, QPixmap, QPixmapCache,
 )
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -1983,6 +1983,11 @@ def build_app(argv: list[str] | None = None):
 
     app = QApplication.instance() or QApplication(argv or sys.argv[:1])
     app.setFont(app_font())
+    # 任务栏/窗口图标：安装版 launcher 是 GUI 进程，Qt 子进程还需显式设置，
+    # 否则 Windows 任务栏显示默认空白图标。
+    logo = RESOURCES / "logo.ico"
+    if logo.is_file():
+        app.setWindowIcon(QIcon(str(logo)))
     theme_manager.init(app)
     return app
 

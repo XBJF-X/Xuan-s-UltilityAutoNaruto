@@ -16,6 +16,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +87,30 @@ class LauncherUiModeTest(unittest.TestCase):
         src = (_PROJECT_ROOT / "launcher.py").read_text(encoding="utf-8")
         for marker in ("import webview", "vue_ready", "回退 Vue 界面"):
             self.assertNotIn(marker, src, f"launcher 仍含 Vue 回退痕迹：{marker}")
+
+    def test_start_qt_ui_hides_console_window(self):
+        """Qt UI 子进程必须 CREATE_NO_WINDOW，否则会多一个空白命令行窗口。"""
+        import subprocess
+
+        captured = {}
+
+        class _FakeProc:
+            pid = 1234
+
+        def _fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured.update(kwargs)
+            return _FakeProc()
+
+        with mock.patch.object(self.launcher.subprocess, "Popen",
+                               side_effect=_fake_popen):
+            proc = self.launcher._start_qt_ui(
+                self._tmp.name, "python.exe", "", 4199)
+        self.assertIsNotNone(proc)
+        self.assertEqual(captured.get("creationflags"),
+                         getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertIs(captured.get("stdout"), subprocess.DEVNULL)
+        self.assertIs(captured.get("stderr"), subprocess.DEVNULL)
 
     # ---- 启动幂等 ----
     def test_single_instance_signature_has_force_restart(self):

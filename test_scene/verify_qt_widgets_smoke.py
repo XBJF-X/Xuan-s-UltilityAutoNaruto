@@ -90,6 +90,18 @@ class WidgetSmokeTest(unittest.TestCase):
         from ui.app import build_app
         cls.app = build_app(["test"])
 
+    def test_application_icon_is_set(self):
+        """窗口/任务栏必须有 Xuan 图标，不能显示 Qt 默认空白图标。"""
+        self.assertFalse(self.app.windowIcon().isNull(),
+                         "build_app 未设置 QApplication.windowIcon")
+        from ui.app import MainWindow
+        win = MainWindow(demo=True)
+        try:
+            self.assertFalse(win.windowIcon().isNull())
+        finally:
+            win.close()
+            win.deleteLater()
+
     def test_window_and_cards(self):
         from ui.app import MainWindow
         win = MainWindow(demo=True)

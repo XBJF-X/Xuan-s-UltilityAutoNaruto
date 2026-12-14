@@ -52,6 +52,20 @@ class AdbKeeperWarmUpTest(unittest.TestCase):
                          ["emulator-5560", "emulator-5556"])
         self.assertEqual(self.keeper.parse_devices(""), [])
 
+    def test_run_adb_forces_utf8_decoding(self):
+        """adb 的本地化输出可能不是 GBK；subprocess 不能落回系统 codec。"""
+        captured = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(self.keeper.subprocess, "run", _fake_run):
+            self.keeper._run_adb("devices", timeout=1)
+        self.assertEqual(captured.get("encoding"), "utf-8")
+        self.assertEqual(captured.get("errors"), "replace")
+        self.assertTrue(captured.get("text"))
+
     def test_warm_up_runs_start_server_then_devices_then_connect(self):
         calls = []
 

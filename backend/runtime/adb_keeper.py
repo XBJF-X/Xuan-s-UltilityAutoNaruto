@@ -84,7 +84,8 @@ def _run_adb(*args: str, timeout: float) -> subprocess.CompletedProcess:
     from backend.runtime.adb_env import build_adb_command
     return subprocess.run(
         build_adb_command(*args),
-        capture_output=True, text=True, timeout=timeout)
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout)
 
 
 def parse_devices(output: str) -> List[str]:

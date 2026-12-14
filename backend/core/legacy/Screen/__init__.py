@@ -99,7 +99,8 @@ class Screen(abc.ABC):
             result = subprocess.run(
                 [get_adb_executable(), "-s", serial, "shell",
                  "getprop", "sys.boot_completed"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=10,
             )
             return result.stdout.strip() == "1"
         except Exception as e:

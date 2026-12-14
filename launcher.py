@@ -279,6 +279,8 @@ def check_dependencies(py_exe: str, base_dir: str, internal: str) -> bool:
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         )
@@ -314,7 +316,8 @@ def check_qt_ui(py_exe: str, base_dir: str, internal: str) -> tuple[bool, str]:
     ]
     try:
         result = subprocess.run(
-            check_cmd, env=env, capture_output=True, text=True, timeout=30,
+            check_cmd, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
             creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
         )
         if result.returncode == 0 and "QT_OK" in (result.stdout or ""):
@@ -356,7 +359,8 @@ def _tasklist_image(pid: int) -> str | None:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10, creationflags=flags,
+            capture_output=True, text=True, encoding="gbk", errors="replace",
+            timeout=10, creationflags=flags,
         )
         for line in r.stdout.splitlines():
             parts = line.strip().strip('"').split('","')
@@ -388,7 +392,8 @@ def _find_listener_pid(port: int) -> int | None:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         r = subprocess.run(
             ["netstat", "-ano", "-p", "tcp"],
-            capture_output=True, text=True, timeout=15, creationflags=flags,
+            capture_output=True, text=True, encoding="gbk", errors="replace",
+            timeout=15, creationflags=flags,
         )
         needle = f"127.0.0.1:{port}"
         for line in r.stdout.splitlines():
@@ -1110,7 +1115,11 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
     cwd = _v18_app_dir(base_dir, install_state) or base_dir
     cmd = [py_exe, "-X", "utf8", "-m", "ui.main", "--port", str(port)]
     try:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env)
+        # Qt UI 是 console 子进程；不隐藏会留下一个空白命令行窗口。
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, creationflags=flags,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
     except Exception as e:
         LOG.error("启动 Qt UI 失败: %s", e)
         return None
