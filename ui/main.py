@@ -45,9 +45,9 @@ def _parse(argv: list[str]) -> argparse.Namespace:
 def _demo_dialog(kind: str, window, app):
     """给截图/评审用的对话框样张（不依赖后端）。"""
     if kind == "update":
-        from ui.dialogs.update import UpdateDialog
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        dialog = UpdateDialog(window.http, "v0.18.0", window)   # 演示模式 window.http 为 None
+        dialog = UpdateDialogV18(window.http, "v0.18.0", window)   # 演示模式 window.http 为 None
     elif kind == "startup":
         from ui.dialogs.startup_notice import StartupNoticeDialog
 

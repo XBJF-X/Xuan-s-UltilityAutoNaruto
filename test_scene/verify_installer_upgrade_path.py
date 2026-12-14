@@ -1,0 +1,42 @@
+﻿# -*- coding: utf-8 -*-
+"""安装器 V17 旧路径兼容回归（静态检查；实际编译由 build_release.py inno 覆盖）。"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+ISS = PROJECT_ROOT / "build" / "installer.iss"
+
+
+class InstallerUpgradePathTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.src = ISS.read_text(encoding="utf-8-sig")
+
+    def test_remains_per_user_installer(self):
+        self.assertRegex(self.src, r"(?m)^PrivilegesRequired=lowest\s*$")
+        self.assertNotRegex(self.src, r"(?m)^PrivilegesRequired=admin\s*$")
+
+    def test_reads_previous_v17_install_path(self):
+        self.assertIn("InstallLocation", self.src)
+        self.assertIn("PreviousInstallDir", self.src)
+        self.assertIn("RegQueryStringValue(HKCU", self.src)
+
+    def test_prompts_for_admin_only_when_old_path_not_writable(self):
+        self.assertIn("CanWriteDir", self.src)
+        self.assertIn("InitializeSetup", self.src)
+        self.assertIn("ShellExec('runas'", self.src)
+        self.assertIn("继续原地升级", self.src)
+
+    def test_explicit_dir_argument_is_respected(self):
+        self.assertIn("HasDirParam", self.src)
+        self.assertIn("/DIR=", self.src)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

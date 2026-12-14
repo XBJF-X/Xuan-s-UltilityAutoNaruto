@@ -53,13 +53,13 @@ SETTING_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 #: 唯一设置声明表（新增设置只改这里 + DefaultSetting.ini）
 SETTING_FIELDS: tuple[SettingField, ...] = (
     SettingField("自动更新", "自动更新", KIND_BOOL, "False",
-                 group="更新", hint="启动时检查签名更新 manifest 是否有新版本"),
+                 group="更新", hint="启动时自动检查签名 manifest，有更新时提示"),
     SettingField("更新源", "更新源", KIND_CHOICE, "auto",
                  choices=("auto", "github"), group="更新",
-                 hint="auto=GitHub 签名 manifest，自建源后续加入"),
+                 hint="auto=GitHub Pages 签名 manifest（V18 仅 stable 渠道）"),
     SettingField("GithubPAT", "GithubPAT", KIND_SECRET, "",
                  allow_empty=True, sensitive=True, group="更新",
-                 hint="提高 GitHub 接口限额；留空也可以，属于敏感信息，不会写进日志"),
+                 hint="旧 GitHub API 兼容项；V18 签名 manifest 不需要，留空即可（敏感信息）"),
     SettingField("MuMu安装路径", "MuMu 安装路径", KIND_PATH, "",
                  allow_empty=True, group="助手依赖",
                  hint="填 MuMu 根目录（里面能找到 MuMuManager.exe）"),

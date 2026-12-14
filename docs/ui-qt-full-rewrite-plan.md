@@ -798,7 +798,7 @@ fallback 字体（Segoe UI Symbol / emoji 字体），一次就把字体回退�
 
 | 弹窗 | 文件 | 要点 |
 |---|---|---|
-| 更新 | `ui/dialogs/update.py` | 分支**按版本线推导**（`0.18.x → v18`，后端只放行同线 + dev，默认给 v17 必然被拒）；提交列表用 `SimpleTableModel`；热更新 `apply-update`、大更新 `update_type=full` 时**换按钮**为"下载并安装（大更新）"（热更新做不到）；进度 800ms 轮询 `update-status`；回滚走 `update-packages` + `rollback` |
+| 更新 | `ui/dialogs/update_v18.py` | V18 只保留 stable 签名 manifest：`/api/update/check|stage|status|apply`；不再展示分支/提交列表；回滚使用 V18 rollback 接口 |
 | 启动引导 | `ui/dialogs/startup_notice.py` | `启动提示=True` 时弹一次；**15 秒倒计时**内按钮禁用、Esc 无效；勾「不再提示」写回 `启动提示=False`；Vue 版的"跳转反馈界面"改成「打开日志目录」（反馈弹窗还没迁移） |
 | 截图超限 | `ui/dialogs/limit_notice.py` | WS `screenshot_limit` 事件驱动；**只能手动关闭**（无关闭叉、Esc 无效）；每配置每次运行只弹一次、多条排队（"另有 N 条待查看"）；一键关闭 = `PUT /api/configs/{id}/setting {key:"保存截图", value:0}` |
 

@@ -195,6 +195,75 @@ begin
   Result := (Pos(' ' + Param + ' ', CmdLine) > 0);
 end;
 
+// 是否显式传入了 /DIR=...（有的话尊重用户选择，不自动改路径）
+function HasDirParam(): Boolean;
+begin
+  Result := Pos('/DIR=', GetCmdTail()) > 0;
+end;
+
+// 读取旧版安装路径（V17 安装器写入 HKCU\Software\Xuan\Xuan\InstallLocation）
+function PreviousInstallDir(): String;
+var
+  Value: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, InstallRegKey, InstallValueName, Value) then
+    if DirExists(Value) then
+      Result := Value;
+end;
+
+// 目标目录是否可写（创建临时文件后删除，避免只依赖目录 ACL 判断）
+function CanWriteDir(const Dir: String): Boolean;
+var
+  TestFile: String;
+begin
+  Result := False;
+  if not DirExists(Dir) then Exit;
+  TestFile := AddBackslash(Dir) + '.xuan_write_test_' +
+              GetDateTimeString('yyyymmddhhnnss', '', '') + '.tmp';
+  if SaveStringToFile(TestFile, 'x', False) then
+  begin
+    DeleteFile(TestFile);
+    Result := True;
+  end;
+end;
+
+// 启动前检查：V17 可能安装在 Program Files 等需要管理员权限的位置。
+// 当前用户不可写时，提示用户以管理员身份重新启动；不把安装器永久改成
+// PrivilegesRequired=admin，避免破坏 V18 的 per-user 安装模型。
+function InitializeSetup(): Boolean;
+var
+  PrevDir: String;
+  ResultCode: Integer;
+begin
+  Result := True;
+  if HasDirParam() then Exit;
+
+  PrevDir := PreviousInstallDir();
+  if PrevDir = '' then Exit;
+  if CanWriteDir(PrevDir) then Exit;
+
+  if MsgBox('检测到旧版安装目录：' + #13#10 + PrevDir + #13#10 + #13#10 +
+            '当前用户没有该目录的写权限。' + #13#10 +
+            '是否以管理员身份重新启动安装程序，继续原地升级？',
+            mbConfirmation, MB_YESNO) = IDYES then
+  begin
+    if ShellExec('runas', ExpandConstant('{srcexe}'),
+                 '/DIR="' + PrevDir + '"', '', SW_SHOWNORMAL,
+                 ewNoWait, ResultCode) then
+      Result := False
+    else
+    begin
+      MsgBox('无法以管理员身份重新启动安装程序。' + #13#10 +
+             '请右键安装程序，选择“以管理员身份运行”。',
+             mbError, MB_OK);
+      Result := False;
+    end;
+  end
+  else
+    Result := False;
+end;
+
 // 只清理已知旧版本程序文件；未知文件一律保留（用户可能放在安装根下）
 function IsKnownLegacy(Name: String): Boolean;
 begin

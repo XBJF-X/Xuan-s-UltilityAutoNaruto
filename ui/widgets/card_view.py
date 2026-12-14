@@ -63,6 +63,23 @@ class CardModel(QAbstractListModel):
                 self.dataChanged.emit(idx, idx, [DATA_ROLE, Qt.ItemDataRole.DisplayRole])
                 return
 
+    def insert_card(self, card: CardData) -> None:
+        """追加一张卡（新建/复制配置），不触发整表 reset。"""
+        row = len(self._cards)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self._cards.append(card)
+        self.endInsertRows()
+
+    def remove_card(self, card_id: str) -> bool:
+        """按 id 删除一张卡（删除配置），不触发整表 reset。"""
+        for row, existing in enumerate(self._cards):
+            if existing.id == card_id:
+                self.beginRemoveRows(QModelIndex(), row, row)
+                self._cards.pop(row)
+                self.endRemoveRows()
+                return True
+        return False
+
     def card_at(self, row: int) -> CardData | None:
         if 0 <= row < len(self._cards):
             return self._cards[row]
@@ -223,6 +240,17 @@ class CardView(QListView):
         model = self.model()
         if isinstance(model, CardModel):
             model.update_card(card)
+
+    def add_card(self, card: CardData) -> None:
+        model = self.model()
+        if isinstance(model, CardModel):
+            model.insert_card(card)
+
+    def remove_card(self, card_id: str) -> bool:
+        model = self.model()
+        if isinstance(model, CardModel):
+            return model.remove_card(card_id)
+        return False
 
     def card(self, row: int) -> CardData | None:
         model = self.model()

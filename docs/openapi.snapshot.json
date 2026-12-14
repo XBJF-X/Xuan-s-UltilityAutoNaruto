@@ -886,7 +886,7 @@
     },
     "/api/configs/{config_id}/rename": {
       "put": {
-        "description": "重命名配置（修改用户名）",
+        "description": "重命名配置（修改用户名）。\n\n返回更新后的单卡摘要，前端可据此只更新一张卡片，不再全量 reload。",
         "operationId": "rename_config_api_configs__config_id__rename_put",
         "parameters": [
           {

@@ -88,6 +88,16 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 产物：`build\dist\Xuan\`（引导器）、`build\release\`（安装内容）、
 `build\out\XuanInstaller_<version>.exe`（Inno Setup 安装包）。
 
+### 3.1 V17 原地升级路径（2026-12 增补）
+
+- 安装器读取 `HKCU\Software\Xuan\Xuan\InstallLocation` 继承旧 V17 安装目录；
+- 若旧目录当前用户不可写，`InitializeSetup` 会提示并可用管理员身份原地重启；
+- 安装前确认 `%TEMP%` 指向可写目录（例如 `%LOCALAPPDATA%\Temp`），
+  不要指向受限的 `C:\WINDOWS\TEMP`；若安装器报 `is-*.tmp 错误 5`，
+  先用 `/LOG` 定位并检查安全软件/临时目录策略；
+- 本地构建未做 Authenticode 签名时，SmartScreen 的“未签名”提示属于预期；
+  正式发布必须另行签名。
+
 ## 4. 构建后验收（本地）
 
 ```bat

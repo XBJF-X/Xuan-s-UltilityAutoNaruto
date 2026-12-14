@@ -296,6 +296,12 @@ class MainWindow(QMainWindow):
         self._settings_reveal_pending: dict[tuple[str, str], bool] = {}
         #: DefaultConfig 的任务 schema（参数面板用）：GET /api/configs/default-tasks
         self._task_schema: dict = {}
+        #: 当前客户端版本（/api/utils/version），更新弹窗展示用
+        self._current_version: str = ""
+        #: 「自动更新」设置：连接/设置载入后只自动检查一次
+        self._auto_update_enabled = False
+        self._auto_update_checked = False
+        self._auto_update_pending = False
         self._startup_shown = False
         #: 运行结束自动退出程序：只处理一次（reason 缓存，防重复弹窗/重复退出）
         self._exit_requested_reason = ""
@@ -499,8 +505,7 @@ class MainWindow(QMainWindow):
         label = ACTION_LABEL.get(action, action)
         self._status(f"已对 {len(ids)} 个配置执行{label}")
         self.toast(f"已对 {len(ids)} 个配置执行{label}", "info")
-        if action == "copy":
-            QTimer.singleShot(800, self._load_configs)
+        # 复制回执会返回新卡摘要，由 _on_config_summary 增量插入
 
     def _perform_card_action(self, card_id: str, action: str,
                              batch: bool = False) -> None:
@@ -555,8 +560,7 @@ class MainWindow(QMainWindow):
             self._http.post(path, timeout=60.0)
         else:
             self._http.post(path)
-        if action == "copy" and not batch:
-            QTimer.singleShot(800, self._load_configs)
+        # 复制回执会返回新卡摘要，由 _on_config_summary 增量插入
         if action in ("start", "pause", "run_once"):
             QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
         if action == "launch_chain":
@@ -580,7 +584,6 @@ class MainWindow(QMainWindow):
             self._http.delete(f"/api/configs/{cid}")
         self._status(f"已提交删除 {len(card_ids)} 个配置")
         self.toast(f"已提交删除 {len(card_ids)} 个配置", "info")
-        QTimer.singleShot(600, self._load_configs)
 
     # ---- 启动门禁（模拟器 / 火影 / 一键启动排他）----
     #: 一键启动的终态。后端 phase 是 "error" 而不是 "failed"；若只把
@@ -872,6 +875,9 @@ class MainWindow(QMainWindow):
             # 启动引导要看「启动提示」，任务参数面板要看 DefaultConfig 的 schema
             self._http.get("/api/settings/")
             self._http.get("/api/configs/default-tasks")
+            self._http.get("/api/utils/version")
+            self._auto_update_checked = False
+            self._auto_update_pending = False
             # 主程序日志的历史（config_id 用 __global__）
             self._http.get("/api/utils/log-history?config_id=__global__&limit=200")
             # 重连后服务端订阅已清空：按当前页面重新订阅实时画面
@@ -879,6 +885,8 @@ class MainWindow(QMainWindow):
 
     def _on_http_failed(self, path: str, err: str) -> None:
         route = path.split("?")[0]
+        if route == "/api/update/check":
+            self._auto_update_pending = False
         if self._on_setting_failed(route, err):
             return
         if ("/scheduler/start" in route or "/scheduler/stop" in route) and "409" in err:
@@ -908,6 +916,7 @@ class MainWindow(QMainWindow):
                                                        for v in data.values()):
                 self.settings_page.set_values(data)
                 self._maybe_show_startup_notice(data)
+                self._maybe_auto_check_update(data)
                 return
             # 单键读取（含 `?reveal=true` 的敏感设置明文）
             if isinstance(data, dict) and "value" in data and self._settings_reveal_pending:
@@ -917,11 +926,21 @@ class MainWindow(QMainWindow):
                                                       str(data.get("value") or ""))
                 self.settings_page.status.setText(f"已显示「{key}」当前值")
             return
+        if path.split("?")[0] == "/api/utils/version":
+            if isinstance(data, dict):
+                self._current_version = str(data.get("version") or "")
+            return
+        if path.split("?")[0] == "/api/update/check" and self._auto_update_pending:
+            self._auto_update_pending = False
+            self._on_auto_update_check(data if isinstance(data, dict) else {})
+            return
         if path.startswith("/api/utils/log-history"):
             self._on_log_history(data, to_main="__global__" in path)
             return
         if path.split("?")[0].endswith("/runtime-state"):
             cid = self._config_id_from(path)
+            if not any(c.id == cid for c in self._all_cards):
+                return
             self._apply_runtime_state(cid, data if isinstance(data, dict) else {})
             return
         if path.split("?")[0].endswith("/save-screenshot"):
@@ -949,20 +968,34 @@ class MainWindow(QMainWindow):
         if path.startswith("/api/utils/open-log-dir"):
             self._status("已打开日志目录")
             return
-        if path == "/api/configs/" or (isinstance(data, list)
-                                       and path.startswith("/api/configs/")):
+        if path == "/api/configs/":
             if isinstance(data, list):
                 self._apply_configs(data)
+            elif isinstance(data, dict):
+                self._on_config_summary(data)
             return
         if path.endswith("/task-order"):
             # 预设执行顺序保存回执：不是配置详情，不能按 Config_N 解析。
             self._status("预设执行顺序已保存")
             return
         if path.startswith("/api/configs/") and isinstance(data, dict):
-            self._on_config_detail(path.rsplit("/", 1)[-1], data)
+            route = path.split("?")[0]
+            if route.endswith("/rename") or route.endswith("/duplicate"):
+                self._on_config_summary(data)
+                return
+            if data.get("deleted"):
+                self._remove_config_card(str(data.get("id") or
+                                             route.rstrip("/").rsplit("/", 1)[-1]))
+                return
+            # 仅 /api/configs/{id} 视为配置详情；/validate、/setting 等
+            # 带额外路径段的回执不能误当详情。
+            if route.count("/") == 3:
+                self._on_config_detail(route.rsplit("/", 1)[-1], data)
             return
         if path.startswith("/api/scheduler/status/"):
             cid = path.rsplit("/", 1)[-1]
+            if not any(c.id == cid for c in self._all_cards):
+                return
             snap = self._snapshots.setdefault(cid, {})
             if isinstance(data, dict):
                 snap.update(data)
@@ -971,6 +1004,8 @@ class MainWindow(QMainWindow):
             return
         if path.startswith("/api/scheduler/tasks/"):
             cid = path.rsplit("/", 1)[-1]
+            if not any(c.id == cid for c in self._all_cards):
+                return
             snap = self._snapshots.setdefault(cid, {})
             if isinstance(data, list):
                 snap["tasks"] = data
@@ -982,6 +1017,35 @@ class MainWindow(QMainWindow):
             cid = path.strip("/").split("/")[2]
             self._on_launch_status(cid, data if isinstance(data, dict) else {})
             return
+
+    def _maybe_auto_check_update(self, data: dict) -> None:
+        """设置载入后按「自动更新」开关检查一次 stable manifest。"""
+        try:
+            settings = (data or {}).get("助手设置") or {}
+            enabled = str(settings.get("自动更新", "")).strip().lower() in (
+                "1", "true", "yes", "on")
+        except Exception:
+            enabled = False
+        self._auto_update_enabled = enabled
+        if not enabled or self._auto_update_checked or self._http is None:
+            return
+        self._auto_update_checked = True
+        self._auto_update_pending = True
+        self._http.get("/api/update/check?channel=stable")
+
+    def _on_auto_update_check(self, data: dict) -> None:
+        """自动检查回执：有新版本时打开 V18 更新弹窗；无更新则静默。"""
+        if not data.get("ok"):
+            self._status(f"自动检查更新失败：{data.get('message') or '未知错误'}")
+            return
+        plan = data.get("plan") or {}
+        if plan.get("noop"):
+            return
+        latest = data.get("latest") or {}
+        version = str(latest.get("version") or "新版本")
+        self._status(f"发现新版本 {version}，正在打开更新窗口…")
+        self.toast(f"发现新版本 {version}", "info", 5000)
+        QTimer.singleShot(0, self._open_update_dialog)
 
     def _apply_configs(self, configs: list) -> None:
         cards = cards_from_configs(configs)
@@ -1019,6 +1083,66 @@ class MainWindow(QMainWindow):
         self._http.get(f"/api/scheduler/status/{config_id}")
         self._http.get(f"/api/scheduler/tasks/{config_id}")
 
+    def _card_from_summary(self, summary: dict):
+        """把后端 ConfigSummary 转成卡片数据。"""
+        cards = cards_from_configs([summary] if isinstance(summary, dict) else [])
+        return cards[0] if cards else None
+
+    def _on_config_summary(self, summary: dict) -> None:
+        """新建/复制/重命名单卡回执：只更新一张卡，不触发全量 reload。"""
+        card = self._card_from_summary(summary)
+        if card is None:
+            return
+        old = next((c for c in self._all_cards if c.id == card.id), None)
+        if old is None:
+            self._all_cards.append(card)
+            if card.kind == self.tabs.current:
+                self.home.add_card(card)
+            # 新配置只需要补自己的详情/状态，不请求其它配置
+            self._request_state(card.id)
+            if self._http is not None:
+                self._http.get(f"/api/configs/{card.id}")
+            self._status(f"已创建配置：{card.name}（{card.id}）")
+            return
+
+        # 重命名/同 id 更新：保留运行态、进度、封面和下次执行时间
+        card.state, card.progress = old.state, old.progress
+        card.next_run, card.cover = old.next_run, old.cover
+        card.current_task, card.subtitle = old.current_task, old.subtitle
+        card.tags = list(old.tags)
+        for index, existing in enumerate(self._all_cards):
+            if existing.id == card.id:
+                self._all_cards[index] = card
+                break
+        if card.kind == self.tabs.current:
+            self.home.update_card(card)
+        if self._detail_cid == card.id:
+            self.detail.set_card(card)
+        detail = self._config_detail.get(card.id)
+        if isinstance(detail, dict):
+            detail["username"] = card.name
+        self._status(f"配置已更新：{card.name}（{card.id}）")
+
+    def _remove_config_card(self, config_id: str) -> None:
+        """删除配置回执：移除单卡并清理本地状态，不触发全量 reload。"""
+        cid = str(config_id or "")
+        if not cid:
+            return
+        existed = any(c.id == cid for c in self._all_cards)
+        self._all_cards = [c for c in self._all_cards if c.id != cid]
+        self.home.remove_card(cid)
+        self._snapshots.pop(cid, None)
+        self._config_tasks.pop(cid, None)
+        self._config_detail.pop(cid, None)
+        self._last_config_status.pop(cid, None)
+        self._store.ui_states.pop(cid, None)
+        if self._detail_cid == cid:
+            self._back_to_home()
+        self._sync_video_subs()
+        if existed:
+            self._status(f"已删除配置：{cid}")
+            self.toast(f"已删除配置：{cid}", "success")
+
     #: 任务类型（后端 TaskType 枚举）→ 详情页任务树分组名
     TASK_GROUP = {0: "每日", 1: "每周", 2: "每月", 3: "周期", 4: "活动"}
 
@@ -1045,6 +1169,8 @@ class MainWindow(QMainWindow):
         return rows
 
     def _on_config_detail(self, config_id: str, data: dict) -> None:
+        if not any(c.id == config_id for c in self._all_cards):
+            return
         self._config_detail[config_id] = data
         self._config_tasks[config_id] = data.get("tasks") or {}
         snap = self._snapshots.get(config_id) or {}
@@ -1474,7 +1600,6 @@ class MainWindow(QMainWindow):
         self._http.post("/api/configs/",
                         {"username": name.strip(), "config_type": config_type})
         self._status(f"已提交新建：{name.strip()}（{config_type}）")
-        QTimer.singleShot(800, self._load_configs)
 
     def _rename_config(self, config_id: str) -> None:
         if self._http is None:
@@ -1485,7 +1610,6 @@ class MainWindow(QMainWindow):
             # 接口是 UpdateConfigRequest{key, value}，不是 {username}
             self._http.put(f"/api/configs/{config_id}/rename",
                            {"key": "用户名", "value": name.strip()})
-            QTimer.singleShot(600, self._load_configs)
 
     def _delete_config(self, config_id: str) -> None:
         if self._http is None:
@@ -1497,7 +1621,6 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
             self._http.delete(f"/api/configs/{config_id}")
-            QTimer.singleShot(600, self._load_configs)
 
     # ---- 详情页动作 ----
     def _on_execute_task(self, config_id: str, task_name: str) -> None:
@@ -1520,9 +1643,9 @@ class MainWindow(QMainWindow):
         if self._http is None:
             self._status("演示模式：不连后端")
             return
-        from ui.dialogs.update import UpdateDialog
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        UpdateDialog(self._http, parent=self).exec()
+        UpdateDialogV18(self._http, self._current_version, parent=self).exec()
 
     def _open_task_params(self, config_id: str, task_name: str = "") -> None:
         """任务配置：执行参数 + 任务介绍（入口在左侧任务树，点任务即可）。"""

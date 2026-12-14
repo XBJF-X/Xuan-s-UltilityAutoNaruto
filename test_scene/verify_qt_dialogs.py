@@ -36,70 +36,58 @@ class DialogsTest(unittest.TestCase):
         cls.app = build_app(["test"])
 
     def test_update_dialog_works_without_backend(self):
-        from ui.dialogs.update import UpdateDialog
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        dialog = UpdateDialog(None, "v0.18.0")
+        dialog = UpdateDialogV18(None, "v0.18.0")
         try:
             self.assertIn("未连接后端", dialog.status.text())
-            self.assertEqual(dialog.branch.currentText(), "v18",
-                             "默认分支要跟随版本线（0.18.x → v18），否则后端必然拒绝")
-            self.assertFalse(dialog.latest_btn.isEnabled())
-            self.assertEqual(dialog.branch.count(), 3, "分支应可切换 v18/dev/master")
+            self.assertFalse(dialog.install_btn.isEnabled())
+            self.assertFalse(hasattr(dialog, "branch"),
+                             "V18 更新弹窗不应再有分支选择控件")
         finally:
             dialog.deleteLater()
 
-    def test_branches_follow_version_line(self):
-        from ui.dialogs.update import branches_for
+    def test_update_dialog_app_update(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        self.assertEqual(branches_for("0.18.1")[0], "v18")
-        self.assertEqual(branches_for("v0.17.5")[0], "v17")
-        self.assertEqual(branches_for("")[0], "v17", "版本取不到时回退 v17")
-        self.assertIn("dev", branches_for("0.18.1"))
-
-    def test_update_dialog_routes_status(self):
-        from ui.dialogs.update import UpdateDialog
-
-        dialog = UpdateDialog(None, "v0.18.0")
+        dialog = UpdateDialogV18(None, "v0.18.0")
         try:
-            dialog._on_json("/api/utils/check-update?branch=v17", {
-                "ok": True, "has_update": True, "update_type": "hot",
-                "branch": "v17", "current_sha": "a" * 40, "latest_sha": "b" * 40,
-                "commits": [{"sha": "b" * 40, "short_sha": "bbbbbbb",
-                             "message": "feat: x", "date": "2026-12-06T10:00:00Z",
-                             "author": "dev"}],
-                "message": "检测到新版本",
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "0.18.3"},
+                "plan": {"mode": "app", "noop": False,
+                         "artifacts": [{"kind": "app"}]},
             })
-            self.assertTrue(dialog.latest_btn.isEnabled())
-            self.assertEqual(dialog.model.rowCount(), 1)
-            self.assertIn("bbbbbbb", dialog.sha_label.text())
+            self.assertIn("0.18.3", dialog.status.text())
+            self.assertTrue(dialog.install_btn.isEnabled())
+            self.assertEqual(dialog.install_btn.text(), "下载并安装")
         finally:
             dialog.deleteLater()
 
-    def test_update_dialog_full_update_switches_button(self):
-        from ui.dialogs.update import UpdateDialog
+    def test_update_dialog_installer_mode_switches_button(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        dialog = UpdateDialog(None, "v0.18.0")
+        dialog = UpdateDialogV18(None, "v0.18.0")
         try:
-            dialog._on_json("/api/utils/check-update", {
-                "ok": True, "has_update": True, "update_type": "full",
-                "commits": [], "message": "需要整包安装",
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "0.18.3"},
+                "plan": {"mode": "installer", "noop": False},
             })
-            self.assertTrue(dialog.release_btn.isVisibleTo(dialog))
-            self.assertFalse(dialog.latest_btn.isVisibleTo(dialog),
-                             "大更新时不该给热更新按钮")
+            self.assertTrue(dialog.install_btn.isEnabled())
+            self.assertEqual(dialog.install_btn.text(), "下载安装包")
         finally:
             dialog.deleteLater()
 
-    def test_update_progress_bar(self):
-        from ui.dialogs.update import UpdateDialog
+    def test_update_dialog_staged_shows_restart(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
 
-        dialog = UpdateDialog(None, "v0.18.0")
+        dialog = UpdateDialogV18(None, "v0.18.0")
         try:
-            dialog._on_status({"running": True, "percent": 42, "phase": "解压", "message": "x"})
-            self.assertEqual(dialog.progress.value(), 42)
-            self.assertIn("解压", dialog.progress_text.text())
-            dialog._on_status({"running": False, "percent": 100, "message": "完成"})
-            self.assertIn("完成", dialog.progress_text.text())
+            dialog._on_status({"phase": "staged", "message": "已暂存"})
+            self.assertEqual(dialog.progress.value(), 100)
+            self.assertEqual(dialog.install_btn.text(), "立即重启并安装")
+            self.assertTrue(dialog.install_btn.isEnabled())
         finally:
             dialog.deleteLater()
 

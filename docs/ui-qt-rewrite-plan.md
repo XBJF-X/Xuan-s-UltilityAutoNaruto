@@ -120,7 +120,7 @@ ui/
 | 配置 CRUD | `/api/configs/*` | 不变 |
 | 任务列表/启停/手动执行 | `/api/tasks/*`、`/api/scheduler/*` | 含 `?force=true` 语义 |
 | 全局设置 | `/api/settings` | 不变 |
-| 版本/更新/回滚/日志历史 | `/api/utils/*` | 含 `/check-update?branch=`、`/apply-update`、`/update-status`、`/log-history` |
+| 版本/更新/回滚/日志历史 | `/api/utils/version`、`/api/update/*`、`/api/utils/log-history` | V18 更新走签名 manifest（stable），不再有 branch 热更新 |
 | 设备 | `/api/device/*` | 不变 |
 | 资源（**只给 WebView2 用**） | `/api/resource/*` | Qt 侧不碰 |
 | 实时 | `ws://127.0.0.1:<port>/ws/logs`、`/ws/status` | 见下 |

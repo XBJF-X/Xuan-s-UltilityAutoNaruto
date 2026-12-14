@@ -161,11 +161,22 @@ async def duplicate_config(config_id: str):
 
 @router.put("/{config_id}/rename")
 async def rename_config(config_id: str, req: UpdateConfigRequest):
-    """重命名配置（修改用户名）"""
+    """重命名配置（修改用户名）。
+
+    返回更新后的单卡摘要，前端可据此只更新一张卡片，不再全量 reload。
+    """
     ok = config_service.rename_config(config_id, str(req.value))
     if not ok:
         raise HTTPException(status_code=400, detail="重命名失败")
-    return {"ok": True}
+    data = config_service.get_config_full(config_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    return ConfigSummary(
+        id=config_id,
+        username=data["username"],
+        path=str(config_service._config_path(config_id)),
+        config_type=data["config_type"],
+    )
 
 
 @router.delete("/{config_id}")
@@ -182,4 +193,4 @@ async def delete_config(config_id: str):
         get_system_monitor().unregister_writer(config_id)
     except Exception as e:
         logger.debug("摘除 System.log 写入目标失败（忽略）: %s", e)
-    return {"ok": True}
+    return {"ok": True, "deleted": True, "id": config_id}

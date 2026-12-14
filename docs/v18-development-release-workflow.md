@@ -7,6 +7,11 @@
 
 ## 1. 结论：不保留“通过分支更新”的生产策略
 
+> 实现状态（2026-12）：V18 Qt 更新弹窗已切换到 `ui/dialogs/update_v18.py`，
+> 只走 stable 签名 manifest（`/api/update/check|stage|status|apply`）；
+> 旧分支选择弹窗已删除。旧 `/api/utils/check-update`、`apply-update`、
+> `apply-release-update` 在 V18 布局下仍保留 410 兼容壳，但 UI 不再调用。
+
 现有策略：
 
 ```text
