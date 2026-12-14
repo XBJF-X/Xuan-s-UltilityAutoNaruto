@@ -37,7 +37,6 @@ jobs:
     runs-on: windows-latest
     environment:
       name: release
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,7 +143,17 @@ jobs:
         with:
           path: build/pages
 
+  # Pages 部署必须放在独立的 github-pages environment 中；build job 绑定的是
+  # release environment（用于发布审批），不能复用作 Pages deployment。
+  deploy-pages:
+    name: 部署 GitHub Pages
+    needs: build
+    if: github.event_name == 'push' || inputs.publish_pages != 'false'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: 部署 GitHub Pages
-        id: deploy
-        if: github.event_name == 'push' || inputs.publish_pages != 'false'
+        id: deployment
         uses: actions/deploy-pages@v4
