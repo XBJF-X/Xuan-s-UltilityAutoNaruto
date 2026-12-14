@@ -39,6 +39,13 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(expected_serial(KIND_LD, 1), "emulator-5556")
         self.assertEqual(expected_serial(KIND_MUMU, 2), "emulator-5558")
 
+    def test_explicit_type_screenshot_mismatch_is_conflict(self):
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 3,
+                      "雷电实例索引": 3, "串口": "emulator-5560"})
+        target = resolve_target(cfg, bindings=[], states={})
+        self.assertTrue(target.conflict)
+        self.assertIn("截图模式", target.conflict)
+
     def test_ld_target_occupied_by_mumu_is_conflict(self):
         bindings = [
             EmulatorBinding(KIND_MUMU, 1, "emulator-5556"),
@@ -105,6 +112,40 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(bindings[0].family, KIND_MUMU)
         self.assertEqual(bindings[0].index, 1)
         self.assertEqual(bindings[0].serial, "emulator-5556")
+
+
+class ConfigDefaultMergeTest(unittest.TestCase):
+    def test_default_config_uses_explicit_ld(self):
+        import json
+        from backend.core.config_schema import get_config_field
+
+        root = Path(__file__).resolve().parent.parent
+        data = json.loads((root / "src" / "DefaultConfig.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(data["模拟器类型"], 1)
+        self.assertEqual(data["截图模式"], 4)
+        self.assertEqual(get_config_field("模拟器类型").default, 1)
+
+    def test_legacy_config_without_type_stays_auto(self):
+        from _factories import bare_new
+        from backend.core.config_model import Config
+
+        cfg = bare_new(Config)
+        merged = cfg._merge_v3_configs(
+            {"配置文件版本": "V3", "截图模式": 3},
+            {"模拟器类型": 1, "截图模式": 4})
+        self.assertEqual(merged["模拟器类型"], 0,
+                         "存量配置缺字段时必须保持旧自动行为")
+
+    def test_explicit_type_is_preserved(self):
+        from _factories import bare_new
+        from backend.core.config_model import Config
+
+        cfg = bare_new(Config)
+        merged = cfg._merge_v3_configs(
+            {"配置文件版本": "V3", "模拟器类型": 2, "截图模式": 3},
+            {"模拟器类型": 1, "截图模式": 4})
+        self.assertEqual(merged["模拟器类型"], 2)
 
 
 class ManagerParseTest(unittest.TestCase):

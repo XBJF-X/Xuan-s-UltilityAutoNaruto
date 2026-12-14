@@ -201,6 +201,10 @@ class Config:
     def _merge_v3_configs(self, user_config: Dict[str, Any], default_config: Dict[str, Any]) -> Dict[str, Any]:
         """递归合并V3配置：用户配置覆盖默认配置，缺失项用默认配置补充"""
         merged = copy.deepcopy(default_config)
+        # DefaultConfig 的新用户默认是明确雷电；V17/旧配置没有该键时保持
+        # “自动按截图模式推断”，否则升级后会被默认值改成雷电而与 MuMu 截图冲突。
+        if "模拟器类型" not in user_config:
+            merged["模拟器类型"] = 0
 
         for key, value in user_config.items():
             if key != "任务":

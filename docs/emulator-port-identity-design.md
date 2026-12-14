@@ -252,21 +252,24 @@ MuMu实例索引
 串口
 ```
 
-这允许出现“截图模式说是雷电、串口却指向 MuMu”的组合。建议后续：
+这允许出现“截图模式说是雷电、串口却指向 MuMu”的组合。已按以下方式落地：
 
-1. 新建/编辑配置时，显式选择模拟器类型，不再依赖 0=自动；
-2. 选择类型后只显示对应实例索引；
-3. 串口作为**可编辑但强校验**字段：保存时解析归属，冲突直接提示；
-4. 配置页显示解析结果：
-
-```text
-目标: 雷电实例 1
-期望串口: emulator-5556
-实际串口: emulator-5556（已确认）
-```
-
-5. 迁移旧配置时，根据原串口在线归属自动建议 family/index，但**不静默改**，
-   由用户确认。
+1. **标准 LD/MuMu 以实例索引为主**：
+   - 配置页新增「模拟器类型」下拉（雷电 / MuMu / 其他；旧配置保留“自动”）；
+   - 选择雷电/MuMu 后只显示对应实例索引，截图模式自动锁定为 LD(4)/MuMu(3)；
+   - 串口输入框变为只读自动展示，不再作为主配置项；
+   - 串口由 `/api/device/{config_id}/emulator-target` 返回实际解析结果。
+2. **其他模拟器/真机才手动填串口**：
+   - 类型选择「其他（手动串口）」时才启用串口输入和串口列表；
+   - 手动模式保存时必须填写合法串口。
+3. **默认配置**：
+   - `DefaultConfig.json` 默认 `模拟器类型=1`（雷电）、截图模式=4；
+   - 旧配置没有该字段时在合并阶段补 `0`（自动按截图模式），避免升级后被默认值改成雷电；
+   - `Config_2` 等显式 `0` 的存量配置继续按旧自动行为加载。
+4. **一致性校验**：
+   - 显式类型与截图模式不一致时，解析器直接返回 conflict，启动/预检被拦截；
+   - 配置页初始化时同步截图模式，保存时一并修正；
+   - 新建配置不再默认“自动”，避免新用户继续产生类型/串口歧义。
 
 ### 当前 Config_2 的建议修改
 
@@ -327,16 +330,23 @@ test_scene/_run_verify_batch.py 157/157 PASS（新增用例后）
 
 已落地：
 
-- `backend/core/emulator_ports.py`（身份解析）；
+- `backend/core/emulator_ports.py`（身份解析）：串口优先由 `(family,index)` 解析，
+  显式类型与截图模式不一致时直接 conflict；
 - `backend/core/emulator_env.py` MuMu JSON 状态解析修复；
-- `backend/api/device.py` 一键启动/模拟器 API/runtime-state 接入；
+- `backend/api/device.py` 一键启动/模拟器 API/runtime-state 接入，并新增
+  `GET /api/device/{config_id}/emulator-target` 供配置页显示自动串口；
 - `backend/api/scheduler.py` 预检、`scheduler_manager` 启动租约接入；
 - `backend/core/legacy/Control/MiniTouch.py` 控制串口接入；
+- `src/DefaultConfig.json` 新配置默认显式雷电；`config_model._merge_v3_configs`
+  保证旧配置缺字段时保持自动模式；
+- `backend/core/config_schema.py` 默认模拟器类型改为 1；
+- `ui/views/config_page.py`：模拟器类型下拉、实例索引联动、串口自动只读/
+  其他模式手动、类型与截图模式联动、保存后刷新解析结果；
 - `ui/app.py` launch error 终态修复 + conflict 提示；
 - 对应回归用例。
 
 下一步（可选）：
 
-- 配置页保存时做归属校验并展示“目标实例/实际串口”；
-- 在卡片右键菜单中增加“诊断模拟器串口”入口；
-- 把解析结果写入日志启动横幅，方便反馈包诊断。
+- 把解析结果写入日志启动横幅，方便反馈包诊断；
+- 卡片右键菜单增加“诊断模拟器串口”入口；
+- 对“其他”模拟器的启动能力补齐（当前只保证串口手动配置与 adb 控制）。

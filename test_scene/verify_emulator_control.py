@@ -252,7 +252,7 @@ class WiringTest(unittest.TestCase):
         import json
         data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8"))
         self.assertIn("模拟器类型", data)
-        self.assertEqual(data["模拟器类型"], 0, "默认自动（存量配置升级后行为不变）")
+        self.assertEqual(data["模拟器类型"], 1, "新配置默认雷电；旧配置 type=0 仍兼容自动")
 
     def test_config_detail_has_select(self):
         src = CONFIG_DETAIL.read_text(encoding="utf-8")

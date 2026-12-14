@@ -1450,6 +1450,47 @@
         ]
       }
     },
+    "/api/device/{config_id}/emulator-target": {
+      "get": {
+        "description": "返回配置对应的模拟器身份解析结果（配置页显示自动串口/冲突用）。\n\n只读、不启动模拟器；工具不可用时返回弱校验结果。",
+        "operationId": "get_emulator_target_api_device__config_id__emulator_target_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "config_id",
+            "required": true,
+            "schema": {
+              "title": "Config Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Emulator Target",
+        "tags": [
+          "设备"
+        ]
+      }
+    },
     "/api/device/{config_id}/emulator/start": {
       "post": {
         "operationId": "start_emulator_api_device__config_id__emulator_start_post",

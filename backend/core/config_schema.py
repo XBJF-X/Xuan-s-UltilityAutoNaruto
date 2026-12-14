@@ -204,7 +204,7 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("控制模式", KIND_INT, 0, minimum=0, maximum=1),
     ConfigField("串口", KIND_TEXT, "", allow_empty=True),
     ConfigField("截图模式", KIND_INT, 4, minimum=0, maximum=4),
-    ConfigField("模拟器类型", KIND_INT, 0, minimum=0, maximum=3),
+    ConfigField("模拟器类型", KIND_INT, 1, minimum=0, maximum=3),
     ConfigField("模拟器分辨率", KIND_INT, 2, minimum=0, maximum=10),
     ConfigField("窗口类名", KIND_LIST, (), writable=False),
     ConfigField("窗口标题", KIND_LIST, (), writable=False),

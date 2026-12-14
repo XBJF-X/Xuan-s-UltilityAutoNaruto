@@ -79,7 +79,7 @@ class ConfigSerialManualInputTest(unittest.TestCase):
             "username": "测试",
             "config_type": "持久",
             "tasks": {},
-            "setting_dics": {"串口": "emulator-5560", "截图模式": 4},
+            "setting_dics": {"串口": "emulator-5560", "截图模式": 4, "模拟器类型": 3},
         }
         return ConfigSettingsPage("Config_1", payload, None)
 

@@ -39,6 +39,15 @@ from ui.serial_format import (
 )
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
+#: 模拟器定位方式：标准路径用实例索引，只有“其他/手动”才让用户填串口。
+#: 0 仅用于兼容旧配置（按截图模式推断），新建配置默认由 DefaultConfig 给出明确类型。
+EMULATOR_TYPES = [
+    ("自动（按截图模式，旧配置）", 0),
+    ("雷电", 1),
+    ("MuMu", 2),
+    ("其他（手动串口）", 3),
+]
+EMULATOR_TYPE_LD, EMULATOR_TYPE_MUMU, EMULATOR_TYPE_OTHER = 1, 2, 3
 #: 配置级“结束后执行”：只影响本配置；关闭模拟器包含关闭调度器。
 FINISH_ACTIONS = [
     ("无", "none"),
@@ -146,6 +155,7 @@ class ConfigSettingsPage(QWidget):
         self._keymap_pending = False
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
+            self._request_target()
 
     def showEvent(self, event) -> None:  # noqa: N802
         """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
@@ -161,6 +171,22 @@ class ConfigSettingsPage(QWidget):
     # ---------------------------------------------------------------- 分区
     def _build_connection(self) -> QFrame:
         panel, form = _panel("连接")
+
+        self.emulator_type = NoWheelComboBox()
+        self.emulator_type.setEditable(False)
+        fit_combo(self.emulator_type)
+        for label, value in EMULATOR_TYPES:
+            self.emulator_type.addItem(label, value)
+        try:
+            type_value = int(self.fields.get("模拟器类型") or 0)
+        except (TypeError, ValueError):
+            type_value = 0
+        type_index = self.emulator_type.findData(type_value)
+        self.emulator_type.setCurrentIndex(type_index if type_index >= 0 else 0)
+        self.emulator_type.currentIndexChanged.connect(self._on_emulator_type_changed)
+        form.addRow(QLabel("模拟器类型"), self.emulator_type)
+
+        self.serial_label = QLabel("串口")
         self.serial = NoWheelComboBox()
         self.serial.setEditable(True)
         self.serial.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
@@ -174,25 +200,26 @@ class ConfigSettingsPage(QWidget):
         serial_layout.setContentsMargins(0, 0, 0, 0)
         serial_layout.setSpacing(px(6))
         serial_layout.addWidget(self.serial, 1)
-        pick = compact_button("串口列表")
-        pick.clicked.connect(self._open_serial_list)
-        serial_layout.addWidget(pick)
-        form.addRow(QLabel("串口"), serial_row)
+        self.serial_pick = compact_button("串口列表")
+        self.serial_pick.clicked.connect(self._open_serial_list)
+        serial_layout.addWidget(self.serial_pick)
+        form.addRow(self.serial_label, serial_row)
         self.serial_error = QLabel("")
         self.serial_error.setProperty("role", "error_text")
         self.serial_error.setWordWrap(True)
         self.serial_error.setVisible(False)
         form.addRow(self.serial_error)
+        self.serial_auto = QLabel("")
+        self.serial_auto.setProperty("role", "tertiary")
+        self.serial_auto.setWordWrap(True)
+        form.addRow(self.serial_auto)
         self.serial.currentTextChanged.connect(self._on_serial_text_changed)
-        self._validate_serial_inline()
 
         control = QLabel("MiniTouch（唯一可用）")
         form.addRow(QLabel("控制模式"), control)
 
         # 说明文本整行横跨两列（窄列里换行会被裁掉）
-        self.serial_hint = hint_label(
-            "可直接手动输入；仅支持 emulator-数字（如 emulator-5560）"
-            "或 127.0.0.1:端口（如 127.0.0.1:16384）")
+        self.serial_hint = hint_label("")
         form.addRow(self.serial_hint)
         return panel
 
@@ -210,10 +237,12 @@ class ConfigSettingsPage(QWidget):
         form.addRow(QLabel("截图模式"), self.screen_mode)
 
         self.ld_index = self._int_spin(self.fields.get("雷电实例索引"), 0, 99)
+        self.ld_index.valueChanged.connect(self._on_emulator_index_changed)
         self.ld_row_label = QLabel("雷电实例索引")
         form.addRow(self.ld_row_label, self.ld_index)
 
         self.mumu_index = self._int_spin(self.fields.get("MuMu实例索引"), 0, 99)
+        self.mumu_index.valueChanged.connect(self._on_emulator_index_changed)
         self.mumu_row_label = QLabel("MuMu 实例索引")
         form.addRow(self.mumu_row_label, self.mumu_index)
 
@@ -406,20 +435,126 @@ class ConfigSettingsPage(QWidget):
         return fit_content(spin, px(90))
 
     # ---------------------------------------------------------------- 联动
-    def _apply_mode_visibility(self, *_args) -> None:
-        mode = int(self.screen_mode.currentData() or 0)
-        show_ld = mode == MODE_LD
-        show_mumu = mode == MODE_MUMU
-        self.ld_row_label.setVisible(show_ld)
-        self.ld_index.setVisible(show_ld)
-        self.mumu_row_label.setVisible(show_mumu)
-        self.mumu_index.setVisible(show_mumu)
-        if show_ld:
-            self.mode_hint.setText("当前使用 LD 截图：请确认雷电实例索引与多开器一致")
-        elif show_mumu:
-            self.mode_hint.setText("当前使用 MuMu 截图：请确认 MuMu 实例索引与多开器一致")
+    def _emulator_type_value(self) -> int:
+        try:
+            return int(self.emulator_type.currentData() or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _screen_mode_value(self) -> int:
+        try:
+            return int(self.screen_mode.currentData() or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _emulator_family(self) -> str:
+        """当前界面选择的 family：ld / mumu / other / ""（自动但无法推断）。"""
+        value = self._emulator_type_value()
+        if value == EMULATOR_TYPE_LD:
+            return "ld"
+        if value == EMULATOR_TYPE_MUMU:
+            return "mumu"
+        if value == EMULATOR_TYPE_OTHER:
+            return "other"
+        return {MODE_MUMU: "mumu", MODE_LD: "ld"}.get(self._screen_mode_value(), "other")
+
+    def _serial_is_manual(self) -> bool:
+        """LD/MuMu 标准路径自动解析；只有其他/无法推断时才允许手工串口。"""
+        return self._emulator_family() not in ("ld", "mumu")
+
+    def _expected_serial_for_index(self) -> str:
+        family = self._emulator_family()
+        if family == "ld":
+            index = self.ld_index.value() if hasattr(self, "ld_index") else 0
+        elif family == "mumu":
+            index = self.mumu_index.value() if hasattr(self, "mumu_index") else 0
         else:
-            self.mode_hint.setText("该截图模式不需要实例索引")
+            return ""
+        return f"emulator-{5554 + 2 * max(0, int(index))}"
+
+    def _on_emulator_index_changed(self, *_args) -> None:
+        self._target_payload = {}
+        self._apply_mode_visibility()
+
+    def _on_emulator_type_changed(self, *_args) -> None:
+        """类型是主定位入口：LD/MuMu 时同步截图模式，避免类型/截图互相矛盾。"""
+        self._target_payload = {}
+        value = self._emulator_type_value()
+        desired = {EMULATOR_TYPE_LD: MODE_LD,
+                   EMULATOR_TYPE_MUMU: MODE_MUMU}.get(value)
+        if desired is not None and hasattr(self, "screen_mode"):
+            index = self.screen_mode.findData(desired)
+            if index >= 0 and self.screen_mode.currentIndex() != index:
+                self.screen_mode.blockSignals(True)
+                try:
+                    self.screen_mode.setCurrentIndex(index)
+                finally:
+                    self.screen_mode.blockSignals(False)
+        self._apply_mode_visibility()
+
+    def _apply_mode_visibility(self, *_args) -> None:
+        # 显式类型对应的截图模式必须一致；初始化/重载时也做一次无信号同步，
+        # 避免界面显示“雷电 + MuMu 截图”的混合状态。
+        value = self._emulator_type_value()
+        desired = {EMULATOR_TYPE_LD: MODE_LD,
+                   EMULATOR_TYPE_MUMU: MODE_MUMU}.get(value)
+        if desired is not None and hasattr(self, "screen_mode"):
+            index = self.screen_mode.findData(desired)
+            if index >= 0 and self.screen_mode.currentIndex() != index:
+                self.screen_mode.blockSignals(True)
+                try:
+                    self.screen_mode.setCurrentIndex(index)
+                finally:
+                    self.screen_mode.blockSignals(False)
+        family = self._emulator_family()
+        show_ld = family == "ld"
+        show_mumu = family == "mumu"
+        manual = family not in ("ld", "mumu")
+        if hasattr(self, "ld_row_label"):
+            self.ld_row_label.setVisible(show_ld)
+            self.ld_index.setVisible(show_ld)
+            self.mumu_row_label.setVisible(show_mumu)
+            self.mumu_index.setVisible(show_mumu)
+        if hasattr(self, "screen_mode"):
+            # 显式 LD/MuMu 类型固定截图模式；旧自动/其他才允许改截图模式。
+            self.screen_mode.setEnabled(self._emulator_type_value() in (0, EMULATOR_TYPE_OTHER))
+        if hasattr(self, "serial"):
+            self.serial.setEnabled(manual)
+            self.serial_pick.setVisible(manual)
+            self.serial_label.setText("串口（手动）" if manual else "串口（自动）")
+            self.serial_auto.setVisible(not manual)
+            if manual:
+                self.serial_auto.setText("")
+                self.serial_hint.setText(
+                    "当前为其他模拟器/手动模式：请填写 emulator-数字 或 "
+                    "127.0.0.1:端口；支持从串口列表选择")
+                self._validate_serial_inline()
+            else:
+                expected = self._expected_serial_for_index()
+                target = getattr(self, "_target_payload", None) or {}
+                conflict = str(target.get("conflict") or "")
+                actual = str(target.get("actual_serial") or "")
+                if conflict:
+                    self.serial_auto.setText(f"⚠ {conflict}")
+                elif actual:
+                    self.serial_auto.setText(
+                        f"目标：{family} 实例 "
+                        f"{self.ld_index.value() if family == 'ld' else self.mumu_index.value()} "
+                        f"· 实际串口 {actual}")
+                else:
+                    self.serial_auto.setText(
+                        f"按实例索引自动解析；预期串口 {expected}（以运行时实际为准）")
+                self.serial_hint.setText(
+                    "LD/MuMu 由实例索引自动定位串口；串口只在运行时解析，不需要手动维护。"
+                    "需要手动指定时请选择「其他（手动串口）」")
+                self.serial_error.setVisible(False)
+        if hasattr(self, "mode_hint"):
+            if show_ld:
+                self.mode_hint.setText("当前使用 LD：请确认雷电实例索引与多开器一致")
+            elif show_mumu:
+                self.mode_hint.setText("当前使用 MuMu：请确认 MuMu 实例索引与多开器一致")
+            else:
+                self.mode_hint.setText("其他/自动模式：请手动填写串口，并确认模拟器已启动")
 
     # ---------------------------------------------------------------- 动作
     def _fill_serials(self, serials: list[str]) -> None:
@@ -445,6 +580,8 @@ class ConfigSettingsPage(QWidget):
 
     def _on_serial_text_changed(self, text: str) -> None:
         """输入时自动把全角冒号换成半角，并实时显示格式提示。"""
+        if not self._serial_is_manual():
+            return
         fixed = normalize_serial_value(text)
         if fixed != text:
             line = self.serial.lineEdit()
@@ -459,6 +596,11 @@ class ConfigSettingsPage(QWidget):
         self._validate_serial_inline(fixed)
 
     def _validate_serial_inline(self, text: str | None = None) -> bool:
+        if not self._serial_is_manual():
+            if hasattr(self, "serial_error"):
+                self.serial_error.setText("")
+                self.serial_error.setVisible(False)
+            return True
         value = self.serial.currentText() if text is None else text
         error = serial_error(value)
         if hasattr(self, "serial_error"):
@@ -467,6 +609,9 @@ class ConfigSettingsPage(QWidget):
         return not error
 
     def _open_serial_list(self) -> None:
+        if not self._serial_is_manual():
+            self.hint.setText("LD/MuMu 使用实例索引自动定位串口；如需手动填写请切换为「其他」")
+            return
         if self._http is None:
             self.hint.setText("未连接后端，无法获取串口列表")
             return
@@ -539,6 +684,10 @@ class ConfigSettingsPage(QWidget):
             # 「显示」按钮的单键响应（含 ?reveal=true 的明文）
             self.set_revealed_value("二级密码", str(data.get("value") or ""))
             return
+        if route.endswith("/emulator-target") and isinstance(data, dict):
+            self._target_payload = dict(data)
+            self._apply_mode_visibility()
+            return
         if route.endswith("/clean-stale-contacts"):
             had = bool((data or {}).get("had_stale"))
             self.hint.setText("已清理残留触点" if had else "未检测到残留触点，已清理一次")
@@ -568,12 +717,22 @@ class ConfigSettingsPage(QWidget):
             self._set_keymap_busy(False, "画面已获取，正在打开键位配置…")
             self._show_keymap_dialog(prefetched=data)
 
+    def _request_target(self) -> None:
+        """刷新后端解析结果；旧测试/演示模式的 http 可以没有 get。"""
+        getter = getattr(self._http, "get", None) if self._http is not None else None
+        if callable(getter):
+            getter(f"/api/device/{self.config_id}/emulator-target")
+
     def _on_save(self) -> None:
         if self._http is None:
             return
-        if not self._validate_serial_inline():
-            self.hint.setText(serial_error(self.serial.currentText()))
-            return
+        if self._serial_is_manual():
+            if not self.serial.currentText().strip():
+                self.hint.setText("当前为其他/手动模式：必须填写串口")
+                return
+            if not self._validate_serial_inline():
+                self.hint.setText(serial_error(self.serial.currentText()))
+                return
         changes = self.changes()
         if not changes:
             self.hint.setText("没有改动")
@@ -594,24 +753,42 @@ class ConfigSettingsPage(QWidget):
                            {"key": key, "value": value})
             self.fields[key] = value
             self._original[key] = value
+        self.fields.update(dict(changes))
+        self._original.update(dict(changes))
         self.hint.setText(f"已保存 {len(changes)} 项")
+        self._request_target()
         self.saved.emit(self.config_id)
 
     # ---------------------------------------------------------------- 校验
     def changes(self) -> list:
         out = []
+        type_value = self._emulator_type_value()
+        original_type = int(self._original.get("模拟器类型") or 0)
+        if type_value != original_type:
+            out.append(("模拟器类型", type_value))
+
         mode = int(self.screen_mode.currentData() or 0)
         if mode != int(self._original.get("截图模式") or 0):
             out.append(("截图模式", mode))
-        if mode == MODE_LD and self.ld_index.value() != int(self._original.get("雷电实例索引") or 0):
-            out.append(("雷电实例索引", self.ld_index.value()))
-        if mode == MODE_MUMU and self.mumu_index.value() != int(
-                self._original.get("MuMu实例索引") or 0):
-            out.append(("MuMu实例索引", self.mumu_index.value()))
-        serial_text = normalize_serial_value(self.serial.currentText())
-        if serial_text and serial_text != normalize_serial_value(
-                self._original.get("串口") or ""):
-            out.append(("串口", serial_text))
+
+        family = self._emulator_family()
+        if family == "ld":
+            value = self.ld_index.value()
+            if value != int(self._original.get("雷电实例索引") or 0):
+                out.append(("雷电实例索引", value))
+        elif family == "mumu":
+            value = self.mumu_index.value()
+            if value != int(self._original.get("MuMu实例索引") or 0):
+                out.append(("MuMu实例索引", value))
+
+        # 标准 LD/MuMu 的串口是运行时解析结果，不提交/不覆盖；
+        # 只有其他/手动模式才保存串口。
+        if self._serial_is_manual():
+            serial_text = normalize_serial_value(self.serial.currentText())
+            if serial_text and serial_text != normalize_serial_value(
+                    self._original.get("串口") or ""):
+                out.append(("串口", serial_text))
+
         if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
             out.append(("扫描间隔", self.scan_interval.value()))
         finish_action = str(self.finish_action.currentData() or "none")

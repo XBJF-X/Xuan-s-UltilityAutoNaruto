@@ -342,6 +342,19 @@ def resolve_target(config, bindings: list[EmulatorBinding] | None = None,
     if family == KIND_OTHER:
         return target
 
+    # 显式类型优先于截图模式，但二者必须一致：否则会出现“按雷电索引解析串口、
+    # 却用 MuMu 截图 DLL”的混合状态。旧配置 type=0 由截图模式推断，不做此检查。
+    explicit = _as_int(config.get_config("模拟器类型", 0))
+    mode = _as_int(config.get_config("截图模式", 0))
+    expected_mode = {KIND_LD: 4, KIND_MUMU: 3}.get(family)
+    if explicit in (1, 2) and expected_mode is not None and mode != expected_mode:
+        target.conflict = (
+            f"模拟器类型={target.family_label}，但截图模式={mode}；"
+            f"{target.family_label} 必须使用截图模式 {expected_mode}。"
+            "请重新选择模拟器类型并在配置页保存")
+        target.actual_serial = configured or expected
+        return target
+
     if bindings is None:
         bindings = discover_bindings()
         target.all_bindings = list(bindings)

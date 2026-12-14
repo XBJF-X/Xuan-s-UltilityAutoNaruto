@@ -186,6 +186,59 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_explicit_type_uses_index_and_disables_manual_serial(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 1})
+        page = self._make(payload)
+        try:
+            self.assertFalse(page.serial.isEnabled(),
+                             "雷电类型应由实例索引自动解析串口")
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertEqual(page.screen_mode.currentData(), 4)
+            self.assertFalse(page.screen_mode.isEnabled())
+            page.emulator_type.setCurrentIndex(page.emulator_type.findData(2))
+            self.assertEqual(page.screen_mode.currentData(), 3)
+            self.assertTrue(page.mumu_index.isVisibleTo(page))
+            self.assertFalse(page.ld_index.isVisibleTo(page))
+            self.assertIn("自动解析", page.serial_auto.text())
+        finally:
+            page.deleteLater()
+
+    def test_other_type_requires_manual_serial(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 3})
+        page = self._make(payload)
+        try:
+            self.assertTrue(page.serial.isEnabled())
+            self.assertTrue(page.serial_pick.isVisibleTo(page))
+            self.assertFalse(page.ld_index.isVisibleTo(page))
+            self.assertFalse(page.mumu_index.isVisibleTo(page))
+            class _Http:
+                def put(self, *_a, **_k):
+                    return None
+
+                def get(self, *_a, **_k):
+                    return None
+
+            page._http = _Http()
+            page.serial.setCurrentText("")
+            page._on_save()
+            self.assertIn("必须填写串口", page.hint.text())
+        finally:
+            page.deleteLater()
+
+    def test_auto_type_does_not_submit_stale_serial(self):
+        page = self._make()
+        try:
+            # type=0 + 截图模式=4 → 自动 LD，串口不应被提交
+            page.serial.setCurrentText("emulator-5599")
+            changes = dict(page.changes())
+            self.assertNotIn("串口", changes)
+        finally:
+            page.deleteLater()
+
     def test_switch_mode_hides_irrelevant_index_in_changes(self):
         """切到 LD 时，MuMu 索引的改动不该被提交。"""
         page = self._make()

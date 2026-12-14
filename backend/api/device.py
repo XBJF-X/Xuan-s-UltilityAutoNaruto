@@ -362,6 +362,31 @@ def check_environment(config_id: str):
     return result
 
 
+@router.get("/{config_id}/emulator-target")
+def get_emulator_target(config_id: str):
+    """返回配置对应的模拟器身份解析结果（配置页显示自动串口/冲突用）。
+
+    只读、不启动模拟器；工具不可用时返回弱校验结果。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    target = _resolved_target(cfg)
+    return {
+        "ok": not bool(target.conflict),
+        "family": target.family,
+        "family_label": target.family_label,
+        "instance_index": target.index,
+        "configured_serial": target.configured_serial,
+        "expected_serial": target.expected_serial,
+        "actual_serial": target.actual_serial,
+        "running": target.running,
+        "verified": target.verified,
+        "conflict": target.conflict,
+        "note": target.note,
+    }
+
+
 @router.get("/{config_id}/runtime-state")
 def get_runtime_state(config_id: str):
     """模拟器/游戏当前是否已经在跑（卡片右键菜单的门禁用）。
