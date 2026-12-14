@@ -305,6 +305,21 @@ class TimeHookTest(unittest.TestCase):
         self.assertEqual(task.on_delay(THU_1400, timedelta(hours=1)),
                          THU_1400 + timedelta(hours=1))
 
+    def test_xinyue_completion_before_day_reset_goes_next_week(self):
+        """周一 0 点窗口任务在 05:01 日界前完成，不能排回本周一 0 点。
+
+        现场：Xuan 周日启动跨周存活；周一 00:09 执行完心悦俱乐部后，
+        next_execute 一直写成本周一 00:00，导致反复进入执行队列。
+        """
+        task = make_task("心悦俱乐部")
+        now = datetime(2026, 9, 14, 0, 9, tzinfo=TZ)
+        self.assertEqual(task.on_complete(now),
+                         datetime(2026, 9, 21, 0, 0, tzinfo=TZ))
+        self.assertEqual(task.on_complete(datetime(2026, 9, 14, 3, 0, tzinfo=TZ)),
+                         datetime(2026, 9, 21, 0, 0, tzinfo=TZ))
+        self.assertEqual(task.on_complete(datetime(2026, 9, 14, 6, 0, tzinfo=TZ)),
+                         datetime(2026, 9, 21, 0, 0, tzinfo=TZ))
+
     def test_skip_window_flags(self):
         """force_execute_now（立即执行/被激活）与 ignore_time_window（预设顺序执行）都跳过窗口校验"""
         task = make_task("修行之路")

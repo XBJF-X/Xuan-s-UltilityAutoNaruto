@@ -52,6 +52,14 @@ try:
         os.environ.get("XUAN_OCR_WORKER_IDLE_SECONDS", "180")))
 except (TypeError, ValueError):
     IDLE_STOP_SECONDS = 180.0
+#: 有调度器在跑时延长空闲阈值：任务 OCR 往往隔几分钟一次，180s 会导致
+#: “空闲退出→下一次 OCR 又启动”的频繁抖动；调度器停止后仍按 180s/释放流程回收。
+try:
+    ACTIVE_SCHEDULER_IDLE_STOP_SECONDS = max(
+        IDLE_STOP_SECONDS,
+        float(os.environ.get("XUAN_OCR_WORKER_ACTIVE_IDLE_SECONDS", "900")))
+except (TypeError, ValueError):
+    ACTIVE_SCHEDULER_IDLE_STOP_SECONDS = max(IDLE_STOP_SECONDS, 900.0)
 IDLE_CHECK_INTERVAL = 15.0
 
 
@@ -172,7 +180,7 @@ class OcrWorkerClient:
             last_exc: Optional[BaseException] = None
             for attempt in range(2):        # 首次 + 重启后重试 1 次
                 try:
-                    if not self._ensure_started_locked(switch):
+                    if not self._ensure_started_locked(switch, reason="ocr"):
                         break
                     result = self._call_locked(image, box, image_size, raw_json)
                     self._start_failures = 0      # 一次成功即证明 worker 健康
@@ -200,7 +208,7 @@ class OcrWorkerClient:
             if switch == "off" or self._circuit:
                 return False
             try:
-                started = bool(self._ensure_started_locked(switch))
+                started = bool(self._ensure_started_locked(switch, reason="prewarm"))
             except Exception as e:      # 预热绝不抛给调用方
                 logger.debug("预热 OCR 子进程失败（忽略）: %s", e)
                 return False
@@ -248,7 +256,7 @@ class OcrWorkerClient:
         cmds.append(sys.executable)
         return cmds
 
-    def _ensure_started_locked(self, switch: str) -> bool:
+    def _ensure_started_locked(self, switch: str, reason: str = "ocr") -> bool:
         if self._proc is not None and self._proc.poll() is None and self._conn is not None:
             return True
         self._teardown_locked()
@@ -309,8 +317,9 @@ class OcrWorkerClient:
                     "ocr:init",
                     f"worker=ocr_worker pid={self._pid} exe={Path(exe).name} "
                     f"engine={handshake.get('engine', 'auto')}")
-                logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s",
-                            self._pid, handshake.get("port"), Path(exe).name)
+                logger.info("OCR 子进程已就绪 pid=%d port=%s exe=%s 触发=%s",
+                            self._pid, handshake.get("port"), Path(exe).name,
+                            "OCR识别" if reason == "ocr" else "预热")
                 self._ensure_idle_guard_locked()
                 return True
             except Exception as e:
@@ -347,17 +356,34 @@ class OcrWorkerClient:
             except Exception as e:
                 logger.debug("OCR 子进程空闲回收检查失败（忽略）: %s", e)
 
+    def _idle_stop_threshold(self) -> float:
+        """调度器在跑时给更长的空闲阈值，避免任务间隔 3~5 分钟就反复启停。
+
+        没有调度器（资源页临时 OCR 等）仍按短阈值回收；调度器停止后
+        ocr_runtime 的释放流程会在宽限期后直接回收 worker。
+        """
+        try:
+            from backend.runtime import ocr_runtime
+            if ocr_runtime.has_running_scheduler():
+                return ACTIVE_SCHEDULER_IDLE_STOP_SECONDS
+        except Exception as e:
+            logger.debug("读取 OCR 活跃调度器状态失败（按短阈值）: %s", e)
+        return IDLE_STOP_SECONDS
+
     def _maybe_stop_idle_worker(self) -> bool:
         """worker 长时间无 OCR 调用时停止它，释放约 260MB。"""
+        # 阈值判断涉及 ocr_runtime 的锁，放在 client 锁外，避免锁顺序交叉。
+        threshold = self._idle_stop_threshold()
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 return False
             idle = time.monotonic() - self._last_activity
-            if idle < IDLE_STOP_SECONDS:
+            if idle < threshold:
                 return False
-            logger.info("OCR 子进程已空闲 %.0fs（阈值 %.0fs），自动停止释放内存",
-                        idle, IDLE_STOP_SECONDS)
+            logger.info(
+                "OCR 子进程已空闲 %.0fs（阈值 %.0fs），自动停止释放内存；"
+                "下次 OCR 调用会按需重启", idle, threshold)
             return bool(self._teardown_locked(wait=1.0, graceful=True))
 
     def _note_start_failure(self) -> None:

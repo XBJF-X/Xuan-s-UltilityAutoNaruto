@@ -246,6 +246,10 @@ class PrewarmTest(unittest.TestCase):
 class IdleStopTest(unittest.TestCase):
     """worker 空闲自动停止：任务间长等待时释放约 260MB。"""
 
+    def setUp(self):
+        from backend.runtime import ocr_runtime
+        ocr_runtime.reset_for_tests()
+
     def _client(self):
         client = owc.OcrWorkerClient()
         client._proc = SimpleNamespace(poll=lambda: None)
@@ -260,6 +264,23 @@ class IdleStopTest(unittest.TestCase):
                                side_effect=lambda **kw: stopped.append(kw) or True):
             self.assertTrue(client._maybe_stop_idle_worker())
         self.assertEqual(len(stopped), 1)
+
+    def test_running_scheduler_uses_longer_idle_threshold(self):
+        from backend.runtime import ocr_runtime
+
+        client = self._client()
+        client._last_activity = time.monotonic() - (owc.IDLE_STOP_SECONDS + 1)
+        with mock.patch.object(ocr_runtime, "has_running_scheduler",
+                               return_value=True), \
+                mock.patch.object(client, "_teardown_locked",
+                                  side_effect=lambda **kw: True) as teardown:
+            self.assertFalse(client._maybe_stop_idle_worker(),
+                             "调度器在跑时 180s 不应触发回收（避免 3 分钟一次重启）")
+            teardown.assert_not_called()
+            client._last_activity = time.monotonic() - (
+                owc.ACTIVE_SCHEDULER_IDLE_STOP_SECONDS + 1)
+            self.assertTrue(client._maybe_stop_idle_worker())
+            self.assertEqual(teardown.call_count, 1)
 
     def test_recent_activity_keeps_worker(self):
         client = self._client()
