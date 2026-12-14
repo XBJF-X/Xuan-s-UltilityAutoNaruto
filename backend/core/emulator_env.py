@@ -143,9 +143,29 @@ class LdInstanceInfo:
 
 
 def parse_mumu_info(output: str) -> MumuInstanceInfo:
-    """解析 `MuMuManager info -v` 输出（state / ScreenWidth / ScreenHeight）"""
+    """解析 `MuMuManager info -v` 输出（兼容 JSON 与旧文本格式）。
+
+    新版 MuMu（6.x）输出 JSON，运行状态字段是
+    ``is_android_started`` / ``is_process_started``，而不是旧文本的
+    ``state=Running``；旧解析只看文本标记会把运行中的实例误判为未运行。
+    """
     info = MumuInstanceInfo()
-    text = output or ""
+    text = str(output or "")
+    # 1) 新版 JSON 输出
+    try:
+        import json
+        data = json.loads(text)
+        if isinstance(data, dict):
+            info.running = bool(data.get("is_android_started")
+                                or data.get("is_process_started"))
+            width = data.get("ScreenWidth") or data.get("screen_width")
+            height = data.get("ScreenHeight") or data.get("screen_height")
+            if width and height:
+                info.resolution = (int(width), int(height))
+            return info
+    except Exception:
+        pass
+    # 2) 旧文本输出
     info.running = any(marker in text for marker in MUMU_RUNNING_MARKERS)
     width = re.search(r"ScreenWidth=(\d+)", text)
     height = re.search(r"ScreenHeight=(\d+)", text)

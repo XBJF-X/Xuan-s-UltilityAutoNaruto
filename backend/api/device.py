@@ -376,18 +376,28 @@ def get_runtime_state(config_id: str):
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     serial = _config_serial(cfg)
-    # MuMu 端口被占会自动 +1：adbd 里查不到配置端口时，若 +1 在线就按 +1 判断，
-    # 否则门禁会一直说"模拟器未启动"（T5 的连带修复）。
+    target = None
+    conflict = ""
+    verified = False
+    family = ""
+    instance_index = 0
+    # V19：不能只看"配置串口在 adb 里"就认为目标模拟器已就绪。
+    # 串口可能属于另一台 MuMu/雷电实例（MuMu 端口被占会 +1），必须按
+    # 终端管理器 + VM LISTEN 端口解析实际归属。
     try:
-        from backend.core.legacy.Control.adb_bootstrap import (
-            adb_device_states, resolve_serial,
-        )
+        from backend.core.emulator_ports import resolve_target
 
-        resolved, _note = resolve_serial(serial, adb_device_states(), logger=logger)
-        if resolved:
-            serial = resolved
+        target = resolve_target(cfg)
+        family = target.family
+        instance_index = target.index
+        conflict = target.conflict
+        verified = target.verified
+        if target.actual_serial:
+            serial = target.actual_serial
+        if conflict:
+            logger.warning("运行状态门禁：%s", conflict)
     except Exception as e:
-        logger.debug("运行状态查询的串口自增修正跳过: %s", e)
+        logger.debug("运行状态查询的实例归属解析跳过: %s", e)
     from backend.runtime.adb_env import build_adb_command
 
     def _adb(*args) -> tuple[bool, str]:
@@ -408,7 +418,9 @@ def get_runtime_state(config_id: str):
     emulator = False
     game = False
     detail = ""
-    if serial:
+    if conflict:
+        detail = conflict
+    elif serial:
         ok, serials = _adb("devices")
         if ok:
             lines = [line.strip() for line in serials.splitlines()[1:] if line.strip()]
@@ -425,7 +437,16 @@ def get_runtime_state(config_id: str):
     if emulator:
         ok, out = _adb("shell", "pidof", "com.tencent.KiHan")
         game = bool(ok and str(out).strip())
-    return {"emulator": emulator, "game": game, "serial": serial, "detail": detail}
+    return {
+        "emulator": emulator,
+        "game": game,
+        "serial": serial,
+        "detail": detail,
+        "family": family,
+        "instance_index": instance_index,
+        "verified": verified,
+        "conflict": conflict,
+    }
 
 
 @router.get("/{config_id}/serial-list", response_model=SerialListResponse)
@@ -566,14 +587,35 @@ def _emulator(config_id: str):
 
 @router.post("/{config_id}/emulator/start")
 def start_emulator(config_id: str):
-    ok, message = _emulator(config_id).start()
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    target = _resolved_target(cfg)
+    if target.conflict:
+        raise HTTPException(status_code=409, detail=target.conflict)
+    controller = _emulator(config_id)
+    if target.running:
+        return {"ok": True, "action": "emulator.start",
+                "message": f"{target.family_label} 实例 {target.index} 已在运行"
+                           f"（串口 {target.actual_serial}）"}
+    ok, message = controller.start()
     if not ok:
         raise HTTPException(status_code=500, detail=f"启动模拟器失败：{message}")
-    return {"ok": True, "action": "emulator.start", "message": message}
+    return {"ok": True, "action": "emulator.start", "message": message,
+            "expected_serial": target.expected_serial}
 
 
 @router.post("/{config_id}/emulator/stop")
 def stop_emulator(config_id: str):
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    target = _resolved_target(cfg)
+    if target.conflict:
+        raise HTTPException(status_code=409, detail=target.conflict)
+    if not target.running:
+        return {"ok": True, "action": "emulator.stop",
+                "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
     ok, message = _emulator(config_id).stop()
     if not ok:
         raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
@@ -584,11 +626,47 @@ def _config_serial(cfg) -> str:
     return str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
 
 
-def _launch_game(cfg) -> tuple[bool, str]:
+def _resolved_target(cfg):
+    """配置 → 模拟器实例解析（冲突/偏移都在这里统一处理）。"""
+    from backend.core.emulator_ports import resolve_target
+
+    return resolve_target(cfg)
+
+
+def _serial_has_game(serial: str) -> bool:
+    """目标串口上是否安装了火影（失败时返回 False，由调用方给可操作提示）。"""
+    if not serial:
+        return False
+    from backend.runtime.adb_env import build_adb_command
+
+    cmd = build_adb_command("shell", "pm", "list", "packages",
+                            "com.tencent.KiHan")
+    if not cmd:
+        return False
+    cmd = [cmd[0], "-s", serial, *cmd[1:]]
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=12,
+                              encoding="utf-8", errors="ignore")
+        return done.returncode == 0 and "com.tencent.KiHan" in (done.stdout or "")
+    except Exception:
+        return False
+
+
+def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
     """用 adb 直接拉起游戏（不依赖 MiniTouch 是否初始化）。"""
     from backend.runtime.adb_env import build_adb_command
 
-    serial = _config_serial(cfg)
+    target = _resolved_target(cfg)
+    if target.conflict:
+        return False, target.conflict
+    serial = serial or target.usable_serial or _config_serial(cfg)
+    if not serial:
+        return False, "未解析到可用的模拟器串口"
+    if not _serial_has_game(serial):
+        return False, (
+            f"串口 {serial} 上没有检测到火影（com.tencent.KiHan）；"
+            f"请先在 {target.family_label} 实例 {target.index} 安装/更新火影，"
+            f"或确认配置的模拟器类型/实例索引/串口是否一致")
     # 注意：build_adb_command 是**变参**（`*args`）。传列表会拼出
     # `[adb, ["shell", ...]]`，subprocess 直接报
     # "expected str, bytes or os.PathLike object, not list"（M3 真机踩过）。
@@ -652,10 +730,16 @@ def _run_launch_chain(config_id: str) -> None:
 
         emulator = EmulatorController.from_config(cfg)
         serial = _config_serial(cfg)
+        target = _resolved_target(cfg)
+        if target.conflict:
+            _launch_update(config_id, phase="error", ok=False,
+                           message=target.conflict)
+            return
 
         _launch_update(config_id, phase="emulator", ok=None,
-                       message=f"检查模拟器连接…（{emulator.describe()}）")
-        if not emulator.is_running():
+                       message=f"检查模拟器连接…（{emulator.describe()}；"
+                               f"期望串口 {target.expected_serial or serial}）")
+        if not target.running:
             _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
             ok, message = emulator.start()
             if not ok:
@@ -669,12 +753,21 @@ def _run_launch_chain(config_id: str) -> None:
         _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
+        next_resolve = 0.0
         while time.time() < deadline:
             serials = EmulatorController.adb_serials()
-            if serial:
-                ready = serial in serials
-            else:
-                ready = bool(serials)
+            # 启动过程中重新解析实例归属：MuMu 端口被占会自动 +1，
+            # 不能一直等配置里那个已经不属于目标实例的 serial。
+            if time.time() >= next_resolve:
+                resolved = _resolved_target(cfg)
+                if resolved.conflict:
+                    _launch_update(config_id, phase="error", ok=False,
+                                   message=resolved.conflict)
+                    return
+                if resolved.actual_serial:
+                    serial = resolved.actual_serial
+                next_resolve = time.time() + 1.0
+            ready = serial in serials if serial else bool(serials)
             if ready:
                 break
             time.sleep(1.0)
@@ -684,8 +777,16 @@ def _run_launch_chain(config_id: str) -> None:
                                    f"串口 {serial or '未配置'} 未出现在 adb devices 里")
             return
 
-        _launch_update(config_id, phase="game", message="启动火影…")
-        ok, message = _launch_game(cfg)
+        # 启动后重新解析：MuMu 端口可能因占用自动 +1，必须用真实归属串口
+        target = _resolved_target(cfg)
+        if target.conflict:
+            _launch_update(config_id, phase="error", ok=False,
+                           message=target.conflict)
+            return
+        serial = target.actual_serial or serial
+        _launch_update(config_id, phase="game",
+                       message=f"启动火影…（串口 {serial or '未配置'}）")
+        ok, message = _launch_game(cfg, serial=serial)
         if not ok:
             _launch_update(config_id, phase="error", ok=False, message=message)
             return

@@ -236,12 +236,25 @@ class LaunchGameArgvTest(unittest.TestCase):
             def get_config(self, key, default=None):
                 return "127.0.0.1:5555" if key == "串口" else default
 
+        class _Target:
+            conflict = ""
+            note = ""
+            family_label = "其它"
+            index = 0
+            usable_serial = "127.0.0.1:5555"
+
         orig = device_api.subprocess.run
+        orig_target = device_api._resolved_target
+        orig_has_game = device_api._serial_has_game
         device_api.subprocess.run = _fake_run
+        device_api._resolved_target = lambda cfg: _Target()
+        device_api._serial_has_game = lambda serial: True
         try:
             ok, message = device_api._launch_game(_Cfg())
         finally:
             device_api.subprocess.run = orig
+            device_api._resolved_target = orig_target
+            device_api._serial_has_game = orig_has_game
         self.assertTrue(ok, message)
         cmd = captured["cmd"]
         self.assertIsInstance(cmd, list)
@@ -274,11 +287,13 @@ class LaunchChainTest(unittest.TestCase):
         self.ctl_cls = EmulatorController
         self.api._LAUNCH_STATE.clear()
         self._orig = (EmulatorController.from_config, EmulatorController.adb_serials,
-                      device_api._launch_game, device_api.config_service.get_config)
+                      device_api._launch_game, device_api._resolved_target,
+                      device_api.config_service.get_config)
 
     def tearDown(self):
         (self.ctl_cls.from_config, self.ctl_cls.adb_serials,
-         self.api._launch_game, self.api.config_service.get_config) = self._orig
+         self.api._launch_game, self.api._resolved_target,
+         self.api.config_service.get_config) = self._orig
         self.api._LAUNCH_STATE.clear()
 
     def _stub(self, serials, emulator_ok=True, emulator_err="启动失败",
@@ -310,9 +325,22 @@ class LaunchChainTest(unittest.TestCase):
                 return ["127.0.0.1:5555"]
             return list(serials)
 
+        class _Target:
+            conflict = ""
+            note = ""
+            family_label = "ld"
+            index = 0
+            expected_serial = "127.0.0.1:5555"
+            actual_serial = "127.0.0.1:5555"
+            @property
+            def running(self):
+                return running_first or state["started"] or (
+                    "127.0.0.1:5555" in serials)
+
         self.ctl_cls.from_config = classmethod(lambda cls, cfg: _FakeCtl())
         self.ctl_cls.adb_serials = staticmethod(_serials)
-        self.api._launch_game = lambda cfg: game
+        self.api._resolved_target = lambda cfg: _Target()
+        self.api._launch_game = lambda cfg, serial="": game
         self.api.config_service.get_config = lambda cid: _Cfg()
         return calls
 
@@ -346,6 +374,26 @@ class LaunchChainTest(unittest.TestCase):
         state = self.api._launch_snapshot("Config_1")
         self.assertEqual(state["phase"], "error")
         self.assertIn("未找到模拟器控制台程序", state["message"])
+
+    def test_serial_conflict_aborts_before_starting_emulator(self):
+        calls = self._stub(["127.0.0.1:5555"])
+
+        class _ConflictTarget:
+            conflict = "串口 5556 属于 MuMu 实例 1，但配置要求雷电实例 1"
+            note = ""
+            family_label = "雷电"
+            index = 1
+            expected_serial = "emulator-5556"
+            actual_serial = "emulator-5556"
+            running = False
+            usable_serial = ""
+
+        self.api._resolved_target = lambda cfg: _ConflictTarget()
+        self.api._run_launch_chain("Config_1")
+        state = self.api._launch_snapshot("Config_1")
+        self.assertEqual(state["phase"], "error")
+        self.assertIn("MuMu", state["message"])
+        self.assertEqual(calls["start"], 0, "归属冲突时不能启动模拟器")
 
     def test_status_defaults(self):
         state = self.api._launch_snapshot("Config_unknown")

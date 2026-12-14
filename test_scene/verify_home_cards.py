@@ -175,6 +175,19 @@ class CardSelectionTest(unittest.TestCase):
         start = next(item for item in items if item[0] == "启动调度器")
         self.assertTrue(start[1], "普通动作在多选时应保持可用")
 
+    def test_launch_error_does_not_permanently_grey_start_actions(self):
+        """一键启动返回 error 后，右键启动类动作必须恢复可点。
+
+        历史 bug：_launch_busy 只把 done/failed 当终态，后端 error 会让
+        launch_phase 永远停在 error → 除"关闭模拟器"外全部置灰。
+        """
+        card = self.view.model().cards()[0]
+        self.window._store.ui_state(card.id).launch_phase = "error"
+        items = {text: enabled for text, enabled, _tip in _menu_items(self.view, 0)}
+        for text in ("启动模拟器", "一键启动（模拟器+火影+调度）"):
+            self.assertTrue(items.get(text, False), f"{text} 不应被 error 终态置灰")
+        self.assertTrue(items.get("关闭模拟器", False))
+
     def test_single_input_actions_disabled_for_multi_select(self):
         selection = self.view.selectionModel()
         selection.select(self._index(0), QItemSelectionModel.SelectionFlag.Select)

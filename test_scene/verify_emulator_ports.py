@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""模拟器实例/串口归属解析回归（MuMu +2 / 端口 +1，LD 不改端口）。"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.core.emulator_env import (  # noqa: E402
+    KIND_LD, KIND_MUMU, MumuInstanceInfo, LdInstanceInfo, parse_mumu_info,
+)
+from backend.core.emulator_ports import (  # noqa: E402
+    EmulatorBinding, _process_bindings, expected_serial, resolve_target,
+)
+
+
+class _Cfg:
+    def __init__(self, **values):
+        self.values = values
+
+    def get_config(self, key, default=None):
+        return self.values.get(key, default)
+
+
+class _Conn:
+    def __init__(self, pid, port):
+        self.status = "LISTEN"
+        self.pid = pid
+        self.laddr = type("L", (), {"port": port})()
+
+
+class EmulatorResolverTest(unittest.TestCase):
+    def test_expected_serial(self):
+        self.assertEqual(expected_serial(KIND_LD, 0), "emulator-5554")
+        self.assertEqual(expected_serial(KIND_LD, 1), "emulator-5556")
+        self.assertEqual(expected_serial(KIND_MUMU, 2), "emulator-5558")
+
+    def test_ld_target_occupied_by_mumu_is_conflict(self):
+        bindings = [
+            EmulatorBinding(KIND_MUMU, 1, "emulator-5556"),
+            EmulatorBinding(KIND_LD, 3, "emulator-5560"),
+        ]
+        cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 1, "串口": "emulator-5556"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5556": "device"})
+        self.assertTrue(target.conflict)
+        self.assertIn("MuMu", target.conflict)
+        self.assertIn("5556", target.conflict)
+        self.assertFalse(target.running)
+        self.assertEqual(target.usable_serial, "")
+
+    def test_configured_serial_owner_is_reported_before_expected(self):
+        bindings = [
+            EmulatorBinding(KIND_MUMU, 1, "emulator-5556"),
+            EmulatorBinding(KIND_LD, 3, "emulator-5560"),
+        ]
+        cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 1, "串口": "emulator-5560"})
+        target = resolve_target(cfg, bindings=bindings, states={})
+        self.assertTrue(target.conflict)
+        self.assertIn("5560", target.conflict)
+        self.assertIn("雷电", target.conflict)
+
+    def test_ld_target_verified(self):
+        bindings = [EmulatorBinding(KIND_LD, 3, "emulator-5560", source="process")]
+        cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 3, "串口": "emulator-5560"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5560": "device"})
+        self.assertFalse(target.conflict)
+        self.assertTrue(target.running)
+        self.assertTrue(target.verified)
+        self.assertEqual(target.actual_serial, "emulator-5560")
+
+    def test_mumu_shifted_port_uses_actual_serial(self):
+        # MuMu 实例 1 预期 5556；端口被占后实际是 5555（host 5556）
+        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5555",
+                                    source="process")]
+        cfg = _Cfg(**{"截图模式": 3, "MuMu实例索引": 1, "串口": "emulator-5556"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5555": "device"})
+        self.assertFalse(target.conflict)
+        self.assertTrue(target.running)
+        self.assertEqual(target.actual_serial, "emulator-5555")
+        self.assertTrue(target.note)
+
+    def test_unknown_owner_still_allows_serial_online(self):
+        cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 1, "串口": "emulator-5556"})
+        target = resolve_target(cfg, bindings=[], states={"emulator-5556": "device"})
+        self.assertFalse(target.conflict)
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+
+    def test_process_ports_form_bindings(self):
+        processes = [{
+            "pid": 123,
+            "name": "MuMuVMMHeadless.exe",
+            "cmdline": ["...", "--comment", "MuMuPlayer-12.0-1"],
+        }]
+        connections = [_Conn(123, 5557)]
+        bindings = _process_bindings(processes, connections)
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0].family, KIND_MUMU)
+        self.assertEqual(bindings[0].index, 1)
+        self.assertEqual(bindings[0].serial, "emulator-5556")
+
+
+class ManagerParseTest(unittest.TestCase):
+    def test_mumu_json_running_state(self):
+        text = '{"is_android_started": true, "is_process_started": true}'
+        self.assertTrue(parse_mumu_info(text).running)
+        text2 = '{"is_android_started": false, "is_process_started": false}'
+        self.assertFalse(parse_mumu_info(text2).running)
+
+    def test_mumu_old_text_running_state(self):
+        self.assertTrue(parse_mumu_info("state=Running").running)
+        self.assertFalse(parse_mumu_info("state=Stopped").running)
+
+    def test_ld_manager_running_flag(self):
+        self.assertTrue(LdInstanceInfo(index=1, sysboot="1").running)
+        self.assertFalse(LdInstanceInfo(index=1, sysboot="0").running)
+        self.assertTrue(MumuInstanceInfo(running=True).running)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

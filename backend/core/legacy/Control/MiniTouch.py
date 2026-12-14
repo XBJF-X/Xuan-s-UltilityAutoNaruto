@@ -140,6 +140,22 @@ class MiniTouch(Control):
             validate_serial_format,
         )
 
+        # 先按模拟器实例身份解析目标串口，不能用"配置串口恰好在线"就开控制：
+        # 否则 MuMu 端口 +1 时控制信号会发到雷电/另一个 MuMu 实例上。
+        try:
+            from backend.core.emulator_ports import resolve_target
+
+            target = resolve_target(self.config)
+            if target.conflict:
+                raise MiniTouchInitError(
+                    "串口归属检查", self.serial, RuntimeError(target.conflict))
+            if target.actual_serial:
+                self.serial = target.actual_serial
+        except MiniTouchInitError:
+            raise
+        except Exception as e:
+            self.logger.debug("模拟器实例归属解析跳过（按配置串口继续）: %s", e)
+
         format_ok, format_hint = validate_serial_format(self.serial)
         if not format_ok:
             raise InvalidSerialError(format_hint)
@@ -212,10 +228,23 @@ class MiniTouch(Control):
         raise RuntimeError("MiniTouch 初始化失败：重试流程未产生异常，请检查 adb 与模拟器状态")
 
     def _resolve_serial_if_needed(self) -> None:
-        """MuMu 端口自增自动修正：配置的偶数端口不在线、而 +1 在线就改用 +1。
+        """按实例归属解析实际串口；解析不可用时回退旧的 "在线 +1" 逻辑。"""
+        try:
+            from backend.core.emulator_ports import resolve_target
 
-        只在初始化阶段做（每次尝试前一次），失败/无变化时静默保持原值。
-        """
+            target = resolve_target(self.config)
+            if target.conflict:
+                self.logger.error("串口归属冲突：%s", target.conflict)
+                return
+            if target.actual_serial and target.actual_serial != self.serial:
+                self.logger.warning(
+                    "配置串口 %s 与实例实际串口不一致，已改用 %s（%s）",
+                    self.serial, target.actual_serial,
+                    target.note or "按终端管理器解析")
+                self.serial = target.actual_serial
+                return
+        except Exception as e:
+            self.logger.debug("模拟器实例归属解析跳过，回退串口 +1 探测: %s", e)
         try:
             from backend.core.legacy.Control.adb_bootstrap import resolve_serial
 

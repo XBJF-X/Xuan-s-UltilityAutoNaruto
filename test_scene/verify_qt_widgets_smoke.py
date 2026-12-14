@@ -1381,6 +1381,10 @@ class Round11FeedbackTest(unittest.TestCase):
                 enabled, reason = window._card_action_gate(card, action)
                 self.assertFalse(enabled, action)
                 self.assertIn("一键启动", reason)
+            window._store.ui_state(card.id).launch_phase = "error"
+            for action in ("start", "emu_start", "game_start", "launch_chain"):
+                self.assertTrue(window._card_action_gate(card, action)[0],
+                                f"error 是终态，{action} 不能永久置灰")
             window._store.ui_state(card.id).launch_phase = "done"
             self.assertTrue(window._card_action_gate(card, "start")[0])
 

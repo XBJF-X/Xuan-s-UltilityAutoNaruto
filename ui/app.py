@@ -583,12 +583,15 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(600, self._load_configs)
 
     # ---- 启动门禁（模拟器 / 火影 / 一键启动排他）----
+    #: 一键启动的终态。后端 phase 是 "error" 而不是 "failed"；若只把
+    #: failed 当终态，一次启动失败会让 launch_phase 永远停在 error，
+    #: 右键菜单所有启动项被判定为"一键启动进行中"而全部置灰。
+    _LAUNCH_TERMINAL_PHASES = {"done", "error", "failed", "timeout"}
+
     def _launch_busy(self, config_id: str) -> bool:
         """一键启动是否还在跑（进行中就禁止再点其它启动）。"""
         phase = str(self._ui_get(config_id, "launch_phase", "") or "")
-        if phase in ("", "done", "failed"):
-            return False
-        return True
+        return bool(phase) and phase not in self._LAUNCH_TERMINAL_PHASES
 
     def _card_action_gate(self, card, action: str) -> tuple[bool, str]:
         """右键菜单门禁：返回 (是否可点, 置灰原因)。"""
@@ -597,6 +600,8 @@ class MainWindow(QMainWindow):
         if action in ("start", "run_once"):
             state = self._ui_get(card.id, "runtime_state", {}) or {}
             if state:
+                if state.get("conflict"):
+                    return False, str(state.get("conflict"))
                 if not state.get("emulator", True):
                     return False, "模拟器未启动：请先「启动模拟器」或「一键启动」"
                 if not state.get("game", True):
@@ -617,6 +622,10 @@ class MainWindow(QMainWindow):
         if not action:
             return                               # 只是刷新状态（菜单门禁用）
         state = self._store.ui_state(config_id).runtime_state
+        if state.get("conflict"):
+            self.toast(str(state.get("conflict")), "error", 8000)
+            self._status(f"{config_id}：{state.get('conflict')}")
+            return
         if not state.get("emulator"):
             self.toast("模拟器未启动：请先「启动模拟器」或直接「一键启动」", "error", 6000)
             self._status(f"{config_id}：模拟器未启动，已取消启动调度器")
@@ -1414,7 +1423,7 @@ class MainWindow(QMainWindow):
         """
         if self._http is None:
             return
-        if self._ui_get(config_id, "launch_phase", "") in ("done", "error"):
+        if self._ui_get(config_id, "launch_phase", "") in self._LAUNCH_TERMINAL_PHASES:
             return
         if attempt > 90:
             self._status(f"{config_id}：一键启动超时")

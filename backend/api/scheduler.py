@@ -199,6 +199,23 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         errors.append(format_hint)
         return errors, warnings
 
+    # 先解析"配置实例 → 真实 adb 串口"。必须阻止串口归属冲突：
+    # 例如配置要求雷电实例 1（5556），但 5556 实际属于 MuMu 实例 1；
+    # 仅凭 adb devices 里存在 5556 就启动，控制信号会打到另一台模拟器。
+    try:
+        from backend.core.emulator_ports import resolve_target
+
+        target = resolve_target(cfg)
+        if target.conflict:
+            errors.append(target.conflict)
+            return errors, warnings
+        if target.note:
+            warnings.append(target.note)
+        if target.actual_serial:
+            serial = target.actual_serial
+    except Exception as e:
+        _logger.debug(f"模拟器实例归属解析失败（继续按配置串口预检）: {e}")
+
     # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
     for other_id, other in scheduler_manager.items():
         if other_id == cfg.config_path.stem or not getattr(other, "running", False):
@@ -340,6 +357,16 @@ def precheck_scheduler(config_id: str):
     # 真正启动时 Manager.start_scheduler 还会原子复查一次。
     try:
         serial_text = str(cfg.get_config("串口", "") or "")
+        try:
+            from backend.core.emulator_ports import resolve_target
+
+            target = resolve_target(cfg)
+            if target.conflict:
+                serial_errors.append(target.conflict)
+            elif target.actual_serial:
+                serial_text = target.actual_serial
+        except Exception as e:
+            warnings.append(f"模拟器实例归属解析失败（按配置串口检查）: {e}")
         conflict = scheduler_manager.check_serial_conflict(config_id, serial_text)
         if conflict is not None:
             serial_errors.append(conflict.as_detail())
