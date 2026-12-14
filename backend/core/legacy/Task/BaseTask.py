@@ -1492,54 +1492,15 @@ class BaseTask(DefaultTransitionHandlers):
     def get_cycle_execute_time(self,
                                dt: datetime.datetime,
                                completed=False) -> datetime.datetime:
-        """返回 dt 所属执行周期的任务执行时间（周期内第一个窗口的起点）。
-
-        ``completed=True`` 时返回下一周期起点。**必须保证结果晚于当前时刻**：
-        当窗口起点早于日界（如 ``Weekly(周一, at=00:00)`` 与 05:01 日界）时，
-        "下一周期"的参考时刻会落回上一周的同一位置（周一 00:00），
-        任务完成后会被排到已经过去的本周 0 点而反复执行（2026-12-14 现场）。
-        这里在结果 <= 当前时刻时，向后找第一个未来窗口起点。
-        """
-        current = self._ensure_tz_aware(dt)
-        base = self.get_next_cycle_day(current) if completed else None
+        """返回 dt 所属执行周期的任务执行时间（周期内第一个窗口的起点）"""
+        base = self.get_next_cycle_day(self._ensure_tz_aware(dt)) if completed else None
         window = self._get_execute_window(base)
         start = window[0][0]
         if start is None:
             # 无界窗口（AnyTime 等）：回退到 schedule 的默认时间
-            return self._schedule.default_time(current, after_cycle=completed)
-        if completed and start <= current:
-            future = self._find_next_window_start_after(current)
-            if future is not None:
-                logger = getattr(self, "logger", None)
-                if logger is not None:
-                    logger.debug(
-                        "下一周期窗口起点 %s 不晚于当前时间 %s，顺延到未来窗口 %s",
-                        start, current, future)
-                return future
+            return self._schedule.default_time(self._ensure_tz_aware(dt),
+                                               after_cycle=completed)
         return start
-
-    def _find_next_window_start_after(
-            self, current: datetime.datetime) -> datetime.datetime | None:
-        """向后逐日查找第一个晚于 current 的窗口起点（最多一年）。
-
-        用于处理窗口起点早于日界的重叠周期：单靠 schedule.next_cycle
-        无法跨过这种边界。只在 completed 结果异常（落在过去）时调用，
-        任务完成一次只执行一次，开销可忽略。
-        """
-        for offset in range(0, 367):
-            probe = current + datetime.timedelta(days=offset)
-            try:
-                windows = self._get_execute_window(probe)
-            except Exception as e:
-                logger = getattr(self, "logger", None)
-                if logger is not None:
-                    logger.debug("计算未来窗口失败（offset=%d）: %s", offset, e)
-                continue
-            starts = [start for start, _end in windows
-                      if start is not None and start > current]
-            if starts:
-                return min(starts)
-        return None
 
     def _handle_initialization(
             self, current_time: datetime.datetime) -> datetime.datetime:

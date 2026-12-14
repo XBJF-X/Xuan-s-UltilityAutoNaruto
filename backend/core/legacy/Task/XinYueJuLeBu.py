@@ -8,7 +8,8 @@ class XinYueJuLeBu(BaseTask):
     source_scene = "心悦俱乐部"
     task_max_duration = datetime.timedelta(minutes=3)
     
-    schedule = Weekly(Weekday.MON, at=datetime.time(0, 0))
+    schedule = Weekly(Weekday.MON, at=datetime.time(0, 0),
+                      boundary=datetime.time(0, 0))
 
     @TransitionOn()
     def _(self):

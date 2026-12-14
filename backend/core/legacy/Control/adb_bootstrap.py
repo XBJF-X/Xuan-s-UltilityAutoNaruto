@@ -97,7 +97,9 @@ _LOOPBACK_PORT_RE = re.compile(r"^(127\.0\.0\.1|localhost|::1):(\d{2,5})$")
 
 
 #: ``emulator-5560`` 这类 adb 自动发现的串口；端口丢失时可以尝试
-#: ``adb connect 127.0.0.1:5560`` 建立同端口连接（MuMu 端口被占时还会 +1）。
+#: ``adb connect 127.0.0.1:5561`` 恢复。注意 ADB 的 console 端口是 5554/5556，
+#: 实际 TCP ADB 端口是 console+1；连 console 端口会连到模拟器控制台并触发
+#: 10054/协议错乱（2026-12-14 Config_2 现场）。
 _EMULATOR_SERIAL_RE = re.compile(r"^emulator-(\d{2,5})$")
 
 
@@ -105,11 +107,11 @@ def serial_candidates(serial) -> list[str]:
     """给出该串口的"可能实际值"候选（第一个永远是原值）。
 
     1. **本机回环 + 偶数端口**追加 ``port+1``（MuMu 端口被占会自动自增）；
-    2. **``emulator-N``** 追加 ``127.0.0.1:N``：
-       adb server 重启/端口扫描丢失后，主动 connect 往往能恢复同端口设备，
-       它的 serial 会变成 ``127.0.0.1:N``，由 ``resolve_serial`` 自动切换。
-       这里**不**尝试 N+1：emulator-N 是 adb 自动发现的实际端口，+1 可能
-       连到同机另一个模拟器实例，风险高于收益。
+    2. **``emulator-N``** 追加 ``127.0.0.1:(N+1)``：
+       emulator-N 的 console 端口是 N，ADB TCP 端口是 N+1；adb server
+       重启/端口扫描丢失后，主动 connect 就能恢复同一设备，它的 serial
+       会变成 ``127.0.0.1:(N+1)``，由 ``resolve_serial`` 自动切换。
+       不能连 N：那是模拟器 console 端口，会触发 10054/协议错乱。
     """
     serial = normalize_serial(serial)
     if not serial:
@@ -124,7 +126,8 @@ def serial_candidates(serial) -> list[str]:
         return out
     emu = _EMULATOR_SERIAL_RE.match(serial)
     if emu:
-        out.append(f"127.0.0.1:{int(emu.group(1))}")
+        # emulator-N 的 ADB TCP 端口是 N+1（console=N）
+        out.append(f"127.0.0.1:{int(emu.group(1)) + 1}")
     return out
 
 
@@ -133,7 +136,7 @@ def serial_aliases(serial) -> set[str]:
 
     规则（只做明确等价，不做 MuMu +1 猜测，避免把相邻实例误判成同一台）：
     - 去空白、全角冒号转半角、统一小写；
-    - ``emulator-N`` ↔ ``127.0.0.1:N``；
+    - ``emulator-N`` ↔ ``127.0.0.1:(N+1)``（ADB TCP 端口 = console+1）；
     - ``localhost:N`` ↔ ``127.0.0.1:N``；
     - ``::1:N`` 归一为 ``127.0.0.1:N``。
     """
@@ -144,7 +147,7 @@ def serial_aliases(serial) -> set[str]:
     aliases = {text}
     emu = _EMULATOR_SERIAL_RE.match(text)
     if emu:
-        aliases.add(f"127.0.0.1:{int(emu.group(1))}")
+        aliases.add(f"127.0.0.1:{int(emu.group(1)) + 1}")
         return aliases
     loop = _LOOPBACK_PORT_RE.match(text)
     if loop:
@@ -153,7 +156,8 @@ def serial_aliases(serial) -> set[str]:
         if host in ("127.0.0.1", "localhost", "::1"):
             canonical = f"127.0.0.1:{port}"
             aliases.add(canonical)
-            aliases.add(f"emulator-{port}")
+            if port > 0:
+                aliases.add(f"emulator-{port - 1}")
     return aliases
 
 
@@ -224,8 +228,15 @@ def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
             continue
         attempted.add(candidate)
         try:
-            adb.connect(candidate, timeout=CONNECT_TIMEOUT)
-            log.info("尝试 adb connect 恢复候选串口: %s", candidate)
+            result = adb.connect(candidate, timeout=CONNECT_TIMEOUT)
+            text = str(result or "").strip()
+            # adbutils 的 connect 失败时返回字符串而不抛异常；不能见到返回就
+            # 当成功，否则日志会反复显示“尝试 connect”，实际端口并未恢复。
+            if "connected to" in text.lower():
+                log.info("adb connect 恢复候选串口成功: %s", candidate)
+            else:
+                log.debug("adb connect 候选串口 %s 未连接: %s", candidate,
+                          text or "无返回")
         except Exception as e:
             log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
 

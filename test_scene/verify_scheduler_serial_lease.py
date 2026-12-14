@@ -104,7 +104,7 @@ class SerialLeaseTest(unittest.TestCase):
     def test_emulator_loopback_alias_is_blocked(self):
         self._fake("Config_1", "emulator-5560")
         self.assertTrue(self.manager.start_scheduler("Config_1").ok)
-        self._fake("Config_2", "127.0.0.1:5560")
+        self._fake("Config_2", "127.0.0.1:5561")
         second = self.manager.start_scheduler("Config_2")
         self.assertFalse(second.ok)
         self.assertEqual(second.code, "serial_conflict")

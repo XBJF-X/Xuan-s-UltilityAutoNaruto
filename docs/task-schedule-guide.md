@@ -164,11 +164,11 @@ class EveryNWeeks(Schedule):
 | `on_execute_now(now)` | 「立即执行」 | 当前时间（立即到期） |
 | `on_delay(now, delta)` | `schedule_next_with_delay(delta)` | `now + delta`（**不受窗口限制**：显式排期意图） |
 
-> **排期必须落在未来**：当窗口起点早于日界（如 `Weekly(周一, at=00:00)`
-> 与 `DAY_RESET=05:01`），"下一周期"的参考时刻可能仍落在本周一 00:00。
-> `get_cycle_execute_time(completed=True)` 若发现结果不晚于当前时刻，会向后
-> 查找第一个未来窗口起点（心悦俱乐部 2026-12-14 现场）。任务自定义
-> `on_complete` 时也应保证返回值 > `now`，不要直接返回窗口起点。
+> **窗口起点早于默认日界时要显式指定 boundary**：心悦俱乐部的周窗口从
+> 周一 00:00 开始，而 `DAY_RESET=05:01`，必须写成
+> `Weekly(Weekday.MON, at=time(0, 0), boundary=time(0, 0))`。
+> 否则周一 00:00~05:01 会被归一化到前一周，`completed=True` 会算回已经过去的
+> 本周一 00:00，导致任务反复执行（2026-12-14 现场）。
 
 示例（结束后联动激活另一个任务）：
 
