@@ -567,7 +567,8 @@ def _check_ocr_models() -> Path:
             f"  目录: {model_dir}\n"
             f"  缺失: {missing or '无（det/rec 都在）'}"
             f"{'；字典 txt 缺失' if not dicts else ''}\n"
-            "模型下载地址与校验值见 docs/ocr-models.md（模型不进 git，需本机放置）。")
+            "模型下载地址与校验值见 docs/ocr-models.md"
+            "（ONNX 不进 git；CI 会自动下载，本地构建需手动放置）。")
     for p in [model_dir / "det.onnx", model_dir / "rec.onnx", *dicts]:
         if p.stat().st_size <= 0:
             raise SystemExit(f"OCR 模型文件为空: {p}")

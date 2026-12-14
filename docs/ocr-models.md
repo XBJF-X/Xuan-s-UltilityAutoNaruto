@@ -1,8 +1,9 @@
 # OCR 模型（随包分发）
 
 > 本文记录 `bin/ppocrv5/` 里随安装包分发的 OCR 模型：来源、校验值、为什么选它、
-> 换模型时的验证方法与回滚步骤。模型文件不进 git（见 `.gitignore` 的 `/bin/ppocrv5/`），
-> 但**必须**本机放好才能构建（`build/build_release.py::_check_ocr_models` 会自检，缺失直接构建失败）。
+> 换模型时的验证方法与回滚步骤。ONNX 大文件不进 git（见 `.gitignore` 的
+> `/bin/ppocrv5/*.onnx`），本地构建必须放好；CI 会从 HuggingFace 下载并按本文
+> SHA-256 校验。字典 `ppocrv5_dict.txt` 随代码版本化，保证模型与字典配对。
 >
 > 目录名与文件名保持 `ppocrv5` 是**故意**的：热更新不携带模型，老安装包里的
 > `bin/ppocrv5/` 仍是旧模型，代码按同一路径读取即可继续工作（模型与字典永远成对来自
@@ -84,9 +85,16 @@ PaddleOCR 3.7 起提供 PP-OCRv6，官方直接发 ONNX。体积为「模型 + �
   数字对一致仅 24/39，数字类任务风险偏高；
 - **v6 medium（138.6 MB）**：官方称比 v5 server 精度 +5.1%，安装包会回到 ≈260 MB，不划算。
 
+## CI 下载
+
+`.github/workflows/release.yml` 的「下载 OCR 模型」步骤会从 HuggingFace 主源、
+`hf-mirror.com` 备源下载 `det.onnx` / `rec.onnx`，并按上表 SHA-256 校验；
+字典直接使用 git 中的 `bin/ppocrv5/ppocrv5_dict.txt`，同样校验 SHA-256。
+本地构建仍需自己放好三份文件。
+
 ## 回滚
 
-模型不在 git 里，回滚 = 换回旧文件后**重新打包**（`build_release.py assemble inno`）。
+ONNX 模型不在 git 里，回滚 = 换回旧文件后**重新打包**（`build_release.py assemble inno`）。
 
 ```powershell
 # 回滚到 0.18.0 的 v5 mobile（21.4MB，安装包 115.8MB）
