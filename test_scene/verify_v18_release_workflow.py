@@ -82,9 +82,10 @@ class ReleaseWorkflowStagingTest(unittest.TestCase):
                       str(steps[install_idx].get("run", "")))
 
     def test_min_launcher_has_stable_fallback_for_tag_pushes(self):
-        """tag push 没有 inputs；纯 app 更新不能默认成当前版本而强制安装包。"""
+        """tag push 没有 inputs：0.18.5 起 launcher 变更，必须默认到 0.18.5 走完整包。"""
         self.assertEqual((self.data.get("env") or {}).get("V18_MIN_LAUNCHER"),
-                         "0.18.2")
+                         "0.18.5")
+        self.assertIn("--scheduled-wake", self.text)
         self.assertIn("inputs.min_launcher || env.V18_MIN_LAUNCHER", self.text)
 
     def test_dispatch_supports_draft_but_no_pages_switch(self):

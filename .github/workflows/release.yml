@@ -10,7 +10,7 @@ on:
         required: false
         default: "false"
       min_launcher:
-        description: "最低 launcher 版本；留空默认 0.18.2（纯 app 更新沿用首次 V18 版本）"
+        description: "最低 launcher 版本；留空默认 env.V18_MIN_LAUNCHER（0.18.5 起 launcher 含 --scheduled-wake，旧 launcher 必须走完整安装包）"
         required: false
         default: ""
       release_tag:
@@ -22,9 +22,11 @@ permissions:
   contents: write
 
 env:
-  # 纯 app 更新必须沿用首次 V18 版本，不能让 0.18.2 客户端被强制走完整安装包。
+  # 0.18.5 起 launcher 新增 --scheduled-wake（预约启动唤醒 + 托盘），旧 launcher
+  # 不认识该参数，所以更新到 0.18.5 必须走完整安装包换 launcher；默认值必须等于
+  # 当前版本。后续纯 app 版本若不再改 launcher，可再评估是否回退到 0.18.5。
   # tag push 没有 inputs.min_launcher，因此在这里提供稳定回退值。
-  V18_MIN_LAUNCHER: "0.18.2"
+  V18_MIN_LAUNCHER: "0.18.5"
 
 concurrency:
   group: v18-release-${{ github.ref }}
