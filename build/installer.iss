@@ -268,6 +268,9 @@ begin
 end;
 
 // 只清理已知旧版本程序文件；未知文件一律保留（用户可能放在安装根下）
+// 注意：完整安装包会整体替换 runtime/app/deps/assets，必须把旧目录一并清理，
+// 否则旧 runtime 的残留文件会遮盖新文件（实测 0.18.4 -> 0.18.5 残留旧
+// charset_normalizer/cd.cp312-win_amd64.pyd，导致新 runtime import 失败）。
 function IsKnownLegacy(Name: String): Boolean;
 begin
   Result := (Name = 'backend') or (Name = 'ui') or (Name = 'bin') or
@@ -276,6 +279,8 @@ begin
     (Name = '.update_tmp') or (Name = '.venv') or (Name = '.venv-build') or
     (Name = 'build') or (Name = 'del') or (Name = 'archive') or
     (Name = 'node_modules') or (Name = '_internal') or
+    (Name = 'runtime') or (Name = 'app') or (Name = 'deps') or
+    (Name = 'assets') or
     (Name = 'Xuan.exe') or (Name = '_version.py') or
     (Name = '_build_info.py') or (Name = 'version.json') or
     (Name = 'MIN_RELEASE_TAG') or (Name = 'launcher.py') or

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """安装器 V17 旧路径兼容回归（静态检查；实际编译由 build_release.py inno 覆盖）。"""
 from __future__ import annotations
 
@@ -43,6 +43,19 @@ class InstallerUpgradePathTest(unittest.TestCase):
         """Inno Pascal Script 对空 Char 分隔符会在运行时抛 Type Mismatch。"""
         self.assertNotIn("GetDateTimeString('yyyymmddhhnnss', '', '')", self.src)
         self.assertIn(".xuan_installer_write_test.tmp", self.src)
+
+    def test_full_installer_replaces_runtime_and_versioned_dirs(self):
+        """完整安装必须清理 runtime/app/deps/assets 旧目录。
+
+        0.18.4 -> 0.18.5 实测旧 runtime 残留 charset_normalizer/cd*.pyd 会
+        遮盖新文件，导致 requests/update_v18 导入失败；不能只覆盖复制。
+        """
+        for name in ("runtime", "app", "deps", "assets"):
+            self.assertIn(f"(Name = '{name}')", self.src)
+        # 用户数据目录仍必须在 BuildCleanupList/DeleteCleanup 排除列表中
+        self.assertIn("(FindRec.Name = 'data')", self.src)
+        self.assertIn("(FindRec.Name = 'state')", self.src)
+        self.assertIn("(FindRec.Name = 'cache')", self.src)
 
 
 if __name__ == "__main__":
