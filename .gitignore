@@ -23,6 +23,12 @@
 # ---------- OCR 模型（ONNX 大体积二进制不纳入版本控制；字典 txt 需版本化配对） ----------
 /bin/ppocrv5/*.onnx
 
+# ---------- DSH 本地规则（项目级 AGENTS.md 不纳入版本控制/远端；仅保留在本地工作区） ----------
+AGENTS.md
+AGENTS.local.md
+CLAUDE.md
+CLAUDE.local.md
+
 # ---------- 本地工具 / 文档（不共享仓库，保留本地） ----------
 .clineignore
 # .github 下仅保留 CI 工作流与 PR 模板（其余为本地工具：hooks / copilot-instructions.md）
