@@ -169,7 +169,9 @@ class ChoiceFromProbesTest(unittest.TestCase):
         if not adapters:
             self.skipTest("本机没有可枚举的 DXGI 适配器")
         best = gpu.recommend(adapters)
-        probes = {str(best.index): {"ok": True}} if best else {}
+        if best is None:
+            self.skipTest("本机只有虚拟/软件适配器，没有推荐 GPU")
+        probes = {str(best.index): {"ok": True}}
         choice = gpu._choice_from_probes(adapters, "auto", probes)
         self.assertIsNotNone(choice)
         self.assertTrue(choice.use_gpu)
