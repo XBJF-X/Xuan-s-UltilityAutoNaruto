@@ -212,11 +212,14 @@ net start winmgmt
 
 ### 6.1 GitHub 侧一次性配置
 
+- 默认分支：`v18`（`promote-release.yml` 的 workflow_dispatch 只在默认分支可见）；
 - Pages Source：GitHub Actions；
 - Secret：`MANIFEST_ED25519_PRIVATE_KEY`（签名私钥，仅 `release.yml` 使用）；
 - 可选 Variable：`MANIFEST_PUBLIC_KEY`（promote 验签公钥；未配置时使用 workflow
   内置的当前生产公钥；轮换密钥时同步更新）；
 - `github-pages` environment：建议开启 Required reviewers，作为正式发布审批门；
+  **Deployment branch policy 必须包含 `v18`**（否则 deploy-pages 报
+  `Branch "v18" is not allowed to deploy to github-pages`）；
 - `release` environment：可按需开启审批，控制构建 job。
 
 ### 6.2 promote 前必须确认
