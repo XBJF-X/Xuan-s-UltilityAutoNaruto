@@ -53,4 +53,5 @@ zipp==3.23.0
 
 pydantic~=2.11.7
 SQLAlchemy~=2.0.43
-sqlmodel~=0.0.24cryptography==43.0.3
+sqlmodel~=0.0.24
+cryptography==43.0.3
