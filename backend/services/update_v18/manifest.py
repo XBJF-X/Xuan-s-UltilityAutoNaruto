@@ -180,10 +180,22 @@ def load_envelope(data: str | bytes | dict,
 
 
 def artifact_is_current(install_state: dict, kind: str, artifact_id: str) -> bool:
+    """当前安装的该层是否已是 manifest 中的 artifact。
+
+    ``install.json`` 早期只给 app 写了 ``slot``（如 ``app-0.18.3``）而没写
+    ``id``；artifact id 与 slot 同名（app-/deps-/assets- 前缀）。有 ``id`` 时
+    以 id 为准，缺失时回退 slot，避免升级到当前版本后重复提示同一个更新。
+    """
     current = install_state.get(kind)
     if not isinstance(current, dict):
         return False
-    return str(current.get("id") or "") == str(artifact_id or "")
+    artifact_id = str(artifact_id or "")
+    if not artifact_id:
+        return False
+    current_id = str(current.get("id") or "")
+    if current_id:
+        return current_id == artifact_id
+    return str(current.get("slot") or "") == artifact_id
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:

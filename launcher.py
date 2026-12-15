@@ -974,6 +974,7 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
                     data_dir.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(db_src, data_dir / "database.db")
                 install_state["app"] = {
+                    "id": artifact_id,
                     "version": version,
                     "commit": str(target.get("commit") or ""),
                     "channel": str(target.get("channel") or "stable"),
@@ -1042,6 +1043,7 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     # 否则下一次检查更新会误判当前版本，UI/更新横幅也会显示错误版本。
     import re
     app_state = install_state.setdefault("app", {})
+    app_state["id"] = slot
     app_state["slot"] = slot
     app_state["version"] = target_version or slot.removeprefix("app-")
     try:

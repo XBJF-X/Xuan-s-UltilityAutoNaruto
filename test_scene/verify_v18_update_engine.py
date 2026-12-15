@@ -90,6 +90,24 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(plan3["mode"], "app")
         self.assertFalse(plan3["requires_installer"])
 
+    def test_slot_only_app_state_does_not_repeat_same_update(self):
+        """0.18.3 早期 install.json 的 app 只有 slot 没有 id，不能再次提示 0.18.3。"""
+        payload = mf.validate_payload(_payload())
+        install = {
+            "installer": {"version": "18.0.0"},
+            "app": {"version": "18.0.0", "slot": "app-18.0.0-a1b2c3d"},
+            "deps": {"slot": "deps-cp312-win_amd64-abc"},
+        }
+        plan = mf.build_update_plan(install, payload)
+        self.assertTrue(plan["noop"], plan)
+        self.assertEqual(plan["artifacts"], [])
+        self.assertTrue(mf.artifact_is_current(
+            {"app": {"slot": "app-18.0.0-a1b2c3d"}}, "app", "app-18.0.0-a1b2c3d"))
+        self.assertFalse(mf.artifact_is_current(
+            {"app": {"id": "app-17", "slot": "app-18.0.0-a1b2c3d"}},
+            "app", "app-18.0.0-a1b2c3d"),
+            "有 id 时必须以 id 为准")
+
     def test_bad_schema_rejected(self):
         bad = _payload()
         bad["artifacts"]["app"]["urls"] = ["http://example.com/a.zip"]
@@ -208,6 +226,7 @@ class LauncherApplyTest(unittest.TestCase):
             self.assertTrue(launcher._apply_staged_v18_update(str(base)))
             new_install = json.loads((state / "install.json").read_text(encoding="utf-8"))
             self.assertEqual(new_install["active"]["app"], "app-18.0.0")
+            self.assertEqual(new_install["app"]["id"], "app-18.0.0")
             self.assertEqual(new_install["app"]["version"], "18.0.0")
             self.assertTrue((base / "app" / "versions" / "app-18.0.0"
                              / "backend" / "main.py").is_file())
