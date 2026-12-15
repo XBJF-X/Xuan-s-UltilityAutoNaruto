@@ -75,7 +75,7 @@ class PsutilRequirementTest(unittest.TestCase):
         module = _load_build_module()
         self.assertNotIn("webview", module.RUNTIME_SMOKE_IMPORTS,
                          "v0.18 Qt-only 运行时不依赖 pywebview")
-        req = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
+        req = (_PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertNotRegex(req, r"(?mi)^pywebview(?:\s|==|~=|>=)")
 
     def test_psutil_present_in_build_venv(self):
