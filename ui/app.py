@@ -1036,7 +1036,12 @@ class MainWindow(QMainWindow):
     def _on_auto_update_check(self, data: dict) -> None:
         """自动检查回执：有新版本时打开 V18 更新弹窗；无更新则静默。"""
         if not data.get("ok"):
-            self._status(f"自动检查更新失败：{data.get('message') or '未知错误'}")
+            raw = str(data.get("message") or "未知错误")
+            from ui.dialogs.update_v18 import friendly_update_error
+
+            # 网络/GitHub 不可达时给用户可操作的检查网络提示（状态栏单行展示）
+            self._status(
+                friendly_update_error("自动检查更新", raw).replace("\n", " "))
             return
         plan = data.get("plan") or {}
         if plan.get("noop"):
@@ -1045,7 +1050,7 @@ class MainWindow(QMainWindow):
         version = str(latest.get("version") or "新版本")
         self._status(f"发现新版本 {version}，正在打开更新窗口…")
         self.toast(f"发现新版本 {version}", "info", 5000)
-        QTimer.singleShot(0, self._open_update_dialog)
+        QTimer.singleShot(0, lambda: self._open_update_dialog(initial_check=data))
 
     def _apply_configs(self, configs: list) -> None:
         cards = cards_from_configs(configs)
@@ -1639,13 +1644,16 @@ class MainWindow(QMainWindow):
         self._status(f"{config_id}：{'启用' if enabled else '禁用'} {task_name}")
 
     # ---- 弹窗：更新 / 任务参数 / 启动引导 / 截图超限 ----
-    def _open_update_dialog(self) -> None:
+    def _open_update_dialog(self, initial_check: dict | None = None) -> None:
         if self._http is None:
             self._status("演示模式：不连后端")
             return
         from ui.dialogs.update_v18 import UpdateDialogV18
 
-        UpdateDialogV18(self._http, self._current_version, parent=self).exec()
+        kwargs = {"parent": self}
+        if initial_check is not None:
+            kwargs["initial_check"] = initial_check
+        UpdateDialogV18(self._http, self._current_version, **kwargs).exec()
 
     def _open_task_params(self, config_id: str, task_name: str = "") -> None:
         """任务配置：执行参数 + 任务介绍（入口在左侧任务树，点任务即可）。"""

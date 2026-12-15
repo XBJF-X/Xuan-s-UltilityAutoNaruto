@@ -42,6 +42,9 @@ class DialogsTest(unittest.TestCase):
         try:
             self.assertIn("未连接后端", dialog.status.text())
             self.assertFalse(dialog.install_btn.isEnabled())
+            self.assertTrue(dialog.install_btn.isHidden(),
+                            "未发现更新时不应显示更新按钮")
+            self.assertEqual(dialog.cancel_btn.text(), "取消")
             self.assertFalse(hasattr(dialog, "branch"),
                              "V18 更新弹窗不应再有分支选择控件")
         finally:
@@ -58,9 +61,11 @@ class DialogsTest(unittest.TestCase):
                 "plan": {"mode": "app", "noop": False,
                          "artifacts": [{"kind": "app"}]},
             })
+            self.assertIn("最新版本", dialog.status.text())
             self.assertIn("0.18.3", dialog.status.text())
             self.assertTrue(dialog.install_btn.isEnabled())
-            self.assertEqual(dialog.install_btn.text(), "下载并安装")
+            self.assertFalse(dialog.install_btn.isHidden(), "有更新时显示更新按钮")
+            self.assertEqual(dialog.install_btn.text(), "更新")
         finally:
             dialog.deleteLater()
 
@@ -75,7 +80,8 @@ class DialogsTest(unittest.TestCase):
                 "plan": {"mode": "installer", "noop": False},
             })
             self.assertTrue(dialog.install_btn.isEnabled())
-            self.assertEqual(dialog.install_btn.text(), "下载安装包")
+            self.assertEqual(dialog.install_btn.text(), "更新")
+            self.assertIn("完整安装包", dialog.install_btn.toolTip())
         finally:
             dialog.deleteLater()
 

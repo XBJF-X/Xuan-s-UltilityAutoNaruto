@@ -69,6 +69,114 @@ class V18UpdateDialogTest(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_small_vertical_layout_and_buttons(self):
+        """小窗口：当前版本 → 检查更新 → 结果 → 更新/取消。"""
+        from ui.dialogs.update_v18 import UpdateDialogV18
+        from ui.resources.theme import px
+        dialog = UpdateDialogV18(None, "0.18.4")
+        try:
+            self.assertIn("当前版本", dialog.version_label.text())
+            self.assertIn("0.18.4", dialog.version_label.text())
+            self.assertEqual(dialog.check_btn.text(), "检查更新")
+            self.assertEqual(dialog.cancel_btn.text(), "取消")
+            self.assertLessEqual(dialog.width(), px(420),
+                                 "检查更新窗口应明显小于旧 640px 逻辑宽度")
+            self.assertLessEqual(dialog.height(), px(320))
+            self.assertTrue(dialog.install_btn.isHidden(),
+                            "尚未发现更新时不显示更新按钮")
+            self.assertTrue(dialog.progress.isHidden())
+            # 更新按钮文案按需求为「更新」；下载失败后才变成「重试更新」
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "0.18.5"},
+                "plan": {"mode": "app", "noop": False,
+                         "artifacts": [{"kind": "app"}]},
+            })
+            self.assertEqual(dialog.install_btn.text(), "更新")
+            self.assertFalse(dialog.install_btn.isHidden())
+            self.assertIn("最新版本", dialog.status.text())
+            self.assertIn("0.18.5", dialog.status.text())
+        finally:
+            dialog.deleteLater()
+
+    def test_initial_auto_check_result_is_shown_without_extra_click(self):
+        """自动更新设置已拿到 check 回执时，弹窗直接显示最新版本。"""
+        from ui.dialogs.update_v18 import UpdateDialogV18
+        http = mock.Mock()
+        dialog = UpdateDialogV18(
+            http, "0.18.4",
+            initial_check={
+                "ok": True,
+                "latest": {"version": "0.18.5"},
+                "plan": {"mode": "app", "noop": False,
+                         "artifacts": [{"kind": "app"}]},
+            })
+        try:
+            self.app.processEvents()
+            self.assertIn("最新版本", dialog.status.text())
+            self.assertIn("0.18.5", dialog.status.text())
+            self.assertFalse(dialog.install_btn.isHidden())
+            self.assertEqual(dialog.install_btn.text(), "更新")
+        finally:
+            dialog.deleteLater()
+
+    def test_check_network_error_gives_github_guidance(self):
+        from ui.dialogs.update_v18 import NETWORK_GUIDANCE, UpdateDialogV18
+        raw = ("manifest 源不可用: https://github.com/.../latest.json: "
+               "HTTPSConnectionPool(host='github.com', port=443): "
+               "Read timed out. (read timeout=15.0)")
+        dialog = UpdateDialogV18(None, "0.18.4")
+        try:
+            dialog._on_check({"ok": False, "message": raw})
+            text = dialog.status.text()
+            self.assertIn("检查更新失败", text)
+            self.assertIn("无法连接 GitHub", text)
+            self.assertIn("请检查网络", text)
+            self.assertIn("科学上网", text)
+            self.assertIn("GitHub", NETWORK_GUIDANCE)
+            self.assertTrue(dialog.install_btn.isHidden(),
+                            "检查失败时不应显示更新按钮")
+            self.assertEqual(dialog.status.toolTip(), raw)
+        finally:
+            dialog.deleteLater()
+
+    def test_check_non_network_error_is_shown_verbatim(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
+        dialog = UpdateDialogV18(None, "0.18.4")
+        try:
+            dialog._on_check({"ok": False, "message": "签名校验失败"})
+            self.assertIn("签名校验失败", dialog.status.text())
+            self.assertNotIn("无法连接 GitHub", dialog.status.text())
+            self.assertNotIn("科学上网", dialog.status.text())
+        finally:
+            dialog.deleteLater()
+
+    def test_download_network_error_gives_guidance_and_retry(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
+        dialog = UpdateDialogV18(None, "0.18.4")
+        try:
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "0.18.5"},
+                "plan": {"mode": "app", "noop": False,
+                         "artifacts": [{"kind": "app"}]},
+            })
+            raw = ("暂存失败：manifest 源不可用: "
+                   "HTTPSConnectionPool(host='release-assets.githubusercontent.com', "
+                   "port=443): Read timed out. (read timeout=15.0)")
+            dialog._on_status({"phase": "error", "error": raw, "message": "暂存失败"})
+            text = dialog.status.text()
+            self.assertIn("下载更新失败", text)
+            self.assertIn("无法连接 GitHub", text)
+            self.assertIn("请检查网络", text)
+            self.assertIn("科学上网", text)
+            self.assertFalse(dialog.install_btn.isHidden(),
+                             "下载失败后应保留重试入口")
+            self.assertTrue(dialog.install_btn.isEnabled())
+            self.assertEqual(dialog.install_btn.text(), "重试更新")
+        finally:
+            dialog.deleteLater()
+
     def test_main_window_uses_v18_dialog(self):
         """顶栏检查更新必须打开 V18 manifest 弹窗，而不是旧分支弹窗。"""
         from ui.app import MainWindow
