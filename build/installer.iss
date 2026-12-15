@@ -219,8 +219,11 @@ var
 begin
   Result := False;
   if not DirExists(Dir) then Exit;
-  TestFile := AddBackslash(Dir) + '.xuan_write_test_' +
-              GetDateTimeString('yyyymmddhhnnss', '', '') + '.tmp';
+  // 固定文件名即可：只做一次创建/删除探测；不要用空 Char 分隔符调用
+  // GetDateTimeString（Inno Pascal Script 会在运行时抛 Type Mismatch）。
+  TestFile := AddBackslash(Dir) + '.xuan_installer_write_test.tmp';
+  if FileExists(TestFile) then
+    DeleteFile(TestFile);
   if SaveStringToFile(TestFile, 'x', False) then
   begin
     DeleteFile(TestFile);

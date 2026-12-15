@@ -37,6 +37,11 @@ class InstallerUpgradePathTest(unittest.TestCase):
         self.assertIn("HasDirParam", self.src)
         self.assertIn("/DIR=", self.src)
 
+    def test_write_probe_avoids_empty_char_datetime_separators(self):
+        """Inno Pascal Script 对空 Char 分隔符会在运行时抛 Type Mismatch。"""
+        self.assertNotIn("GetDateTimeString('yyyymmddhhnnss', '', '')", self.src)
+        self.assertIn(".xuan_installer_write_test.tmp", self.src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
