@@ -702,7 +702,7 @@ auto 顺序：
 2. 下载 Release 资产
 3. 用受信任公钥验签 manifest
 4. 校验 tag 与所有 artifact 的 SHA256/大小
-5. 部署 Pages stable（github-pages environment 审批）
+5. 部署 Pages stable（github-pages environment；本仓库单人维护，无人工审批）
 6. 部署成功后把 Release 提升为正式；按 make_latest 决定是否设 latest
 ```
 

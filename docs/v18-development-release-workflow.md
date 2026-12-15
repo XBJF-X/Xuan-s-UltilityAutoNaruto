@@ -143,7 +143,7 @@ promote-release.yml（正式发布阶段，仅 workflow_dispatch）
   → 只接受 prerelease
   → 下载 Release 资产
   → Ed25519 验签 + 每个 artifact 的 SHA256/大小校验
-  → 部署 Pages stable（github-pages environment，可加 required reviewers）
+  → 部署 Pages stable（github-pages environment；本仓库单人维护，无人工审批）
   → 部署成功后，才把 Release 从 prerelease 提升为正式
   → 视 make_latest 决定是否设置 latest
 ```
@@ -186,7 +186,7 @@ verify:
   7. 写入 build/pages/updates/stable/win-x64/latest.json + public_key.txt
 
 deploy-pages:
-  8. github-pages environment（可人工审批）
+  8. github-pages environment（本仓库单人维护，无人工审批）
   9. actions/deploy-pages 部署 stable
 
 finalize:
@@ -217,7 +217,7 @@ latest.json.sig
 - 用户手动 push/tag/上传，或显式授权 CI 发布；
 - CI 构建只产生预发布/草稿，不直接改 `latest` 或 Pages stable；
 - 正式发布由维护者手动运行 `promote-release.yml`；Pages 部署使用
-  `github-pages` environment（建议配置 required reviewers）；
+  `github-pages` environment（本仓库单人维护，关闭 required reviewers；未来多人协作再开启）；
 - 不在测试 branch 上推 `v*` tag；远程测试用 `workflow_dispatch`；
 - V18 不使用 Gitee。
 

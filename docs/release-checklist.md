@@ -204,7 +204,7 @@ net start winmgmt
    - `release_tag`：本次预发布 tag；
    - `make_latest`：首发/带 installer 的大版本更新填 `true`；纯 app 更新必须 `false`；
    - `verify` job 会重新验签、校验 tag 与全部资产 SHA256；
-   - `github-pages` environment 审批后部署 Pages stable；
+   - 部署 Pages stable（本仓库由单人维护，`github-pages` 已关闭 required reviewers，promote 自动部署）；
    - `finalize` 在 Pages 部署成功后才把 Release 改为正式并设置 `make_latest`；
 5. 若 `promote` 失败（验签/资产/Pages 失败），Release 保持 pre-release；修复后
    重新运行，不要手改 Pages 或 latest；
@@ -217,9 +217,10 @@ net start winmgmt
 - Secret：`MANIFEST_ED25519_PRIVATE_KEY`（签名私钥，仅 `release.yml` 使用）；
 - 可选 Variable：`MANIFEST_PUBLIC_KEY`（promote 验签公钥；未配置时使用 workflow
   内置的当前生产公钥；轮换密钥时同步更新）；
-- `github-pages` environment：建议开启 Required reviewers，作为正式发布审批门；
-  **Deployment branch policy 必须包含 `v18`**（否则 deploy-pages 报
-  `Branch "v18" is not allowed to deploy to github-pages`）；
+- `github-pages` environment：**Deployment branch policy 必须包含 `v18`**
+  （否则 deploy-pages 报 `Branch "v18" is not allowed to deploy to github-pages`）；
+  本仓库由单人维护，required reviewers 已关闭，promote 自动部署；未来多人协作
+  时再考虑开启 Required reviewers；
 - `release` environment：可按需开启审批，控制构建 job。
 
 ### 6.2 promote 前必须确认

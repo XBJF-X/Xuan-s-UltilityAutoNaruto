@@ -327,7 +327,7 @@ latest.json?ts=<unix>
 如果使用 GitHub Actions 签名：
 
 - 私钥放 GitHub Actions Secret，例如 `MANIFEST_ED25519_PRIVATE_KEY`；
-- 使用受保护的 `release` environment，要求人工审批；
+- 可选：使用受保护的 `release` environment 做构建审批（本仓库当前未开启）；
 - Actions 日志绝不打印私钥；
 - 支持 `key_id`，便于轮换。
 
@@ -485,7 +485,7 @@ V18 客户端只认这个 URL；`releases/latest` 仅用于 V17 旧客户端发�
    - release_tag 填 v18.0.0
    - make_latest 填 true（首次必须带 installer）
 3. verify job 重新验签、校验 tag 与所有 SHA256
-4. github-pages environment 审批后部署 Pages stable
+4. 部署 Pages stable（本仓库单人维护，github-pages 无人工审批）
 5. finalize job 把 Release 改为正式并设置 latest
 6. 打开 Pages URL，确认 latest.json 可访问且签名正确
 7. 用 V17 安装测试“检查更新 → 大更新 → 安装 V18”
@@ -687,7 +687,7 @@ Ed25519 签名 manifest                           签名生成 + 验签 + 篡改
 ```
 
 > `release.yml` 不再自动设置 latest 或部署 Pages；`promote-release.yml` 的
-> `github-pages` environment 建议配置 required reviewers。草稿 Release 不能
+> 本仓库由单人维护，`github-pages` environment 已关闭 required reviewers，promote 自动部署。草稿 Release 不能
 > 直接 promote，需先标记为 pre-release。
 
 > 说明：本地 `.venv-build` 未安装 cryptography 时无法在本地生成签名
