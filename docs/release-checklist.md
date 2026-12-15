@@ -46,6 +46,9 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 :: 3) 装 Qt（正式 UI，别装 PySide6 全家桶；Essentials 就够）
 .venv-build\Scripts\pip install PySide6-Essentials==6.12.1 shiboken6==6.12.1
 
+:: 3b) 装 minidevice（非 PyPI；MiniTouch 与 runtime 自检必需）
+.venv-build\Scripts\pip install "minidevice @ git+https://github.com/NakanoSanku/minidevice.git"
+
 :: 4) 装打包工具
 .venv-build\Scripts\pip install pyinstaller
 
@@ -60,6 +63,9 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 > V18 更新验签还依赖 `cryptography`（已在 `backend/requirements.txt` 固定）。
 > 构建脚本的 runtime 导入自检包含它；本地构建前必须安装 backend 运行期依赖，
 > 否则安装包能启动但检查更新会报“缺少 cryptography，无法验签”。
+>
+> `minidevice` 不在 PyPI，必须单独安装；`release.yml` 的构建环境也会在回归前
+> 从 GitHub 安装它。v0.18 已移除 pywebview，runtime 自检不再要求 `webview`。
 
 ## 3. 构建
 

@@ -195,6 +195,10 @@ finalize:
 
 > `release.yml` 的 tag push 不再自动抢 `latest` 或部署 Pages；首次发布也必须
 > 先走 pre-release 测试，再手动 promote。
+>
+> tag push 没有 `min_launcher` 输入，workflow 默认回退到 `V18_MIN_LAUNCHER=0.18.2`，
+> **不要**默认成当前版本，否则所有旧 V18 客户端会被强制走完整安装包。
+> 构建环境还必须安装非 PyPI 的 `minidevice`（与 `ci.yml` 同源）。
 
 ### 4.1 产物命名
 
