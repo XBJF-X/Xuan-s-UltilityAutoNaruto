@@ -155,12 +155,16 @@ class _FakeControl:
 
     def __init__(self, max_contacts=10, screen=(1600, 900)):
         self.ready = True
+        self.healthy = True
         self.max_contacts = max_contacts
         self._screen = screen
         self.batches: List[str] = []
         self.released = 0
         self.lifted = 0
         self._lock = threading.Lock()
+
+    def probe_alive(self):
+        return bool(self.healthy)
 
     def convert_point(self, x, y):
         return x, y
@@ -413,14 +417,11 @@ class TestClickEngine(unittest.TestCase):
         self.assertIn("20 20", recent, "接管后的会话未投递")
         self.assertNotIn("10 10", recent, "旧会话仍在投递（坐标互相打架）")
 
-    def test_stale_control_is_refreshed(self):
-        """超过存活上限时重建一次 minitouch 服务，并切换到新实例。"""
+    def test_unhealthy_control_is_rebuilt(self):
+        """健康探测失败时重建一次 minitouch 服务，并切换到新实例。"""
         engine = self._make_engine()
         session = engine.register()
-        # 让引擎认为当前控制实例已存活超过上限
-        engine._note_control(self.control)
-        engine._control_seen_at = time.perf_counter() - (
-            clicker_engine.MINITOUCH_MAX_LIFETIME + 1)
+        self.control.healthy = False
 
         session.begin([(100, 200)])
         deadline = time.perf_counter() + 3.0

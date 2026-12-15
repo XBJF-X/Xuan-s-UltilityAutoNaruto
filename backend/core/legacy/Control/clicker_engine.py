@@ -32,9 +32,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from backend.core.legacy.Control import touch_batch, touch_residue
 
-# 设备端 minitouch 服务在连点状态下允许存活的最长时间（秒）。
-# 超过后主动重建：MuMu 会清理长时间无交互的服务，且重建能顺带刷新 socket。
-MINITOUCH_MAX_LIFETIME = 180
+# 连点健康巡检间隔（秒）。不再按固定存活上限无条件重建 minitouch：
+# 每 30s 在投递批次之间做一次探测，只有失败才重建；点击失败仍立即触发恢复。
+HEALTH_CHECK_INTERVAL = 30.0
 
 # 空闲等待轮询间隔（秒）：仅在没有连点会话时使用，开销可忽略
 _IDLE_POLL_INTERVAL = 0.25
@@ -178,7 +178,7 @@ class ClickEngine:
         self._sessions: List[ClickerSession] = []
         self._current: Optional[ClickerSession] = None
         self._shutdown_event = threading.Event()
-        # 当前控制实例的"首次见到"时刻，用于 MINITOUCH_MAX_LIFETIME 刷新判定
+        # 当前控制实例的"首次见到"时刻（仅用于记录/诊断；不再据此无条件重建）
         self._control_seen: Optional[object] = None
         self._control_seen_at: float = 0.0
         self._thread = threading.Thread(
@@ -269,10 +269,12 @@ class ClickEngine:
             session.running = False
             return
         self._note_control(control)
-        if self._maybe_refresh(control):
+        # 会话启动先探测一次；闲置很久后第一下点击前发现坏连接，立即重建。
+        if not self._probe_control(control):
+            self._recover_control(control, "会话启动健康探测失败")
             control = self._resolve_control()
             if control is None:
-                self.logger.error("MiniTouch 刷新后仍不可用，结束本次连点")
+                self.logger.error("MiniTouch 重建后仍不可用，结束本次连点")
                 session.running = False
                 return
         self.logger.debug(f"MiniTouch 多点连点开始，坐标数量: {len(session.snapshot())}")
@@ -318,10 +320,31 @@ class ClickEngine:
             f"连点参数：周期 {interval * 1000:.0f}ms（保持 {_TAP_HOLD_MS}ms），"
             f"每批 {cycles} 个周期，每批耗时约 {batch_span_seconds * 1000:.0f}ms")
 
-        while not session.stop_event.is_set() and not self._shutdown_event.is_set():
+        next_health_at = time.perf_counter() + HEALTH_CHECK_INTERVAL
+        while (not session.stop_event.is_set()
+               and not self._shutdown_event.is_set()
+               and session.running):
             control, last_refresh, tapped = self._tap_once(
                 session, expected_control, last_refresh, cycles, interval_ms)
             expected_control = control
+
+            # 30s 健康巡检：只探测，不再按 180s 无条件重建；点击失败仍由
+            # tap_command_batch 立即触发重连，不等待巡检周期。
+            now = time.perf_counter()
+            if session.running and now >= next_health_at:
+                next_health_at = now + HEALTH_CHECK_INTERVAL
+                if not self._probe_control(control):
+                    self.logger.warning("MiniTouch 30s 健康巡检失败，重建服务")
+                    self._recover_control(control, "30s 健康巡检失败")
+                    control = self._resolve_control()
+                    if control is None:
+                        self.logger.error(
+                            "MiniTouch 健康巡检重建后仍不可用，结束本次连点")
+                        session.running = False
+                        break
+                    expected_control = control
+                    last_refresh = time.perf_counter()
+
             if not tapped:
                 self._sleep_interruptible(0.1)
                 continue
@@ -407,8 +430,21 @@ class ClickEngine:
             return None
         return control
 
-    def _maybe_refresh(self, control) -> bool:
-        """按存活上限主动重建 minitouch 服务（防 MuMu 清理长闲服务）。
+    def _probe_control(self, control) -> bool:
+        """轻量健康探测：优先用 MiniTouch.probe_alive()，旧替身回退 ready。"""
+        if control is None:
+            return False
+        probe = getattr(control, "probe_alive", None)
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception as e:
+                self.logger.debug("MiniTouch 健康探测异常: %s", e)
+                return False
+        return bool(getattr(control, "ready", False))
+
+    def _recover_control(self, control, reason: str) -> bool:
+        """健康探测失败后重建 minitouch（仅异常时调用；不再按 180s 无条件重建）。
 
         沿用旧的刷新顺序铁律（v0.17.49）：**先抬起并释放旧实例，再新建**，否则
         旧实例释放会把新实例刚启动的设备端进程一起杀掉，之后每点一次就重连一次。
@@ -416,22 +452,17 @@ class ClickEngine:
         if control is None:
             return False
         self._note_control(control)
-        elapsed = time.perf_counter() - self._control_seen_at
-        if elapsed <= MINITOUCH_MAX_LIFETIME:
-            return False
-
         manager = getattr(self.device, "control_manager", None)
         if manager is None:
             return False
-        self.logger.info(
-            f"MiniTouch 已存活 {elapsed:.0f}s（上限 {MINITOUCH_MAX_LIFETIME}s），重建服务")
+        self.logger.warning("%s，重建控制实例...", reason)
         lifted = True
         if hasattr(control, "up_all_contacts"):
             try:
                 lifted = bool(control.up_all_contacts())
             except Exception as e:
                 lifted = False
-                self.logger.warning(f"刷新前抬起触点失败: {e}")
+                self.logger.warning(f"重建前抬起触点失败: {e}")
         else:
             lifted = False
         # 用 detach 而不是 release：release 会 pkill 设备端 minitouch，而紧接着新建的
@@ -448,7 +479,7 @@ class ClickEngine:
 
         new_control = manager.create_control_instance()
         if new_control is None:
-            self.logger.warning("MiniTouch 刷新失败（旧实例已释放），等待调度器重启")
+            self.logger.warning("MiniTouch 重建失败（旧实例已释放），等待调度器重启")
             self._control_seen = None
         else:
             manager.replace_current_control(new_control)
@@ -457,9 +488,9 @@ class ClickEngine:
         if not lifted:
             if not touch_residue.clean_stale_contacts(
                     self.serial, logger=self.logger,
-                    reason="MiniTouch 刷新前抬起失败"):
+                    reason="MiniTouch 健康巡检前抬起失败"):
                 self.logger.warning(
-                    "刷新前抬起触点失败且兜底清理未成功，设备端可能残留按下中的触点")
+                    "重建前抬起触点失败且兜底清理未成功，设备端可能残留按下中的触点")
         return True
 
     def _note_control(self, control):
