@@ -56,6 +56,10 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 > `requirements.txt`（根目录）是**开发全量**清单；`backend/requirements.txt` 是
 > **随包运行期**清单。PySide6 只在发版运行时才需要，但必须装在 `.venv-build`
 > （安装包运行时是整份拷贝它的 site-packages）。
+>
+> V18 更新验签还依赖 `cryptography`（已在 `backend/requirements.txt` 固定）。
+> 构建脚本的 runtime 导入自检包含它；本地构建前必须安装 backend 运行期依赖，
+> 否则安装包能启动但检查更新会报“缺少 cryptography，无法验签”。
 
 ## 3. 构建
 
