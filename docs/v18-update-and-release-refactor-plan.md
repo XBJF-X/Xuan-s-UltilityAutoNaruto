@@ -672,12 +672,13 @@ auto 顺序：
 
 ### 9.1 新增 workflow
 
-新增 `.github/workflows/release.yml`：
+新增 `.github/workflows/release.yml`（只产预发布）与
+`.github/workflows/promote-release.yml`（正式发布唯一入口）：
 
-触发：
+`release.yml` 触发：
 
 - `push tag v*`
-- `workflow_dispatch`（dev/beta）
+- `workflow_dispatch`
 
 步骤：
 
@@ -691,7 +692,18 @@ auto 顺序：
 7. 构建完整安装包
 8. 生成 manifest + SHA256
 9. 签名 manifest
-10. 上传 GitHub Release artifact / 将签名 manifest 部署到 Pages 或自建源
+10. 上传 GitHub Release（prerelease/draft，make_latest=false）
+```
+
+`promote-release.yml`（仅 workflow_dispatch）：
+
+```text
+1. 确认目标是 prerelease（拒绝 draft / 已正式 Release）
+2. 下载 Release 资产
+3. 用受信任公钥验签 manifest
+4. 校验 tag 与所有 artifact 的 SHA256/大小
+5. 部署 Pages stable（github-pages environment 审批）
+6. 部署成功后把 Release 提升为正式；按 make_latest 决定是否设 latest
 ```
 
 ### 9.2 构建约束
@@ -712,7 +724,8 @@ CI 只负责构建和生成待发布产物；是否自动上传按你的发布�
 
 ### 9.4 V17 遗留客户端与 V18 Release 发布策略
 
-V18 发布即允许 V17 升级，因此不需要 Pre-release 隔离。  
+V18 发布即允许 V17 升级；预发布作为测试隔离层（不 latest、不 Pages），
+测试通过后由 `promote-release.yml` 提升为正式。  
 但必须保证：**V17 查询到的 `releases/latest` 对应的 Release 必须带安装包 asset**。
 
 V17 旧逻辑：

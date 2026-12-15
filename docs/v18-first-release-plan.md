@@ -192,7 +192,8 @@ build/build_release.py       V18 runtime/app/deps/assets/data/state 布局
 build/installer.iss          V18 安装/升级/卸载与 data/state 保护
 build/make_manifest.py       分层 zip + Ed25519 manifest 签名
 build/launcher.spec          bootstrap 不再内嵌完整 runtime
-.github/workflows/release.yml 构建 → 签名 → GitHub Release → Pages
+.github/workflows/release.yml    构建 → 签名 → GitHub Release（prerelease/draft）
+.github/workflows/promote-release.yml 验签校验 → Pages stable → 正式/latest
 ```
 
 本地构建顺序：
@@ -448,19 +449,22 @@ git push origin v18
 git push origin v18.0.0
 ```
 
-### 6.6 阶段 5：触发 release workflow
+### 6.6 阶段 5：触发 release workflow（只产预发布）
 
 ```text
-1. tag v18.0.0 触发 .github/workflows/release.yml
+1. tag v18.0.0（或 workflow_dispatch）触发 .github/workflows/release.yml
 2. 安装 .venv-build + 构建 runtime/launcher/app
 3. 从 Actions Secret 导出公钥 -> build/release/data/manifest_public_key.txt
 4. 构建 installer（公钥随包分发）
-5. 上传 app/deps/assets/installer 到 GitHub Release v18.0.0
-6. 生成并签名 latest.json（Ed25519；私钥来自 Secret）
-7. 部署 build/pages 到 GitHub Pages
-8. 确认 Release 包含 XuanInstaller_V18.0.0.exe
-9. 确认 Release 设置为 latest（首发必须）
+5. 生成并签名 latest.json（Ed25519；私钥来自 Secret）
+6. 上传 app/deps/assets/installer/latest.json 到 GitHub Release v18.0.0
+7. Release 固定为 prerelease（或显式 draft），make_latest=false
+8. 不部署 Pages、不设置 latest
+9. 确认 Release 包含 XuanInstaller_V18.0.0.exe 与 latest.json
 ```
+
+> 此时 `releases/latest` 与 Pages stable 都保持原状；远程测试可用
+> `releases/download/v18.0.0/latest.json` 作为 `XUAN_MANIFEST_URL`。
 
 manifest 固定 URL：
 
@@ -470,17 +474,24 @@ https://xbjf-x.github.io/Xuan-s-UltilityAutoNaruto/updates/stable/win-x64/latest
 
 V18 客户端只认这个 URL；`releases/latest` 仅用于 V17 旧客户端发现 installer。
 
-### 6.7 阶段 6：发布后验证
+### 6.7 阶段 6：测试并 promote
 
 ```text
-1. 打开 Pages URL，确认 latest.json 可访问
-2. 校验签名
-3. 确认 manifest 中的 artifact URL 可下载且 SHA256 一致
-4. 用 V17 安装测试“检查更新 → 大更新 → 安装 V18”
-5. 用 V18 安装测试“检查更新 → app 更新 → 重启”
-6. 确认 V18 更新后用户配置仍在
-7. 确认 V18 app-only 后续发布不会抢占 latest（发布策略检查）
-8. 保留 V17 最后一个 Release 作为旧客户端 fallback
+1. 在测试机用预发布 Release 的 latest.json 验证：
+   - 校验签名
+   - manifest 中 artifact URL 可下载且 SHA256 一致
+   - 更新/回滚/配置保留
+2. 运行 .github/workflows/promote-release.yml：
+   - release_tag 填 v18.0.0
+   - make_latest 填 true（首次必须带 installer）
+3. verify job 重新验签、校验 tag 与所有 SHA256
+4. github-pages environment 审批后部署 Pages stable
+5. finalize job 把 Release 改为正式并设置 latest
+6. 打开 Pages URL，确认 latest.json 可访问且签名正确
+7. 用 V17 安装测试“检查更新 → 大更新 → 安装 V18”
+8. 用 V18 安装测试“检查更新 → app 更新 → 重启”
+9. 确认 V18 更新后用户配置仍在
+10. 保留 V17 最后一个 Release 作为旧客户端 fallback
 ```
 
 ### 6.8 阶段 7：发布说明
@@ -513,20 +524,22 @@ Release v18.0.0:
 
 ### 7.2 V18.0.1 纯 app 更新
 
-使用 `.github/workflows/release.yml` 的 workflow_dispatch：
+使用两段式发布：
 
 ```text
-1. 在 v18 分支（或已合并的发布提交）触发 V18 Release
-2. release_tag 填 v18.0.1
-3. make_latest=false（不要抢占 v18.0.0 latest）
-4. min_launcher 继续填首次 V18 版本（例如 18.0.0），不要填 v18.0.1
-5. workflow 构建 install/app/deps/assets、上传 Release v18.0.1、
-   发布 Pages stable/latest.json
-6. V18 客户端从 Pages 获取 18.0.1（app/deps/assets 分层）
-7. V17 仍然看到 latest v18.0.0 installer，能正常升级
+1. 在 v18 分支（或已合并的发布提交）触发 .github/workflows/release.yml
+2. release_tag 填 v18.0.1（workflow_dispatch）；生成 prerelease
+3. min_launcher 继续填首次 V18 版本（例如 18.0.0），不要填 v18.0.1
+4. workflow 构建 app/deps/assets/installer、上传 Release v18.0.1（prerelease）
+5. 测试预发布 Release 的 latest.json
+6. 运行 .github/workflows/promote-release.yml：
+   - release_tag = v18.0.1
+   - make_latest = false（不要抢占 v18.0.0 latest）
+7. promote 校验通过后部署 Pages stable/latest.json；V18 客户端从 Pages 获取 18.0.1
+8. V17 仍然看到 latest v18.0.0 installer，能正常升级
 ```
 
-不要把纯 app 更新当作普通 `push tag` 发布，否则 tag 事件默认 `make_latest=true`，会抢走 V17 的升级入口。
+纯 app 更新即使包含 installer，也必须以 `make_latest=false` promote；否则会抢走 V17 的升级入口。
 
 ### 7.3 什么时候更新 latest
 
@@ -646,13 +659,13 @@ launcher 应用/回滚      launcher.py
 V18 更新弹窗            ui/dialogs/update_v18.py
 V18 构建布局            build/build_release.py, build/installer.iss
 manifest/制品生成       build/make_manifest.py
-GitHub Pages 发布       .github/workflows/release.yml
+GitHub Pages 发布       .github/workflows/promote-release.yml
 ```
 
 ### 12.2 本地已验证
 
 ```text
-test_scene/_run_verify_batch.py                 156/156 PASS
+test_scene/_run_verify_batch.py                 160/160 PASS
 build_release.py runtime launcher assemble inno 成功
 build/release/Xuan.exe --selftest               exit 0（后端/Qt/迁移链路）
 V17 同根升级模拟                                 config 迁移成功、setting 保留、
@@ -665,11 +678,17 @@ Ed25519 签名 manifest                           签名生成 + 验签 + 篡改
 ```text
 1. Settings → Pages → Source: GitHub Actions
 2. 配置 secrets.MANIFEST_ED25519_PRIVATE_KEY（离线生成的私钥）
-3. 确认仓库有 bin/ppocrv5 模型（Release 构建机需要）
-4. 合并 dev → v18，打 tag（例如 v18.0.0）并 push
-5. tag 触发 release workflow，首次发布确认 make_latest=true
-6. 发布后验证 Pages latest.json 与 V17 升级
+3. 可选：配置 Variables → MANIFEST_PUBLIC_KEY（未配置时 promote 使用当前生产公钥）
+4. 确认仓库有 bin/ppocrv5 模型（Release 构建机需要）
+5. 合并 dev → v18，打 tag（例如 v18.0.0）并 push
+6. tag 触发 release workflow，生成 prerelease（不 latest、不 Pages）
+7. 测试预发布后运行 promote-release.yml，make_latest=true
+8. 发布后验证 Pages latest.json 与 V17 升级
 ```
+
+> `release.yml` 不再自动设置 latest 或部署 Pages；`promote-release.yml` 的
+> `github-pages` environment 建议配置 required reviewers。草稿 Release 不能
+> 直接 promote，需先标记为 pre-release。
 
 > 说明：本地 `.venv-build` 未安装 cryptography 时无法在本地生成签名
 > manifest；release workflow 会按 requirements 安装后签名。阿里/清华等

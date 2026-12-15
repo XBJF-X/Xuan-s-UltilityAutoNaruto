@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
-"""V18 Release workflow 的 GitHub Pages 接线回归。
+"""V18 发布安全链路回归：staging 只产预发布，promote 才能改 stable。
 
-Pages Source 必须选 GitHub Actions；部署动作 `actions/deploy-pages` 必须放在
-独立的 `github-pages` environment 中。发布 job 自己的 environment 是 `release`，
-两者混用会让首次 V18 发布在 deploy 阶段失败。
+重构后的职责：
+
+- ``release.yml``：构建/签名/上传 **prerelease 或 draft**；绝不部署 Pages、
+  绝不抢 ``latest``；
+- ``promote-release.yml``：下载预发布资产，验签 + SHA256，部署 Pages stable
+  （github-pages environment 审批），再把 Release 提升为正式/latest；
+- ``build/verify_update_release.py``：可单独测试的验签/资产校验脚本。
 """
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,40 +29,52 @@ import yaml  # noqa: E402
 from backend.services.update_v18.sources import DEFAULT_MANIFEST_URL  # noqa: E402
 
 
-class ReleaseWorkflowPagesTest(unittest.TestCase):
+class ReleaseWorkflowStagingTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = ROOT / ".github" / "workflows" / "release.yml"
         cls.text = path.read_text(encoding="utf-8")
         cls.data = yaml.safe_load(cls.text)
 
-    def test_pages_permissions_are_present(self):
+    def test_release_workflow_never_deploys_pages(self):
         permissions = self.data.get("permissions") or {}
-        self.assertEqual(permissions.get("pages"), "write")
-        self.assertEqual(permissions.get("id-token"), "write")
         self.assertEqual(permissions.get("contents"), "write")
-
-    def test_pages_deploy_is_in_github_pages_environment(self):
+        self.assertNotIn("pages", permissions,
+                         "release.yml 不得申请 Pages 写权限")
+        self.assertNotIn("id-token", permissions,
+                         "release.yml 不得申请 Pages OIDC 权限")
         jobs = self.data["jobs"]
-        deploy = jobs.get("deploy-pages")
-        self.assertIsNotNone(deploy, "Pages 部署必须是独立 job")
-        self.assertEqual(deploy.get("needs"), "build")
-        self.assertEqual((deploy.get("environment") or {}).get("name"),
-                         "github-pages")
-        steps = deploy.get("steps") or []
-        self.assertTrue(any(step.get("uses") == "actions/deploy-pages@v4"
-                            for step in steps),
-                        "deploy job 必须使用 actions/deploy-pages")
-        build_env = (jobs["build"].get("environment") or {}).get("name")
-        self.assertNotEqual(build_env, "github-pages",
-                            "build job 的 environment 不能复用 github-pages")
+        self.assertNotIn("deploy-pages", jobs,
+                         "Pages stable 只能由 promote-release.yml 部署")
+        all_uses = [step.get("uses", "")
+                    for job in jobs.values()
+                    for step in (job.get("steps") or [])]
+        self.assertFalse(any(u.startswith("actions/deploy-pages") for u in all_uses))
+        self.assertFalse(any(u.startswith("actions/upload-pages-artifact")
+                             for u in all_uses))
+        self.assertFalse(any(u.startswith("actions/configure-pages")
+                             for u in all_uses))
 
-    def test_build_uploads_manifest_pages_artifact(self):
+    def test_release_upload_is_staging_only(self):
         steps = self.data["jobs"]["build"]["steps"]
-        upload = [s for s in steps
-                  if s.get("uses") == "actions/upload-pages-artifact@v3"]
-        self.assertEqual(len(upload), 1)
-        self.assertEqual(upload[0]["with"]["path"], "build/pages")
+        releases = [s for s in steps
+                    if str(s.get("uses", "")).startswith(
+                        "softprops/action-gh-release")]
+        self.assertEqual(len(releases), 1)
+        with_ = releases[0]["with"]
+        self.assertIs(with_.get("make_latest"), False,
+                      "上传 Release 时必须 make_latest=false")
+        self.assertIn("inputs.draft", str(with_.get("draft")))
+        self.assertIn("inputs.draft", str(with_.get("prerelease")))
+        self.assertIn("latest.json", with_.get("files", ""))
+
+    def test_dispatch_supports_draft_but_no_pages_switch(self):
+        dispatch = self.data[True]["workflow_dispatch"]["inputs"]  # PyYAML 的 on -> True
+        self.assertIn("draft", dispatch)
+        self.assertNotIn("publish_pages", dispatch,
+                         "Pages 发布不能再由 release.yml 开关控制")
+        self.assertNotIn("make_latest", dispatch,
+                         "latest 只能由 promote-release.yml 设置")
 
     def test_ci_downloads_ocr_models_with_checksums(self):
         names = [step.get("name", "")
@@ -86,6 +106,179 @@ class ReleaseWorkflowPagesTest(unittest.TestCase):
             DEFAULT_MANIFEST_URL,
             "https://xbjf-x.github.io/Xuan-s-UltilityAutoNaruto/"
             "updates/stable/win-x64/latest.json")
+
+
+class PromoteWorkflowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = ROOT / ".github" / "workflows" / "promote-release.yml"
+        cls.text = path.read_text(encoding="utf-8")
+        cls.data = yaml.safe_load(cls.text)
+
+    def test_promote_has_pages_and_release_permissions(self):
+        permissions = self.data.get("permissions") or {}
+        self.assertEqual(permissions.get("pages"), "write")
+        self.assertEqual(permissions.get("id-token"), "write")
+        self.assertEqual(permissions.get("contents"), "write")
+
+    def test_verify_checks_prerelease_and_assets(self):
+        verify = self.data["jobs"].get("verify")
+        self.assertIsNotNone(verify)
+        text = yaml.safe_dump(verify, allow_unicode=True)
+        self.assertIn("gh release download", text)
+        self.assertIn("build/verify_update_release.py", text)
+        self.assertIn("--make-latest", text)
+        self.assertIn("MANIFEST_PUBLIC_KEY", yaml.safe_dump(self.data,
+                                                            allow_unicode=True))
+        self.assertIn("pre-release", text,
+                      "verify 必须拒绝 draft，要求可公开测试的 prerelease")
+
+    def test_pages_deploy_is_in_github_pages_environment(self):
+        jobs = self.data["jobs"]
+        deploy = jobs.get("deploy-pages")
+        self.assertIsNotNone(deploy, "Pages 部署必须是独立 job")
+        self.assertEqual(deploy.get("needs"), "verify")
+        self.assertEqual((deploy.get("environment") or {}).get("name"),
+                         "github-pages")
+        uses = [step.get("uses") for step in deploy.get("steps") or []]
+        self.assertIn("actions/deploy-pages@v4", uses)
+
+    def test_verify_uploads_pages_artifact(self):
+        steps = self.data["jobs"]["verify"]["steps"]
+        upload = [s for s in steps
+                  if s.get("uses") == "actions/upload-pages-artifact@v3"]
+        self.assertEqual(len(upload), 1)
+        self.assertEqual(upload[0]["with"]["path"], "build/pages")
+
+    def test_finalize_promotes_release_after_pages_deploy(self):
+        jobs = self.data["jobs"]
+        finalize = jobs.get("finalize")
+        self.assertIsNotNone(finalize)
+        self.assertEqual(finalize.get("needs"), "deploy-pages")
+        step = [s for s in finalize.get("steps") or []
+                if s.get("name") == "更新 Release 状态（正式 / latest）"]
+        self.assertEqual(len(step), 1)
+        run = step[0].get("run", "")
+        self.assertIn("gh api -X PATCH", run)
+        self.assertIn("make_latest", run)
+        self.assertIn("prerelease", run)
+
+
+class VerifyReleaseScriptTest(unittest.TestCase):
+    """直接测试 promote 使用的资产校验脚本。"""
+
+    def _make_release(self, td: Path, *, with_installer: bool = True):
+        from build.make_manifest import sign_payload
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+        )
+
+        assets = td / "assets"
+        assets.mkdir()
+        key_path = td / "key.pem"
+        key = Ed25519PrivateKey.generate()
+        key_path.write_bytes(key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ))
+
+        app = assets / "app-0.18.3.zip"
+        app.write_bytes(b"app-bytes")
+        dep = assets / "deps-cp312.zip"
+        dep.write_bytes(b"deps-bytes")
+        artifacts = {
+            "app": {
+                "id": "app-0.18.3",
+                "sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
+                "size": app.stat().st_size,
+                "urls": ["https://example.invalid/releases/download/v0.18.3/"
+                         "app-0.18.3.zip"],
+            },
+            "deps": {
+                "id": "deps-cp312",
+                "sha256": hashlib.sha256(dep.read_bytes()).hexdigest(),
+                "size": dep.stat().st_size,
+                "urls": ["https://example.invalid/releases/download/v0.18.3/"
+                         "deps-cp312.zip"],
+            },
+        }
+        installer = None
+        if with_installer:
+            inst = assets / "XuanInstaller_V0.18.3.exe"
+            inst.write_bytes(b"installer-bytes")
+            installer = {
+                "version": "0.18.3",
+                "sha256": hashlib.sha256(inst.read_bytes()).hexdigest(),
+                "urls": ["https://example.invalid/releases/download/v0.18.3/"
+                         "XuanInstaller_V0.18.3.exe"],
+            }
+        payload = {
+            "schema": 1, "channel": "stable",
+            "release": {
+                "version": "0.18.3", "commit": "abc1234",
+                "published_at": "2026-01-01T00:00:00+00:00",
+                "min_launcher": "0.18.2", "min_runtime": "cp312-win-x64-base",
+            },
+            "artifacts": artifacts,
+            "installer": installer,
+        }
+        envelope = sign_payload(payload, key_path, "release-2026")
+        (assets / "latest.json").write_text(
+            json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
+        return assets, envelope["public_key"]
+
+    def _run(self, assets: Path, key: str, pages: Path, make_latest: str):
+        from build import verify_update_release as v
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = v.main([
+                "--tag", "v0.18.3", "--assets-dir", str(assets),
+                "--public-key", key, "--make-latest", make_latest,
+                "--pages-dir", str(pages),
+            ])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_valid_release_passes_and_writes_pages(self):
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            assets, key = self._make_release(td)
+            pages = td / "pages"
+            rc, out, err = self._run(assets, key, pages, "true")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("RELEASE_VERIFY_OK", out)
+            self.assertEqual(
+                (pages / "latest.json").read_text(encoding="utf-8"),
+                (assets / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                (pages / "public_key.txt").read_text(encoding="utf-8").strip(), key)
+
+    def test_tampered_artifact_is_rejected(self):
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            assets, key = self._make_release(td)
+            (assets / "app-0.18.3.zip").write_bytes(b"tampered")
+            rc, _out, err = self._run(assets, key, td / "pages", "true")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("RELEASE_VERIFY_FAILED", err)
+            self.assertTrue("大小不匹配" in err or "SHA-256" in err)
+
+    def test_make_latest_requires_installer(self):
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            assets, key = self._make_release(td, with_installer=False)
+            rc, _out, err = self._run(assets, key, td / "pages", "true")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("installer", err)
+
+    def test_app_only_release_can_promote_without_latest(self):
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            assets, key = self._make_release(td, with_installer=False)
+            rc, out, err = self._run(assets, key, td / "pages", "false")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("RELEASE_VERIFY_OK", out)
 
 
 if __name__ == "__main__":

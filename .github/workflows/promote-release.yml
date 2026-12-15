@@ -1,0 +1,122 @@
+name: V18 Promote Release
+
+# 预发布/草稿由 release.yml 创建；本 workflow 是唯一允许把 manifest 部署到
+# GitHub Pages stable、并把 Release 提升为正式/latest 的入口。
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "要提升的预发布 tag（如 v0.18.3）；必须已由 release.yml 创建为 prerelease"
+        required: true
+        type: string
+      make_latest:
+        description: "是否设为 latest；纯 app 更新必须选 false（避免抢占 V17 升级入口）"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: v18-promote-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  MAKE_LATEST: ${{ inputs.make_latest }}
+  # 公钥不是秘密；可在仓库 Variables 配置 MANIFEST_PUBLIC_KEY，未配置时回退
+  # 当前生产公钥。轮换密钥后必须同步更新该变量。
+  MANIFEST_PUBLIC_KEY: ${{ vars.MANIFEST_PUBLIC_KEY || 'O8ZucJCvd0lAdEqYaaqhczpe4C/DO713tBDqCqOL5aI=' }}
+
+jobs:
+  verify:
+    name: 校验预发布制品 / 准备 Pages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装验签依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install cryptography==43.0.3
+
+      - name: 确认目标是可公开测试的 prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          state="$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease \
+            --jq 'if .isDraft then "draft" elif .isPrerelease then "prerelease" else "stable" end')"
+          echo "release state: $state"
+          if [ "$state" = "draft" ]; then
+            echo "::error::草稿 Release 的资产 URL 尚不可公开下载；请先在 Release 页面标记为 pre-release 再 promote"
+            exit 1
+          fi
+          if [ "$state" != "prerelease" ]; then
+            echo "::error::只能 promote 预发布 Release；当前状态=$state"
+            exit 1
+          fi
+
+      - name: 下载 Release 资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" --dir release-assets \
+            --pattern latest.json \
+            --pattern 'XuanInstaller_*.exe' \
+            --pattern '*.zip'
+
+      - name: 验签 / SHA256 校验 / 生成 Pages 目录
+        run: |
+          python -X utf8 build/verify_update_release.py \
+            --tag "$RELEASE_TAG" \
+            --assets-dir release-assets \
+            --public-key "$MANIFEST_PUBLIC_KEY" \
+            --make-latest "$MAKE_LATEST" \
+            --pages-dir build/pages/updates/stable/win-x64
+
+      - name: 上传 Pages 产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/pages
+
+  deploy-pages:
+    name: 部署 GitHub Pages stable
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 部署 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  finalize:
+    name: 提升为正式 Release
+    needs: deploy-pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: 更新 Release 状态（正式 / latest）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          release_id="$(gh release view "$RELEASE_TAG" --json databaseId -q .databaseId)"
+          gh api -X PATCH "repos/${{ github.repository }}/releases/$release_id" --input - <<EOF
+          {"draft": false, "prerelease": false, "make_latest": "$MAKE_LATEST"}
+          EOF
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease

@@ -5,14 +5,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      make_latest:
-        description: "是否把本次 Release 设为 latest（仅带完整 installer 的首发/大版本更新设为 true）"
+      draft:
+        description: "是否创建为草稿 Release（草稿不能直接被 promote；远端测试一般用 false 生成 prerelease）"
         required: false
-        default: "true"
-      publish_pages:
-        description: "是否用本次 manifest 覆盖 GitHub Pages stable 入口"
-        required: false
-        default: "true"
+        default: "false"
       min_launcher:
         description: "最低 launcher 版本；纯 app 更新沿用首次 V18 版本（例如 18.0.0）"
         required: false
@@ -24,8 +20,6 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
 concurrency:
   group: v18-release-${{ github.ref }}
@@ -163,14 +157,16 @@ jobs:
             --min-launcher "${{ inputs.min_launcher }}"
           if (-not (Test-Path build\pages\updates\stable\win-x64\latest.json)) { throw "manifest 未生成" }
 
-      - name: 上传 GitHub Release
+      - name: 上传 GitHub Release（仅预发布/草稿）
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Xuan V18 ${{ env.V18_VERSION }}
-          draft: false
-          prerelease: false
-          make_latest: ${{ inputs.make_latest != 'false' }}
+          # 构建产物只进入预发布/草稿；正式 latest 与 Pages stable 必须由
+          # promote-release.yml 在验证后手动提升，避免未验证包抢 latest。
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == 'true' }}
+          prerelease: ${{ github.event_name != 'workflow_dispatch' || inputs.draft != 'true' }}
+          make_latest: false
           files: |
             build/out/XuanInstaller_V${{ env.V18_VERSION }}.exe
             build/out/app-*.zip
@@ -179,28 +175,3 @@ jobs:
             build/pages/updates/stable/win-x64/latest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 配置 GitHub Pages
-        if: github.event_name == 'push' || inputs.publish_pages != 'false'
-        uses: actions/configure-pages@v5
-
-      - name: 上传 Pages 产物
-        if: github.event_name == 'push' || inputs.publish_pages != 'false'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: build/pages
-
-  # Pages 部署必须放在独立的 github-pages environment 中；build job 绑定的是
-  # release environment（用于发布审批），不能复用作 Pages deployment。
-  deploy-pages:
-    name: 部署 GitHub Pages
-    needs: build
-    if: github.event_name == 'push' || inputs.publish_pages != 'false'
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: 部署 GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4

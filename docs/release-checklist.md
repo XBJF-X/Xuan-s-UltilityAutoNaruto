@@ -81,7 +81,7 @@ psutil）、Qt 源码与图标、构建脚本的 M8 关键动作、OCR 模型、
 2. `_check_runtime_pyside`：运行时 PySide6/shiboken6 可导入且版本 = `requirements.txt`；
 3. `_prune_runtime` + `_prune_pyside6`：瘦身（Qt 只留 Core/Gui/Widgets/Network/Svg +
    平台/样式/图片/图标插件，实测 Qt 从 207MB → 95MB）；
-4. `_verify_runtime`：35 个运行期模块导入 + DirectML 提供器；
+4. `_verify_runtime`：36 个运行期模块导入（含 cryptography）+ DirectML 提供器；
 5. `_verify_runtime_source_paths`：**隔离解释器**（`python312._pth`）能 `import backend / ui`
    —— `_pth` 必须含 `..\..`（发行根），否则安装包启动即 `ModuleNotFoundError: backend`；
 6. `_verify_qt_runtime`：offscreen 起 `QApplication` + 用 `QtSvg` 渲染图标（防"裁过头"）；
@@ -180,13 +180,46 @@ net start winmgmt
 > 读取本地 `frontend/` 做历史对照；这些脚本已加守卫：目录不存在时**只跳过 frontend
 > 相关测试类**，后端用例照常执行。本地保留该目录的机器上，它们仍全量运行。
 
-## 6. 发布
+## 6. 发布（两段式：预发布 → promote）
+
+> `release.yml` 只负责构建/签名/上传 **prerelease 或 draft**，不再自动部署
+> Pages stable，也不再自动设置 `latest`。正式入口只能由 `promote-release.yml`
+> 手动提升。
 
 1. 用户执行：`git push origin dev` / `v18` / `git push origin vX.Y.Z`；
-2. GitHub Release 上传 `XuanInstaller_<version>.exe`，写更新说明（引用
-   `docs/v18开发计划.md` 的本轮完成清单）；
-3. 热更新通道：`update/manifest` 指向新版本（发布动作同属用户，脚本不自动上传）；
-4. 发版后把 `docs/v18开发计划.md` §13.2 里 R1/R2 改 ✅ 并记录版本号。
+2. `release.yml` 运行成功后，确认 GitHub Release 为 **pre-release**（或显式
+   `draft`），且 `make_latest=false`；Release 包含
+   `XuanInstaller_<version>.exe`、`latest.json` 与全部 zip；
+3. 远程测试：测试机设置
+   `XUAN_MANIFEST_URL=https://github.com/<owner>/<repo>/releases/download/vX.Y.Z/latest.json`，
+   验证检查更新 → 下载 → 应用 → 重启 → 回滚；draft 不能直接用于公网测试，
+   需要先在 Release 页面改为 pre-release；
+4. 用户（维护者）运行 `promote-release.yml`：
+   - `release_tag`：本次预发布 tag；
+   - `make_latest`：首发/带 installer 的大版本更新填 `true`；纯 app 更新必须 `false`；
+   - `verify` job 会重新验签、校验 tag 与全部资产 SHA256；
+   - `github-pages` environment 审批后部署 Pages stable；
+   - `finalize` 在 Pages 部署成功后才把 Release 改为正式并设置 `make_latest`；
+5. 若 `promote` 失败（验签/资产/Pages 失败），Release 保持 pre-release；修复后
+   重新运行，不要手改 Pages 或 latest；
+6. 发版后把 `docs/v18开发计划.md` §13.2 里 R1/R2 改 ✅ 并记录版本号。
+
+### 6.1 GitHub 侧一次性配置
+
+- Pages Source：GitHub Actions；
+- Secret：`MANIFEST_ED25519_PRIVATE_KEY`（签名私钥，仅 `release.yml` 使用）；
+- 可选 Variable：`MANIFEST_PUBLIC_KEY`（promote 验签公钥；未配置时使用 workflow
+  内置的当前生产公钥；轮换密钥时同步更新）；
+- `github-pages` environment：建议开启 Required reviewers，作为正式发布审批门；
+- `release` environment：可按需开启审批，控制构建 job。
+
+### 6.2 promote 前必须确认
+
+- [ ] `release.yml` 运行成功，Release 为 pre-release，不是 draft；
+- [ ] Release 里有 installer（若 `make_latest=true` 则必须有）、全部 zip 与 latest.json；
+- [ ] 远程测试/本地测试已通过更新、回滚和配置保留；
+- [ ] `make_latest` 选择正确：纯 app 更新为 `false`；
+- [ ] `verify_update_release.py` 校验通过（promote 会再次校验）。
 
 ## 6. 已知可选项（需产品决策）
 

@@ -39,12 +39,19 @@
 开发分支：
   dev / feature-* → PR → CI → v18 发布分支
 
-发布：
-  tag vX.Y.Z → CI 构建 artifact + manifest → 签名 → 上传 GitHub Release / 发布 manifest
+发布（两段式）：
+  tag vX.Y.Z → CI 构建 artifact + manifest → 签名
+             → 上传 GitHub Release（prerelease，不 latest、不 Pages）
+             → 验证/测试
+             → promote-release.yml：验签 + 校验 SHA256 → 部署 Pages stable
+             → 最后把 Release 提升为正式 / latest
 
 客户端：
   manifest → 下载 app/deps/assets → launcher 事务应用
 ```
+
+> 任何构建产物都不会在构建时直接进入 `releases/latest` 或 Pages stable；
+> 只有 `promote-release.yml` 能改这两个正式入口。
 
 分支仍然保留，但只用于**开发协作和 CI**；客户端只认**不可变的、签名的 release artifacts**。
 
@@ -122,12 +129,31 @@ PR 回 dev（以及 v18）
 
 ## 4. 发布 workflow
 
-新增 `.github/workflows/release.yml`：
+### 4.0 两段式发布（强制）
+
+```text
+release.yml（构建/测试阶段）
+  push tag v* 或 workflow_dispatch
+  → 构建/签名/上传 GitHub Release
+  → 只创建 prerelease（或显式 draft）
+  → make_latest=false
+  → 不部署 Pages
+
+promote-release.yml（正式发布阶段，仅 workflow_dispatch）
+  → 只接受 prerelease
+  → 下载 Release 资产
+  → Ed25519 验签 + 每个 artifact 的 SHA256/大小校验
+  → 部署 Pages stable（github-pages environment，可加 required reviewers）
+  → 部署成功后，才把 Release 从 prerelease 提升为正式
+  → 视 make_latest 决定是否设置 latest
+```
+
+`release.yml`：
 
 ```text
 触发：
   push tag v*
-  workflow_dispatch（beta/dev 构建）
+  workflow_dispatch（可显式 draft；默认 prerelease）
 
 步骤：
   1. checkout + 生成版本文件
@@ -142,9 +168,33 @@ PR 回 dev（以及 v18）
   10. build installer
   11. 生成 manifest + sha256
   12. 签名 manifest
-  13. 上传 artifact 到 GitHub Release
-  14. 发布签名 manifest 到 GitHub Pages / 自建源（可人工确认）
+  13. 上传 artifact 到 GitHub Release（prerelease/draft，make_latest=false）
 ```
+
+`promote-release.yml`：
+
+```text
+触发：workflow_dispatch（release_tag + make_latest）
+
+verify:
+  1. 确认目标是 prerelease（draft 拒绝，正式 Release 拒绝）
+  2. gh release download 下载 latest.json + installer + 全部 zip
+  3. 用受信任公钥验签 latest.json
+  4. 校验 tag == v<manifest.version>
+  5. 校验 app/deps/assets/installer 的大小与 SHA256
+  6. 纯 app 更新（无 installer）时强制 make_latest=false
+  7. 写入 build/pages/updates/stable/win-x64/latest.json + public_key.txt
+
+deploy-pages:
+  8. github-pages environment（可人工审批）
+  9. actions/deploy-pages 部署 stable
+
+finalize:
+  10. 部署成功后 PATCH Release：draft=false / prerelease=false / make_latest=...
+```
+
+> `release.yml` 的 tag push 不再自动抢 `latest` 或部署 Pages；首次发布也必须
+> 先走 pre-release 测试，再手动 promote。
 
 ### 4.1 产物命名
 
@@ -161,8 +211,10 @@ latest.json.sig
 
 - **AI 不执行 `git push`、远端 tag、Release 上传**；
 - 用户手动 push/tag/上传，或显式授权 CI 发布；
-- CI 只构建和生成待发布产物；
-- manifest 部署到 GitHub Pages / 自建源由用户执行或授权；
+- CI 构建只产生预发布/草稿，不直接改 `latest` 或 Pages stable；
+- 正式发布由维护者手动运行 `promote-release.yml`；Pages 部署使用
+  `github-pages` environment（建议配置 required reviewers）；
+- 不在测试 branch 上推 `v*` tag；远程测试用 `workflow_dispatch`；
 - V18 不使用 Gitee。
 
 ### 4.3 签名
@@ -288,7 +340,7 @@ V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `relea
    ```
    并设置为 GitHub latest，让 V17 能正常升级。
 2. **后续纯 app/deps 更新不要让无安装包的 Release 成为 latest**：
-   - GitHub：发布时 `make_latest=false`；
+   - GitHub：构建上传时 `make_latest=false`；promote 时纯 app 更新也必须 `false`；
    - V18 不使用 Gitee；
    - V18 客户端使用独立签名 manifest，不依赖 `releases/latest`。
 3. **V18 manifest 固定入口**：
@@ -308,7 +360,7 @@ V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `relea
 | latest 仍是 V17 Release | V17 保持原状态/旧更新 |
 | v17 分支有 V18 合并 | V17 可能误判热更新，必须避免 |
 
-所以：**不启用 Pre-release 可以；但 latest 必须始终是一个带安装包的 Release。纯 app 更新不能抢 latest。**
+所以：**预发布是必须的隔离层；latest 必须始终是一个带安装包的 Release。纯 app 更新不能抢 latest。**
 
 ---
 
@@ -322,7 +374,8 @@ V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `relea
 - [ ] 旧文件清理只发生在旧安装根内；
 - [ ] 更新失败回滚通过；
 - [ ] GitHub Release 与自建源至少两源可下载；
-- [ ] `latest.json` 已发布；
+- [ ] 预发布 Release 已用测试机/测试环境验证；
+- [ ] 已手动运行 `promote-release.yml`，`latest.json` 已发布到 Pages stable；
 - [ ] V17 使用的 `releases/latest` 是带 `XuanInstaller_V*.exe` 的 V18 Release；
 - [ ] 纯 app/deps Release 没有抢占 `releases/latest`（GitHub `make_latest=false`）；
 - [ ] V18 manifest 使用固定入口，不依赖 `releases/latest`；
