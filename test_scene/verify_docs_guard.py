@@ -25,7 +25,12 @@ class DocsGuardTest(unittest.TestCase):
         self.assertEqual(missing, [], "docs 引用的 verify_*.py 必须真实存在")
 
     def test_tech_context_is_qt_only(self):
-        text = (ROOT / "memory-bank" / "techContext.md").read_text(encoding="utf-8")
+        # memory-bank/ 是本地记忆库（.gitignore 忽略），CI 干净检出没有；
+        # 文档约束只在本地存在时校验，避免 CI 因缺失本地文件误红。
+        path = ROOT / "memory-bank" / "techContext.md"
+        if not path.is_file():
+            self.skipTest("memory-bank/ 未跟踪（本地记忆库），跳过本地文档约束")
+        text = path.read_text(encoding="utf-8")
         self.assertIn("PySide6", text)
         self.assertNotIn("pywebview（Windows 上为 WebView2", text)
 
