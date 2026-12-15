@@ -313,7 +313,8 @@ class BuildWiringTest(unittest.TestCase):
         for mod in ("cv2", "numpy", "onnxruntime", "PIL", "sqlalchemy", "sqlmodel",
                     "fastapi", "uvicorn", "adbutils", "uiautomator2", "psutil",
                     "shapely", "pyclipper", "win32ui", "win32gui", "win32com",
-                    "webview", "lxml", "requests", "pydantic"):
+                    # v0.18 Qt-only：pywebview 已移除，不再要求 runtime 导入它
+                    "lxml", "requests", "pydantic"):
             self.assertIn(mod, roots, f"导入自检缺少后端依赖 {mod}")
 
     def test_installer_uses_stronger_compression_and_keeps_flow(self):
