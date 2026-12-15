@@ -303,6 +303,11 @@ class MainWindow(QMainWindow):
         self._auto_update_checked = False
         self._auto_update_pending = False
         self._startup_shown = False
+        #: 托盘模式（任务计划唤醒时只显示托盘，不弹主窗口）
+        self._tray_enabled = False
+        self._tray_icon = None
+        self._tray_menu = None
+        self._allow_close = False
         #: 运行结束自动退出程序：只处理一次（reason 缓存，防重复弹窗/重复退出）
         self._exit_requested_reason = ""
         #: 上一次展示的全局结束状态文案：相同快照重复推送时不刷屏
@@ -1020,6 +1025,10 @@ class MainWindow(QMainWindow):
 
     def _maybe_auto_check_update(self, data: dict) -> None:
         """设置载入后按「自动更新」开关检查一次 stable manifest。"""
+        if getattr(self, "_tray_enabled", False):
+            # 任务计划唤醒启动（托盘模式）不弹更新窗口，避免挡住预约启动
+            self._auto_update_checked = True
+            return
         try:
             settings = (data or {}).get("助手设置") or {}
             enabled = str(settings.get("自动更新", "")).strip().lower() in (
@@ -1765,6 +1774,10 @@ class MainWindow(QMainWindow):
         """启动引导：只在 `启动提示 = True` 时弹一次。"""
         if self._startup_shown:
             return
+        if getattr(self, "_tray_enabled", False):
+            # 任务计划唤醒的托盘启动不弹启动引导
+            self._startup_shown = True
+            return
         value = str((settings.get("助手设置") or {}).get("启动提示") or "").strip().lower()
         if value not in ("true", "1", "yes", "on"):
             return
@@ -2022,6 +2035,66 @@ class MainWindow(QMainWindow):
             self._sync_video_subs()
         super().changeEvent(event)
 
+    # ---- 系统托盘（任务计划唤醒时最小化到托盘）----
+    def setup_tray(self, start_hidden: bool = True) -> bool:
+        """启用系统托盘；返回是否成功。托盘不可用时由调用方回退显示主窗口。"""
+        from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_enabled = False
+            return False
+        if self._tray_icon is not None:
+            self._tray_enabled = True
+            if start_hidden:
+                self.hide()
+            return True
+        icon_path = RESOURCES / "logo.ico"
+        tray = QSystemTrayIcon(
+            QIcon(str(icon_path)) if icon_path.is_file() else self.windowIcon(),
+            self)
+        tray.setToolTip("Xuan 火影忍者日常助手")
+        menu = QMenu(self)
+        show_action = menu.addAction("显示主窗口")
+        show_action.triggered.connect(self.show_from_tray)
+        exit_action = menu.addAction("退出")
+        exit_action.triggered.connect(self._exit_from_tray)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+        self._tray_menu = menu
+        self._tray_enabled = True
+        self._allow_close = False
+        if start_hidden:
+            self.hide()
+        return True
+
+    def show_from_tray(self) -> None:
+        """从托盘/单实例通知恢复主窗口（含被最小化的情况）。"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason) -> None:
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_from_tray()
+
+    def _exit_from_tray(self) -> None:
+        """托盘菜单「退出」：真正关闭 UI 并让事件循环结束，launcher 收尾。"""
+        from PySide6.QtWidgets import QApplication
+
+        self._allow_close = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def _maybe_exit_requested(self, config_id: str, reason: str) -> None:
         """全局运行结束：协调器请求退出 → 提示后关窗。
 
@@ -2040,14 +2113,25 @@ class MainWindow(QMainWindow):
         """真正退出：关闭主窗 → launcher 收尾（终止后端、清理 adb）。"""
         from PySide6.QtWidgets import QApplication
 
+        self._allow_close = True
         self.close()
         app = QApplication.instance()
         if app is not None:
             app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._tray_enabled and not self._allow_close:
+            # 托盘模式：点窗口关闭按钮只收起到托盘，软件继续运行处理预约/调度
+            event.ignore()
+            self.hide()
+            return
         if self._ws is not None:
             self._ws.stop()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
         super().closeEvent(event)
 
 

@@ -185,6 +185,13 @@ async def delete_config(config_id: str):
     # 否则残留的调度器会继续占用串口，导致下一个配置无法连接
     from backend.services.scheduler_manager import get_scheduler_manager
     get_scheduler_manager().destroy(config_id)
+    # 配置删除前先取消其预约并删除对应的 Windows 任务计划；失败只记日志，
+    # 不阻止删除配置（启动时对账会清理孤儿任务，--scheduled-wake 找不到条目也会跳过）。
+    try:
+        from backend.services.start_schedule import start_schedule
+        start_schedule.cancel_config(config_id, ignore_task_errors=True)
+    except Exception as e:
+        logger.warning("删除配置 %s 前清理预约任务计划失败（忽略）: %s", config_id, e)
     config_service.delete_config(config_id)
     # 摘掉 System.log 的写入目标：注册表以 config_id 为键、从不移除，
     # 反复增删配置会让旧 logger/用户名常驻（每个 config 一个 logger 实例）

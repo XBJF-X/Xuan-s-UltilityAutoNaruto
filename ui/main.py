@@ -39,6 +39,8 @@ def _parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--dialog", default="",
                         choices=("", "update", "startup", "limit"),
                         help="启动后弹出一个对话框并截图（评审用；不需要真实数据时配 --demo）")
+    parser.add_argument("--tray", action="store_true",
+                        help="启动后隐藏到系统托盘（任务计划唤醒时由 launcher 传入；不弹主窗口）")
     return parser.parse_args(argv)
 
 
@@ -101,6 +103,11 @@ def _wire_raise(server, window) -> None:
             conn.waitForReadyRead(200)
             conn.readAll()
             conn.disconnectFromServer()
+        # 托盘隐藏时也要能被普通启动/单实例通知恢复出来
+        show = getattr(window, "show_from_tray", None)
+        if callable(show):
+            show()
+            return
         window.showNormal()
         window.raise_()
         window.activateWindow()
@@ -185,7 +192,15 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(1200, lambda: window._open_config_page(window._detail_cid))
 
         QTimer.singleShot(0 if args.demo else 5000, _open_config)
-    window.show()
+    if args.tray and not args.screenshot:
+        # 任务计划唤醒：只显示托盘图标，不弹主窗口；托盘不可用时回退显示窗口
+        if window.setup_tray(start_hidden=True):
+            # 主窗口隐藏时不能因"最后一个窗口关闭"触发退出；退出由托盘/运行结束显式 quit
+            app.setQuitOnLastWindowClosed(False)
+        else:
+            window.show()
+    else:
+        window.show()
 
     if args.screenshot:
         out = Path(args.screenshot)

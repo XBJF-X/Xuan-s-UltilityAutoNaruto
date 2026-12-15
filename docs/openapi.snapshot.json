@@ -1266,6 +1266,7 @@
     },
     "/api/device/schedule-start": {
       "get": {
+        "description": "预约列表 + 实时 Windows 任务计划状态。\n\n状态是实时查询（约 3 秒缓存），不落盘；``task.registered`` 为\ntrue/false/null（null=查询失败，见 error）。",
         "operationId": "list_schedule_start_api_device_schedule_start_get",
         "responses": {
           "200": {
@@ -1293,7 +1294,7 @@
             "required": true,
             "schema": {
               "title": "Entry Id",
-              "type": "integer"
+              "type": "string"
             }
           }
         ],
@@ -1776,7 +1777,7 @@
     },
     "/api/device/{config_id}/schedule-start": {
       "post": {
-        "description": "登记一条预约启动（内存态；程序退出即失效）。",
+        "description": "登记一条预约启动：写配置 + 注册 Windows 任务计划唤醒。\n\n注册任务计划失败时直接返回错误，**不写入配置/内存**（用户要求：注册失败不让预约）。",
         "operationId": "schedule_start_api_device__config_id__schedule_start_post",
         "parameters": [
           {

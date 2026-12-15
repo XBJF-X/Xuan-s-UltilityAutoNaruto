@@ -286,7 +286,11 @@ class ConfigService:
         return config_id
 
     def duplicate_config(self, config_id: str) -> Optional[str]:
-        """复制配置：用户名加 _副本 后缀，其余（配置类型/任务勾选/执行参数/执行顺序）全部照抄"""
+        """复制配置：用户名加 _副本 后缀，任务/参数照抄，预约启动不复制。
+
+        预约条目带全局唯一的任务计划任务名；若照抄会凭空多出重复唤醒。
+        副本的「预约启动」一律清空，由用户在副本里重新预约。
+        """
         cfg_path = self._config_path(config_id)
         if not cfg_path.exists():
             return None
@@ -310,6 +314,8 @@ class ConfigService:
 
         username = str(data.get("用户名") or config_id)
         data["用户名"] = f"{username}_副本"
+        # 预约启动绑定配置与 Windows 任务计划任务名，复制配置不应复制预约
+        data["预约启动"] = []
         new_path = self._config_path(new_id)
         try:
             with open(new_path, "w", encoding="utf-8") as f:

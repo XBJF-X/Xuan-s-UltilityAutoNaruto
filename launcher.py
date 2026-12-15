@@ -18,6 +18,7 @@ Xuan 引导器（Release 打包入口）
   python launcher.py            # 正常启动（后端 + Qt 窗口）
   python launcher.py --selftest # 无窗口自检：启动后端 → 等端口 → 退出（构建验证用）
 """
+import contextlib
 import json
 import logging
 import os
@@ -451,12 +452,15 @@ def _notify_existing_ui() -> bool:
 
 
 def ensure_single_instance(base_dir: str, interactive: bool = True,
-                           force_restart: bool = False):
+                           force_restart: bool = False,
+                           notify_existing: bool = True):
     """保证单实例：已有实例就**直接退出**（幂等），不再询问/杀进程。
 
     * 默认（``force_restart=False``）：发现存活实例 → 尽力把它的窗口拉到最前 → 退出 0；
     * ``force_restart=True``（更新器 / 手动 ``--force-restart``）：保留旧的"杀掉再启动"，
-      用于热更新后必须换进程的场景。
+      用于热更新后必须换进程的场景；
+    * ``notify_existing=False``：被任务计划唤醒拉起的子进程发现已有实例时静默退出，
+      不发 raise（避免并发唤醒把托盘里的窗口弹出来）。
 
     两条防线：
       1. pid 文件记录的旧启动器进程（校验映像名，避免 PID 复用误杀其他程序）
@@ -472,10 +476,13 @@ def ensure_single_instance(base_dir: str, interactive: bool = True,
             LOG.warning("pid 文件内容无效，将忽略: %s", e)
         if old_pid is not None and _pid_is_alive(old_pid):
             image = _tasklist_image(old_pid) if sys.platform == "win32" else None
-            if image is None or "xuan" in image.lower():
+            allow_python = os.environ.get("XUAN_SCHEDULED_WAKE") == "1"
+            image_ok = (image is None or "xuan" in image.lower()
+                        or (allow_python and "python" in image.lower()))
+            if image_ok:
                 if not force_restart:
                     LOG.info("检测到已在运行的实例 (PID=%d)，本次启动直接退出", old_pid)
-                    if _notify_existing_ui():
+                    if notify_existing and _notify_existing_ui():
                         LOG.info("已请求把现有窗口置于最前")
                     sys.exit(0)
                 LOG.info("--force-restart：终止旧进程 (PID=%d) ...", old_pid)
@@ -1124,8 +1131,187 @@ def _ui_mode(base_dir: str = "") -> str:
     return "qt"
 
 
-def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
-    """以子进程启动 Qt UI（``python -m ui.main --port N``），返回 Popen 或 None。"""
+def _launcher_log_dir(base_dir: str) -> str:
+    """V18 布局下 launcher 日志也进 data/log；升级前/开发模式仍用根 log。"""
+    if _load_install_state(base_dir):
+        return os.path.join(base_dir, "data", "log")
+    return os.path.join(base_dir, "log")
+
+
+def _setup_launcher_logging(base_dir: str) -> str:
+    log_dir = _launcher_log_dir(base_dir)
+    os.makedirs(log_dir, exist_ok=True)
+    _setup_logging(os.path.join(_day_log_dir(log_dir), "launcher.log"))
+    return log_dir
+
+
+def _schedule_config_dir(base_dir: str) -> str:
+    """预约字段所在配置目录：V18 安装版 data/config，开发/旧布局 config。"""
+    if _load_install_state(base_dir) or os.path.isdir(
+            os.path.join(base_dir, "data", "config")):
+        return os.path.join(base_dir, "data", "config")
+    return os.path.join(base_dir, "config")
+
+
+def _find_schedule_entry(base_dir: str, entry_id: str):
+    """在配置 JSON 的「预约启动」字段里找条目，返回 (config_id, entry) 或 None。
+
+    这里只读配置，不启动后端：任务计划唤醒进程必须足够短、足够可靠。
+    """
+    eid = str(entry_id or "").strip()
+    if not eid:
+        return None
+    cfg_dir = _schedule_config_dir(base_dir)
+    if not os.path.isdir(cfg_dir):
+        return None
+    try:
+        paths = sorted(Path(cfg_dir).glob("*.json"))
+    except OSError as e:
+        LOG.warning("读取配置目录失败（%s）: %s", cfg_dir, e)
+        return None
+    for path in paths:
+        if path.name.endswith(".bak"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception as e:
+            LOG.debug("忽略无法解析的配置 %s: %s", path.name, e)
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("预约启动")
+        if not isinstance(entries, list):
+            continue
+        for raw in entries:
+            if (isinstance(raw, dict)
+                    and str(raw.get("id") or "").strip() == eid):
+                return path.stem, raw
+    return None
+
+
+def _existing_instance_pid(base_dir: str) -> int | None:
+    """检查已有 Xuan 实例（仅看 pid 存活+映像名，不杀进程/不清理端口）。"""
+    pid_file = os.path.join(base_dir, "xuan.pid")
+    try:
+        with open(pid_file, "r") as f:
+            pid = int(f.read().strip())
+    except (ValueError, OSError):
+        return None
+    if not _pid_is_alive(pid):
+        return None
+    image = _tasklist_image(pid) if sys.platform == "win32" else None
+    if image is None:
+        return pid
+    low = image.lower()
+    if "xuan" in low or "python" in low:
+        return pid
+    return None
+
+
+@contextlib.contextmanager
+def _scheduled_wake_mutex(timeout_ms: int = 5000):
+    """同一会话内串行化“检查实例 → 拉起正常实例”，降低并发唤醒重复 spawn。"""
+    if os.name != "nt":
+        yield
+        return
+    handle = None
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        handle = k32.CreateMutexW(None, False, "Local\\Xuan-ScheduledWake")
+        if handle:
+            k32.WaitForSingleObject(ctypes.c_void_p(handle), int(timeout_ms))
+    except Exception as e:
+        LOG.debug("预约唤醒互斥锁不可用（继续执行）: %s", e)
+        handle = None
+    try:
+        yield
+    finally:
+        if handle:
+            try:
+                import ctypes
+
+                k32 = ctypes.windll.kernel32
+                k32.ReleaseMutex(ctypes.c_void_p(handle))
+                k32.CloseHandle(ctypes.c_void_p(handle))
+            except Exception:
+                pass
+
+
+def _launcher_command(base_dir: str) -> list[str]:
+    """与当前启动方式一致的正常 launcher 命令（安装版 Xuan.exe；开发=python launcher.py）。"""
+    exe = os.path.join(base_dir, "Xuan.exe")
+    if os.path.isfile(exe):
+        return [exe]
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, os.path.join(base_dir, "launcher.py")]
+
+
+def _run_scheduled_wake(entry_id: str) -> int:
+    """任务计划动作：短生命周期检查 + 必要时拉起正常 Xuan（不启动后端/不执行启动链）。
+
+    - 条目不存在/已取消：直接退出 0；
+    - 已有实例：退出 0，不发 raise，不打扰托盘；运行中的内存定时器会处理；
+    - 无实例：detached 启动正常 launcher（带 XUAN_SCHEDULED_WAKE=1 → UI --tray），
+      本进程退出；正常实例加载配置后由 StartSchedule.check_due 补跑/触发。
+    """
+    base_dir = get_base_dir()
+    _setup_launcher_logging(base_dir)
+    eid = str(entry_id or "").strip()
+    LOG.info("--scheduled-wake 启动（entry=%s）", eid or "<empty>")
+    if not eid:
+        LOG.error("--scheduled-wake 缺少预约条目 id")
+        return 2
+    with _scheduled_wake_mutex():
+        found = _find_schedule_entry(base_dir, eid)
+        if found is None:
+            LOG.info("预约条目不存在或已取消（%s），无需唤醒", eid)
+            return 0
+        config_id, _entry = found
+        pid = _existing_instance_pid(base_dir)
+        if pid is not None:
+            LOG.info("已有 Xuan 实例运行（PID=%s），任务计划仅唤醒："
+                     "交由运行中的内存定时器处理（不置前）", pid)
+            return 0
+        cmd = _launcher_command(base_dir)
+        env = dict(os.environ)
+        env["XUAN_SCHEDULED_WAKE"] = "1"
+        env["XUAN_SCHEDULED_WAKE_ENTRY"] = eid
+        flags = 0
+        if sys.platform == "win32":
+            flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=base_dir, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                close_fds=True, creationflags=flags)
+            LOG.info("已唤起正常 Xuan 实例（pid=%s，config=%s，entry=%s），"
+                     "本进程退出；由新实例加载预约并触发", proc.pid, config_id, eid)
+        except Exception as e:
+            LOG.error("拉起正常 Xuan 实例失败: %s", e)
+            return 1
+        # 等一下 pid 文件出现（最多 3s）：减少并发唤醒重复拉起，也让单实例稳定接管
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if _existing_instance_pid(base_dir) is not None:
+                break
+            time.sleep(0.1)
+        return 0
+
+
+def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int,
+                 *, tray: bool = False):
+    """以子进程启动 Qt UI（``python -m ui.main --port N``），返回 Popen 或 None。
+
+    ``tray=True``（由任务计划唤醒拉起）：UI 启动后隐藏到托盘，不弹主窗口。
+    """
     env = dict(os.environ)
     install_state = _load_install_state(base_dir)
     _apply_v18_env(env, base_dir, install_state)
@@ -1134,6 +1320,8 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
     env["PYTHONIOENCODING"] = "utf-8"
     cwd = _v18_app_dir(base_dir, install_state) or base_dir
     cmd = [py_exe, "-X", "utf8", "-m", "ui.main", "--port", str(port)]
+    if tray:
+        cmd.append("--tray")
     try:
         # Qt UI 是 console 子进程；不隐藏会留下一个空白命令行窗口。
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1149,16 +1337,14 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int):
 
 def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> int:
     base_dir = get_base_dir()
-    # V18 布局下 launcher 日志也进 data/log；升级前/开发模式仍用根 log
-    if _load_install_state(base_dir):
-        log_dir = os.path.join(base_dir, "data", "log")
-    else:
-        log_dir = os.path.join(base_dir, "log")
-    os.makedirs(log_dir, exist_ok=True)
-    _setup_logging(os.path.join(_day_log_dir(log_dir), "launcher.log"))
+    scheduled_wake = os.environ.get("XUAN_SCHEDULED_WAKE") == "1"
+    log_dir = _setup_launcher_logging(base_dir)
 
     # 启动横幅（启动时间 / 客户端版本 / Commit），便于在 launcher.log 中快速定位每次运行
     LOG.info("%s", _startup_banner(base_dir))
+    if scheduled_wake:
+        LOG.info("本次为任务计划唤醒启动：UI 最小化到托盘（entry=%s）",
+                 os.environ.get("XUAN_SCHEDULED_WAKE_ENTRY") or "")
 
     # 统一 adb 路径（必须在后端子进程启动前写入环境，子进程继承 ADBUTILS_ADB_PATH）
     _ensure_bundled_adb_env(base_dir)
@@ -1169,8 +1355,10 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return exit_code
 
     # 单实例检测（必须在日志初始化之后，但要在其他操作之前）
-    # 交互模式（有窗口）检测到旧进程时弹窗询问；--selftest 不弹窗，自动清理旧进程
-    ensure_single_instance(base_dir, interactive=show_window, force_restart=force_restart)
+    # 任务计划唤醒拉起的子进程发现已有实例时静默退出（不发 raise，不弹托盘窗口）
+    ensure_single_instance(base_dir, interactive=show_window,
+                           force_restart=force_restart,
+                           notify_existing=not scheduled_wake)
 
     py_exe, internal = get_python_and_internal(base_dir)
     LOG.info("base_dir=%s python=%s", base_dir, py_exe)
@@ -1241,7 +1429,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
     pending_restart: dict = {}
     LOG.info("UI 后端: %s", ui_mode)
 
-    ui_handle = _start_qt_ui(base_dir, py_exe, internal, used_port)
+    ui_handle = _start_qt_ui(base_dir, py_exe, internal, used_port,
+                             tray=scheduled_wake)
     if ui_handle is None:
         proc.terminate()
         try:
@@ -1316,6 +1505,20 @@ def main():
     args = sys.argv[1:]
     autoclose = 0
     force_restart = "--force-restart" in args
+    scheduled_entry = None
+    for i, a in enumerate(args):
+        if a == "--scheduled-wake":
+            scheduled_entry = args[i + 1] if i + 1 < len(args) else ""
+            break
+        if a.startswith("--scheduled-wake="):
+            scheduled_entry = a.split("=", 1)[1]
+            break
+    if scheduled_entry is not None:
+        try:
+            return _run_scheduled_wake(scheduled_entry)
+        except Exception:
+            LOG.exception("--scheduled-wake 处理异常")
+            return 1
     for i, a in enumerate(args):
         if a == "--autoclose" and i + 1 < len(args):
             try:

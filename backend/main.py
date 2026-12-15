@@ -212,6 +212,11 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logging.getLogger("WebSocket").warning("调度器事件循环注入失败: %s", e)
 
+    # 2-2. 预约启动：加载各配置的「预约启动」并启动内存定时器；
+    #      任务计划只做唤醒，启动时后台对账（补缺失/清孤儿）。必须在事件循环与
+    #      调度器绑定之后，避免到点回调里的 start_scheduler 拿不到 loop。
+    _start_schedule_runtime()
+
     # 3. 清理过期日志
     _clean_old_logs()
     memory_probe.mark("backend:startup:done")
@@ -220,6 +225,8 @@ async def lifespan(app: FastAPI):
     memory_probe.mark("backend:shutdown:begin")
 
     # ---- 关闭逻辑 ----
+    # 先停预约启动线程（避免关闭过程中再触发启动链），再停预览/调度器。
+    _stop_schedule_runtime()
     # 先停实时画面推送（它在抓 device.screen_cap，必须先于调度器停止，否则会和
     # 释放设备的动作抢同一个连接）
     try:
@@ -248,6 +255,55 @@ async def lifespan(app: FastAPI):
     logging.getLogger("WebSocket").info("应用关闭")
     # 程序退出时清理 adb server（issue #4：避免退出后残留 adb 进程）
     _shutdown_adb_server()
+
+
+def _start_schedule_runtime() -> None:
+    """加载配置里的预约启动并启动检查线程；任务计划在后台对账。
+
+    注意：
+    - 必须在 device API 模块成功导入（fire 回调已注入）后调用；
+    - 任务计划状态/注册失败不影响后端启动；预约条目仍保留在配置里；
+    - 测试隔离下 get_task_scheduler_service() 返回内存 fake，不触碰真实任务计划。
+    """
+    log = logging.getLogger("StartSchedule")
+    if _API_MODULES.get("device") is None:
+        log.warning("device API 模块导入失败，跳过预约启动运行时初始化")
+        return
+    try:
+        from backend.services.schedule_store import ConfigScheduleStore
+        from backend.services.start_schedule import start_schedule
+        from backend.services.task_scheduler import get_task_scheduler_service
+
+        scheduler = get_task_scheduler_service()
+        start_schedule.configure_backing(
+            store=ConfigScheduleStore(), task_scheduler=scheduler)
+        loaded = start_schedule.load_from_store()
+        start_schedule.start()
+        log.info("预约启动运行时已启动：加载 %d 条，后台对账任务计划", loaded)
+
+        def _reconcile_schedule_tasks() -> None:
+            try:
+                report = start_schedule.reconcile_tasks()
+                if report.get("created") or report.get("deleted") or report.get("errors"):
+                    log.info("预约启动任务计划对账完成：created=%s deleted=%s errors=%s",
+                             report.get("created"), report.get("deleted"),
+                             report.get("errors"))
+            except Exception as e:
+                log.warning("预约启动任务计划对账失败（不影响运行）: %s", e)
+
+        threading.Thread(target=_reconcile_schedule_tasks,
+                         name="schedule-task-reconcile", daemon=True).start()
+    except Exception as e:
+        log.warning("预约启动运行时初始化失败（不影响其它功能）: %s", e, exc_info=True)
+
+
+def _stop_schedule_runtime() -> None:
+    """关闭预约启动检查线程；不删除持久化预约或任务计划（下次启动继续）。"""
+    try:
+        from backend.services.start_schedule import start_schedule
+        start_schedule.stop()
+    except Exception as e:
+        logging.getLogger("Shutdown").warning("停止预约启动线程失败: %s", e)
 
 
 def _release_ocr_resources() -> None:

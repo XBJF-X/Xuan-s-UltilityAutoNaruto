@@ -15,7 +15,9 @@ from backend.api.schemas import (
     StaleContactsResponse,
 )
 from backend.runtime.adb_env import ensure_bundled_adb
+from backend.services.schedule_store import ScheduleStoreError
 from backend.services.start_schedule import start_schedule
+from backend.services.task_scheduler import TaskSchedulerError
 
 # 本模块是 adb 查询的公共入口：导入即固定为依赖库自带的 adb，避免与用户
 # 本机 adb 争用同一个 adb server。
@@ -881,7 +883,10 @@ start_schedule.configure(_scheduled_fire)
 
 @router.post("/{config_id}/schedule-start")
 def schedule_start(config_id: str, req: ScheduleStartRequest):
-    """登记一条预约启动（内存态；程序退出即失效）。"""
+    """登记一条预约启动：写配置 + 注册 Windows 任务计划唤醒。
+
+    注册任务计划失败时直接返回错误，**不写入配置/内存**（用户要求：注册失败不让预约）。
+    """
     from backend.services.start_schedule import MODE_DAILY, MODE_ONCE, resolve_at
 
     cfg = config_service.get_config(config_id)
@@ -916,19 +921,51 @@ def schedule_start(config_id: str, req: ScheduleStartRequest):
                                    mode=mode)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except (TaskSchedulerError, ScheduleStoreError) as e:
+        logger.error("登记预约启动失败：%s", e)
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    status = start_schedule.describe_tasks([entry]).get(entry["id"])
+    if not isinstance(status, dict):
+        status = {"name": entry.get("task_name", ""),
+                  "registered": None,
+                  "error": "任务计划状态暂不可查询"}
     return {"ok": True, "entry": {
         "id": entry["id"], "config_id": entry["config_id"],
         "at": entry["at"].strftime("%Y-%m-%d %H:%M"),
         "mode": entry.get("mode", MODE_ONCE),
         "start_scheduler": entry["start_scheduler"],
+        "created_at": entry["created_at"].strftime("%Y-%m-%d %H:%M:%S"),
+        "task_name": entry.get("task_name", ""),
+        "task": status,
     }}
 
 
 @router.get("/schedule-start")
 def list_schedule_start():
-    return {"ok": True, "items": start_schedule.snapshot()}
+    """预约列表 + 实时 Windows 任务计划状态。
+
+    状态是实时查询（约 3 秒缓存），不落盘；``task.registered`` 为
+    true/false/null（null=查询失败，见 error）。
+    """
+    items = start_schedule.snapshot()
+    statuses = start_schedule.describe_tasks()
+    for item in items:
+        status = statuses.get(str(item.get("id") or ""))
+        if not isinstance(status, dict):
+            status = {
+                "name": item.get("task_name", ""),
+                "registered": None,
+                "error": "未配置任务计划服务",
+            }
+        item["task"] = status
+    return {"ok": True, "items": items}
 
 
 @router.delete("/schedule-start/{entry_id}")
-def cancel_schedule_start(entry_id: int):
-    return {"ok": start_schedule.cancel(entry_id)}
+def cancel_schedule_start(entry_id: str):
+    try:
+        ok = start_schedule.cancel(entry_id)
+    except (TaskSchedulerError, ScheduleStoreError) as e:
+        logger.error("取消预约启动失败（%s）：%s", entry_id, e)
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {"ok": ok}

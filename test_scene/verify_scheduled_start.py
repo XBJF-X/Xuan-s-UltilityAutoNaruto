@@ -491,6 +491,95 @@ class ScheduleDialogTest(unittest.TestCase):
         self.assertTrue(dialog.submit_btn.isEnabled())
         self.assertIn("连接超时", dialog.status.text())
 
+    def test_registration_failure_shows_backend_error_and_keeps_no_entry(self):
+        dialog, http = self._dialog()
+        dialog._on_submit()
+        dialog._on_failed("/api/device/Config_1/schedule-start",
+                          "注册 Windows 任务计划失败：Access is denied.")
+        self.assertTrue(dialog.submit_btn.isEnabled())
+        text = dialog.status.text()
+        self.assertIn("预约失败", text)
+        self.assertIn("注册 Windows 任务计划失败", text)
+        self.assertIn("Access is denied", text)
+        self.assertNotIn("已预约", text)
+
+    def test_list_filters_to_current_config_and_shows_task_status(self):
+        dialog, _ = self._dialog()
+        dialog._on_json("/api/device/schedule-start", {"ok": True, "items": [
+            {"id": "e1", "config_id": "Config_1", "at": "2026-12-08 10:05",
+             "in_seconds": 86400, "mode": "once",
+             "task": {"name": "Xuan-ScheduleStart-e1", "registered": True,
+                      "state": "Ready", "next_run": "2026-12-08 10:05:00",
+                      "last_run": "", "last_task_result": 267011,
+                      "missed_runs": 0, "error": ""}},
+            {"id": "e2", "config_id": "Config_2", "at": "2026-12-08 11:00",
+             "in_seconds": 90000, "mode": "daily",
+             "task": {"name": "Xuan-ScheduleStart-e2", "registered": True,
+                      "state": "Ready", "error": ""}},
+        ]})
+        self.assertEqual(dialog.list_widget.count(), 1,
+                         "预约启动窗口只显示当前配置的预约")
+        item = dialog.list_widget.item(0)
+        text = item.text()
+        self.assertIn("Config_1", text)
+        self.assertNotIn("Config_2", text)
+        self.assertIn("任务计划：已登记（就绪）", text)
+        self.assertNotIn("267011", text, "未运行过的 267011 不是错误结果")
+        tip = item.toolTip()
+        self.assertIn("Xuan-ScheduleStart-e1", tip)
+        self.assertIn("下次运行：2026-12-08 10:05:00", tip)
+        self.assertNotIn("上次结果", tip)
+
+    def test_task_status_missing_disabled_and_query_error(self):
+        dialog, _ = self._dialog()
+        dialog._on_json("/api/device/schedule-start", {"ok": True, "items": [
+            {"id": "m1", "config_id": "Config_1", "at": "2026-12-08 10:05",
+             "in_seconds": 60, "mode": "once",
+             "task": {"name": "Xuan-ScheduleStart-m1", "registered": False,
+                      "state": "Missing", "error": "任务计划中不存在该任务"}},
+        ]})
+        text = dialog.list_widget.item(0).text()
+        self.assertIn("任务计划：未登记（异常）", text)
+        self.assertIn("未在 Windows 任务计划中找到", dialog.list_widget.item(0).toolTip())
+
+        dialog._on_json("/api/device/schedule-start", {"ok": True, "items": [
+            {"id": "e1", "config_id": "Config_1", "at": "2026-12-08 11:00",
+             "in_seconds": 60, "mode": "once",
+             "task": {"name": "Xuan-ScheduleStart-e1", "registered": None,
+                      "error": "PowerShell missing"}},
+        ]})
+        text = dialog.list_widget.item(0).text()
+        self.assertIn("任务计划：状态异常", text)
+        self.assertIn("PowerShell missing", text)
+        self.assertIn("PowerShell missing", dialog.list_widget.item(0).toolTip())
+
+        dialog._on_json("/api/device/schedule-start", {"ok": True, "items": [
+            {"id": "d1", "config_id": "Config_1", "at": "2026-12-08 12:00",
+             "in_seconds": 60, "mode": "daily",
+             "task": {"name": "Xuan-ScheduleStart-d1", "registered": True,
+                      "state": "Disabled", "last_run": "2026-12-07 12:00:00",
+                      "last_task_result": 0, "next_run": "", "error": ""}},
+        ]})
+        item = dialog.list_widget.item(0)
+        self.assertIn("任务计划：已登记（已禁用）", item.text())
+        self.assertIn("上次结果：成功（0）", item.toolTip())
+        self.assertIn("状态：已禁用（Disabled）", item.toolTip())
+
+    def test_success_response_mentions_task_registered_and_cancel_failure(self):
+        dialog, _ = self._dialog()
+        dialog._on_submit()
+        dialog._on_json("/api/device/Config_1/schedule-start", {
+            "ok": True,
+            "entry": {"id": "e1", "at": "2026-12-08 10:05",
+                      "task": {"registered": True, "state": "Ready"}},
+        })
+        self.assertIn("Windows 任务计划已登记", dialog.status.text())
+        self.assertTrue(dialog.submit_btn.isEnabled())
+        dialog._on_failed("/api/device/schedule-start/e1",
+                          "删除 Windows 任务计划失败：Access is denied.")
+        self.assertIn("取消失败", dialog.status.text())
+        self.assertIn("Access is denied", dialog.status.text())
+
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
 class CardMenuEntryTest(unittest.TestCase):

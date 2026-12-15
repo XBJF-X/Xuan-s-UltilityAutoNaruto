@@ -218,10 +218,37 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("任务执行顺序", KIND_LIST, (), writable=False),
     ConfigField("二级密码", KIND_SECRET, "", allow_empty=True, sensitive=True),
     ConfigField("键位", KIND_LIST, (), writable=False),
+    # 预约启动：每配置独立的预约列表，只能走预约服务/专用 API 写入。
+    # 条目 schema 见 backend/services/start_schedule.py 与
+    # docs/schedule-start-windows-task-scheduler.md；不存任务计划状态。
+    ConfigField("预约启动", KIND_LIST, (), writable=False, label="预约启动"),
     ConfigField("任务", KIND_DICT, {}, writable=False),
 )
 
 CONFIG_SCHEMA: dict[str, ConfigField] = {f.key: f for f in CONFIG_FIELDS}
+
+#: 「预约启动」列表条目 schema（2026-12-15）。
+#: 持久化在 Config_N.json 的「预约启动」字段；由预约服务校验/读写，
+#: 任务计划名称与实时状态不落盘（任务名由 id 派生、状态实时查询）。
+SCHEDULE_ENTRY_SCHEMA: dict[str, dict[str, Any]] = {
+    "id": {
+        "type": "string", "required": True,
+        "note": "全局唯一 12 位 hex；任务计划名 = Xuan-ScheduleStart-<id>",
+    },
+    "mode": {
+        "type": "choice", "choices": ("once", "daily"), "required": True,
+        "note": "once=触发一次后删除；daily=每天触发并顺延到次日",
+    },
+    "at": {
+        "type": "datetime", "format": "YYYY-MM-DD HH:MM", "required": True,
+        "note": "本地时间：once=触发时刻；daily=下一次触发时刻",
+    },
+    "start_scheduler": {"type": "bool", "default": False,
+                        "note": "启动火影后是否同时启动调度器"},
+    "created_at": {"type": "datetime", "format": "YYYY-MM-DD HH:MM:SS",
+                   "note": "登记时间（展示/排查）"},
+}
+SCHEDULE_ENTRY_FIELDS: tuple[str, ...] = tuple(SCHEDULE_ENTRY_SCHEMA)
 
 
 def get_config_field(key: str) -> ConfigField:
@@ -281,4 +308,5 @@ __all__ = [
     "get_field", "normalize_value", "validate_setting", "schema_payload",
     "ConfigField", "CONFIG_FIELDS", "CONFIG_SCHEMA", "get_config_field",
     "normalize_config_value", "validate_config_setting",
+    "SCHEDULE_ENTRY_SCHEMA", "SCHEDULE_ENTRY_FIELDS",
 ]

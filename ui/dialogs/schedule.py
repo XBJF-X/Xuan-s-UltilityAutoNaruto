@@ -1,13 +1,16 @@
 # -*- coding: utf-8 -*-
-"""预约启动对话框（Todo B1，统一待办 T2）。
+"""预约启动对话框（Todo B1，统一待办 T2；Windows 任务计划版）。
 
 用户选一个时间，到点由后端自动跑「一键启动」链（开模拟器 → 等 adb → 开火影），
 可选顺带启动调度器。原则不变：**模拟器只能由本程序拉起**，后端走的是与手动
 点「一键启动」完全相同的 `EmulatorController` 链路。
 
-约束（界面上直接说明，避免误解）：
-* 预约是**内存态**：助手退出/重启后失效（"到点启动"必须由助手进程执行）；
-* 到点触发后条目自动消失；可随时取消。
+约束（2026-12-15 起）：
+* 预约写入当前配置的「预约启动」字段；每个配置独立；
+* 同时登记 Windows 任务计划（只负责到点唤醒 Xuan）；软件未运行也会被拉起，
+  由 Xuan 自己执行启动链并保持托盘运行；
+* 任务计划状态在本窗口实时展示；注册失败直接报错，不写入预约；
+* 到点触发后一次模式自动消失，每天模式顺延；可随时取消（同时删任务计划）。
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ class ScheduleStartDialog(QDialog):
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("预约启动")
-        self.resize(px(520), px(420))
+        self.resize(px(540), px(460))
         self._http = http
         self.config_id = config_id
         self._items: list[dict] = []
@@ -52,9 +55,9 @@ class ScheduleStartDialog(QDialog):
         title = QLabel(f"预约启动 · {config_name or config_id}")
         title.setProperty("role", "title")
         root.addWidget(title)
-        hint = QLabel("到点自动执行「开模拟器 → 等 adb → 开火影」。"
-                      "可选只启动一次，或每天同一时刻重复启动；"
-                      "预约只在本次运行内有效（助手退出后失效）。")
+        hint = QLabel("到点由 Windows 任务计划唤醒 Xuan，再自动执行「开模拟器 → 等 adb → 开火影」；"
+                      "可选只启动一次，或每天同一时刻重复启动。预约写入本配置，"
+                      "软件未运行也会被唤醒（需已登录 Windows；睡眠唤醒取决于电源/硬件设置）。")
         hint.setProperty("role", "tertiary")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -120,6 +123,8 @@ class ScheduleStartDialog(QDialog):
         label.setProperty("role", "section")
         root.addWidget(label)
         self.list_widget = QListWidget()
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setSpacing(px(2))
         root.addWidget(self.list_widget, 1)
         row_cancel = QHBoxLayout()
         self.cancel_btn = compact_button("取消选中的预约")
@@ -188,8 +193,9 @@ class ScheduleStartDialog(QDialog):
                 return
         data = self.payload()
         self.submit_btn.setEnabled(False)
-        self.status.setText("正在登记预约…")
-        self._http.post(f"/api/device/{self.config_id}/schedule-start", data, timeout=15.0)
+        self.status.setText("正在登记预约并注册 Windows 任务计划…")
+        # 注册任务计划需要调用 schtasks，留足 30 秒；失败直接由后端报错返回
+        self._http.post(f"/api/device/{self.config_id}/schedule-start", data, timeout=30.0)
 
     def _on_cancel(self) -> None:
         if self._http is None:
@@ -212,17 +218,110 @@ class ScheduleStartDialog(QDialog):
             return
         if route.endswith("/schedule-start") and "entry" in result:
             entry = result.get("entry") or {}
+            task = entry.get("task") if isinstance(entry.get("task"), dict) else {}
             self.submit_btn.setEnabled(True)
+            if task.get("registered") is True:
+                task_text = "Windows 任务计划已登记"
+            elif task.get("registered") is None:
+                task_text = "任务计划状态待确认"
+            else:
+                task_text = "任务计划待确认"
             self.status.setText(
-                f"已预约：{entry.get('at', '')}（到点自动启动）")
+                f"已预约：{entry.get('at', '')}（{task_text}）")
             self.refresh()
             return
         if "/schedule-start/" in route:
             self.status.setText("已取消预约" if result.get("ok") else "取消失败（可能已被触发）")
             self.refresh()
 
+    _TASK_STATE_LABELS = {
+        "Ready": "就绪",
+        "Running": "运行中",
+        "Disabled": "已禁用",
+        "Queued": "排队中",
+        "Unknown": "未知",
+    }
+
+    @classmethod
+    def _task_state_label(cls, state: str) -> str:
+        state = str(state or "").strip()
+        return cls._TASK_STATE_LABELS.get(state, state or "未知")
+
+    @classmethod
+    def _task_status_text(cls, entry: dict) -> str:
+        task = entry.get("task")
+        if not isinstance(task, dict):
+            return "任务计划：状态未知"
+        if task.get("registered") is True:
+            state = str(task.get("state") or "Ready")
+            text = f"任务计划：已登记（{cls._task_state_label(state)}）"
+            if state == "Disabled":
+                text += " · 已禁用"
+            result = task.get("last_task_result")
+            # 267011 = 任务计划“尚未运行过”，不算上次结果
+            if (task.get("last_run") and result not in (None, 0, "")
+                    and result != 267011):
+                text += f" · 上次结果 {result}"
+            return text
+        if task.get("registered") is False:
+            return "任务计划：未登记（异常）"
+        err = str(task.get("error") or "查询失败")
+        if len(err) > 36:
+            err = err[:36] + "…"
+        return f"任务计划：状态异常（{err}）"
+
+    @classmethod
+    def _task_tooltip(cls, entry: dict) -> str:
+        task = entry.get("task")
+        task = task if isinstance(task, dict) else {}
+        name = task.get("name") or entry.get("task_name") or "—"
+        lines = [f"任务计划：{name}"]
+        if task.get("registered") is True:
+            state = str(task.get("state") or "Ready")
+            lines.append(f"状态：{cls._task_state_label(state)}（{state}）")
+            if task.get("next_run"):
+                lines.append(f"下次运行：{task['next_run']}")
+            if task.get("last_run"):
+                lines.append(f"上次运行：{task['last_run']}")
+            result = task.get("last_task_result")
+            try:
+                result_int = int(result or 0)
+            except (TypeError, ValueError):
+                result_int = None
+            if task.get("last_run"):
+                if result_int == 0:
+                    lines.append("上次结果：成功（0）")
+                else:
+                    lines.append(f"上次结果：错误码 {result}")
+            elif result not in (None, 0, 267011):
+                lines.append(f"上次结果：错误码 {result}")
+            if task.get("missed_runs"):
+                lines.append(f"错过次数：{task['missed_runs']}")
+            if task.get("error"):
+                lines.append(f"错误：{task['error']}")
+        elif task.get("registered") is False:
+            lines.append("未在 Windows 任务计划中找到该任务")
+            if task.get("error"):
+                lines.append(f"错误：{task['error']}")
+        elif task:
+            lines.append("无法查询任务计划状态")
+            if task.get("error"):
+                lines.append(f"错误：{task['error']}")
+        else:
+            lines.append("尚未查询到任务计划状态")
+        return "\n".join(lines)
+
     def _apply_items(self, items: list) -> None:
-        self._items = list(items)
+        # 每个配置独立：只展示当前配置的预约（修复旧版全局列表串配置）
+        filtered: list[dict] = []
+        for entry in items or []:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("config_id") or "")
+            if cid and self.config_id and cid != self.config_id:
+                continue
+            filtered.append(entry)
+        self._items = filtered
         self.list_widget.clear()
         for entry in self._items:
             prefix = "每天 " if entry.get("mode") == "daily" else ""
@@ -232,12 +331,14 @@ class ScheduleStartDialog(QDialog):
                     at_text = at_text[11:16]   # 每天模式只显示 HH:MM
                 else:
                     at_text = at_text[5:16]    # 一次模式显示 MM-dd HH:MM（用户反馈 3）
-            text = (f"{prefix}{at_text} · {entry.get('config_id', '')}"
-                    f"（{self._countdown(entry)}）")
+            first = (f"{prefix}{at_text} · {entry.get('config_id', '')}"
+                     f"（{self._countdown(entry)}）")
             if entry.get("start_scheduler"):
-                text += " · 启动调度器"
-            item = QListWidgetItem(text)
+                first += " · 启动调度器"
+            second = self._task_status_text(entry)
+            item = QListWidgetItem(f"{first}\n{second}")
             item.setData(0x0100, entry.get("id"))
+            item.setToolTip(self._task_tooltip(entry))
             self.list_widget.addItem(item)
         if not self._items and not self.status.text():
             self.status.setText("暂无预约")
@@ -254,9 +355,14 @@ class ScheduleStartDialog(QDialog):
         return f"还有 {max(1, minutes)} 分钟"
 
     def _on_failed(self, path: str, message: str) -> None:
-        if "schedule-start" in path:
-            self.submit_btn.setEnabled(True)
-            self.status.setText(f"请求失败：{message}")
+        if "schedule-start" not in path:
+            return
+        self.submit_btn.setEnabled(True)
+        if "/schedule-start/" in path:
+            self.status.setText(f"取消失败：{message}")
+        else:
+            # 注册任务计划失败/参数错误/保存失败都直接显示后端原文，不假装预约成功
+            self.status.setText(f"预约失败：{message}")
 
 
 __all__ = ["ScheduleStartDialog", "MODE_CHOICES", "REFRESH_MS"]

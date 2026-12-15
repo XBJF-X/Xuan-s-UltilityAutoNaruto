@@ -491,9 +491,18 @@ begin
     Sleep(1000);
   end;
 
-  // 卸载完成：按选择处理用户数据；清理旧版 NSIS 安装遗留的注册表键
+  // 卸载完成：清理预约启动登记的 Windows 任务计划；按选择处理用户数据；
+  // 清理旧版 NSIS 安装遗留的注册表键。
   if CurUninstallStep = usPostUninstall then
   begin
+    // 只删除本应用前缀的任务计划，不碰用户/系统的其它任务。
+    // 不论是否保留 data，任务计划都必须清理；保留 data 重装后启动时会按
+    // 配置里的「预约启动」字段对账重建。
+    Exec('powershell.exe',
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' +
+      '"Get-ScheduledTask -TaskName ''Xuan-ScheduleStart-*'' -ErrorAction SilentlyContinue ' +
+      '| Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     AppDir := ExpandConstant('{app}');
     if not KeepUserData then
     begin
