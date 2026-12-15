@@ -148,11 +148,13 @@ def database_path() -> Path:
 
 
 def log_root() -> Path:
-    return data_root() / "log"
+    # 测试批可用 XUAN_LOG_ROOT 单独隔离日志，同时保留只读/开发数据库路径
+    # （否则测试读取 src/database.db 的用例会因 data_root 被改到临时目录而失败）。
+    return _env_path("XUAN_LOG_ROOT") or data_root() / "log"
 
 
 def screenshots_root() -> Path:
-    return data_root() / "screenshots"
+    return _env_path("XUAN_SCREENSHOTS_ROOT") or data_root() / "screenshots"
 
 
 def app_slot(name: str) -> Path:

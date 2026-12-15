@@ -56,6 +56,8 @@ class V18PathsTest(unittest.TestCase):
                 "XUAN_INSTALL_ROOT": str(root),
                 "XUAN_APP_DIR": str(root / "app" / "versions" / "app-18.0.0"),
                 "XUAN_DATA_ROOT": str(root / "data"),
+                "XUAN_LOG_ROOT": "",
+                "XUAN_SCREENSHOTS_ROOT": "",
                 "XUAN_STATE_DIR": str(root / "state"),
                 "XUAN_CACHE_DIR": str(root / "cache"),
                 "XUAN_ASSETS_DIR": str(root / "assets" / "versions" / "assets-abc"),
@@ -171,6 +173,8 @@ class ServiceStageTest(unittest.TestCase):
             env = {
                 "XUAN_INSTALL_ROOT": str(root),
                 "XUAN_DATA_ROOT": str(root / "data"),
+                "XUAN_LOG_ROOT": "",
+                "XUAN_SCREENSHOTS_ROOT": "",
                 "XUAN_STATE_DIR": str(root / "state"),
                 "XUAN_CACHE_DIR": str(root / "cache"),
             }

@@ -15,10 +15,12 @@
 - 退出码非 0 表示有失败，便于 CI 直接使用。
 """
 import argparse
+import atexit
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -86,11 +88,47 @@ def _tail_lines(text: str, limit: int = 15) -> str:
     return "\n".join(lines[-limit:])
 
 
+_ISOLATED_ROOT: str | None = None
+
+
+def _isolated_root() -> str:
+    """测试批的独立数据根；绝不能落到项目根 log/ 或安装目录 data/log/。"""
+    global _ISOLATED_ROOT
+    if not _ISOLATED_ROOT or not os.path.isdir(_ISOLATED_ROOT):
+        _ISOLATED_ROOT = tempfile.mkdtemp(prefix="xuan_verify_batch_")
+        atexit.register(_cleanup_isolated_root)
+    return _ISOLATED_ROOT
+
+
+def _cleanup_isolated_root() -> None:
+    global _ISOLATED_ROOT
+    root, _ISOLATED_ROOT = _ISOLATED_ROOT, None
+    if root:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def _test_env() -> dict:
-    """测试子进程环境：固定浅色主题 + offscreen，避免用户手动暗色偏好影响断言。"""
+    """测试子进程环境：固定浅色主题 + offscreen + 临时数据/状态/日志根。
+
+    P2 隔离要求（见项目本地 AGENTS.md）：测试批不得写生产 log/<日期>/、
+    不得复用生产 state/config，也不得使用生产 ADB server（独立 server 端口，
+    测试仍优先 fake/mock）。
+    """
+    root = _isolated_root()
     env = dict(os.environ)
     env["XUAN_THEME_MODE"] = "light"
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    env["XUAN_TEST_ISOLATION"] = "1"
+    # 只隔离“会写”的日志/截图/状态/缓存；保留项目 src/database.db 给
+    # verify_recognition_and_search_logging / verify_resource_graph_endpoint 等
+    # 只读开发库用例使用，避免 data_root 被改到空临时目录导致 DB 打不开。
+    env["XUAN_LOG_ROOT"] = os.path.join(root, "log")
+    env["XUAN_SCREENSHOTS_ROOT"] = os.path.join(root, "screenshots")
+    env["XUAN_STATE_DIR"] = os.path.join(root, "state")
+    env["XUAN_CACHE_DIR"] = os.path.join(root, "cache")
+    # 独立 ADB server 端口：即使某个测试意外碰真实 adb，也不会打到生产 5037。
+    env["ANDROID_ADB_SERVER_PORT"] = os.environ.get(
+        "XUAN_TEST_ADB_SERVER_PORT", "5137")
     return env
 
 
@@ -121,6 +159,7 @@ def run(name: str) -> tuple[bool, str]:
     try:
         proc = subprocess.run([sys.executable, "-X", "utf8", path],
                               capture_output=True, cwd=ROOT,
+                              env=_test_env(),
                               timeout=PER_SCRIPT_TIMEOUT)
     except subprocess.TimeoutExpired:
         return False, f"超时(>{PER_SCRIPT_TIMEOUT}s)"
@@ -176,6 +215,7 @@ def main() -> int:
     print(f"\n汇总: {total - len(failed)}/{total} PASS")
     if failed:
         print("失败:", ", ".join(failed))
+    _cleanup_isolated_root()
     return 1 if failed else 0
 
 

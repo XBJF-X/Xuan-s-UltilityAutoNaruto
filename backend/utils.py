@@ -24,6 +24,12 @@ def get_real_path(relative_path: str = "") -> str:
 
     rel = str(relative_path or "").replace("\\", "/").lstrip("/")
     root = app_paths.app_root()
+    # 测试批的日志隔离：开发/旧布局 data_mode 为 False 时也要让 XUAN_LOG_ROOT
+    # 生效，否则测试会继续写项目根 log/<日期>/。数据库/配置仍按原开发布局走。
+    if (rel == "log" or rel.startswith("log/")) and os.environ.get("XUAN_LOG_ROOT"):
+        root = app_paths.log_root()
+        rel = rel[len("log"):].lstrip("/")
+        return os.path.normpath(os.path.join(str(root), rel))
     data_mode = (app_paths.is_v18_layout()
                  or bool(os.environ.get("XUAN_DATA_ROOT")))
     if data_mode:
