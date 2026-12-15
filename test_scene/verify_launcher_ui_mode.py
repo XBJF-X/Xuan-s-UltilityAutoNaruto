@@ -121,6 +121,30 @@ class LauncherUiModeTest(unittest.TestCase):
         self.assertIs(captured.get("stdout"), subprocess.DEVNULL)
         self.assertIs(captured.get("stderr"), subprocess.DEVNULL)
 
+    def test_stop_adb_server_hides_console_window(self):
+        """退出时 adb kill-server 不能弹黑框：Windowed launcher 必须 CREATE_NO_WINDOW。"""
+        import subprocess
+
+        captured = {}
+
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured.update(kwargs)
+            return _Result()
+
+        with mock.patch.object(self.launcher.subprocess, "run",
+                               side_effect=_fake_run):
+            self.launcher.stop_adb_server(self._tmp.name)
+        self.assertEqual(captured.get("cmd", [])[1:], ["kill-server"])
+        self.assertEqual(captured.get("creationflags"),
+                         getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.assertTrue(captured.get("creationflags"), "Windows 下必须非 0")
+
     # ---- 启动幂等 ----
     def test_single_instance_signature_has_force_restart(self):
         """启动幂等：`ensure_single_instance` 必须支持 force_restart 开关。"""

@@ -784,10 +784,15 @@ def stop_adb_server(base_dir: str = ""):
     清理失败不影响程序退出，但会记录日志供排查。
     """
     exe = _find_bundled_adb(base_dir or get_base_dir()) or "adb"
+    # adb.exe 是控制台程序；Xuan.exe（windowed launcher）直接 spawn 时，Windows
+    # 会为它新开一个控制台/Windows Terminal 窗口，关闭程序时黑框一闪（0.18.5 实测）。
+    # 必须 CREATE_NO_WINDOW；capture_output 仍可正常读取输出。
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         result = subprocess.run(
             [exe, "kill-server"], capture_output=True, text=True, timeout=15,
             encoding="utf-8", errors="ignore",
+            creationflags=no_window,
         )
         if result.returncode == 0:
             LOG.info("adb server 已停止（adb kill-server）")
