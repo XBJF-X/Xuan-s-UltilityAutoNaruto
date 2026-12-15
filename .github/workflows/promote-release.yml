@@ -114,9 +114,12 @@ jobs:
       - name: 更新 Release 状态（正式 / latest）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # finalize 没有 checkout，gh release view 必须显式指定仓库；
+          # 否则会报 failed to run git: fatal: not a git repository。
+          GH_REPO: ${{ github.repository }}
         run: |
-          release_id="$(gh release view "$RELEASE_TAG" --json databaseId -q .databaseId)"
+          release_id="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId -q .databaseId)"
           gh api -X PATCH "repos/${{ github.repository }}/releases/$release_id" --input - <<EOF
           {"draft": false, "prerelease": false, "make_latest": "$MAKE_LATEST"}
           EOF
-          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease

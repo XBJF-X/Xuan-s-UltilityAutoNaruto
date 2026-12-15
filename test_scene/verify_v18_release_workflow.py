@@ -181,6 +181,8 @@ class PromoteWorkflowTest(unittest.TestCase):
         self.assertIn("gh api -X PATCH", run)
         self.assertIn("make_latest", run)
         self.assertIn("prerelease", run)
+        self.assertIn('--repo "$GITHUB_REPOSITORY"', run,
+                      "finalize 没有 checkout，gh 必须显式 --repo 才能定位 Release")
 
 
 class VerifyReleaseScriptTest(unittest.TestCase):
