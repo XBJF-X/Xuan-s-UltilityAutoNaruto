@@ -10,7 +10,7 @@ on:
         required: false
         default: "false"
       min_launcher:
-        description: "最低 launcher 版本；纯 app 更新沿用首次 V18 版本（例如 18.0.0）"
+        description: "最低 launcher 版本；留空默认 0.18.2（纯 app 更新沿用首次 V18 版本）"
         required: false
         default: ""
       release_tag:
@@ -20,6 +20,11 @@ on:
 
 permissions:
   contents: write
+
+env:
+  # 纯 app 更新必须沿用首次 V18 版本，不能让 0.18.2 客户端被强制走完整安装包。
+  # tag push 没有 inputs.min_launcher，因此在这里提供稳定回退值。
+  V18_MIN_LAUNCHER: "0.18.2"
 
 concurrency:
   group: v18-release-${{ github.ref }}
@@ -154,7 +159,7 @@ jobs:
             --private-key $env:MANIFEST_KEY_PATH `
             --key-id release-2026 `
             --commit "${{ github.sha }}" `
-            --min-launcher "${{ inputs.min_launcher }}"
+            --min-launcher "${{ inputs.min_launcher || env.V18_MIN_LAUNCHER }}"
           if (-not (Test-Path build\pages\updates\stable\win-x64\latest.json)) { throw "manifest 未生成" }
 
       - name: 上传 GitHub Release（仅预发布/草稿）

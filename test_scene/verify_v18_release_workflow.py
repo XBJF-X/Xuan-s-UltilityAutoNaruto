@@ -68,6 +68,12 @@ class ReleaseWorkflowStagingTest(unittest.TestCase):
         self.assertIn("inputs.draft", str(with_.get("prerelease")))
         self.assertIn("latest.json", with_.get("files", ""))
 
+    def test_min_launcher_has_stable_fallback_for_tag_pushes(self):
+        """tag push 没有 inputs；纯 app 更新不能默认成当前版本而强制安装包。"""
+        self.assertEqual((self.data.get("env") or {}).get("V18_MIN_LAUNCHER"),
+                         "0.18.2")
+        self.assertIn("inputs.min_launcher || env.V18_MIN_LAUNCHER", self.text)
+
     def test_dispatch_supports_draft_but_no_pages_switch(self):
         dispatch = self.data[True]["workflow_dispatch"]["inputs"]  # PyYAML 的 on -> True
         self.assertIn("draft", dispatch)
