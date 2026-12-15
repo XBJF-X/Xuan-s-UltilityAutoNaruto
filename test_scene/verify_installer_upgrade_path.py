@@ -36,6 +36,8 @@ class InstallerUpgradePathTest(unittest.TestCase):
     def test_explicit_dir_argument_is_respected(self):
         self.assertIn("HasDirParam", self.src)
         self.assertIn("/DIR=", self.src)
+        self.assertIn("if not HasDirParam() then", self.src,
+                      "显式 /DIR 时不能被旧 InstallLocation 覆盖")
 
     def test_write_probe_avoids_empty_char_datetime_separators(self):
         """Inno Pascal Script 对空 Char 分隔符会在运行时抛 Type Mismatch。"""

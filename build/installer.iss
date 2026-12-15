@@ -357,11 +357,15 @@ procedure InitializeWizard();
 var
   PrevDir: String;
 begin
-  // 安装路径继承：读取 HKCU\Software\Xuan\Xuan\InstallLocation（NSIS 同款注册表键）
-  if RegQueryStringValue(HKCU, InstallRegKey, InstallValueName, PrevDir) then
+  // 安装路径继承：读取 HKCU\Software\Xuan\Xuan\InstallLocation（NSIS 同款注册表键）。
+  // 显式 /DIR=... 时以命令行指定目录为准，不能被旧安装路径覆盖。
+  if not HasDirParam() then
   begin
-    if DirExists(PrevDir) then
-      WizardForm.DirEdit.Text := PrevDir;
+    if RegQueryStringValue(HKCU, InstallRegKey, InstallValueName, PrevDir) then
+    begin
+      if DirExists(PrevDir) then
+        WizardForm.DirEdit.Text := PrevDir;
+    end;
   end;
 
   // 升级清理确认页（插在 wpReady 之后，仅升级安装时进入）
