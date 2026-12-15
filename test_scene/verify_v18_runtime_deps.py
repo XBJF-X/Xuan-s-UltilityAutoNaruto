@@ -70,6 +70,14 @@ class PsutilRequirementTest(unittest.TestCase):
         self.assertIn("cryptography", module.RUNTIME_SMOKE_IMPORTS,
                       "构建 runtime 自检必须 import cryptography（否则安装包无法验签）")
 
+    def test_legacy_webview_not_required_by_runtime(self):
+        """Qt-only 发行包不能把已移除的 pywebview 当运行时依赖。"""
+        module = _load_build_module()
+        self.assertNotIn("webview", module.RUNTIME_SMOKE_IMPORTS,
+                         "v0.18 Qt-only 运行时不依赖 pywebview")
+        req = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8")
+        self.assertNotRegex(req, r"(?mi)^pywebview(?:\s|==|~=|>=)")
+
     def test_psutil_present_in_build_venv(self):
         if not BUILD_VENV_PY.exists():
             self.skipTest("没有 .venv-build（CI 只做代码级校验）")

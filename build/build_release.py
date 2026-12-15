@@ -230,7 +230,7 @@ RUNTIME_SMOKE_IMPORTS = (
     "adbutils", "uiautomator2", "minidevice", "pyminitouch", "psutil",
     "cryptography",
     "requests", "pydantic", "shapely", "pyclipper", "lxml.etree", "loguru",
-    "tzdata", "comtypes", "win32gui", "win32ui", "win32com", "webview",
+    "tzdata", "comtypes", "win32gui", "win32ui", "win32com",
     # Qt UI（v0.18 正式入口）：只 import UI 真正用到的模块
     # （ui/ 里出现的是 QtCore/QtGui/QtWidgets/QtNetwork/QtSvg）
     "shiboken6", "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets",
