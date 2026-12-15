@@ -68,6 +68,19 @@ class ReleaseWorkflowStagingTest(unittest.TestCase):
         self.assertIn("inputs.draft", str(with_.get("prerelease")))
         self.assertIn("latest.json", with_.get("files", ""))
 
+    def test_release_env_installs_minidevice_before_regression(self):
+        """minidevice 不在 PyPI；release 回归和 runtime 自检都需要它。"""
+        steps = self.data["jobs"]["build"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        self.assertIn("安装 minidevice（运行时依赖，非 PyPI）", names)
+        install_idx = next(i for i, step in enumerate(steps)
+                           if step.get("name") == "安装 minidevice（运行时依赖，非 PyPI）")
+        reg_idx = next(i for i, step in enumerate(steps)
+                       if step.get("name") == "回归")
+        self.assertLess(install_idx, reg_idx)
+        self.assertIn("minidevice @ git+https://github.com/NakanoSanku/minidevice.git",
+                      str(steps[install_idx].get("run", "")))
+
     def test_min_launcher_has_stable_fallback_for_tag_pushes(self):
         """tag push 没有 inputs；纯 app 更新不能默认成当前版本而强制安装包。"""
         self.assertEqual((self.data.get("env") or {}).get("V18_MIN_LAUNCHER"),

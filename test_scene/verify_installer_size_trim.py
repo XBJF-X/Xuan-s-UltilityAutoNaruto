@@ -173,13 +173,17 @@ class PruneListTest(unittest.TestCase):
             self.skipTest("没有本地构建环境 .venv-build（CI 干净检出），跳过防腐检查")
         checked = 0
         for pattern, _reason in self.patterns + self.globs:
-            rel = _concrete_path(pattern)
-            if not rel.startswith("Lib/site-packages/"):
+            if not pattern.startswith("Lib/site-packages/"):
                 continue
-            concrete = site_packages / rel[len("Lib/site-packages/"):]
-            if "*" in rel:  # 未登记的 glob：不强行断言
-                continue
-            self.assertTrue(concrete.exists(), f"瘦身清单已腐化（路径不存在）: {pattern}")
+            rel = pattern[len("Lib/site-packages/"):]
+            if "*" in rel:
+                # 版本号会变（pip/setuptools/PySide6 等），用 glob 而不是写死某个版本
+                matches = list(site_packages.glob(rel))
+                self.assertTrue(matches, f"瘦身清单 glob 没有匹配项: {pattern}")
+            else:
+                concrete = site_packages / rel
+                self.assertTrue(concrete.exists(),
+                                f"瘦身清单已腐化（路径不存在）: {pattern}")
             checked += 1
         self.assertGreater(checked, 5)
 

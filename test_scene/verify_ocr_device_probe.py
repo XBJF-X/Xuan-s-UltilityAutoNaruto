@@ -93,6 +93,19 @@ class ProbeCacheTest(unittest.TestCase):
         self.cache = Path(self.tmp.name) / "ocr_devices.json"
         self.iso = _Spy(True)
         gpu._probe_mem.clear()
+        # 不依赖 CI runner 的 DXGI 适配器枚举结果：固定一张独显，保证 probe
+        # targets 非空，测试只验证"一次探测 + 缓存/落盘"逻辑。
+        self.adapter = gpu.GpuAdapter(
+            index=0, name="Test GPU", vendor_id=0x10DE, device_id=1,
+            dedicated_vram=1 << 30, shared_system=0, flags=0,
+            kind=gpu.KIND_DISCRETE)
+        self._patches = [
+            mock.patch.object(gpu, "list_adapters", return_value=[self.adapter]),
+            mock.patch.object(gpu, "recommend", return_value=self.adapter),
+        ]
+        for patch in self._patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()

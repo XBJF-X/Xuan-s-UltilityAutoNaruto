@@ -66,6 +66,13 @@ jobs:
           .\.venv-build\Scripts\python.exe -m pip install ruff
           choco install innosetup -y --no-progress
 
+      - name: 安装 minidevice（运行时依赖，非 PyPI）
+        shell: pwsh
+        # minidevice 不在 PyPI；运行时自检和 MiniTouch 回归都需要它。
+        # 与 ci.yml 使用同一来源；CI 已验证可安装。
+        run: |
+          .\.venv-build\Scripts\python.exe -m pip install "minidevice @ git+https://github.com/NakanoSanku/minidevice.git"
+
       - name: 回归
         env:
           QT_QPA_PLATFORM: offscreen
