@@ -151,16 +151,26 @@ def main() -> int:
         return 0
 
     failed: list[str] = []
+    failed_details: list[tuple[str, str]] = []
     for name in scripts:
         ok, detail = run(name)
         print(f"{name}: {'PASS' if ok else 'FAIL'} | {detail}")
         if not ok:
             failed.append(name)
+            failed_details.append((name, detail))
     for name in ts_scripts:
         ok, detail = run_ts(name)
         print(f"{name}: {'PASS' if ok else 'FAIL'} | {detail}")
         if not ok:
             failed.append(name)
+            failed_details.append((name, detail))
+
+    # Actions 的 job 日志对外不可读时，至少把失败脚本/断言写进 check annotation，
+    # 维护者可在 Commit 的 Checks 页面直接看到原因。
+    if failed_details and os.environ.get("GITHUB_ACTIONS") == "true":
+        for name, detail in failed_details:
+            msg = detail.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+            print(f"::error title=回归失败: {name}::{msg[:4000]}")
 
     total = len(scripts) + len(ts_scripts)
     print(f"\n汇总: {total - len(failed)}/{total} PASS")
