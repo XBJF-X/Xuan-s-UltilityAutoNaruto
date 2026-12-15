@@ -88,6 +88,15 @@ class LauncherUiModeTest(unittest.TestCase):
         for marker in ("import webview", "vue_ready", "回退 Vue 界面"):
             self.assertNotIn(marker, src, f"launcher 仍含 Vue 回退痕迹：{marker}")
 
+    def test_rollback_verification_does_not_require_target_version(self):
+        """回滚的 envelope 是新版本 manifest，target 是旧版本，不能强制版本相等。"""
+        import inspect
+        sig = inspect.signature(self.launcher._verify_staged_manifest)
+        self.assertTrue(sig.parameters["expect_version"].default)
+        src = inspect.getsource(self.launcher._apply_v18_rollback)
+        self.assertIn("expect_version=False", src)
+        self.assertIn('app_state["version"]', src)
+
     def test_start_qt_ui_hides_console_window(self):
         """Qt UI 子进程必须 CREATE_NO_WINDOW，否则会多一个空白命令行窗口。"""
         import subprocess

@@ -62,6 +62,14 @@ class PsutilRequirementTest(unittest.TestCase):
         self.assertEqual(psutil.__version__, REQUIRED_PSUTIL,
                          "当前环境的 psutil 版本与固定版本不一致")
 
+    def test_cryptography_is_runtime_dependency(self):
+        """V18 manifest 验签依赖 cryptography，构建自检必须覆盖它。"""
+        req = BACKEND_REQUIREMENTS.read_text(encoding="utf-8")
+        self.assertRegex(req, r"(?m)^cryptography==\S+$")
+        module = _load_build_module()
+        self.assertIn("cryptography", module.RUNTIME_SMOKE_IMPORTS,
+                      "构建 runtime 自检必须 import cryptography（否则安装包无法验签）")
+
     def test_psutil_present_in_build_venv(self):
         if not BUILD_VENV_PY.exists():
             self.skipTest("没有 .venv-build（CI 只做代码级校验）")

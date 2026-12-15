@@ -50,8 +50,9 @@ class ManifestSignatureTest(unittest.TestCase):
                 }},
             }
             envelope = sign_payload(payload, key_path, "release-2026")
+            # 发行包/旧本地构建可能写入 UTF-8 BOM；加载端必须容错。
             (data / "manifest_public_key.txt").write_text(
-                envelope["public_key"], encoding="utf-8")
+                envelope["public_key"], encoding="utf-8-sig")
             env = {"XUAN_DATA_ROOT": str(data), "XUAN_INSTALL_ROOT": str(root),
                    "XUAN_APP_DIR": str(root)}
             text = json.dumps(envelope, ensure_ascii=False)

@@ -228,6 +228,7 @@ RUNTIME_SMOKE_IMPORTS = (
     "cv2", "numpy", "onnxruntime", "PIL.Image", "sqlalchemy", "sqlmodel",
     "fastapi", "starlette", "uvicorn", "websockets", "aiofiles", "multipart",
     "adbutils", "uiautomator2", "minidevice", "pyminitouch", "psutil",
+    "cryptography",
     "requests", "pydantic", "shapely", "pyclipper", "lxml.etree", "loguru",
     "tzdata", "comtypes", "win32gui", "win32ui", "win32com", "webview",
     # Qt UI（v0.18 正式入口）：只 import UI 真正用到的模块

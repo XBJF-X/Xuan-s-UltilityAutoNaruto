@@ -863,8 +863,13 @@ def _recover_pending_v18_update(base_dir: str) -> bool:
     return True
 
 
-def _verify_staged_manifest(base_dir: str, update_state: dict) -> bool:
-    """launcher 最终验签：用当前 runtime 的旧 app（可信）验证已暂存 envelope。"""
+def _verify_staged_manifest(base_dir: str, update_state: dict,
+                            *, expect_version: bool = True) -> bool:
+    """launcher 最终验签：用当前 runtime 的旧 app（可信）验证已暂存 envelope。
+
+    ``expect_version=False`` 用于回滚：回滚目标是旧版本，但 envelope 仍然是
+    触发本次更新的新版本 manifest，不能要求 manifest.version == target.version。
+    """
     envelope = update_state.get("manifest_envelope") or {}
     if not envelope:
         # 兼容无 envelope 的旧测试/本地状态；真实更新必须携带
@@ -900,7 +905,7 @@ def _verify_staged_manifest(base_dir: str, update_state: dict) -> bool:
             LOG.error("V18 更新 manifest 验签失败: %s %s", out, detail)
             return False
         target_version = str((update_state.get("target") or {}).get("version") or "")
-        if target_version and out != target_version:
+        if expect_version and target_version and out != target_version:
             LOG.error("V18 manifest 版本不匹配: manifest=%s target=%s", out, target_version)
             return False
         LOG.info("V18 更新 manifest 验签通过: version=%s", out)
@@ -1012,7 +1017,7 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     state_path = os.path.join(base_dir, "state", "update.json")
     update_state = _read_json(state_path)
     target_version = str((update_state.get("target") or {}).get("version") or "")
-    if not _verify_staged_manifest(base_dir, update_state):
+    if not _verify_staged_manifest(base_dir, update_state, expect_version=False):
         update_state.update({"phase": "failed", "error": "manifest signature verification failed"})
         _write_json_atomic(state_path, update_state)
         return False
@@ -1033,6 +1038,19 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     if not slot:
         LOG.error("V18 回滚失败：没有可用的 app slot")
         return False
+    # 回滚后 install.json 的 app.version 必须跟实际运行的新 slot 一致；
+    # 否则下一次检查更新会误判当前版本，UI/更新横幅也会显示错误版本。
+    import re
+    app_state = install_state.setdefault("app", {})
+    app_state["slot"] = slot
+    app_state["version"] = target_version or slot.removeprefix("app-")
+    try:
+        build_info = (app_root / slot / "_build_info.py").read_text(encoding="utf-8")
+        commit = re.search(r'__commit__\s*=\s*["\']([^"\']+)["\']', build_info)
+        if commit:
+            app_state["commit"] = commit.group(1).strip()
+    except Exception:
+        pass
     install_state.setdefault("active", {})["app"] = slot
     _write_json_atomic(install_path, install_state)
     update_state.update({"phase": "done", "error": "",

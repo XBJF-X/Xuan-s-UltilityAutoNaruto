@@ -260,7 +260,7 @@ def public_keys_from_env() -> dict[str, str]:
         for path in (app_paths.data_root() / "manifest_public_key.txt",
                      Path(app_paths.data_root()) / "manifest_public_key.txt"):
             if path.is_file():
-                key = path.read_text(encoding="utf-8").strip()
+                key = path.read_text(encoding="utf-8-sig").strip()
                 if key:
                     return {"": key}
     except Exception:
