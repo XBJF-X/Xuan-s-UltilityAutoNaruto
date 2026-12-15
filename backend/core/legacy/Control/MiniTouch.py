@@ -110,6 +110,11 @@ class MiniTouch(Control):
         # minitouch 重建一次，游戏加载期会形成"每 4 秒一轮"的风暴。
         self._reconnect_streak = 0
         self._last_reconnect_at = 0.0
+        # 供 AdbSupervisor 识别“还有别的活跃配置”，避免单配置恢复重扫 adb server
+        # 时把其他配置的 MiniTouch socket 一起打断。
+        self._active_owner = f"MiniTouch:{id(self)}"
+        # 真实实例开启断开快照；bare_new 单测对象默认关闭，避免测试碰真实 adb。
+        self._capture_evidence_enabled = True
         try:
             from backend.core.legacy.Control.adb_bootstrap import (
                 validate_serial_format as _validate_serial_format,
@@ -121,12 +126,29 @@ class MiniTouch(Control):
                 raise InvalidSerialError(_format_hint)
 
             self._init_device()
+            self._register_active()
 
         except Exception as e:
             self.logger.error(f"MiniTouch 初始化失败: {e}", exc_info=e)
             self.release()
             self._released = True
             raise
+
+    def _register_active(self) -> None:
+        try:
+            from backend.core.legacy.Control.adb_supervisor import get_adb_supervisor
+
+            get_adb_supervisor().register(self.serial, self._active_owner)
+        except Exception as e:
+            self.logger.debug("登记 ADB 活跃会话失败（不影响控制）: %s", e)
+
+    def _unregister_active(self) -> None:
+        try:
+            from backend.core.legacy.Control.adb_supervisor import get_adb_supervisor
+
+            get_adb_supervisor().unregister(self.serial, self._active_owner)
+        except Exception as e:
+            self.logger.debug("注销 ADB 活跃会话失败（忽略）: %s", e)
 
     def _init_device(self):
         """初始化 minitouch 核心与设备信息（adb 未就绪时等待并重试）。
@@ -228,7 +250,15 @@ class MiniTouch(Control):
         raise RuntimeError("MiniTouch 初始化失败：重试流程未产生异常，请检查 adb 与模拟器状态")
 
     def _resolve_serial_if_needed(self) -> None:
-        """按实例归属解析实际串口；解析不可用时回退旧的 "在线 +1" 逻辑。"""
+        """按“真实在线”解析串口；实例索引离线时不得覆盖在线别名。
+
+        2026-12-15 现场：``emulator-5556`` 掉线后恢复连接了
+        ``127.0.0.1:5557``；实例索引仍返回 ``emulator-5556``，旧实现无条件
+        切回该离线串口，下一轮再 connect 5557，形成重建 ping-pong。
+        这里先取当前 adb 列表，只允许切到真实在线的候选；当前在线则不动，
+        全部离线则保持原串口交给等待/报错路径。
+        """
+        target_serial = ""
         try:
             from backend.core.emulator_ports import resolve_target
 
@@ -236,29 +266,30 @@ class MiniTouch(Control):
             if target.conflict:
                 self.logger.error("串口归属冲突：%s", target.conflict)
                 return
-            if target.actual_serial and target.actual_serial != self.serial:
-                self.logger.warning(
-                    "配置串口 %s 与实例实际串口不一致，已改用 %s（%s）",
-                    self.serial, target.actual_serial,
-                    target.note or "按终端管理器解析")
-                self.serial = target.actual_serial
-                return
+            target_serial = str(target.actual_serial or "")
         except Exception as e:
-            self.logger.debug("模拟器实例归属解析跳过，回退串口 +1 探测: %s", e)
-        try:
-            from backend.core.legacy.Control.adb_bootstrap import resolve_serial
+            self.logger.debug("模拟器实例归属解析跳过，使用当前串口/ADB 别名: %s", e)
 
-            resolved, note = resolve_serial(self.serial, logger=self.logger)
+        try:
+            from backend.core.legacy.Control.adb_bootstrap import (
+                adb_device_states,
+                choose_online_serial,
+            )
+
+            states = adb_device_states()
         except Exception as e:
-            self.logger.debug("串口自增修正跳过: %s", e)
+            self.logger.debug("查询 adb 设备列表失败，串口解析暂不切换: %s", e)
             return
-        if resolved and resolved != self.serial:
-            self.logger.warning(
-                "配置串口 %s 不在线，已自动改用 %s（MuMu 端口被占会自动+1；"
-                "建议把「助手设置-串口」改成它，免得每次启动都探测）",
-                self.serial, resolved)
-            self.serial = resolved
-        _ = note
+
+        chosen, note = choose_online_serial(
+            self.serial, target_serial, states=states)
+        if chosen and chosen != self.serial:
+            self.logger.warning("%s", note or (
+                f"配置串口 {self.serial} 不在线，已改用 {chosen}"))
+            self.serial = chosen
+            return
+        if note:
+            self.logger.warning("%s", note)
 
     @staticmethod
     def _shell_text(device, command: str) -> str:
@@ -409,6 +440,13 @@ class MiniTouch(Control):
         text = str(exc).lower()
         return any(marker.lower() in text for marker in self._DISCONNECT_TEXTS)
 
+    def _is_device_missing_error(self, exc: Exception) -> bool:
+        """``core.stop()`` 期间设备暂时不在 adb 列表：属可忽略的释放瞬态。"""
+        text = str(exc).lower()
+        return any(marker in text for marker in (
+            "device not found", "not found", "device offline", "offline",
+            "no devices", "not online"))
+
     def _log_disconnect(self, action: str, exc: Exception) -> None:
         """断开日志边沿触发：首次 WARNING，重连失败后的连续点击降为 DEBUG。"""
         streak = int(getattr(self, "_reconnect_streak", 0) or 0)
@@ -417,6 +455,30 @@ class MiniTouch(Control):
                               action, streak, exc)
         else:
             self.logger.warning("输入连接已断开（%s），尝试重建: %s", action, exc)
+            self._capture_disconnect_evidence(action, exc)
+
+    def _capture_disconnect_evidence(self, action: str, exc: Exception) -> None:
+        """每个断开 episode 首次 WARNING 时抓一次 adb/minitouch 现场。
+
+        bare_new 单测对象没有开启该开关，避免触碰真实 adb；注入 fake 的测试
+        可直接调用 ``disconnect_evidence.capture_disconnect_evidence``。
+        """
+        if not bool(getattr(self, "_capture_evidence_enabled", False)):
+            return
+        if getattr(self, "adb", None) is None:
+            return
+        try:
+            from backend.core.legacy.Control.disconnect_evidence import (
+                capture_disconnect_evidence,
+            )
+
+            capture_disconnect_evidence(
+                self.serial, action, exc, self.logger)
+        except Exception as e:
+            try:
+                self.logger.debug("采集 MiniTouch 断开快照失败（忽略）: %s", e)
+            except Exception:
+                pass
 
     def _lift_contacts_on(self, core) -> bool:
         """在指定核心上抬起全部触点。
@@ -597,6 +659,7 @@ class MiniTouch(Control):
                 # 冷却结束后还能再试（否则一次偶发失败就把连点器永久打死）。
                 if self._reconnect_streak >= _RECONNECT_GIVE_UP_AFTER:
                     self._released = True
+                    self._unregister_active()
                     self.logger.error("MiniTouch 连续 %d 次重建失败，停止重试",
                                       self._reconnect_streak)
                 return False
@@ -609,6 +672,25 @@ class MiniTouch(Control):
                              self._reconnect_streak)
             self._reconnect_streak = 0
             self._last_reconnect_at = 0.0
+
+    def probe_alive(self) -> bool:
+        """30s 健康巡检用：锁内发一条无副作用 commit，成功才视为连接存活。
+
+        与重建后的 ``_verify_core_alive`` 不同，这里失败只记 DEBUG，不打印
+        “重建后存活校验失败”的误导日志；失败由 ClickEngine 统一触发重建。
+        """
+        with self._core_lock:
+            if self._released or self._shutdown_requested.is_set():
+                return False
+            core = self._mt_core
+            if core is None:
+                return False
+            try:
+                core.send("c\n")
+                return True
+            except Exception as e:
+                self.logger.debug("MiniTouch 健康探测失败: %s", e)
+                return False
 
     def _verify_core_alive(self) -> bool:
         """重建后的存活校验：发一条 commit（``c``，无副作用），能发出去才算活。"""
@@ -647,6 +729,7 @@ class MiniTouch(Control):
         self._mt_core = None
         self._stop_core(core, context="重建期间收到退出请求")
         self._released = True
+        self._unregister_active()
 
     # ==================== 实现Control抽象基类必须方法 ====================
     @property
@@ -763,6 +846,7 @@ class MiniTouch(Control):
                 self.logger.warning(
                     "解绑控制实例前触点抬起失败：设备端可能残留按下中的触点，"
                     "将在任务边界清理")
+        self._unregister_active()
         self.logger.info("MiniTouch 已解绑（设备端进程交给新实例接管）")
 
     def _wait_adb_device(self, timeout: float = 3.0,
@@ -791,6 +875,7 @@ class MiniTouch(Control):
         """
         with self._core_lock:
             if self._released:
+                self._unregister_active()
                 return
             self._shutdown_requested.set()
             self._released = True
@@ -817,6 +902,7 @@ class MiniTouch(Control):
             touch_residue.flush_pending_cleanup(
                 self.serial, logger=self.logger,
                 reason="释放控制实例时补清理挂起的残留触点")
+        self._unregister_active()
         self.logger.info("MiniTouch 已完全释放")
         # 释放后"没人在用控制通道"：把健康状态清零，否则上一轮的失效状态
         # 会被下一轮启动的监视器立刻判成 CONTROL_LOST。

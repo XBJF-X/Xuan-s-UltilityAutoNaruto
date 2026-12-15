@@ -75,8 +75,12 @@ class EnsureAdbDeviceTest(unittest.TestCase):
     def setUp(self):
         self._saved = sys.modules.get("adbutils")
         self.logger = logging.getLogger("test.adb_bootstrap")
+        from backend.core.legacy.Control.adb_supervisor import reset_adb_supervisor
+        reset_adb_supervisor()
 
     def tearDown(self):
+        from backend.core.legacy.Control.adb_supervisor import reset_adb_supervisor
+        reset_adb_supervisor()
         if self._saved is not None:
             sys.modules["adbutils"] = self._saved
         else:
@@ -120,7 +124,8 @@ class EnsureAdbDeviceTest(unittest.TestCase):
         self.assertTrue(all(a == "127.0.0.1:5555" for a in client.connect_calls))
 
     def test_local_emulator_rescan_once(self):
-        client = self._install(_FakeAdbClient([{"emulator-5554": "device"}]))
+        # 没有其他在线设备/活跃会话时才允许重扫（有空设备时由协调器放行）
+        client = self._install(_FakeAdbClient([{}]))
         old = adb_bootstrap.RESCAN_AFTER
         adb_bootstrap.RESCAN_AFTER = 0.15
         try:
@@ -215,6 +220,8 @@ class MiniTouchInitRetryTest(unittest.TestCase):
 
     def setUp(self):
         self.logger = logging.getLogger("test.MiniTouch")
+        from backend.core.legacy.Control.adb_supervisor import reset_adb_supervisor
+        reset_adb_supervisor()
         self._saved = (mt_module.MiniTouchCore, mt_module.adb,
                        mt_module.ensure_adb_device, mt_module._INIT_RETRY_INTERVAL,
                        mt_module._INIT_WAIT_TIMEOUTS)
@@ -225,6 +232,8 @@ class MiniTouchInitRetryTest(unittest.TestCase):
         _FakeCore.instances = []
 
     def tearDown(self):
+        from backend.core.legacy.Control.adb_supervisor import reset_adb_supervisor
+        reset_adb_supervisor()
         (mt_module.MiniTouchCore, mt_module.adb,
          mt_module.ensure_adb_device, mt_module._INIT_RETRY_INTERVAL,
          mt_module._INIT_WAIT_TIMEOUTS) = self._saved

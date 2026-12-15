@@ -196,6 +196,54 @@ def resolve_serial(serial, states: dict | None = None,
     return serial, ""
 
 
+def choose_online_serial(current: str, preferred: str = "",
+                         states: dict | None = None) -> tuple[str, str]:
+    """在真实在线的串口/别名中选一个，都离线时保持 ``current``。
+
+    2026-12-15 现场：``emulator-5556`` 掉线后，恢复逻辑 connect 了
+    ``127.0.0.1:5557``；实例索引仍把 ``emulator-5556`` 当成实际串口，
+    无条件切回离线串口导致 5557/emulator-5556 往返 ping-pong。这里只允许
+    切换到 ``adb devices`` 中状态为 ``device`` 的候选；``preferred`` 离线时
+    不覆盖当前在线别名，当前/别名也都离线时保持原值交给等待/报错路径。
+
+    :return: ``(串口, 说明)``；说明为空表示未发生变化。
+    """
+    current = normalize_serial(current)
+    preferred = normalize_serial(preferred)
+    if not current and not preferred:
+        return "", ""
+    if states is None:
+        try:
+            states = adb_device_states()
+        except Exception:
+            states = {}
+
+    def _online(value: str) -> bool:
+        return bool(value) and states.get(value) == "device"
+
+    if _online(current):
+        return current, ""
+    if preferred and preferred != current and _online(preferred):
+        return preferred, (
+            f"配置串口 {current} 与实例实际串口不一致，已改用 {preferred}"
+            f"（按终端管理器解析）")
+    ordered: list[str] = []
+    for base in (preferred, current):
+        if not base:
+            continue
+        for candidate in [base, *serial_aliases(base), *serial_candidates(base)]:
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+    for candidate in ordered:
+        if candidate in (current, preferred):
+            continue
+        if _online(candidate):
+            return candidate, (
+                f"串口 {current} 不在线，检测到 {candidate} 在线"
+                f"（ADB 别名/端口自动修正）→ 本次改用 {candidate}")
+    return current or preferred, ""
+
+
 def adb_device_states() -> dict:
     """返回 ``{serial: state}``（含 offline/unauthorized）。
 
@@ -241,13 +289,20 @@ def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
             log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
 
 
-def _try_rescan_adb_server(adb, serial: str, log) -> None:
-    """重启 adb server 以强制重新扫描本机模拟器端口（失败只记日志）。"""
-    log.info(f"adb 设备列表中暂未发现 {serial}，重启 adb server 重新扫描本机模拟器端口...")
+def _try_rescan_adb_server(adb, serial: str, log, states: dict | None = None) -> bool:
+    """通过全局协调器重扫 ADB server（失败/被拒绝只记日志）。
+
+    单配置恢复不再直接 ``adb.server_kill()``：有别的活跃配置或在线设备时，
+    supervisor 会跳过重扫，避免把其他配置的 MiniTouch socket 一起打断。
+    """
     try:
-        adb.server_kill()
+        from backend.core.legacy.Control.adb_supervisor import get_adb_supervisor
+
+        return get_adb_supervisor().rescan(
+            serial, adb=adb, logger=log, states=states)
     except Exception as e:
-        log.debug(f"adb kill-server 失败（忽略，继续等待）: {e}")
+        log.debug("ADB 重扫协调器异常，跳过本次重扫: %s", e)
+        return False
 
 
 def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
@@ -324,7 +379,7 @@ def ensure_adb_device(serial, logger=None, timeout: float = DEFAULT_TIMEOUT,
         if (rescan_allowed and not rescan_done and elapsed >= RESCAN_AFTER
                 and _LOCAL_EMULATOR_RE.match(serial)):
             rescan_done = True
-            _try_rescan_adb_server(adb, serial, log)
+            _try_rescan_adb_server(adb, serial, log, states=states)
             continue  # 下一轮 adb.list() 会自动重新启动 adb server
 
         if time.monotonic() >= deadline:

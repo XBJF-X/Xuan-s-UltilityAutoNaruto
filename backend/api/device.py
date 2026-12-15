@@ -195,11 +195,12 @@ def get_adb_serials(wait_seconds: float = _ADB_SERIAL_WAIT_SECONDS) -> list[str]
 
 
 def restart_adb_server():
-    """重启 ADB 服务"""
+    """重启 ADB 服务（用户显式操作；受 AdbSupervisor 串行化，避免并发重置）。"""
     try:
-        from adbutils import adb
-        adb.server_kill()
-        return True
+        from backend.core.legacy.Control.adb_supervisor import get_adb_supervisor
+
+        return get_adb_supervisor().reset_server(
+            force=True, reason="API /api/device 重启 ADB 服务", logger=logger)
     except Exception as e:
         logger.exception(f"重启ADB服务失败: {e}")
         return False

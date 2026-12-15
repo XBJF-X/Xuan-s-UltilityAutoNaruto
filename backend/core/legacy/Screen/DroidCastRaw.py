@@ -90,10 +90,11 @@ class DroidCastRaw(Screen):
         else:
             self.logger.debug(f"设备端口 {self.device_port} 未被占用或清理失败")
 
-        # 3. 可选：重启ADB服务（解决连接不稳定问题）
-        self.logger.debug("重启ADB服务")
-        subprocess.run(self.adb_command + ["kill-server"], check=False)
-        subprocess.run(self.adb_command + ["start-server"], check=False)
+        # 3. 不在此处 kill-server：ADB server 是主机级共享进程，单个截图实例
+        #    初始化时重启会连带打断其他配置的 MiniTouch 连接（2026-12-15 现场）。
+        #    后面 forward / shell 命令会按需启动/复用 server；需要重置时统一走
+        #    AdbSupervisor 或用户显式“重启 ADB 服务”操作。
+        self.logger.debug("跳过重启ADB服务（共享 server，避免影响其他配置）")
 
     def _start_droidcastraw_service(self):
         """改进的服务启动方法"""
