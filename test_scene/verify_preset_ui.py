@@ -16,10 +16,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-import types
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,7 +31,7 @@ os.environ.setdefault("XUAN_TEST_ISOLATION", "1")
 
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent, QPixmap
+    from PySide6.QtGui import QMouseEvent
     from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
     _HAS_QT = True
 except Exception:  # pragma: no cover
@@ -238,22 +235,32 @@ class PresetDetailPageTest(unittest.TestCase):
             page.deleteLater()
 
     def test_handle_is_only_drag_source(self):
-        from PySide6.QtCore import QMimeData
         from ui.widgets import preset_queue as pq
         page = self._page()
+        page.resize(1000, 600)
+        page.show()
+        self.app.processEvents()
         try:
             page._on_queue_task_dropped("每日分享", 0)
+            self.app.processEvents()
             row = page.queue_list.itemWidget(page.queue_list.item(0))
-            row.resize(px_width(), 44)
             created = []
+            drag_states = []
+            pixmaps = []
+            hotspots = []
 
             class _FakeDrag:
                 def __init__(self, parent=None):
                     self.mime = None
                 def setMimeData(self, mime):
                     self.mime = mime
+                def setPixmap(self, pixmap):
+                    pixmaps.append(pixmap)
+                def setHotSpot(self, point):
+                    hotspots.append(point)
                 def exec(self, action):
                     created.append(self.mime)
+                    drag_states.append(row._dragging)
                     return Qt.DropAction.MoveAction
 
             with mock.patch.object(pq, "QDrag", _FakeDrag):
@@ -268,9 +275,18 @@ class PresetDetailPageTest(unittest.TestCase):
             self.assertEqual(len(created), 1, "按住手柄拖动应启动排序拖拽")
             self.assertEqual(bytes(created[0].data(pq.PRESET_REORDER_MIME)),
                              b"0")
+            self.assertEqual(drag_states, [True],
+                             "拖动中的源项必须高亮（_dragging=True）")
+            self.assertFalse(row._dragging, "拖拽结束/取消后源行高亮要恢复")
+            self.assertTrue(pixmaps and not pixmaps[0].isNull(),
+                            "拖动时应设置浮动快照（被移动项突出）")
+            self.assertGreater(pixmaps[0].width(), row.width(),
+                               "浮动快照带投影边距")
+            self.assertTrue(hotspots)
             # 行体没有拖拽逻辑：移动行体不会产生 QDrag
             self.assertFalse(hasattr(row, "drag_started"))
         finally:
+            page.hide()
             page.deleteLater()
 
     def test_real_drop_event_inserts_at_position_and_tree_drag_mime(self):
@@ -302,10 +318,21 @@ class PresetDetailPageTest(unittest.TestCase):
                                     Qt.KeyboardModifier.NoModifier)
             lst.dragEnterEvent(enter)
             self.assertTrue(enter.isAccepted())
+            # 插入位置强调层：显示在落点（行上方），且外部拖入带＋徽标
+            indicator = lst._drop_indicator
+            self.assertFalse(indicator.isHidden(),
+                             "拖入时应在落点显示插入位置强调")
+            self.assertTrue(indicator._external,
+                            "从任务树拖入应显示＋插入徽标")
+            self.assertLessEqual(abs(indicator.geometry().center().y()
+                                     - rect1.top()), 4,
+                                 "强调层应位于插入位置附近")
+            self.assertTrue(indicator.geometry().width() > 0)
             drop = QDropEvent(pos, Qt.DropAction.CopyAction, mime,
                               Qt.MouseButton.LeftButton,
                               Qt.KeyboardModifier.NoModifier)
             lst.dropEvent(drop)
+            self.assertTrue(indicator.isHidden(), "放下后应隐藏插入强调层")
             QTest.qWait(20)
             self.app.processEvents()
             self.assertEqual(emitted[-1], ["每日分享", "天地战场", "金币招财"])
@@ -354,6 +381,116 @@ class PresetDetailPageTest(unittest.TestCase):
             page.hide()
             page.deleteLater()
 
+    def test_queue_appearance_spacing_no_scrollbar_no_left_bar_highlight(self):
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QColor, QDragEnterEvent, QDragLeaveEvent
+        from ui.resources.theme import COLORS, px
+        from ui.widgets import preset_queue as pq
+        page = self._page()
+        page.resize(1000, 600)
+        page.show()
+        self.app.processEvents()
+        try:
+            page._on_queue_task_dropped("每日分享", 0)
+            page._on_queue_task_dropped("金币招财", 1)
+            self.app.processEvents()
+            lst = page.queue_list
+            # 需求：删除滑动控制条（队列自身无滚动条，滚轮仍可滚动）
+            self.assertEqual(lst.verticalScrollBarPolicy(),
+                             Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+                             "任务预设队列不显示滚动条")
+            self.assertEqual(lst.horizontalScrollBarPolicy(),
+                             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            row = lst.itemWidget(lst.item(0))
+            img = row.grab().toImage()
+            card_bg = QColor(COLORS["card_bg"]).name()
+            # 左侧不再有颜色条：行最左缘是行间隔（面板底色），不是状态色条
+            self.assertEqual(img.pixelColor(0, img.height() // 2).name(),
+                             card_bg, "子项左侧颜色条应已删除")
+            # 子项之间留出上下间隔（行卡圆角内缩）
+            self.assertEqual(img.pixelColor(img.width() // 2, 0).name(),
+                             card_bg, "子项顶部应留间隔")
+            self.assertEqual(img.pixelColor(img.width() // 2,
+                                            img.height() - 1).name(),
+                             card_bg, "子项底部应留间隔")
+            # 行卡内部为卡片底色
+            self.assertEqual(img.pixelColor(img.width() // 2, px(5)).name(),
+                             QColor(COLORS["surface"]).name())
+            # 拖动时源行必须高亮（绘制结果与常态不同）
+            row.set_dragging(True)
+            self.app.processEvents()
+            dragged = row.grab().toImage()
+            self.assertNotEqual(dragged, img, "拖动中的源项应有高亮表现")
+            self.assertEqual(dragged.pixelColor(img.width() // 2, px(5)).name(),
+                             QColor(COLORS["primary_bg"]).name())
+            row.set_dragging(False)
+            # 队列内排序拖拽（非外部）显示圆点版插入强调层
+            rect = lst.visualItemRect(lst.item(1))
+            mime = QMimeData()
+            mime.setData(pq.PRESET_REORDER_MIME, b"0")
+            pos = QPointF(rect.left() + 20, rect.top() + 2)
+            enter = QDragEnterEvent(pos.toPoint(), Qt.DropAction.MoveAction,
+                                    mime, Qt.MouseButton.LeftButton,
+                                    Qt.KeyboardModifier.NoModifier)
+            lst.dragEnterEvent(enter)
+            self.assertFalse(lst._drop_indicator.isHidden())
+            self.assertFalse(lst._drop_indicator._external,
+                             "队列内拖动排序不应显示＋（外部拖入）徽标")
+            lst.dragLeaveEvent(QDragLeaveEvent())
+            self.assertTrue(lst._drop_indicator.isHidden())
+        finally:
+            page.hide()
+            page.deleteLater()
+
+    def test_drop_indicator_clamped_to_pending_prefix_when_running(self):
+        """运行中从树拖入：插入强调不能画到已执行/当前前缀里，必须落在未执行段。"""
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent
+        from ui.widgets import preset_queue as pq
+        page = self._page()
+        page.resize(1000, 600)
+        page.show()
+        self.app.processEvents()
+        try:
+            page.set_preset_queue(["每日分享", "金币招财", "每日分享"])
+            page.set_preset_runtime(
+                [
+                    {"index": 0, "name": "每日分享", "status": "done",
+                     "error": "", "label": ""},
+                    {"index": 1, "name": "金币招财", "status": "waiting",
+                     "error": "", "label": ""},
+                    {"index": 2, "name": "每日分享", "status": "waiting",
+                     "error": "", "label": ""},
+                ],
+                {"total": 3, "completed": 1, "failed": 0, "skipped": 0,
+                 "processed": 1, "current_index": -1, "running": True},
+                True,
+            )
+            self.app.processEvents()
+            lst = page.queue_list
+            rect0 = lst.visualItemRect(lst.item(0))
+            rect1 = lst.visualItemRect(lst.item(1))
+            mime = QMimeData()
+            mime.setData(pq.PRESET_TASK_MIME, "天地战场".encode("utf-8"))
+            pos = QPointF(rect0.left() + 20, rect0.top() + 2)
+            enter = QDragEnterEvent(pos.toPoint(), Qt.DropAction.CopyAction,
+                                    mime, Qt.MouseButton.LeftButton,
+                                    Qt.KeyboardModifier.NoModifier)
+            lst.dragEnterEvent(enter)
+            self.assertEqual(lst._drop_index, 1,
+                             "掉落/强调位置必须钳制到第一个未执行项")
+            self.assertFalse(lst._drop_indicator.isHidden())
+            self.assertLessEqual(
+                abs(lst._drop_indicator.geometry().center().y()
+                    - rect1.top()), 4,
+                "强调层应显示在可编辑段起点，而不是已执行前缀上")
+            self.assertTrue(lst._drop_indicator._external)
+            lst.dragLeaveEvent(QDragLeaveEvent())
+            self.assertTrue(lst._drop_indicator.isHidden())
+        finally:
+            page.hide()
+            page.deleteLater()
+
     def test_config_page_has_no_preset_order_panel(self):
         from ui.views.config_page import ConfigSettingsPage
         payload = {"config_type": "临时", "setting_dics": {}, "tasks": {}}
@@ -365,10 +502,6 @@ class PresetDetailPageTest(unittest.TestCase):
                              [k for k, _ in page.changes()])
         finally:
             page.deleteLater()
-
-
-def px_width() -> int:
-    return 320
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 回归")
@@ -612,7 +745,6 @@ class PresetCardsAndAppTest(unittest.TestCase):
 
     def test_preset_queue_live_save_serializes_and_coalesces(self):
         from ui.app import MainWindow
-        from ui.widgets.cards import CardData
         window = MainWindow(demo=True)
         calls = []
 

@@ -13,9 +13,13 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QMimeData, QPoint, QRect, QSize, Qt, QTimer, Signal
+from shiboken6 import isValid as _qt_is_valid
+
+from PySide6.QtCore import (
+    QMimeData, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal,
+)
 from PySide6.QtGui import (
-    QColor, QDrag, QFont, QFontMetrics, QPainter, QPalette, QPen,
+    QColor, QDrag, QFont, QFontMetrics, QPainter, QPalette, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QHeaderView, QListWidget, QListWidgetItem, QMenu,
@@ -27,7 +31,8 @@ from ui.resources.theme import COLORS, px
 PRESET_REORDER_MIME = "application/x-xuan-preset-reorder"
 PRESET_TASK_MIME = "application/x-xuan-preset-task"
 
-ROW_H = px(44)
+#: 行高（含上下各 px(2) 的卡片间隔；行内自绘圆角卡片，不再用左侧颜色条）
+ROW_H = px(46)
 
 STATUS_TEXT = {
     "waiting": "等待",
@@ -117,12 +122,54 @@ class QueueDragHandle(QWidget):
         if delta.manhattanLength() < QApplication_drag_distance():
             return
         self._pressed = False
+        row = self._row
+        hotspot = self.mapTo(row, event.position().toPoint())
+        row.set_dragging(True)
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
         drag = QDrag(self)
         mime = QMimeData()
-        mime.setData(PRESET_REORDER_MIME, str(self._row.index).encode("utf-8"))
+        mime.setData(PRESET_REORDER_MIME, str(row.index).encode("utf-8"))
         drag.setMimeData(mime)
-        drag.exec(Qt.DropAction.MoveAction)
+        self._apply_drag_appearance(drag, row, hotspot)
+        try:
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            if _qt_is_valid(row):
+                row.set_dragging(False)
+            if _qt_is_valid(self):
+                self._apply_state()
         event.accept()
+
+    @staticmethod
+    def _apply_drag_appearance(drag, row: "PresetQueueRow",
+                               hotspot: QPoint) -> None:
+        """拖拽中的移动项突出：源行高亮 + 带阴影的浮动快照（不改变行体布局）。"""
+        base = row.grab()
+        if base.isNull():
+            return
+        margin = px(5)
+        canvas = QPixmap(base.width() + margin * 2,
+                         base.height() + margin * 2)
+        canvas.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(canvas)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            # 轻量投影：让被拖动的项像浮起来一样，和原位置明显区分
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 34))
+            painter.drawRoundedRect(
+                QRectF(margin + px(1), margin + px(2),
+                       base.width(), base.height()), px(8), px(8))
+            painter.drawPixmap(margin, margin, base)
+        finally:
+            painter.end()
+        set_pixmap = getattr(drag, "setPixmap", None)
+        if callable(set_pixmap):
+            set_pixmap(canvas)
+        set_hotspot = getattr(drag, "setHotSpot", None)
+        if callable(set_hotspot):
+            set_hotspot(QPoint(hotspot.x() + margin,
+                               hotspot.y() + margin))
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         self._pressed = False
@@ -138,8 +185,75 @@ def QApplication_drag_distance() -> int:
     return max(4, int(QApplication.startDragDistance()))
 
 
+class QueueDropIndicator(QWidget):
+    """插入位置强调层：画在队列行上方（子控件置顶），避免被行控件遮住。
+
+    - 浅蓝强调带 + 3px 主色插入线 + 两端圆点；从任务树拖入时左侧显示「＋」徽标；
+    - 内部拖动排序时左侧显示圆点；两种拖拽都明确标出将要插入的位置。
+    """
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._external = True
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.hide()
+
+    def set_external(self, external: bool) -> None:
+        external = bool(external)
+        if external != self._external:
+            self._external = external
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        width, height = self.width(), self.height()
+        cy = height / 2
+        # 强调带（上下覆盖到相邻卡片边缘，形成"插入槽"的视觉）
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["primary_bg"]))
+        painter.drawRoundedRect(
+            QRectF(px(2), px(1), width - px(4), height - px(2)),
+            px(7), px(7))
+        # 插入线
+        line_w = max(2, px(3))
+        painter.setPen(QPen(QColor(COLORS["primary"]), line_w,
+                            Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(int(px(18)), int(cy),
+                         int(width - px(14)), int(cy))
+        # 左侧徽标：树拖入=＋，队列内排序=圆点
+        radius = px(8)
+        cx = px(10) + radius
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["primary"]))
+        painter.drawEllipse(QPoint(int(cx), int(cy)), radius, radius)
+        if self._external:
+            painter.setPen(QPen(QColor(COLORS["on_primary"]),
+                                max(2, px(2)), Qt.PenStyle.SolidLine,
+                                Qt.PenCapStyle.RoundCap))
+            arm = px(4)
+            painter.drawLine(int(cx - arm), int(cy), int(cx + arm), int(cy))
+            painter.drawLine(int(cx), int(cy - arm), int(cx), int(cy + arm))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(COLORS["on_primary"]))
+            dot = max(2, px(3))
+            painter.drawEllipse(QPoint(int(cx), int(cy)), dot, dot)
+        # 右端圆点
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["primary"]))
+        cap = max(2, px(4))
+        painter.drawEllipse(QPoint(int(width - px(14)), int(cy)), cap, cap)
+        painter.end()
+
+
 class PresetQueueRow(QWidget):
-    """单条队列行（自绘）：序号 / 任务名 / 状态或失败标签 / 右侧拖拽手柄。"""
+    """单条队列行（自绘）：序号 / 任务名 / 状态或失败标签 / 右侧拖拽手柄。
+
+    行体是带间隔的圆角卡片（无左侧颜色条、无滚动条）；拖动时源行主色高亮。
+    """
 
     clicked = Signal(int)
     remove_requested = Signal(int)
@@ -151,6 +265,7 @@ class PresetQueueRow(QWidget):
         self.entry = dict(entry or {})
         self.editable = bool(editable)
         self._hover = False
+        self._dragging = False
         self.setMouseTracking(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
@@ -192,9 +307,16 @@ class PresetQueueRow(QWidget):
             tip = name
         self.setToolTip(tip)
 
+    def set_dragging(self, dragging: bool) -> None:
+        """拖动排序中的源行高亮（手柄拖起时由 QueueDragHandle 设置）。"""
+        dragging = bool(dragging)
+        if dragging != self._dragging:
+            self._dragging = dragging
+            self.update()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self.handle.move(max(0, self.width() - self.handle.width() - px(2)),
+        self.handle.move(max(0, self.width() - self.handle.width() - px(6)),
                          max(0, (self.height() - self.handle.height()) // 2))
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -239,15 +361,38 @@ class PresetQueueRow(QWidget):
         rect = self.rect()
         status = str(self.entry.get("status") or "waiting")
         fg_status, bg_status = STATUS_COLORS.get(status, STATUS_COLORS["waiting"])
-        if status == "running":
-            bg = QColor(COLORS["primary_bg"])
+
+        # 行与行之间留出间隔：整行先铺面板底色，再画内缩的圆角卡片（不再画左侧颜色条）
+        painter.fillRect(rect, QColor(COLORS["card_bg"]))
+        body = rect.adjusted(px(2), px(2), -px(2), -px(2))
+        radius = px(7)
+        border_w = 1
+        if self._dragging:
+            body_bg = QColor(COLORS["primary_bg"])
+            border = QColor(COLORS["primary"])
+            border_w = max(2, px(2))
+        elif status == "running":
+            body_bg = QColor(COLORS["primary_bg"])
+            border = QColor(COLORS["primary"])
+            border.setAlpha(165)
+            border_w = max(2, px(2))
+        elif status == "failed":
+            body_bg = QColor(COLORS["danger_bg"])
+            border = QColor(COLORS["danger"])
+            border.setAlpha(110)
         elif self._hover:
-            bg = QColor(COLORS["surface_alt"])
+            body_bg = QColor(COLORS["surface_alt"])
+            border = QColor(COLORS["border_strong"])
+        elif status == "done":
+            body_bg = QColor(COLORS["surface"])
+            border = QColor(COLORS["success"])
+            border.setAlpha(85)
         else:
-            bg = QColor(COLORS["card_bg"])
-        painter.fillRect(rect, bg)
-        painter.fillRect(QRect(rect.left(), rect.top(), px(3), rect.height()),
-                         QColor(fg_status))
+            body_bg = QColor(COLORS["surface"])
+            border = QColor(COLORS["border"])
+        painter.setPen(QPen(border, border_w))
+        painter.setBrush(body_bg)
+        painter.drawRoundedRect(body, radius, radius)
 
         # 序号
         idx_font = QFont(self.font())
@@ -255,7 +400,7 @@ class PresetQueueRow(QWidget):
         painter.setFont(idx_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
         idx_w = px(22)
-        idx_rect = QRect(rect.left() + px(8), rect.top(), idx_w, rect.height())
+        idx_rect = QRect(body.left() + px(8), body.top(), idx_w, body.height())
         painter.drawText(idx_rect,
                          int(Qt.AlignmentFlag.AlignCenter),
                          str(self.index + 1))
@@ -275,16 +420,18 @@ class PresetQueueRow(QWidget):
         pill_font.setBold(True)
         pill_metrics = QFontMetrics(pill_font)
         handle_w = self.handle.width() + px(4)
-        right = rect.right() - handle_w - px(4)
-        avail_pill = max(px(40), min(px(130), rect.width() // 2))
+        right = body.right() - handle_w - px(4)
+        avail_pill = max(px(40), min(px(130), body.width() // 2))
         pill_text = pill_metrics.elidedText(pill_text, Qt.TextElideMode.ElideRight,
                                             avail_pill - px(12))
         pill_w = max(px(36), pill_metrics.horizontalAdvance(pill_text) + px(14))
         pill_h = px(20)
-        pill_rect = QRect(right - pill_w, rect.top() + (rect.height() - pill_h) // 2,
+        pill_rect = QRect(right - pill_w, body.top() + (body.height() - pill_h) // 2,
                           pill_w, pill_h)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(bg_status))
+        # 失败行底色是浅红，状态胶囊改用卡片底色，避免同色融在一起
+        pill_bg = QColor(COLORS["card_bg"] if status == "failed" else bg_status)
+        painter.setBrush(pill_bg)
         painter.drawRoundedRect(pill_rect, pill_h // 2, pill_h // 2)
         painter.setFont(pill_font)
         painter.setPen(QPen(QColor(fg_status)))
@@ -302,7 +449,7 @@ class PresetQueueRow(QWidget):
         name = str(self.entry.get("name") or "")
         shown = QFontMetrics(name_font).elidedText(
             name, Qt.TextElideMode.ElideRight, name_w)
-        painter.drawText(QRect(name_left, rect.top(), name_w, rect.height()),
+        painter.drawText(QRect(name_left, body.top(), name_w, body.height()),
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          shown)
         painter.end()
@@ -320,12 +467,15 @@ class PresetQueueList(QListWidget):
         self._entries: list[dict] = []
         self._editable_from = 0
         self._drop_index: int | None = None
+        self._drop_external = True
         self._current_row = -1
         self._empty_text = "从左侧任务树拖任务到此处，组成预设队列（可重复）"
         self.setUniformItemSizes(True)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        # 队列不用滚动条（外观要求）：仍支持滚轮/触控板滚动
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QListWidget.Shape.NoFrame)
         self.setSpacing(0)
         self.setAcceptDrops(True)
@@ -333,6 +483,9 @@ class PresetQueueList(QListWidget):
         self.setDropIndicatorShown(False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.viewport().setAcceptDrops(True)
+        # 插入位置强调层：置顶覆盖在行控件之上（行是子控件，画在列表底层会看不见）
+        self._drop_indicator = QueueDropIndicator(self.viewport())
+        self._drop_indicator.hide()
 
     # ---------------------------------------------------------------- 数据/状态
     def entries(self) -> list[dict]:
@@ -344,6 +497,7 @@ class PresetQueueList(QListWidget):
         self._editable_from = max(0, min(int(editable_from), len(self._entries)))
         self._current_row = -1
         self._drop_index = None
+        self._drop_indicator.hide()
         self.clear()
         for index, entry in enumerate(self._entries):
             item = QListWidgetItem()
@@ -355,6 +509,7 @@ class PresetQueueList(QListWidget):
             row.clicked.connect(self._on_row_clicked)
             row.remove_requested.connect(self._on_remove_requested)
             self.setItemWidget(item, row)
+        self._drop_indicator.raise_()
         self.viewport().update()
 
     def clear_entries(self) -> None:
@@ -422,7 +577,7 @@ class PresetQueueList(QListWidget):
     def _drop_y(self, index: int) -> int:
         count = self.count()
         if count <= 0:
-            return px(6)
+            return px(10)
         index = max(0, min(int(index), count))
         if index >= count:
             rect = self.visualItemRect(self.item(count - 1))
@@ -430,22 +585,63 @@ class PresetQueueList(QListWidget):
         rect = self.visualItemRect(self.item(index))
         return rect.top()
 
-    def _set_drop_index(self, index: int | None) -> None:
-        self._drop_index = index
+    def _place_drop_indicator(self) -> None:
+        """把插入位置强调层放到当前落点（置顶，保证盖在行卡片上仍然清晰）。"""
+        if self._drop_index is None:
+            self._drop_indicator.hide()
+            return
+        indicator = self._drop_indicator
+        height = px(22)
+        y = self._drop_y(self._drop_index)
+        max_top = max(0, self.viewport().height() - height)
+        top = max(0, min(int(y - height // 2), max_top))
+        indicator.set_external(self._drop_external)
+        indicator.setGeometry(0, top, self.viewport().width(), height)
+        indicator.show()
+        indicator.raise_()
         self.viewport().update()
 
+    def _set_drop_index(self, index: int | None, *,
+                        external: bool | None = None) -> None:
+        self._drop_index = None if index is None else int(index)
+        if external is not None:
+            self._drop_external = bool(external)
+        self._place_drop_indicator()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._drop_index is not None:
+            self._place_drop_indicator()
+
+    def _drop_external_for(self, mime) -> bool:
+        # 队列内拖动排序 = 非外部；任务树拖入 = 外部（左侧显示＋）
+        return not bool(mime is not None
+                        and mime.hasFormat(PRESET_REORDER_MIME))
+
+    def _clamp_drop_index(self, index: int) -> int:
+        """运行中只有未执行段可编辑：插入强调位置也钳制到可编辑段起点之后。"""
+        return max(self._editable_from, min(int(index), self.count()))
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if not self._has_payload(event.mimeData()):
+        mime = event.mimeData()
+        if not self._has_payload(mime):
             event.ignore()
             return
-        self._set_drop_index(self._insertion_index(event.position().toPoint()))
+        self._set_drop_index(
+            self._clamp_drop_index(self._insertion_index(
+                event.position().toPoint())),
+            external=self._drop_external_for(mime))
         event.acceptProposedAction()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
-        if not self._has_payload(event.mimeData()):
+        mime = event.mimeData()
+        if not self._has_payload(mime):
             event.ignore()
             return
-        self._set_drop_index(self._insertion_index(event.position().toPoint()))
+        self._set_drop_index(
+            self._clamp_drop_index(self._insertion_index(
+                event.position().toPoint())),
+            external=self._drop_external_for(mime))
         event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
@@ -503,10 +699,6 @@ class PresetQueueList(QListWidget):
                 self.viewport().rect().adjusted(px(12), px(8), -px(12), -px(8)),
                 int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
                 self._empty_text)
-        if self._drop_index is not None and self._entries:
-            y = self._drop_y(self._drop_index)
-            painter.setPen(QPen(QColor(COLORS["primary"]), px(2)))
-            painter.drawLine(px(4), y, self.viewport().width() - px(4), y)
         painter.end()
 
 
@@ -573,4 +765,5 @@ class PresetTaskTree(QTreeWidget):
 __all__ = [
     "PRESET_REORDER_MIME", "PRESET_TASK_MIME", "PresetQueueList",
     "PresetQueueRow", "PresetTaskTree", "QueueDragHandle",
+    "QueueDropIndicator",
 ]
