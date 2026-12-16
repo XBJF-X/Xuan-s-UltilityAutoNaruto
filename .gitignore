@@ -132,3 +132,4 @@ docs/
 
 # V18 发布 manifest（GitHub Pages 产物，构建生成）
 /build/pages/
+setting.ini.bak

@@ -176,6 +176,15 @@ class DefaultTransitionHandlers:
     def _(self):
         self.operationer.click_and_wait("确定")
         return False
+    @TransitionOn("恭喜获得新称号")
+    def _(self):
+        self.operationer.click_and_wait("确定")
+        return False
+    @TransitionOn("团队挑战邀请")
+    def _(self):
+        self.operationer.click_and_wait("拒绝")
+        return False
+    
     @TransitionOn("没有响应")
     def _(self):
         self.operationer.click_and_wait("等待")
