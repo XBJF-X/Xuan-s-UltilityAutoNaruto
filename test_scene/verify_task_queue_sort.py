@@ -96,11 +96,12 @@ class DetailQueueSortTest(unittest.TestCase):
                 _row("等待先", "waiting", next_at=t),
                 _row("禁用", "disabled", enabled=False),
             ]
-            page.show_disabled.setChecked(True)  # 显示禁用任务才能验证最后一档
             page.load_tasks(rows)
             ordered = [page.task_model.row_at(i).name
                        for i in range(page.task_model.rowCount())]
-            self.assertEqual(ordered, ["执行", "等待先", "等待后", "禁用"])
+            # 任务树/队列分工：队列只列启用任务；禁用任务仍在任务树中可见
+            self.assertEqual(ordered, ["执行", "等待先", "等待后"])
+            self.assertFalse(hasattr(page, "show_disabled"))
         finally:
             page.deleteLater()
             app.processEvents()

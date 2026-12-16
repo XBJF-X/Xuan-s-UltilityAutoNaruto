@@ -505,7 +505,21 @@ def execute_task(config_id: str, task_name: str, force: bool = False):
     - `force=True`：用户在二次确认弹窗中选择「忽略窗口强制执行」时传入。
 
     同步路由：可能触发一次 `scan()`（启动任务线程、写配置）与窗口探测（读 config）。
+    任务预设模式（配置类型=临时）由队列顺序驱动，禁止立即执行单个任务（返回 400）。
     """
+    existed = peek_scheduler(config_id)
+    if existed is not None and getattr(existed, "run_once", False):
+        raise HTTPException(
+            status_code=400,
+            detail="任务预设模式不支持立即执行单个任务；请使用首页/详情的“执行一次”按任务预设队列顺序执行")
+    if existed is None:
+        cfg = _config_service.get_config(config_id)
+        if not cfg:
+            raise HTTPException(status_code=404, detail="配置不存在")
+        if cfg.config_type == "临时":
+            raise HTTPException(
+                status_code=400,
+                detail="任务预设模式不支持立即执行单个任务；请使用首页/详情的“执行一次”按任务预设队列顺序执行")
     sched = _get_scheduler(config_id)
     return sched.execute_task_now(task_name, ignore_window=force)
 
@@ -523,14 +537,22 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
     不创建实例。返回值 `synced` 标识是否走了运行中调度器同步。
     """
     sched = peek_scheduler(config_id)
-    if sched is None:
-        cfg = _config_service.get_config(config_id)
-        if not cfg:
-            raise HTTPException(status_code=404, detail="配置不存在")
-        cfg.set_task_base_config(task_name, "是否启用", state)
-        return {"ok": True, "synced": False}
-    sched.toggle_task_activation(task_name, state)
-    return {"ok": True, "synced": True}
+    if sched is not None:
+        if getattr(sched, "run_once", False):
+            raise HTTPException(
+                status_code=400,
+                detail="任务预设模式由任务预设队列决定执行顺序与条目，不支持单独启用/禁用任务")
+        sched.toggle_task_activation(task_name, state)
+        return {"ok": True, "synced": True}
+    cfg = _config_service.get_config(config_id)
+    if not cfg:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    if cfg.config_type == "临时":
+        raise HTTPException(
+            status_code=400,
+            detail="任务预设模式由任务预设队列决定执行顺序与条目，不支持单独启用/禁用任务")
+    cfg.set_task_base_config(task_name, "是否启用", state)
+    return {"ok": True, "synced": False}
 
 
 # ============================================================

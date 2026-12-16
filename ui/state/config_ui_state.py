@@ -22,6 +22,8 @@ class ConfigUiState:
     runtime_state: dict = field(default_factory=dict)
     pending_run_action: str = ""
     limit_shown: bool = False
+    #: 预设本轮是否在运行（停止瞬间触发一次队列/失败条幅轻量校准）
+    preset_was_running: bool = False
 
 
 __all__ = ["ConfigUiState"]

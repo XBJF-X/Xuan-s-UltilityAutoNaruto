@@ -1375,6 +1375,10 @@ class BaseTask(DefaultTransitionHandlers):
                 与 delay 同为 None 时表示"立即执行"（当前任务结束后立刻执行）
             delay(timedelta|None): 相对当前时间延后多久执行（与 next_execute_time 二选一）
         """
+        if self._is_preset_mode():
+            self.logger.info(
+                f"[预设模式] 忽略跨任务激活请求: {task_name}（预设只按任务预设队列顺序执行）")
+            return
         if next_execute_time is not None and delay is not None:
             self.logger.warning("同时指定了 next_execute_time 与 delay，忽略 delay")
             delay = None
@@ -1399,6 +1403,10 @@ class BaseTask(DefaultTransitionHandlers):
 
         只由任务级参数显式触发；调度器负责停止与关闭模拟器的实际执行。
         """
+        if self._is_preset_mode():
+            self.logger.info(
+                "[预设模式] 忽略任务级结束后关闭请求（仅整轮预设结束后由配置级「结束后执行」接管）")
+            return
         if getattr(self, "_deadline_on_entry", False):
             # 进入任务时窗口已经截止：任务没有真正执行，不应把"结束后关闭"
             # 当成用户可见的完成事件（2026-12-12 要塞争夺战现场）。
@@ -1412,10 +1420,24 @@ class BaseTask(DefaultTransitionHandlers):
             return
         func(self.task_name, str(wait_for_task or ""))
 
+    def _is_preset_mode(self) -> bool:
+        """当前任务是否运行在临时任务预设模式（配置类型=临时）。"""
+        try:
+            return getattr(self.config, "config_type", "持久") == "临时"
+        except Exception:
+            return False
+
     def _save_next_execute_time(
         self, next_execute_time: datetime.datetime | None
     ) -> tuple[bool, datetime.datetime | None]:
         if next_execute_time is None:
+            return False, None
+        if self._is_preset_mode():
+            # 任务预设模式：执行顺序只由队列决定，不依赖/不写入下次执行时间；
+            # 构造、完成、超时、延迟、立即执行等所有排期写入在这里统一拦截。
+            self.logger.debug(
+                f"[预设模式] 不写入下次执行时间（忽略排期结果: "
+                f"{next_execute_time.strftime('%Y-%m-%d %H:%M:%S')}）")
             return False, None
         self.logger.debug(
             f"下次执行时间为：{next_execute_time.strftime('%Y-%m-%d %H:%M:%S')}")

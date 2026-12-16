@@ -42,16 +42,30 @@ class TaskStateStore:
 
     # ---------------- 读（API 直读快照，O(1)） ----------------
 
+    def _add_preset_fields(self, target: dict) -> dict:
+        """把运行中临时预设的队列计划/进度并入状态（仅活动期，停止后不返回旧计划）。"""
+        try:
+            getter = getattr(self.service, "preset_snapshot", None)
+            preset = getter() if callable(getter) else None
+        except Exception as e:
+            self.logger.warning(f"读取预设队列快照失败（忽略）: {e}")
+            preset = None
+        if not preset:
+            return target
+        target["preset_queue"] = preset.get("entries", [])
+        target["preset_progress"] = preset.get("progress", {})
+        return target
+
     def get_status(self) -> dict:
         # 直接读内存快照（O(1)，不遍历队列/不读 config）
-        return self.state.get_status()
+        return self._add_preset_fields(self.state.get_status())
 
     def get_tasks_status(self) -> list[dict]:
         # 直接读内存快照（O(1)，不遍历 heap/不读 config）
         return self.state.get_tasks()
 
     def get_snapshot(self) -> dict:
-        return self.state.get_snapshot()
+        return self._add_preset_fields(self.state.get_snapshot())
 
     # ---------------- 写（状态变更时同步快照） ----------------
 
@@ -130,6 +144,7 @@ class TaskStateStore:
             self.logger.debug("读取全局结束状态失败（忽略）: %s", e)
             snapshot["device"] = {}
         snapshot["alerts"] = self._alerts()
+        self._add_preset_fields(snapshot)
         callback = getattr(self.service, "on_snapshot", None)
         if callback:
             callback(snapshot)

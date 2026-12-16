@@ -1214,6 +1214,11 @@ class SchedulerService:
                 ok=False, code=START_CODE_ENV_FAILED,
                 detail=f"配置文件损坏且无有效备份：{reason}")
 
+        if self.run_once:
+            # 预设模式：本轮启动前先重置上一轮遗留的执行进度（只清进度，不写下次执行时间）。
+            # 设备未就绪/环境检测失败等启动失败路径同样保持进度已清理；停止时还会再重置一次。
+            self._reset_once_progress()
+
         self.logger.info("正在启动调度器...")
         self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")
         init_result = self._init_device_with_retry()
@@ -1316,11 +1321,12 @@ class SchedulerService:
         if self.run_once:
             self._init_once_pending()
             if not self.pending_once_tasks:
-                self.logger.warning("预设未勾选任何任务，调度器不启动")
-                self.stop("预设未勾选任何任务")
+                self.logger.warning(
+                    "预设队列为空，请先从左侧任务树拖入任务组成任务预设队列")
+                self.stop("预设队列为空")
                 return StartOutcome(
                     ok=False, code=START_CODE_PRESET_EMPTY,
-                    detail="预设未勾选任何任务，调度器未启动")
+                    detail="预设队列为空，请先从左侧任务树拖入任务组成任务预设队列")
         if self.on_status_change:
             self.on_status_change({
                 "running": True,
@@ -1562,6 +1568,98 @@ class SchedulerService:
         """直接读内存快照（O(1)，不遍历队列/不读 config）——实现见 TaskStateStore"""
         return self.task_state_store.get_status()
 
+    def preset_snapshot(self) -> Optional[dict]:
+        """临时预设队列的运行中计划/进度快照（仅运行/启动/停止中返回）。
+
+        停止后不返回旧计划：前端改用保存队列 + alerts（失败标记/条幅）展示，
+        避免停止后的旧缓存覆盖/延迟刷新。
+        """
+        if not getattr(self, "run_once", False):
+            return None
+        runner = self.__dict__.get("_preset_runner_instance")
+        if runner is None or not getattr(runner, "initialized", False):
+            return None
+        status = None
+        try:
+            status = self._lifecycle_status()
+        except Exception:
+            status = None
+        active = (bool(self.running)
+                  or status in (SchedulerStatus.STARTING, SchedulerStatus.STOPPING))
+        if not active:
+            return None
+        return runner.snapshot()
+
+    def apply_preset_queue(self, queue: List[str]):
+        """运行中实时更新任务预设队列（未执行段）；前缀不一致返回 conflict。
+
+        返回 ``(ok, error)``：error 为 ``conflict`` / ``save_failed`` / ``not_preset``。
+        与 API 层的校验配合：写盘只改当前配置的队列字段一次，不重载配置列表。
+        """
+        if not getattr(self, "run_once", False):
+            return False, "not_preset"
+        status, _detail = self.preset_runner.apply_queue(queue)
+        if status == "ok":
+            self._push_snapshot()
+            return True, ""
+        if status == "conflict":
+            return False, "conflict"
+        if status == "save_failed":
+            return False, "save_failed"
+        # 计划尚未初始化（启动早期）：只保存当前配置字段，启动完成后按新队列展开
+        config = getattr(self, "config", None)
+        if config is None:
+            return False, "save_failed"
+        old_value = config.get_config("任务预设队列", [])
+        had_key = "任务预设队列" in config.setting_dics
+        config.setting_dics["任务预设队列"] = list(queue)
+        if not config.save_config_to_file():
+            if had_key:
+                config.setting_dics["任务预设队列"] = old_value
+            else:
+                config.setting_dics.pop("任务预设队列", None)
+            return False, "save_failed"
+        return True, ""
+
+    def fail_preset_entry(self, entry: dict, *, label: str, reason: str,
+                          kind: str = "preset", detail: str = "") -> None:
+        """预设条目在启动前/任务查找阶段失败：记任务失败条幅 + 标记条目失败。
+
+        用于可执行窗口校验失败、队列中的任务不存在等场景；任务存在时同步
+        ``mark_failed`` 与内存快照（任务树失败标签可见），不请求停止调度器。
+        """
+        if not isinstance(entry, dict):
+            return
+        name = str(entry.get("name", ""))
+        failure = {
+            "scope": "task",
+            "kind": str(kind or "preset"),
+            "label": str(label or "预设任务失败"),
+            "reason": str(reason or "任务无法执行"),
+            "detail": str(detail or ""),
+        }
+        task = None
+        try:
+            task = self.task_queue.get_task(name)
+        except Exception:
+            task = None
+        if task is not None:
+            self._close_failed_task(task, failure)
+        else:
+            try:
+                recorded = self.task_failure_store.record_task(
+                    name, failure["kind"], failure["label"],
+                    failure["reason"], failure["detail"])
+                self.logger.error(
+                    "✖ 预设任务无法执行：%s | 类别=%s | 累计=%d 次 | 原因=%s",
+                    name or "(空任务名)", recorded["label"],
+                    recorded["count"], recorded["reason"])
+            except Exception as e:
+                self.logger.warning("记录预设任务失败条幅失败: %s", e)
+        self.preset_runner.mark_failed(entry, failure["reason"], failure["label"])
+        self._system_sample(f"preset-fail:{name or 'unknown'}")
+        self._push_snapshot()
+
     def get_tasks_status(self) -> list[dict]:
         """直接读内存快照（O(1)，不遍历任务池/不读 config）——实现见 TaskStateStore"""
         return self.task_state_store.get_tasks_status()
@@ -1601,6 +1699,24 @@ class SchedulerService:
     def execute_task_now(self, task_name: str, enable_if_needed: bool = False,
                          *, source: str = SOURCE_MANUAL,
                          ignore_window: bool = False) -> dict:
+        if getattr(self, "run_once", False):
+            # 任务预设模式只按队列顺序执行：禁止立即执行/跨任务激活等单任务调度。
+            self.logger.info(
+                "[预设模式] 拒绝立即执行任务 %s（仅支持按任务预设队列执行一次）",
+                task_name)
+            return {
+                "ok": False,
+                "reason": "任务预设模式不支持立即执行单个任务；请使用“执行一次”按预设队列顺序执行",
+                "window_state": "",
+                "schedule": "",
+            }
+        return self._execute_task_now_impl(
+            task_name, enable_if_needed=enable_if_needed,
+            source=source, ignore_window=ignore_window)
+
+    def _execute_task_now_impl(self, task_name: str, enable_if_needed: bool = False,
+                               *, source: str = SOURCE_MANUAL,
+                               ignore_window: bool = False) -> dict:
         """立即执行（与原版 request_task_execute_now 一致）
 
         Args:
@@ -1695,7 +1811,7 @@ class SchedulerService:
         return self.preset_runner.init_pending()
 
     def _scan_once(self):
-        """临时预设模式：按任务执行顺序逐一执行——实现见 ScanLoop"""
+        """临时预设模式：按任务预设队列逐条执行（含窗口校验/失败继续）——实现见 ScanLoop"""
         return self.scan_loop.scan_once()
 
     def _reset_once_progress(self):
@@ -1809,6 +1925,11 @@ class SchedulerService:
     def _on_task_finish_request(self, source_task: str,
                                 wait_for_task: str = "") -> None:
         """任务结束钩子：登记关闭动作（由源任务的 on_complete/on_timeout 调用）。"""
+        if getattr(self, "run_once", False):
+            self.logger.info(
+                "[%s] 预设模式忽略任务级结束后关闭请求（仅整轮预设结束后执行配置级「结束后执行」）",
+                source_task)
+            return
         if not self.running:
             self.logger.debug("调度器已停止，忽略任务 %s 的结束关闭请求", source_task)
             return
@@ -1835,6 +1956,9 @@ class SchedulerService:
         不在卡死当下关闭：恢复流程可能重启游戏/模拟器；等恢复失败、调度器真正
         停止时再关闭，避免打断自救。
         """
+        if getattr(self, "run_once", False):
+            # 预设模式忽略任务级"结束后关闭模拟器/调度器"（仅整轮结束后的配置级结束动作）
+            return
         try:
             reason = str(getattr(task, "stop_reason", "") or "")
             if reason not in STUCK_STOP_REASONS:
@@ -2000,6 +2124,13 @@ class SchedulerService:
         # v0.18：先按失败分级处置（关闭任务 / 请求停调度器），再走原有收尾流程
         self._handle_task_failure(task)
 
+        # 预设队列：把当前运行条目落为 done/failed（失败按任务名本轮关闭）
+        if getattr(self, "run_once", False):
+            try:
+                self.preset_runner.on_task_finished(task)
+            except Exception as e:
+                self.logger.warning("更新预设队列完成状态失败: %s", e)
+
         # 记一次“已执行完任务”，供账号配置模式的告一段落通知判定使用
         self._completed_count += 1
 
@@ -2057,6 +2188,15 @@ class SchedulerService:
         failure = getattr(task, "last_failure", None)
         if not failure:
             return
+        if getattr(self, "run_once", False):
+            # 预设模式（D4）：任何任务/框架级失败都只关闭当前任务、记任务条幅，
+            # 继续执行下一个队列条目；不因单任务异常停止整轮预设。
+            if failure.get("scope", "") == "framework":
+                self.logger.error(
+                    "[%s] 预设模式将框架级错误按任务失败处理并继续下一项: %s",
+                    task.task_name, failure.get("reason", ""))
+            self._close_failed_task(task, failure)
+            return
         scope = failure.get("scope", "")
         if scope == "framework":
             self._record_framework_failure(task, failure)
@@ -2075,14 +2215,8 @@ class SchedulerService:
             task.task_name, entry["label"], entry["count"], entry["reason"])
         self._system_sample(f"task-fail:{task.task_name}")
         self._sync_task_state(task)
-        if self.run_once:
-            # 临时预设：只从本次待执行队列移除，不写预设文件（重启后自然恢复）
-            try:
-                pending = self.preset_runner.pending_tasks
-                if task.task_name in pending:
-                    pending.remove(task.task_name)
-            except Exception as e:
-                self.logger.warning("从预设待执行列表移除失败任务时出错: %s", e)
+        # 预设模式：不从保存队列删除失败任务、不写 是否启用；本轮同名后续条目
+        # 由 PresetRunner 在轮到它们时跳过，下次运行完整重试。
 
     def _record_framework_failure(self, task, failure: dict) -> None:
         """框架级失败：系统条幅 + 桌面通知 + 请求停止调度器（不自动重启）。"""
@@ -2241,6 +2375,11 @@ class SchedulerService:
 
     def _schedule_task_activation(self, task_name: str, next_execute_time) -> None:
         """指定被激活任务的下次执行时间——实现见 ActivationManager"""
+        if getattr(self, "run_once", False):
+            self.logger.info(
+                "[预设模式] 忽略延迟激活请求: %s（预设不写入/不依赖下次执行时间）",
+                task_name)
+            return
         self._delayed_activation_tasks.add(str(task_name))
         return self.activation_manager.schedule_task_activation(
             task_name, next_execute_time)

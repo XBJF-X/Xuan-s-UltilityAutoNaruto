@@ -23,8 +23,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QProgressBar, QScrollArea, QVBoxLayout, QWidget,
+    QComboBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QProgressBar, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ui.resources.theme import px
@@ -99,7 +99,6 @@ class ConfigSettingsPage(QWidget):
         self.tasks = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
         self._serials: list[str] = []
         self._original = dict(self.fields)
-        self._original_order: list[str] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -138,8 +137,6 @@ class ConfigSettingsPage(QWidget):
         holder_layout.addWidget(self._build_runtime())
         holder_layout.addWidget(self._build_account())
         holder_layout.addWidget(self._build_keymap())
-        if self.config_type == "临时":
-            holder_layout.addWidget(self._build_task_order())
         holder_layout.addWidget(self._build_diagnostics())
         holder_layout.addStretch(1)
         scroll.setWidget(holder)
@@ -361,54 +358,6 @@ class ConfigSettingsPage(QWidget):
         form.addRow(self.keymap_busy)
         form.addRow(hint_label("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）"))
         return panel
-
-    def _build_task_order(self) -> QFrame:
-        """任务预设专属：拖拽调整勾选任务的执行顺序。"""
-        panel, form = _panel("预设执行顺序")
-        self.order_list = QListWidget()
-        self.order_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.order_list.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.order_list.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection)
-        self.order_list.setMinimumHeight(px(96))
-        form.addRow(self.order_list)
-        self._original_order = self._default_task_order()
-        for name in self._original_order:
-            self.order_list.addItem(name)
-        if not self.order_list.count():
-            self.order_list.addItem("（没有勾选启用的任务）")
-            self.order_list.setEnabled(False)
-        form.addRow(hint_label(
-            "仅任务预设生效；默认按基础优先级排列，拖动调整。"
-            "未列出的启用任务运行时按基础优先级补到末尾。"))
-        return panel
-
-    def _default_task_order(self) -> list[str]:
-        """已有顺序（过滤为启用任务）或按基础优先级生成默认顺序。"""
-        enabled = [name for name, info in self.tasks.items()
-                   if isinstance(info, dict) and info.get("是否启用", False)]
-        try:
-            existing = list(self.fields.get("任务执行顺序") or [])
-        except TypeError:
-            existing = []
-        ordered = [name for name in existing if name in enabled]
-        def _priority(name: str) -> tuple:
-            info = self.tasks.get(name) or {}
-            try:
-                priority = int(info.get("基础优先级") or 0)
-            except (TypeError, ValueError):
-                priority = 0
-            return priority, name
-        for name in sorted(enabled, key=_priority):
-            if name not in ordered:
-                ordered.append(name)
-        return ordered
-
-    def _current_task_order(self) -> list[str]:
-        if not hasattr(self, "order_list") or not self.order_list.isEnabled():
-            return []
-        return [self.order_list.item(i).text()
-                for i in range(self.order_list.count())]
 
     def _build_diagnostics(self) -> QFrame:
         panel, form = _panel("诊断")
@@ -742,13 +691,6 @@ class ConfigSettingsPage(QWidget):
             self.hint.setText(problem)
             return
         for key, value in changes:
-            if key == "__task_order__":
-                self._http.put(f"/api/configs/{self.config_id}/task-order",
-                               {"tasks": value})
-                self.fields["任务执行顺序"] = value
-                self._original["任务执行顺序"] = value
-                self._original_order = list(value)
-                continue
             self._http.put(f"/api/configs/{self.config_id}/setting",
                            {"key": key, "value": value})
             self.fields[key] = value
@@ -799,10 +741,6 @@ class ConfigSettingsPage(QWidget):
                 and not self.password.text().strip()):
             if self.password.text().strip() != str(self._original.get("二级密码") or ""):
                 out.append(("二级密码", self.password.text().strip()))
-        if self.config_type == "临时":
-            order = self._current_task_order()
-            if order != self._original_order:
-                out.append(("__task_order__", order))
         return out
 
     @staticmethod

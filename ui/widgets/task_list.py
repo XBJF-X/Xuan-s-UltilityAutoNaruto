@@ -36,6 +36,8 @@ STATUS_ROLE = Qt.ItemDataRole.UserRole + 2
 PRIORITY_ROLE = Qt.ItemDataRole.UserRole + 3
 NEXT_ROLE = Qt.ItemDataRole.UserRole + 4
 ENABLED_ROLE = Qt.ItemDataRole.UserRole + 5
+FAILURE_ROLE = Qt.ItemDataRole.UserRole + 6
+FAILURE_REASON_ROLE = Qt.ItemDataRole.UserRole + 7
 
 ROW_H = px(64)
 BAR_W = px(3)
@@ -149,6 +151,10 @@ class TaskRow:
     #: 排序用完整时间（快照格式解析）；展示仍用 next_run
     next_execute_at: datetime | None = None
     create_time_at: datetime | None = None
+    #: 失败事实（来自 alerts / 任务快照）：任务树与队列共用失败标签
+    failed: bool = False
+    failure_label: str = ""
+    failure_reason: str = ""
 
 
 class TaskModel(QAbstractListModel):
@@ -176,6 +182,15 @@ class TaskModel(QAbstractListModel):
             return row.next_run
         if role == ENABLED_ROLE:
             return row.enabled
+        if role == FAILURE_ROLE:
+            return row.failure_label
+        if role == FAILURE_REASON_ROLE:
+            return row.failure_reason
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if row.failure_reason:
+                label = row.failure_label or "失败"
+                return f"{row.name}：{label} — {row.failure_reason}"
+            return row.name
         return None
 
     def set_rows(self, rows: list[TaskRow]) -> None:
@@ -243,17 +258,23 @@ class TaskDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor(COLORS["on_primary"])))
         painter.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), geometry["pill_text"])
 
-        # ---- 副行：下次执行 ----
+        # ---- 副行：失败标签（失败行） / 下次执行 ----
         meta_font = QFont(option.font)
         meta_font.setPixelSize(px(13))
         painter.setFont(meta_font)
-        painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        next_run = str(index.data(NEXT_ROLE) or "—")
         meta_rect = geometry["meta_rect"]
+        failure_label = str(index.data(FAILURE_ROLE) or "")
+        if status == "failed" and failure_label:
+            painter.setPen(QPen(QColor(COLORS["danger"])))
+            meta_text = f"失败: {failure_label}"
+        else:
+            painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
+            next_run = str(index.data(NEXT_ROLE) or "—")
+            meta_text = f"下次执行: {next_run}"
         painter.drawText(meta_rect,
                          int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                          painter.fontMetrics().elidedText(
-                             f"下次执行: {next_run}", Qt.TextElideMode.ElideRight,
+                             meta_text, Qt.TextElideMode.ElideRight,
                              meta_rect.width()))
 
         painter.restore()

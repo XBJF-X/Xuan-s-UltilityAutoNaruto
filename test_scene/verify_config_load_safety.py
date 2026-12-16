@@ -37,8 +37,10 @@ class ConfigSchemaFilesTest(unittest.TestCase):
                              .read_text(encoding="utf-8"))
         self.assertIn("保存截图", default)
         self.assertEqual(default["保存截图"], 0)
-        self.assertIn("任务执行顺序", default)
-        self.assertEqual(default["任务执行顺序"], [])
+        self.assertIn("任务预设队列", default)
+        self.assertEqual(default["任务预设队列"], [])
+        self.assertNotIn("任务执行顺序", default,
+                         "旧任务执行顺序已移除（只保留每配置的任务预设队列）")
         # 错误自动截图不再允许用户关闭：默认设置和 UI 都不应再声明
         default_setting = (_PROJECT_ROOT / "src" / "DefaultSetting.ini").read_text(
             encoding="utf-8")
@@ -94,7 +96,10 @@ class ConfigLoadSafetyTest(unittest.TestCase):
         for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数"):
             self.assertNotIn(key, disk)
         self.assertIn("保存截图", cfg.setting_dics)
-        self.assertIn("任务执行顺序", cfg.setting_dics)
+        self.assertIn("任务预设队列", cfg.setting_dics)
+        self.assertNotIn("任务执行顺序", cfg.setting_dics,
+                         "旧任务执行顺序已不是已声明字段，应从内存/磁盘清除")
+        self.assertNotIn("任务执行顺序", disk)
 
     def test_broken_config_recovers_from_backup(self):
         broken = {"配置文件版本": "V3", "用户名": "坏用户", "任务": {"每日分享": {"执行参数": "oops"}}}

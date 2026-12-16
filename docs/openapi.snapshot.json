@@ -61,6 +61,14 @@
             "title": "Id",
             "type": "string"
           },
+          "preset_queue": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Preset Queue",
+            "type": "array"
+          },
           "setting_dics": {
             "additionalProperties": true,
             "title": "Setting Dics",
@@ -99,6 +107,11 @@
           "path": {
             "title": "Path",
             "type": "string"
+          },
+          "preset_queue_count": {
+            "default": 0,
+            "title": "Preset Queue Count",
+            "type": "integer"
           },
           "username": {
             "title": "Username",
@@ -551,20 +564,20 @@
         "title": "UpdateConfigRequest",
         "type": "object"
       },
-      "UpdateTaskOrderRequest": {
+      "UpdatePresetQueueRequest": {
         "properties": {
-          "tasks": {
+          "queue": {
             "items": {
               "type": "string"
             },
-            "title": "Tasks",
+            "title": "Queue",
             "type": "array"
           }
         },
         "required": [
-          "tasks"
+          "queue"
         ],
-        "title": "UpdateTaskOrderRequest",
+        "title": "UpdatePresetQueueRequest",
         "type": "object"
       },
       "ValidationError": {
@@ -884,6 +897,96 @@
         ]
       }
     },
+    "/api/configs/{config_id}/preset-queue": {
+      "get": {
+        "description": "读取任务预设队列（轻量接口：不拉整份配置、不创建调度器实例）。\n\n返回保存的队列顺序/重复项、数量，以及运行中预设的实时计划/进度（若有）。",
+        "operationId": "get_preset_queue_api_configs__config_id__preset_queue_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "config_id",
+            "required": true,
+            "schema": {
+              "title": "Config Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Preset Queue",
+        "tags": [
+          "配置管理"
+        ]
+      },
+      "put": {
+        "description": "保存任务预设队列（仅临时预设；实时拖拽/拖入/移除的单写入口）。\n\n- 允许重复任务名、允许空；只接受配置中真实存在的任务名；\n- 单次写当前配置字段（不重载全部配置）；写失败回滚；\n- 运行中：只允许修改未执行段（已执行/失败/跳过 + 当前执行条目固定在前），\n  前缀不一致返回 409（前端刷新队列后重试）；\n- 响应带回保存后的队列与实时 runtime（若运行中）。",
+        "operationId": "update_preset_queue_api_configs__config_id__preset_queue_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "config_id",
+            "required": true,
+            "schema": {
+              "title": "Config Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePresetQueueRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Preset Queue",
+        "tags": [
+          "配置管理"
+        ]
+      }
+    },
     "/api/configs/{config_id}/rename": {
       "put": {
         "description": "重命名配置（修改用户名）。\n\n返回更新后的单卡摘要，前端可据此只更新一张卡片，不再全量 reload。",
@@ -1040,57 +1143,6 @@
           }
         },
         "summary": "Get Config Setting",
-        "tags": [
-          "配置管理"
-        ]
-      }
-    },
-    "/api/configs/{config_id}/task-order": {
-      "put": {
-        "description": "保存任务执行顺序（临时预设的拖拽排序结果）",
-        "operationId": "update_task_order_api_configs__config_id__task_order_put",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "config_id",
-            "required": true,
-            "schema": {
-              "title": "Config Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateTaskOrderRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Update Task Order",
         "tags": [
           "配置管理"
         ]
@@ -3288,7 +3340,7 @@
     },
     "/api/scheduler/tasks/{config_id}/{task_name}/execute": {
       "post": {
-        "description": "立即执行任务。\n\n- 默认受任务**自身排期窗口**约束：当前不在可执行窗口内（已过期/未开始）时不做任何\n  改动，返回 `{ok: False, reason, window_state, schedule}` 供前端提示；\n- `force=True`：用户在二次确认弹窗中选择「忽略窗口强制执行」时传入。\n\n同步路由：可能触发一次 `scan()`（启动任务线程、写配置）与窗口探测（读 config）。",
+        "description": "立即执行任务。\n\n- 默认受任务**自身排期窗口**约束：当前不在可执行窗口内（已过期/未开始）时不做任何\n  改动，返回 `{ok: False, reason, window_state, schedule}` 供前端提示；\n- `force=True`：用户在二次确认弹窗中选择「忽略窗口强制执行」时传入。\n\n同步路由：可能触发一次 `scan()`（启动任务线程、写配置）与窗口探测（读 config）。\n任务预设模式（配置类型=临时）由队列顺序驱动，禁止立即执行单个任务（返回 400）。",
         "operationId": "execute_task_api_scheduler_tasks__config_id___task_name__execute_post",
         "parameters": [
           {

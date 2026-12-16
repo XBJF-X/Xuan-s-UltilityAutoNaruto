@@ -102,9 +102,11 @@ class DeadCodeRemovedTest(unittest.TestCase):
         from backend.services.config_service import ConfigService
         self.assertFalse(hasattr(ConfigService, "set_task_priorities"))
         self.assertFalse(hasattr(ConfigService, "get_task_priorities"))
-        self.assertFalse(hasattr(ConfigService, "get_task_order"),
-                         "get_task_order 无调用点（写侧 set_task_order 仍在用）")
-        self.assertTrue(hasattr(ConfigService, "set_task_order"))
+        self.assertFalse(hasattr(ConfigService, "get_task_order"))
+        self.assertFalse(hasattr(ConfigService, "set_task_order"),
+                         "旧任务执行顺序/task-order 已移除，改用任务预设队列")
+        self.assertTrue(hasattr(ConfigService, "set_preset_queue"))
+        self.assertTrue(hasattr(ConfigService, "get_preset_queue"))
 
     def test_routes_removed(self):
         import backend.main as main_module

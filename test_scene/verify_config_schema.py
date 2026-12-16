@@ -45,11 +45,13 @@ class ConfigSchemaContractTest(unittest.TestCase):
             cs.normalize_config_value("不存在", 1)
 
     def test_read_only_keys_rejected_by_generic_setter(self):
-        for key in ("任务", "键位", "任务执行顺序", "配置文件版本", "预约启动"):
+        for key in ("任务", "键位", "任务预设队列", "配置文件版本", "预约启动"):
             with self.assertRaises(ValueError):
                 cs.normalize_config_value(key, [] if key != "任务" else {})
         with self.assertRaises(ValueError):
-            cs.validate_config_setting("任务执行顺序", [])
+            cs.validate_config_setting("任务预设队列", ["任务A"])
+        self.assertNotIn("任务执行顺序", cs.CONFIG_SCHEMA,
+                         "旧任务执行顺序已移除，只保留任务预设队列")
 
     def test_schedule_field_schema(self):
         """预约启动：DefaultConfig 默认空列表 + schema 只读列表字段（专用服务写）。"""

@@ -187,17 +187,17 @@ class SchedulerActivationTest(unittest.TestCase):
         self.sched.scan.assert_called_once()
         self.assertEqual(self.sched._pending_activate_tasks, [])
 
-    def test_process_pending_once_mode_inserts_front(self):
+    def test_process_pending_once_mode_ignored(self):
+        """预设模式禁用所有跨任务激活/调用：不执行、不插队、不登记待激活。"""
         self.sched.execute_task_now = unittest.mock.Mock()
         self.sched.scan = unittest.mock.Mock()
         self.sched.run_once = True
         self.sched.pending_once_tasks = ["天地战场"]
         self.sched._on_task_activate_request("叛忍来袭")
         self.sched._process_pending_activations()
-        self.sched.execute_task_now.assert_called_once_with(
-            "叛忍来袭", enable_if_needed=True, source=SOURCE_ACTIVATION)
-        # 被激活任务插入预设队列最前，确保下一轮扫描执行
-        self.assertEqual(self.sched.pending_once_tasks, ["叛忍来袭", "天地战场"])
+        self.sched.execute_task_now.assert_not_called()
+        self.assertEqual(self.sched.pending_once_tasks, ["天地战场"],
+                         "预设队列顺序/内容只能由用户拖拽维护，跨任务激活不得插队")
         self.assertEqual(self.sched._pending_activate_tasks, [])
 
     def test_pending_cleared_on_stop(self):

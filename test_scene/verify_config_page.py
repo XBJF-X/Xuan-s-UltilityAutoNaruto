@@ -125,66 +125,39 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_task_order_only_for_temporary_preset(self):
-        payload = dict(_PAYLOAD)
-        payload["config_type"] = "临时"
-        payload["tasks"] = {
-            "任务A": {"是否启用": True, "基础优先级": 5},
-            "任务B": {"是否启用": True, "基础优先级": 1},
-            "任务D": {"是否启用": False, "基础优先级": 0},
-        }
-        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
-                                       **{"任务执行顺序": []})
-        page = self._make(payload)
-        try:
-            names = [page.order_list.item(i).text()
-                     for i in range(page.order_list.count())]
-            self.assertEqual(names, ["任务B", "任务A"],
-                             "默认按基础优先级，未启用任务不显示")
-            # 持久配置不显示预设顺序
-            persistent = self._make()
-            try:
-                self.assertFalse(hasattr(persistent, "order_list"))
-                self.assertNotIn("__task_order__",
-                                 [k for k, _ in persistent.changes()])
-            finally:
-                persistent.deleteLater()
-        finally:
-            page.deleteLater()
+    def test_config_settings_has_no_preset_order_panel(self):
+        """预设顺序面板已移除：配置设置页账号/预设完全一致（队列在详情页做）。"""
+        from PySide6.QtWidgets import QLabel
 
-    def test_task_order_save_uses_task_order_api(self):
-        payload = dict(_PAYLOAD)
-        payload["config_type"] = "临时"
-        payload["tasks"] = {
-            "任务A": {"是否启用": True, "基础优先级": 5},
-            "任务B": {"是否启用": True, "基础优先级": 1},
-        }
-        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
-                                       **{"任务执行顺序": []})
-
-        class _Http:
-            def __init__(self):
-                self.calls = []
-
-            def put(self, path, data, **_kwargs):
-                self.calls.append((path, data))
-
-        http = _Http()
         from ui.views.config_page import ConfigSettingsPage
-        page = ConfigSettingsPage("Config_1", payload, None)
-        page._http = http
-        try:
-            # 默认 B,A → 用户拖成 A,B
-            item = page.order_list.takeItem(1)
-            page.order_list.insertItem(0, item)
-            changes = dict(page.changes())
-            self.assertEqual(changes["__task_order__"], ["任务A", "任务B"])
-            page._on_save()
-            self.assertTrue(any(path.endswith("/task-order")
-                                and data.get("tasks") == ["任务A", "任务B"]
-                                for path, data in http.calls))
-        finally:
-            page.deleteLater()
+
+        for config_type, label in (("持久", "账号"), ("临时", "预设")):
+            payload = dict(_PAYLOAD)
+            payload["config_type"] = config_type
+            payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                           **{"配置类型": config_type})
+            page = ConfigSettingsPage("Config_1", payload, None)
+            try:
+                self.assertFalse(hasattr(page, "order_list"),
+                                 f"{label}配置不应再有预设顺序列表")
+                self.assertFalse(hasattr(page, "_current_task_order"))
+                self.assertFalse(hasattr(page, "_build_task_order"))
+                texts = " ".join(w.text() for w in page.findChildren(QLabel))
+                self.assertNotIn("预设执行顺序", texts)
+                self.assertNotIn("__task_order__",
+                                 [k for k, _ in page.changes()])
+            finally:
+                page.deleteLater()
+
+    def test_task_order_api_removed_from_config_router(self):
+        import backend.main as main_module
+        paths = {getattr(r, "path", "") for mod in main_module._API_MODULES.values()
+                 if mod is not None
+                 for r in (getattr(getattr(mod, "router", None), "routes", []) or [])}
+        self.assertFalse(any("task-order" in p for p in paths),
+                         "旧 /task-order 接口已直接移除，只保留 /preset-queue")
+        self.assertTrue(any(p.endswith("/preset-queue") for p in paths),
+                        "任务预设队列专用接口应存在（/api/configs/{config_id}/preset-queue）")
 
     def test_explicit_type_uses_index_and_disables_manual_serial(self):
         payload = dict(_PAYLOAD)

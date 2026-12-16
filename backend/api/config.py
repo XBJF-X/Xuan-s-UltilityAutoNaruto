@@ -20,6 +20,7 @@ class ConfigSummary(BaseModel):
     username: str
     path: str
     config_type: str = "持久"
+    preset_queue_count: int = 0
 
 
 class ConfigDetail(BaseModel):
@@ -28,6 +29,7 @@ class ConfigDetail(BaseModel):
     config_type: str = "持久"
     setting_dics: dict
     tasks: dict
+    preset_queue: list[str] = []
 
 
 class CreateConfigRequest(BaseModel):
@@ -40,8 +42,8 @@ class UpdateConfigRequest(BaseModel):
     value: Any
 
 
-class UpdateTaskOrderRequest(BaseModel):
-    tasks: list[str]
+class UpdatePresetQueueRequest(BaseModel):
+    queue: list[str]
 
 
 @router.get("/", response_model=list[ConfigSummary])
@@ -105,7 +107,12 @@ async def create_config(req: CreateConfigRequest):
     if not config_id:
         raise HTTPException(status_code=500, detail="创建配置失败")
     data = config_service.get_config_full(config_id)
-    return ConfigSummary(id=config_id, username=data["username"], path=str(config_service._config_path(config_id)), config_type=data["config_type"])
+    return ConfigSummary(
+        id=config_id, username=data["username"],
+        path=str(config_service._config_path(config_id)),
+        config_type=data["config_type"],
+        preset_queue_count=len(data.get("preset_queue") or []),
+    )
 
 
 @router.put("/{config_id}/setting")
@@ -140,13 +147,96 @@ async def update_task_param(config_id: str, task_name: str, param_name: str, req
     return {"ok": True}
 
 
-@router.put("/{config_id}/task-order")
-async def update_task_order(config_id: str, req: UpdateTaskOrderRequest):
-    """保存任务执行顺序（临时预设的拖拽排序结果）"""
-    ok = config_service.set_task_order(config_id, req.tasks)
-    if not ok:
-        raise HTTPException(status_code=400, detail="保存任务执行顺序失败")
-    return {"ok": True}
+@router.get("/{config_id}/preset-queue")
+async def get_preset_queue(config_id: str):
+    """读取任务预设队列（轻量接口：不拉整份配置、不创建调度器实例）。
+
+    返回保存的队列顺序/重复项、数量，以及运行中预设的实时计划/进度（若有）。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    queue = config_service.get_preset_queue(config_id) or []
+    runtime = None
+    try:
+        from backend.services.scheduler_manager import get_scheduler_manager
+        sched = get_scheduler_manager().peek(config_id)
+        if sched is not None and getattr(sched, "run_once", False):
+            runtime = sched.preset_snapshot() or None
+    except Exception as e:
+        logger.debug("读取预设运行快照失败（忽略）: %s", e)
+    return {
+        "ok": True,
+        "config_id": config_id,
+        "config_type": cfg.config_type,
+        "queue": queue,
+        "count": len(queue),
+        "runtime": runtime,
+    }
+
+
+@router.put("/{config_id}/preset-queue")
+async def update_preset_queue(config_id: str, req: UpdatePresetQueueRequest):
+    """保存任务预设队列（仅临时预设；实时拖拽/拖入/移除的单写入口）。
+
+    - 允许重复任务名、允许空；只接受配置中真实存在的任务名；
+    - 单次写当前配置字段（不重载全部配置）；写失败回滚；
+    - 运行中：只允许修改未执行段（已执行/失败/跳过 + 当前执行条目固定在前），
+      前缀不一致返回 409（前端刷新队列后重试）；
+    - 响应带回保存后的队列与实时 runtime（若运行中）。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    if cfg.config_type != "临时":
+        raise HTTPException(status_code=400, detail="只有任务预设配置可以写入任务预设队列")
+    try:
+        normalized = config_service.validate_preset_queue(cfg, req.queue)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    from backend.services.scheduler_manager import get_scheduler_manager
+    sched = get_scheduler_manager().peek(config_id)
+    active_preset = False
+    if sched is not None and getattr(sched, "run_once", False):
+        active_preset = bool(getattr(sched, "running", False))
+        if not active_preset and callable(getattr(sched, "preset_snapshot", None)):
+            # 启动中（已初始化计划但 run 标志尚未置位）也允许实时写入未执行段
+            active_preset = sched.preset_snapshot() is not None
+    if active_preset:
+        ok, err = sched.apply_preset_queue(normalized)
+        if not ok:
+            if err == "conflict":
+                current = config_service.get_preset_queue(config_id) or []
+                raise HTTPException(
+                    status_code=409,
+                    detail="预设队列已执行段不可修改，请刷新队列后重试",
+                    headers={"X-Preset-Queue-Current-Count": str(len(current))},
+                )
+            if err == "save_failed":
+                raise HTTPException(status_code=500, detail="保存任务预设队列失败")
+            raise HTTPException(status_code=409, detail=err or "更新任务预设队列失败")
+    else:
+        try:
+            ok = config_service.set_preset_queue(config_id, normalized)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        if not ok:
+            raise HTTPException(status_code=500, detail="保存任务预设队列失败")
+    queue = config_service.get_preset_queue(config_id) or normalized
+    runtime = None
+    try:
+        sched = get_scheduler_manager().peek(config_id)
+        if sched is not None and getattr(sched, "run_once", False):
+            runtime = sched.preset_snapshot() or None
+    except Exception as e:
+        logger.debug("读取预设运行快照失败（忽略）: %s", e)
+    return {
+        "ok": True,
+        "config_id": config_id,
+        "queue": queue,
+        "count": len(queue),
+        "runtime": runtime,
+    }
 
 
 @router.post("/{config_id}/duplicate")
@@ -156,7 +246,12 @@ async def duplicate_config(config_id: str):
     if not new_id:
         raise HTTPException(status_code=400, detail="复制配置失败")
     data = config_service.get_config_full(new_id)
-    return ConfigSummary(id=new_id, username=data["username"], path=str(config_service._config_path(new_id)), config_type=data["config_type"])
+    return ConfigSummary(
+        id=new_id, username=data["username"],
+        path=str(config_service._config_path(new_id)),
+        config_type=data["config_type"],
+        preset_queue_count=len(data.get("preset_queue") or []),
+    )
 
 
 @router.put("/{config_id}/rename")
@@ -176,6 +271,7 @@ async def rename_config(config_id: str, req: UpdateConfigRequest):
         username=data["username"],
         path=str(config_service._config_path(config_id)),
         config_type=data["config_type"],
+        preset_queue_count=len(data.get("preset_queue") or []),
     )
 
 

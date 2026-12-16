@@ -316,7 +316,10 @@ class ExecuteApiTest(unittest.TestCase):
                     "window_state": "窗口已过期", "schedule": "每周三 21:00 起"}
         fake = _RecordingScheduler(rejected)
         orig = api_mod._get_scheduler
+        orig_peek = api_mod.peek_scheduler
         api_mod._get_scheduler = lambda config_id: fake
+        # 用已存在的账号调度器替身短路配置读取（避免测试触碰真实 config/Config_1）
+        api_mod.peek_scheduler = lambda config_id: fake
         try:
             # execute_task 现为**同步**端点（FastAPI 线程池执行，避免阻塞事件循环），
             # 不能再 asyncio.run（会抛 "a coroutine was expected"）
@@ -324,6 +327,7 @@ class ExecuteApiTest(unittest.TestCase):
             forced_resp = api_mod.execute_task("Config_1", "天地战场", force=True)
         finally:
             api_mod._get_scheduler = orig
+            api_mod.peek_scheduler = orig_peek
         self.assertEqual(fake.calls, [("天地战场", False), ("天地战场", True)],
                          "force 应透传为 ignore_window")
         self.assertFalse(rejected_resp["ok"])

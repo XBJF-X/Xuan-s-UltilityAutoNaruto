@@ -221,13 +221,19 @@ class DetailPageTest(unittest.TestCase):
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
 
             page.load_tasks(demo_tasks_for("Config_1"))
-            # 默认只显示"启用"的任务（demo 数据里每周胜场是禁用 → 8 条）
+            # 任务队列只显示"启用"的任务（demo 数据里每周胜场是禁用 → 8 条）
             self.assertEqual(page.task_model.rowCount(), 8)
             self.assertEqual(page.task_count.text(), "(8)")
-            # 勾选"显示禁用" → 全部 9 条
-            page.show_disabled.setChecked(True)
-            self.assertEqual(page.task_model.rowCount(), 9)
-            page.show_disabled.setChecked(False)
+            # 任务树始终显示全部任务（含禁用），不再有「显示禁用」开关
+            self.assertFalse(hasattr(page, "show_disabled"))
+            tree_children = []
+            for i in range(page.tree.topLevelItemCount()):
+                g = page.tree.topLevelItem(i)
+                for j in range(g.childCount()):
+                    tree_children.append(g.child(j).text(0))
+            self.assertEqual(len(tree_children), 9,
+                             "任务树直接显示全部任务（含禁用）")
+            self.assertIn("每周胜场", tree_children)
             # 分组过滤：活动组 3 个且全部启用
             page.filter_group("活动")
             self.assertEqual(page.task_model.rowCount(), 3)

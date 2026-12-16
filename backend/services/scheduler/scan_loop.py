@@ -295,25 +295,81 @@ class ScanLoop:
                 raise ValueError(f"未知的扫描命令: {kind!r}")
 
 
+    def _probe_preset_window(self, task) -> tuple:
+        """预设执行前校验任务可执行窗口（返回 runnable, state, error）。
+
+        预设不等待窗口：不在窗口内（未开始/已过期/探测异常）直接记失败并推荐用户
+        改用账号配置模式执行。无 probe 的测试替身按可执行处理。
+        """
+        probe = getattr(task, "probe_execute_window", None)
+        if not callable(probe):
+            return True, "", ""
+        try:
+            tz = getattr(task, "tz_info", None) or ZoneInfo("Asia/Shanghai")
+            runnable, state = probe(datetime.now(tz))
+            return bool(runnable), str(state or ""), ""
+        except Exception as e:
+            self.logger.warning(
+                "探测任务 %s 可执行窗口异常: %s",
+                getattr(task, "task_name", "?"), e)
+            return False, "探测异常", f"{type(e).__name__}: {e}"
+
     def scan_once(self) -> None:
-        """临时预设模式：按任务执行顺序逐一执行，失败/超时也跳过继续，全部跑完后自动关闭调度器"""
+        """临时预设模式：严格按「任务预设队列」逐条执行。
+
+        - 队列顺序即执行顺序，允许重复任务名；不看 是否启用/优先级/下次执行时间；
+        - 执行前校验任务可执行窗口：窗口外/探测异常记录失败条幅并提示账号配置模式；
+        - 失败按任务名本轮关闭（后续同名条目跳过），继续下一项；全部跑完自动停止；
+        - 当前任务执行中（或恢复中）不启动下一条。
+        """
         service = self.service
+        runner = service.preset_runner
         if service.task_queue.get_tasks_by_status(0):
             return  # 当前有任务在执行，等待其结束
 
-        while service.preset_runner.has_pending():
-            task_name = service.preset_runner.pop_next()
+        while runner.has_pending():
+            entry = runner.next_waiting_entry()
+            if entry is None:
+                break
+            task_name = str(entry.get("name", ""))
+            if runner.is_name_failed(task_name):
+                runner.mark_skipped(entry, "同名任务本轮已失败关闭")
+                service._push_snapshot()
+                continue
             task = service.task_queue.get_task(task_name)
             if task is None:
+                reason = (f"任务预设队列包含不存在的任务「{task_name}」，"
+                          "请从队列移除该条目，或改用账号配置模式执行")
+                service.fail_preset_entry(
+                    entry, label="任务不存在", reason=reason, kind="preset_missing")
                 continue
-            if self._is_failed(service, task_name):
-                self.logger.info(f"预设任务本次运行内已因错误关闭，跳过: {task_name}")
+            if self._is_failed(service, task_name) or bool(getattr(task, "failed", False)):
+                runner.mark_skipped(entry, "任务本轮已因错误关闭")
+                service._push_snapshot()
                 continue
-            if not task.is_activated:
-                self.logger.info(f"预设任务未勾选，跳过: {task_name}")
+
+            runnable, state, probe_error = self._probe_preset_window(task)
+            if probe_error:
+                reason = (f"任务可执行窗口探测失败（{probe_error}），"
+                          "为避免无效执行已关闭该任务；请改用账号配置模式执行该任务")
+                service.fail_preset_entry(
+                    entry, label="窗口校验失败", reason=reason,
+                    kind="preset_window", detail=state)
                 continue
-            # 预设任务按顺序立即执行：置位"忽略时间窗口"标记（不走窗口校验）
+            if not runnable:
+                schedule_desc = str(getattr(task, "schedule_description", "") or "")
+                schedule_part = f"，排期：{schedule_desc}" if schedule_desc else ""
+                reason = (f"当前不在可执行窗口（{state}{schedule_part}）。"
+                          "任务预设不会等待窗口或跳过窗口执行，"
+                          "请改用账号配置模式执行该任务")
+                service.fail_preset_entry(
+                    entry, label="不在可执行窗口", reason=reason,
+                    kind="preset_window", detail=state)
+                continue
+
+            # 窗口校验通过后进入执行；运行中忽略窗口 DDL，避免预设内被时间打断
             task.ignore_time_window = True
+            runner.mark_running(entry)
             if status_of(task) is TaskStatus.WAITING:
                 service._update_task_status(task_name, 1)
             if status_of(task) is TaskStatus.READY:
@@ -322,7 +378,10 @@ class ScanLoop:
                 mark_active = getattr(service, "_mark_active_again", None)
                 if callable(mark_active):
                     mark_active()
-                self.logger.info(f"[预设顺序执行] 开始任务: {task_name}")
+                total = len(getattr(runner, "entries", []) or [])
+                self.logger.info(
+                    f"[预设顺序执行] 开始任务: {task_name} "
+                    f"({int(entry.get('index', 0)) + 1}/{total or '?'})")
                 if service.on_task_state_change:
                     service.on_task_state_change({
                         "name": task_name,
@@ -331,9 +390,16 @@ class ScanLoop:
                     })
                 service.executor.start_task(task)
                 service._push_snapshot()
-            return
+                return
+            # 状态异常（非法状态导致无法启动）：跳过该条目，继续下一个
+            self.logger.warning(
+                "预设条目 %s 状态异常(%s)，跳过继续", task_name, status_of(task))
+            runner.mark_skipped(entry, f"任务状态异常（{status_of(task)}）")
+            service._push_snapshot()
 
-        # 待执行列表耗尽 → 通知用户后自动关闭调度器
+        if service.task_queue.get_tasks_by_status(0):
+            return
+        # 待执行队列耗尽 → 通知用户后自动关闭调度器
         if service.running:
             self.logger.info("预设任务全部执行完毕，自动关闭调度器")
             service._notify_preset_finished()

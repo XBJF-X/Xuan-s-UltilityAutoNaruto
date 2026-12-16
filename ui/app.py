@@ -32,6 +32,7 @@ from ui.state.config_store import ConfigStore
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
+from ui.views.preset_detail import PresetDetailPage
 from ui.views.settings import SettingsPage
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
 from ui.widgets.cards import make_demo_cards
@@ -288,6 +289,15 @@ class MainWindow(QMainWindow):
         self._detail_cid = ""
         self._config_tasks: dict[str, dict] = {}
         self._config_detail: dict[str, dict] = {}
+        #: 每配置最近一次 alerts（失败条幅/失败标签；停止/旧缓存回退时保留）
+        self._alerts: dict[str, list] = {}
+        #: 每配置任务预设队列缓存（实时拖拽/拖入/移除后立即更新，不从旧 config 回退覆盖）
+        self._preset_queues: dict[str, list] = {}
+        #: 后端已确认的队列（保存失败时立即回滚到它，再做轻量 GET 校准）
+        self._preset_queue_confirmed: dict[str, list] = {}
+        #: 实时保存的串行/合并状态：每配置最新待发队列、在途标记
+        self._preset_queue_latest: dict[str, list] = {}
+        self._preset_queue_inflight: set[str] = set()
         # v0.19：启动链/生命周期轮询/运行时/帧序号等每配置瞬态状态统一放
         # ConfigStore.ui_states；下面同名 property 返回字段视图，旧调用不变。
         #: 正在写盘的设置键（失败回滚用）
@@ -354,22 +364,12 @@ class MainWindow(QMainWindow):
         self._scene_editor = None
         self.topbar.graph.connect(self.open_scene_graph)
 
-        self.detail = DetailPage()
-        self.detail.back.connect(self._back_to_home)
-        self.detail.start_requested.connect(self._start_scheduler)
-        self.detail.pause_requested.connect(self._stop_scheduler)
-        self.detail.screenshot_requested.connect(self._save_screenshot)
-        # 二级页 ⚙ = 配置设置（串口/密码…）；任务参数改由左侧任务树点击打开
-        self.detail.config_requested.connect(self._open_config_page)
-        self.detail.field_changed.connect(self._on_detail_field_changed)
-        self.detail.config_changed.connect(self._on_config_changed)
-        self.detail.keymap_failed.connect(
-            lambda reason: self.toast(f"键位配置：{reason}", "error", 6000))
-        self.detail.task_params_saved.connect(self._on_task_params_saved)
-        self.detail.feedback_requested.connect(self._open_feedback_dialog)
-        self.detail.task_config_requested.connect(self._on_task_config_requested)
-        self.detail.execute_task.connect(self._on_execute_task)
-        self.detail.toggle_task.connect(self._on_toggle_task)
+        # 账号配置详情页与任务预设详情页分开实现（预设不往 DetailPage 里堆分支）
+        self.account_detail = DetailPage()
+        self.preset_detail = PresetDetailPage()
+        self.detail = self.account_detail
+        self._wire_detail_page(self.account_detail)
+        self._wire_detail_page(self.preset_detail)
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
@@ -437,7 +437,8 @@ class MainWindow(QMainWindow):
         # 首页 ↔ 二级页 ↔ 设置页（同一个 QStackedWidget，返回按钮都回首页）
         self.stack = QStackedWidget()
         self.stack.addWidget(home_page)
-        self.stack.addWidget(self.detail)
+        self.stack.addWidget(self.account_detail)
+        self.stack.addWidget(self.preset_detail)
         self.stack.addWidget(self.settings_page)
         self._home = home_page
         outer.addWidget(self.stack)
@@ -485,6 +486,36 @@ class MainWindow(QMainWindow):
     def _on_card_activated(self, card_id: str) -> None:
         """双击卡片才进详情（单击只是选中，用户 2026-12-08 要求）。"""
         self.open_detail(card_id)
+
+    def _wire_detail_page(self, page) -> None:
+        """账号详情页 / 预设详情页共用同一组动作接线。"""
+        page.back.connect(self._back_to_home)
+        page.start_requested.connect(self._on_start_requested)
+        page.pause_requested.connect(self._stop_scheduler)
+        page.screenshot_requested.connect(self._save_screenshot)
+        page.config_requested.connect(self._open_config_page)
+        page.field_changed.connect(self._on_detail_field_changed)
+        page.config_changed.connect(self._on_config_changed)
+        page.keymap_failed.connect(
+            lambda reason: self.toast(f"键位配置：{reason}", "error", 6000))
+        page.task_params_saved.connect(self._on_task_params_saved)
+        page.feedback_requested.connect(self._open_feedback_dialog)
+        page.task_config_requested.connect(self._on_task_config_requested)
+        page.alert_dismissed.connect(self._on_alert_dismissed)
+        if hasattr(page, "execute_task"):
+            page.execute_task.connect(self._on_execute_task)
+        if hasattr(page, "toggle_task"):
+            page.toggle_task.connect(self._on_toggle_task)
+        if hasattr(page, "preset_queue_changed"):
+            page.preset_queue_changed.connect(self._on_preset_queue_changed)
+
+    def _on_start_requested(self, config_id: str) -> None:
+        """详情页头部启动按钮：账号直接启动；预设先查设备/火影并可一键启动后执行。"""
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None and card.kind == "preset":
+            self._gate_then_run(config_id, "start")
+            return
+        self._start_scheduler(config_id)
 
     def _on_card_action(self, card_ids, action: str) -> None:
         """卡片右键菜单：单卡走原逻辑，多卡对全部选中卡依次执行同一动作。"""
@@ -544,6 +575,15 @@ class MainWindow(QMainWindow):
         if action == "schedule_start":
             self._open_schedule_dialog(card_id)
             return
+        # 预设队列为空时：执行一次 / 一键启动（含执行预设）直接提示，不先拉起模拟器
+        card_obj = next((c for c in self._all_cards if c.id == card_id), None)
+        if (card_obj is not None and card_obj.kind == "preset"
+                and action in ("start", "run_once", "launch_chain")
+                and self._preset_queue_is_empty(card_id)):
+            self.toast("任务预设队列为空：请进入详情页，从左侧任务树拖入任务组成队列",
+                       "info", 6000)
+            self._status(f"{card_id}：预设队列为空，请先拖入任务")
+            return
         # 一键启动已经包含了「开模拟器 → 开火影 → 启动调度器」，
         # 进行中就不允许再执行其中任何一步（用户第 2 条）。
         if action in LAUNCH_ACTIONS and self._launch_busy(card_id):
@@ -602,9 +642,15 @@ class MainWindow(QMainWindow):
         return bool(phase) and phase not in self._LAUNCH_TERMINAL_PHASES
 
     def _card_action_gate(self, card, action: str) -> tuple[bool, str]:
-        """右键菜单门禁：返回 (是否可点, 置灰原因)。"""
+        """右键菜单门禁：返回 (是否可点, 置灰原因)。
+
+        预设「执行一次」不再因模拟器/火影未启动被置灰点不动：点击后由
+        ``_apply_runtime_state`` 弹确认一键启动后执行（P1 修复）。
+        """
         if action in LAUNCH_ACTIONS and self._launch_busy(card.id):
             return False, "一键启动进行中，请等它跑完"
+        if action in ("start", "run_once") and getattr(card, "kind", "account") == "preset":
+            return True, ""
         if action in ("start", "run_once"):
             state = self._ui_get(card.id, "runtime_state", {}) or {}
             if state:
@@ -616,9 +662,26 @@ class MainWindow(QMainWindow):
                     return False, "火影忍者未启动：请先「启动火影」或「一键启动」"
         return True, ""
 
+    def _preset_queue_is_empty(self, config_id: str) -> bool:
+        """预设队列是否为空（优先用实时缓存；未加载时看卡片摘要任务数）。"""
+        if config_id in self._preset_queues:
+            return len(self._preset_queues.get(config_id) or []) == 0
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None and card.kind == "preset":
+            return int(card.task_count or 0) == 0
+        return False
+
     def _gate_then_run(self, config_id: str, action: str) -> None:
         """查一次运行状态，条件满足才真正启动调度器。"""
         if self._http is None:
+            return
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if (card is not None and card.kind == "preset"
+                and action in ("start", "run_once")
+                and self._preset_queue_is_empty(config_id)):
+            self.toast("任务预设队列为空：请进入详情页，从左侧任务树拖入任务组成队列",
+                       "info", 6000)
+            self._status(f"{config_id}：预设队列为空，已取消执行")
             return
         self._store.ui_state(config_id).pending_run_action = action
         self._http.get(f"/api/device/{config_id}/runtime-state", timeout=20.0)
@@ -634,41 +697,103 @@ class MainWindow(QMainWindow):
             self.toast(str(state.get("conflict")), "error", 8000)
             self._status(f"{config_id}：{state.get('conflict')}")
             return
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        missing = []
         if not state.get("emulator"):
-            self.toast("模拟器未启动：请先「启动模拟器」或直接「一键启动」", "error", 6000)
-            self._status(f"{config_id}：模拟器未启动，已取消启动调度器")
-            return
+            missing.append("模拟器")
         if not state.get("game"):
-            self.toast("火影忍者未启动：请先「启动火影」或直接「一键启动」", "error", 6000)
-            self._status(f"{config_id}：火影未启动，已取消启动调度器")
+            missing.append("火影")
+        if missing:
+            if card is not None and card.kind == "preset" and action in ("start", "run_once"):
+                self._confirm_preset_launch(config_id, missing)
+                return
+            if not state.get("emulator"):
+                self.toast("模拟器未启动：请先「启动模拟器」或直接「一键启动」", "error", 6000)
+                self._status(f"{config_id}：模拟器未启动，已取消启动调度器")
+            else:
+                self.toast("火影忍者未启动：请先「启动火影」或直接「一键启动」", "error", 6000)
+                self._status(f"{config_id}：火影未启动，已取消启动调度器")
             return
         self._start_scheduler(config_id)
+
+    def _confirm_preset_launch(self, config_id: str, missing: list[str]) -> None:
+        """预设「执行一次」时设备未就绪：确认一键启动（模拟器+火影）后执行。"""
+        reason = "、".join(missing)
+        answer = QMessageBox.question(
+            self, "一键启动并执行预设",
+            f"任务预设需要先启动模拟器与火影（当前未就绪：{reason}）。\n"
+            "是否一键启动（模拟器+火影）后，按任务预设队列顺序执行一次？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer != QMessageBox.StandardButton.Yes:
+            self._status(f"{config_id}：已取消执行预设（{reason}未就绪）")
+            return
+        if self._http is None:
+            return
+        self._ui_set(config_id, "launch_phase", "")
+        self._status(f"{config_id}：正在一键启动并在就绪后执行预设…")
+        self._http.post(f"/api/device/{config_id}/launch-chain", timeout=60.0)
+        self._launch_poll(config_id, 0)
 
     def open_detail(self, card_id: str) -> None:
         """进入二级页：演示模式灌假数据，真实模式用最近的 snapshot。"""
         data = next((c for c in self._all_cards if c.id == card_id), None)
         if data is None:
             return
+        is_preset = data.kind == "preset"
+        page = self.preset_detail if is_preset else self.account_detail
+        if self.detail is not page:
+            self.detail.release_preview()
         self._detail_cid = card_id
-        self.detail.set_card(data)
-        self.detail.show_work_page()      # 进卡片时总是先看任务队列（别停在配置页）
+        self.detail = page
+        page.set_card(data)
+        page.show_work_page()      # 进卡片时总是先看任务队列（别停在配置页）
         if self.demo:
-            self.detail.load_tasks(demo_tasks_for(card_id))
-            self.detail.load_logs(demo_logs())
+            if is_preset:
+                page.load_tasks([])
+                page.set_preset_queue([])
+                page.set_alerts([])
+                page.load_logs([])
+            else:
+                page.load_tasks(demo_tasks_for(card_id))
+                page.load_logs(demo_logs())
         else:
             snap = self._snapshots.get(card_id) or {}
-            if snap.get("tasks"):
-                self.detail.load_tasks(self._tasks_from_snapshot(snap, card_id))
+            alerts = self._alerts.get(card_id, [])
+            if is_preset:
+                saved = self._preset_queues.get(card_id) or []
+                if card_id not in self._preset_queue_confirmed:
+                    self._preset_queue_confirmed[card_id] = list(saved)
+                rows = self._preset_rows(card_id, alerts)
+                if rows:
+                    page.load_tasks(rows)
+                page.set_preset_queue(saved)
+                page.set_alerts(alerts)
+                if snap.get("running") or snap.get("preset_queue") is not None:
+                    page.set_preset_runtime(
+                        snap.get("preset_queue") or [],
+                        snap.get("preset_progress") or {},
+                        bool(snap.get("running")))
+                else:
+                    page.set_preset_runtime(None, None, False)
             else:
-                self.detail.load_tasks(self._tasks_from_config(
-                    {"tasks": self._config_tasks.get(card_id) or {}}))
-            self.detail.load_logs([])
+                if snap.get("tasks"):
+                    page.load_tasks(self._tasks_from_snapshot(snap, card_id))
+                else:
+                    page.load_tasks(self._tasks_from_config(
+                        {"tasks": self._config_tasks.get(card_id) or {}},
+                        alerts=alerts))
+                page.set_alerts(alerts)
+            page.load_logs([])
             if self._http is not None:
                 self._http.get(f"/api/configs/{card_id}")
+                if is_preset:
+                    self._http.get(f"/api/configs/{card_id}/preset-queue")
                 self._request_state(card_id)
+                self._http.get(f"/api/scheduler/task-failures/{card_id}")
                 # 历史日志：重开窗口/重连后也能看到之前的日志（最多 200 条）
                 self._http.get(f"/api/utils/log-history?config_id={card_id}&limit=200")
-        self.stack.setCurrentWidget(self.detail)
+        self.stack.setCurrentWidget(page)
         self._sync_video_subs()
 
     def open_detail_demo(self, index: int = 0) -> None:
@@ -908,6 +1033,41 @@ class MainWindow(QMainWindow):
         if route.endswith("/save-screenshot"):
             self._notify_config(self._config_id_from(route), f"截图失败：{err}", "error", 5000)
             return
+        if route.endswith("/runtime-state"):
+            cid = self._config_id_from(route)
+            pending = self._ui_pop(cid, "pending_run_action", "")
+            if pending:
+                self.toast(f"{cid}：读取运行状态失败，已取消本次启动（{err}）", "error", 6000)
+                self._status(f"{cid}：读取运行状态失败：{err}")
+            return
+        if route.endswith("/preset-queue"):
+            cid = self._config_id_from(route)
+            self._preset_queue_inflight.discard(cid)
+            self._preset_queue_latest.pop(cid, None)
+            # 先回滚到后端已确认队列（即使后续 GET 也失败，界面不保留未保存顺序）
+            confirmed = list(self._preset_queue_confirmed.get(cid) or [])
+            self._preset_queues[cid] = confirmed
+            page = self.preset_detail
+            if page.card is not None and page.card.id == cid:
+                page.set_preset_queue(confirmed)
+                page.set_preset_runtime(None, None, False)
+            card = next((c for c in self._all_cards if c.id == cid), None)
+            if card is not None and card.kind == "preset":
+                card.task_count = len(confirmed)
+                if card.state not in ("running", "starting"):
+                    card.progress = f"共 {len(confirmed)} 个任务" if confirmed \
+                        else "共 0 个任务"
+                    card.current_task = ""
+                self.home.update_card(card)
+            self.toast(f"{cid}：保存预设队列失败：{err}", "error", 6000)
+            self._status(f"{cid}：预设队列保存失败，已回滚并重新读取队列")
+            self._refresh_preset_queue(cid)
+            return
+        if "/scheduler/start" in route:
+            cid = route.rstrip("/").rsplit("/", 1)[-1]
+            self.toast(f"{cid}：启动失败 —— {err}", "error", 6000)
+            self._status(f"{cid}：启动失败 —— {err}")
+            return
         self._status(f"{path} 失败：{err}")
 
     def _on_json(self, path: str, data) -> None:
@@ -979,10 +1139,6 @@ class MainWindow(QMainWindow):
             elif isinstance(data, dict):
                 self._on_config_summary(data)
             return
-        if path.endswith("/task-order"):
-            # 预设执行顺序保存回执：不是配置详情，不能按 Config_N 解析。
-            self._status("预设执行顺序已保存")
-            return
         if path.startswith("/api/configs/") and isinstance(data, dict):
             route = path.split("?")[0]
             if route.endswith("/rename") or route.endswith("/duplicate"):
@@ -992,10 +1148,24 @@ class MainWindow(QMainWindow):
                 self._remove_config_card(str(data.get("id") or
                                              route.rstrip("/").rsplit("/", 1)[-1]))
                 return
+            if route.endswith("/preset-queue"):
+                cid = route.rstrip("/").rsplit("/", 1)[0].rsplit("/", 1)[-1]
+                self._on_preset_queue_response(cid, data)
+                return
             # 仅 /api/configs/{id} 视为配置详情；/validate、/setting 等
             # 带额外路径段的回执不能误当详情。
             if route.count("/") == 3:
                 self._on_config_detail(route.rsplit("/", 1)[-1], data)
+            return
+        if path.startswith("/api/scheduler/task-failures/"):
+            rest = path.split("?")[0].rstrip("/").split("/")
+            # /api/scheduler/task-failures/{cid} 或 .../{cid}/{key}/dismiss
+            if len(rest) >= 5:
+                cid = rest[4]
+                if len(rest) >= 6 and rest[-1] == "dismiss":
+                    return
+                if isinstance(data, dict) and "alerts" in data:
+                    self._apply_alerts(cid, data.get("alerts") or [])
             return
         if path.startswith("/api/scheduler/status/"):
             cid = path.rsplit("/", 1)[-1]
@@ -1005,6 +1175,10 @@ class MainWindow(QMainWindow):
             if isinstance(data, dict):
                 snap.update(data)
                 snap["config_id"] = cid
+                # 停止/空闲状态回执不带预设运行计划：清掉旧缓存，避免旧计划被当运行中
+                if not data.get("running") and "preset_queue" not in data:
+                    snap.pop("preset_queue", None)
+                    snap.pop("preset_progress", None)
             self._apply_snapshot(snap)
             return
         if path.startswith("/api/scheduler/tasks/"):
@@ -1067,8 +1241,20 @@ class MainWindow(QMainWindow):
         for card in cards:
             old = previous.get(card.id)
             if old is not None:
-                card.state, card.progress = old.state, old.progress
-                card.next_run, card.cover = old.next_run, old.cover
+                card.state = old.state
+                card.cover = old.cover
+                card.current_task = old.current_task
+                card.failed_count = old.failed_count
+                card.failed_label = old.failed_label
+                if card.kind == "preset":
+                    # 预设队列总数来自后端摘要（最新）；空闲时进度显示任务数
+                    if card.state not in ("running", "starting"):
+                        card.progress = f"共 {card.task_count} 个任务" \
+                            if card.task_count else "共 0 个任务"
+                    card.next_run = ""
+                else:
+                    card.progress = old.progress
+                    card.next_run = old.next_run
         self._all_cards = cards
         # 配置损坏（批次 6）：显式提示；后端 start 会拒绝 INVALID 配置。
         for cfg in configs or []:
@@ -1097,6 +1283,151 @@ class MainWindow(QMainWindow):
         self._http.get(f"/api/scheduler/status/{config_id}")
         self._http.get(f"/api/scheduler/tasks/{config_id}")
 
+    # ---- 预设队列实时保存 / 失败条幅 / 任务树行 ----
+    def _preset_rows(self, config_id: str, alerts: list | None = None):
+        """预设任务树：全部任务（不受是否启用过滤）+ 失败标签。"""
+        tasks = self._config_tasks.get(config_id) or {}
+        if not tasks:
+            return []
+        return self._tasks_from_config(
+            {"tasks": tasks},
+            alerts=self._alerts.get(config_id, []) if alerts is None else alerts)
+
+    def _apply_alerts(self, config_id: str, alerts: list | None,
+                      *, update_card: bool = True) -> None:
+        """保存并展示失败条幅/失败标签；失败标记在停止/旧快照回退时保留。"""
+        normalized = [dict(a) for a in (alerts or []) if isinstance(a, dict)]
+        self._alerts[config_id] = normalized
+        for page in (self.account_detail, self.preset_detail):
+            card = getattr(page, "card", None)
+            if card is not None and card.id == config_id:
+                page.set_alerts(normalized)
+        if not update_card:
+            return
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is None:
+            return
+        task_alert_list = [a for a in normalized
+                           if str(a.get("scope") or "") == "task"]
+        card.failed_count = len(task_alert_list)
+        card.failed_label = str(task_alert_list[0].get("label") or "") \
+            if task_alert_list else ""
+        if task_alert_list and card.state not in ("running", "starting", "stopping"):
+            card.state = "error"
+        self.home.update_card(card)
+        if self._detail_cid == config_id:
+            self.detail.set_card(card)
+
+    def _on_alert_dismissed(self, config_id: str, key: str) -> None:
+        if self._http is None:
+            return
+        self._http.post(f"/api/scheduler/task-failures/{config_id}/{key}/dismiss")
+        # 先本地移除条幅（后端失败条幅只是提示；任务关闭状态不变），再拉一次状态校准
+        remaining = [a for a in self._alerts.get(config_id, [])
+                     if not ((str(a.get("scope") or "") == "system"
+                              and key == "system")
+                             or (str(a.get("scope") or "") != "system"
+                                 and str(a.get("task_name") or "") == key))]
+        self._apply_alerts(config_id, remaining, update_card=True)
+        QTimer.singleShot(300, lambda cid=config_id: self._request_state(cid))
+
+    def _apply_preset_runtime(self, config_id: str, entries, progress,
+                              running: bool) -> None:
+        """把运行时预设计划/进度同步到预设详情页与卡片。"""
+        page = self.preset_detail
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        saved = list(self._preset_queues.get(config_id) or [])
+        current_card = page.card is not None and page.card.id == config_id
+        if current_card:
+            page.set_preset_runtime(entries, progress, running)
+        if card is None or card.kind != "preset":
+            return
+        entry_list = [e for e in (entries or []) if isinstance(e, dict)]
+        if running and entry_list:
+            total = len(entry_list)
+            processed = sum(1 for e in entry_list
+                            if str(e.get("status") or "") in
+                            ("done", "failed", "skipped"))
+            card.task_count = total
+            card.progress = f"{processed}/{total}" if total else "共 0 个任务"
+            running_entry = next((e for e in entry_list
+                                  if str(e.get("status") or "") == "running"), None)
+            card.current_task = str(running_entry.get("name") or "") \
+                if running_entry else ""
+        else:
+            total = len(saved)
+            card.task_count = total
+            card.progress = f"共 {total} 个任务" if total else "共 0 个任务"
+            card.current_task = ""
+        self.home.update_card(card)
+        if self._detail_cid == config_id and current_card:
+            page.set_card(card)
+
+    def _on_preset_queue_changed(self, config_id: str, names: list) -> None:
+        """预设详情页本地队列编辑（拖拽/拖入/移除）：缓存 + 单写配置（串行）。"""
+        queue = [str(n) for n in (names or []) if isinstance(n, str)]
+        self._preset_queues[config_id] = list(queue)
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None and card.kind == "preset":
+            card.task_count = len(queue)
+            running = card.state in ("running", "starting")
+            if not running:
+                card.progress = f"共 {len(queue)} 个任务"
+                card.current_task = ""
+            self.home.update_card(card)
+        if self._http is None:
+            return
+        if config_id in self._preset_queue_inflight:
+            self._preset_queue_latest[config_id] = list(queue)
+            return
+        self._preset_queue_inflight.add(config_id)
+        self._http.put(f"/api/configs/{config_id}/preset-queue",
+                       {"queue": queue}, timeout=10.0)
+
+    def _refresh_preset_queue(self, config_id: str) -> None:
+        if self._http is not None:
+            self._http.get(f"/api/configs/{config_id}/preset-queue")
+
+    def _on_preset_queue_response(self, config_id: str, data: dict) -> None:
+        """预设队列 GET/PUT 回执：更新缓存/详情页；丢弃旧响应并继续发送最新编辑。"""
+        if not isinstance(data, dict):
+            return
+        was_inflight = config_id in self._preset_queue_inflight
+        self._preset_queue_inflight.discard(config_id)
+        queue = [str(n) for n in (data.get("queue") or []) if isinstance(n, str)]
+        latest = self._preset_queue_latest.get(config_id)
+        if was_inflight:
+            # 即使后面要继续发送最新编辑，这个回执也代表后端上一份已确认状态
+            self._preset_queue_confirmed[config_id] = list(queue)
+        if latest is not None and list(latest) != queue and was_inflight:
+            # 还有更新的本地编辑：先不把旧回执覆盖到页面，继续发送最新队列
+            self._preset_queue_inflight.add(config_id)
+            self._http.put(f"/api/configs/{config_id}/preset-queue",
+                           {"queue": list(latest)}, timeout=10.0)
+            return
+        self._preset_queue_latest.pop(config_id, None)
+        self._preset_queues[config_id] = list(queue)
+        self._preset_queue_confirmed[config_id] = list(queue)
+        page = self.preset_detail
+        if page.card is not None and page.card.id == config_id:
+            page.set_preset_queue(queue)
+        card = next((c for c in self._all_cards if c.id == config_id), None)
+        if card is not None and card.kind == "preset":
+            card.task_count = len(queue)
+            runtime = data.get("runtime")
+            running = bool(isinstance(runtime, dict) and runtime)
+            if runtime:
+                self._apply_preset_runtime(
+                    config_id, runtime.get("entries") or [],
+                    runtime.get("progress") or {}, running)
+            else:
+                if card.state not in ("running", "starting"):
+                    card.progress = f"共 {len(queue)} 个任务"
+                    card.current_task = ""
+                if self._detail_cid == config_id and page.card is not None:
+                    page.set_preset_runtime(None, None, False)
+                self.home.update_card(card)
+
     def _card_from_summary(self, summary: dict):
         """把后端 ConfigSummary 转成卡片数据。"""
         cards = cards_from_configs([summary] if isinstance(summary, dict) else [])
@@ -1119,11 +1450,14 @@ class MainWindow(QMainWindow):
             self._status(f"已创建配置：{card.name}（{card.id}）")
             return
 
-        # 重命名/同 id 更新：保留运行态、进度、封面和下次执行时间
+        # 重命名/同 id 更新：保留运行态、进度、封面、失败状态和任务数
         card.state, card.progress = old.state, old.progress
         card.next_run, card.cover = old.next_run, old.cover
         card.current_task, card.subtitle = old.current_task, old.subtitle
         card.tags = list(old.tags)
+        card.failed_count, card.failed_label = old.failed_count, old.failed_label
+        if old.task_count:
+            card.task_count = old.task_count
         for index, existing in enumerate(self._all_cards):
             if existing.id == card.id:
                 self._all_cards[index] = card
@@ -1149,6 +1483,11 @@ class MainWindow(QMainWindow):
         self._config_tasks.pop(cid, None)
         self._config_detail.pop(cid, None)
         self._last_config_status.pop(cid, None)
+        self._alerts.pop(cid, None)
+        self._preset_queues.pop(cid, None)
+        self._preset_queue_confirmed.pop(cid, None)
+        self._preset_queue_latest.pop(cid, None)
+        self._preset_queue_inflight.discard(cid)
         self._store.ui_states.pop(cid, None)
         if self._detail_cid == cid:
             self._back_to_home()
@@ -1160,25 +1499,37 @@ class MainWindow(QMainWindow):
     #: 任务类型（后端 TaskType 枚举）→ 详情页任务树分组名
     TASK_GROUP = {0: "每日", 1: "每周", 2: "每月", 3: "周期", 4: "活动"}
 
-    def _tasks_from_config(self, data: dict) -> list:
-        """调度器没在跑时，用配置详情里的任务表构造任务队列（离线也能看清单）。"""
+    def _tasks_from_config(self, data: dict, alerts: list | None = None) -> list:
+        """用配置详情里的全部任务构造任务树行（任务树始终包含禁用任务）。
+
+        失败标签来自 alerts（任务级）；账号队列仍只取启用任务。
+        """
         import time as _time
 
         from ui.widgets.task_list import TaskRow
 
+        failed_map = {}
+        for alert in (alerts or []):
+            if isinstance(alert, dict) and str(alert.get("scope") or "") == "task":
+                failed_map[str(alert.get("task_name") or "")] = alert
         rows: list[TaskRow] = []
         for name, task in (data.get("tasks") or {}).items():
             enabled = bool(task.get("是否启用"))
             ts = task.get("下次执行时间") or 0
             next_run = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(ts)) if ts else "—"
+            alert = failed_map.get(str(name))
+            failed = bool(alert)
             rows.append(TaskRow(
                 name=str(name),
                 group=self.TASK_GROUP.get(task.get("类型"), "任务"),
                 priority=int(task.get("基础优先级") or 0),
-                status="waiting" if enabled else "disabled",
+                status="failed" if failed else ("waiting" if enabled else "disabled"),
                 next_run=next_run,
                 enabled=enabled,
                 next_execute_at=(datetime.fromtimestamp(ts) if ts else None),
+                failed=failed,
+                failure_label=str((alert or {}).get("label") or ""),
+                failure_reason=str((alert or {}).get("reason") or ""),
             ))
         return rows
 
@@ -1189,6 +1540,8 @@ class MainWindow(QMainWindow):
         self._config_tasks[config_id] = data.get("tasks") or {}
         snap = self._snapshots.get(config_id) or {}
         card = next((c for c in self._all_cards if c.id == config_id), None)
+        is_preset = bool(card is not None and card.kind == "preset")
+        alerts = self._alerts.get(config_id, [])
         if self._detail_cid == config_id:
             # 日志面板右上角的「调试模式 / 保存截图」开关跟着配置走
             fields = data.get("setting_dics") or {}
@@ -1198,10 +1551,44 @@ class MainWindow(QMainWindow):
                 return str(value).strip().lower() in ("1", "true")
 
             self.detail.set_toggles(_on("调试模式"), _on("保存截图"))
+        if is_preset:
+            queue = data.get("preset_queue")
+            if (isinstance(queue, list)
+                    and config_id not in self._preset_queue_inflight
+                    and config_id not in self._preset_queue_latest):
+                loaded = [str(n) for n in queue if isinstance(n, str)]
+                self._preset_queues[config_id] = loaded
+                self._preset_queue_confirmed[config_id] = list(loaded)
+            elif (config_id not in self._preset_queue_confirmed
+                  and config_id not in self._preset_queue_inflight
+                  and config_id not in self._preset_queue_latest):
+                loaded = list(self._preset_queues.get(config_id) or [])
+                self._preset_queue_confirmed[config_id] = list(loaded)
+            saved = self._preset_queues.get(config_id, [])
+            rows = self._tasks_from_config(data, alerts=alerts)
+            page = self.preset_detail
+            if self._detail_cid == config_id:
+                page.load_tasks(rows)
+                page.set_preset_queue(saved)
+                page.set_alerts(alerts)
+            if card is not None:
+                card.task_count = len(saved)
+                runtime_info = snap.get("preset_progress") if isinstance(
+                    snap.get("preset_progress"), dict) else None
+                if self._detail_cid == config_id and snap.get("running"):
+                    running_entries = snap.get("preset_queue")
+                    page.set_preset_runtime(
+                        running_entries if isinstance(running_entries, list) else [],
+                        runtime_info, True)
+                elif card.state not in ("running", "starting", "stopping"):
+                    card.progress = f"共 {len(saved)} 个任务" if saved else "共 0 个任务"
+                self.home.update_card(card)
+            return
         if not snap.get("tasks"):
-            rows = self._tasks_from_config(data)
+            rows = self._tasks_from_config(data, alerts=alerts)
             if self._detail_cid == config_id:
                 self.detail.load_tasks(rows)
+                self.detail.set_alerts(alerts)
             if card is not None:
                 total = len(rows)
                 enabled = sum(1 for r in rows if r.enabled)
@@ -1211,6 +1598,7 @@ class MainWindow(QMainWindow):
             # 已经有快照：配置到位后要用"快照 + 配置分组"重建一次，
             # 否则任务树会停在"任务(39)"那个塌掉的分组上
             self.detail.load_tasks(self._tasks_from_snapshot(snap, config_id))
+            self.detail.set_alerts(alerts)
 
     @staticmethod
     def _next_run(tasks: list) -> str:
@@ -1257,8 +1645,11 @@ class MainWindow(QMainWindow):
         from ui.widgets.task_list import TaskRow
 
         tasks = snap.get("tasks") or []
-        failed = {a.get("task_name") for a in (snap.get("alerts") or [])
-                  if a.get("scope") == "task"}
+        alerts = [a for a in (snap.get("alerts") or []) if isinstance(a, dict)] \
+            if isinstance(snap.get("alerts"), list) else self._alerts.get(config_id, [])
+        failed_map = {str(a.get("task_name") or ""): a for a in alerts
+                      if str(a.get("scope") or "") == "task"}
+        failed = set(failed_map.keys())
         # 任务状态以 TaskRuntimeState 快照的 status_name 为准；alerts 仅兼容旧后端。
         failed |= {str(t.get("name") or "") for t in tasks
                    if t.get("failed") or str(t.get("status_name") or "") == "failed"}
@@ -1282,16 +1673,20 @@ class MainWindow(QMainWindow):
             group = (self.TASK_GROUP.get(cfg_type)
                      or str(task.get("group") or "")
                      or "任务")
+            alert = failed_map.get(name)
             rows.append(TaskRow(
                 name=name,
                 group=group,
                 priority=int(task.get("base_priority") if task.get("base_priority") is not None
                              else task.get("priority") or 0),
-                status=status,
+                status="failed" if alert else status,
                 next_run=self._next_execute([task]) or "—",
                 enabled=enabled,
                 next_execute_at=self._parse_task_time(task.get("next_execute")),
                 create_time_at=self._parse_task_time(task.get("create_time")),
+                failed=bool(alert),
+                failure_label=str((alert or {}).get("label") or ""),
+                failure_reason=str((alert or {}).get("reason") or ""),
             ))
         return rows
 
@@ -1350,13 +1745,19 @@ class MainWindow(QMainWindow):
         if card is None:
             return
         tasks = snap.get("tasks") or []
-        failed = {a.get("task_name") for a in (snap.get("alerts") or [])
-                  if a.get("scope") == "task"}
+        alerts = [a for a in (snap.get("alerts") or []) if isinstance(a, dict)] \
+            if isinstance(snap.get("alerts"), list) else self._alerts.get(cid, [])
+        # 先保存并展示失败条幅/标签（停止后快照无 tasks 时也保留）
+        self._apply_alerts(cid, alerts, update_card=False)
+        failed_map = {str(a.get("task_name") or ""): a for a in alerts
+                      if str(a.get("scope") or "") == "task"}
+        failed = set(failed_map.keys())
         failed |= {str(t.get("name") or "") for t in tasks
                    if t.get("failed") or str(t.get("status_name") or "") == "failed"}
         enabled = [t for t in tasks
                    if t.get("activated", True) and t.get("name") not in failed
                    and str(t.get("status_name") or "") != "disabled"]
+        is_preset = card.kind == "preset"
         running = bool(snap.get("running"))
         starting = bool(snap.get("starting"))
         stopping = bool(snap.get("stopping"))
@@ -1437,29 +1838,86 @@ class MainWindow(QMainWindow):
                     self.toast(f"{cid}：{'已启动' if running else '已停止'}",
                                "success" if running else "info")
 
-        if tasks:
-            # 只有真的拿到任务快照才覆盖进度/下次执行；否则保留"配置详情"算出的值
-            # （调度器没启动时 status 快照里没有 tasks，不能把列表清空）
-            card.progress = f"{len(enabled)}/{len(tasks)}"
-            card.next_run = self._next_run(enabled)
-            # 运行中显示"正在执行 xxx"（用户反馈：运行时的"下次执行"没有参考价值）
-            running_task = next((str(t.get("name") or "") for t in tasks
-                                 if t.get("status") == 0), "")
-            card.current_task = running_task if running else ""
-        elif not running:
-            card.current_task = ""
+        # 失败标签/卡片失败状态（两模式共用；窗口失败等任务级条幅也在其中）
+        card.failed_count = len(failed_map)
+        card.failed_label = str(next(iter(failed_map.values()), {}).get("label") or "") \
+            if failed_map else ""
+        entries = snap.get("preset_queue") if isinstance(snap.get("preset_queue"), list) else None
+        preset_progress = snap.get("preset_progress") if isinstance(
+            snap.get("preset_progress"), dict) else {}
+        saved_queue = list(self._preset_queues.get(cid) or [])
+        if is_preset:
+            # 预设卡片进度/任务数：任务数放在进度里；不显示下次执行时间
+            if running and entries:
+                total = int(preset_progress.get("total") or len(entries))
+                processed = int(preset_progress.get("processed") or sum(
+                    1 for e in entries if str(e.get("status") or "") in
+                    ("done", "failed", "skipped")))
+                card.task_count = total
+                card.progress = f"{processed}/{total}" if total else "共 0 个任务"
+                running_entry = next((e for e in entries
+                                      if str(e.get("status") or "") == "running"), None)
+                card.current_task = str(running_entry.get("name") or "") \
+                    if running_entry else ""
+            else:
+                total = len(saved_queue)
+                card.task_count = total
+                card.progress = f"共 {total} 个任务" if total else "共 0 个任务"
+                if not running:
+                    card.current_task = ""
+                elif card.current_task:
+                    card.current_task = ""
+            card.next_run = ""
+        else:
+            if tasks:
+                # 只有真的拿到任务快照才覆盖进度/下次执行；否则保留"配置详情"算出的值
+                # （调度器没启动时 status 快照里没有 tasks，不能把列表清空）
+                card.progress = f"{len(enabled)}/{len(tasks)}"
+                card.next_run = self._next_run(enabled)
+                # 运行中显示"正在执行 xxx"（用户反馈：运行时的"下次执行"没有参考价值）
+                running_task = next((str(t.get("name") or "") for t in tasks
+                                     if t.get("status") == 0), "")
+                card.current_task = running_task if running else ""
+            elif not running:
+                card.current_task = ""
         self.home.update_card(card)
         if self._detail_cid == cid:
-            self.detail.set_card(card)
-            if tasks:
-                self.detail.update_tasks(self._tasks_from_snapshot(snap, cid))
-            elif not running:
-                # 调度器停止/启动失败时快照没有 tasks；详情页仍应显示配置里的
-                # 任务清单（用户反馈：启动失败后进详情队列变成空的）。
-                cfg_rows = self._tasks_from_config(
-                    {"tasks": self._config_tasks.get(cid) or {}})
-                if cfg_rows:
-                    self.detail.update_tasks(cfg_rows)
+            page = self.detail
+            page.set_card(card)
+            if is_preset:
+                rows = self._preset_rows(cid, alerts)
+                if not rows and tasks:
+                    rows = self._tasks_from_snapshot(snap, cid)
+                if rows:
+                    page.update_tasks(rows)
+                page.set_alerts(alerts)
+                page.set_preset_queue(saved_queue)
+                if running or entries is not None:
+                    page.set_preset_runtime(entries or [], preset_progress, bool(running))
+                else:
+                    page.set_preset_runtime(None, None, False)
+            else:
+                if tasks:
+                    page.update_tasks(self._tasks_from_snapshot(snap, cid))
+                    page.set_alerts(alerts)
+                elif not running:
+                    # 调度器停止/启动失败时快照没有 tasks；详情页仍应显示配置里的
+                    # 任务清单（用户反馈：启动失败后进详情队列变成空的），并保留失败标记。
+                    cfg_rows = self._tasks_from_config(
+                        {"tasks": self._config_tasks.get(cid) or {}}, alerts=alerts)
+                    if cfg_rows:
+                        page.update_tasks(cfg_rows)
+                        page.set_alerts(alerts)
+        # 预设停止/重连后轻量校准队列与失败条幅（不拉整份配置）
+        if is_preset:
+            was_running = bool(self._ui_get(cid, "preset_was_running", False))
+            if running:
+                self._ui_set(cid, "preset_was_running", True)
+            elif was_running:
+                self._ui_set(cid, "preset_was_running", False)
+                if self._http is not None:
+                    self._http.get(f"/api/configs/{cid}/preset-queue")
+                    self._http.get(f"/api/scheduler/task-failures/{cid}")
         self._refresh_thumbs()
         self._sync_video_subs()      # 运行/停止会改变该订阅哪些配置的画面
 
@@ -2000,6 +2458,12 @@ class MainWindow(QMainWindow):
     def _config_id_from(path: str) -> str:
         """从 `/api/device/Config_1/save-screenshot` 里取配置 id（没有则空串）。"""
         parts = path.split("?")[0].strip("/").split("/")
+        # 按已知路由解析（兼容非 Config_ 前缀的配置 id，例如演示/测试 id）
+        for marker in ("configs", "device"):
+            if marker in parts:
+                idx = parts.index(marker) + 1
+                if idx < len(parts) and parts[idx] not in ("", "default-tasks"):
+                    return parts[idx]
         for part in parts:
             if part.startswith("Config_"):
                 return part

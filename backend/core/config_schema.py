@@ -215,7 +215,9 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("保存截图", KIND_INT, 0, minimum=0, maximum=1),
     ConfigField("结束后执行", KIND_CHOICE, "none",
                 choices=("none", "close_scheduler", "close_emulator")),
-    ConfigField("任务执行顺序", KIND_LIST, (), writable=False),
+    # 任务预设队列：每份临时预设配置独立的执行顺序（任务名列表，允许重复）。
+    # 只能通过专用 /preset-queue 接口写入，通用设置接口拒绝。
+    ConfigField("任务预设队列", KIND_LIST, (), writable=False, label="任务预设队列"),
     ConfigField("二级密码", KIND_SECRET, "", allow_empty=True, sensitive=True),
     ConfigField("键位", KIND_LIST, (), writable=False),
     # 预约启动：每配置独立的预约列表，只能走预约服务/专用 API 写入。
@@ -295,9 +297,9 @@ def normalize_config_value(key: str, value: Any) -> Any:
 
 
 def validate_config_setting(key: str, value: Any) -> Any:
-    """API 通用配置写入口的校验（任务执行顺序走专用接口）。"""
-    if key == "任务执行顺序":
-        raise ValueError("任务执行顺序只能通过专用排序接口写入")
+    """API 通用配置写入口的校验（任务预设队列走专用接口）。"""
+    if key == "任务预设队列":
+        raise ValueError("任务预设队列只能通过专用预设队列接口写入")
     return normalize_config_value(key, value)
 
 

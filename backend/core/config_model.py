@@ -198,8 +198,70 @@ class Config:
                 "任务": {}
             }
 
+    def _migrate_legacy_preset_queue(self, user_config: Dict[str, Any],
+                                     default_config: Dict[str, Any]) -> Dict[str, Any]:
+        """把旧临时预设的「任务执行顺序 + 是否启用」一次性迁移为「任务预设队列」。
+
+        旧有效顺序 = 旧任务执行顺序中仍启用的任务（去重，保持原顺序）
+                     + 其余启用任务（基础优先级升序、任务名升序）。
+        已有 `任务预设队列` 键（即使是空列表）时不迁移，避免覆盖用户主动清空的队列。
+        """
+        if not isinstance(user_config, dict):
+            return user_config
+        if user_config.get("配置类型") != "临时":
+            return user_config
+        if "任务预设队列" in user_config:
+            return user_config
+        default_tasks = default_config.get("任务", {}) or {}
+        user_tasks = user_config.get("任务", {}) or {}
+        if not isinstance(default_tasks, dict):
+            default_tasks = {}
+        if not isinstance(user_tasks, dict):
+            user_tasks = {}
+
+        def _info(name: str) -> Dict[str, Any]:
+            info = copy.deepcopy(default_tasks.get(name) or {})
+            if not isinstance(info, dict):
+                info = {}
+            raw = user_tasks.get(name)
+            if isinstance(raw, dict):
+                for key in ("是否启用", "基础优先级"):
+                    if key in raw:
+                        info[key] = raw[key]
+            return info
+
+        all_names = list(default_tasks.keys())
+        all_names.extend(name for name in user_tasks if name not in default_tasks)
+        enabled = [name for name in all_names if bool(_info(name).get("是否启用", False))]
+
+        def _priority_key(name: str) -> tuple:
+            try:
+                priority = int(_info(name).get("基础优先级") or 0)
+            except (TypeError, ValueError):
+                priority = 0
+            return priority, name
+
+        old_order = user_config.get("任务执行顺序", [])
+        if not isinstance(old_order, (list, tuple)):
+            old_order = []
+        ordered: list[str] = []
+        for name in old_order:
+            name = str(name)
+            if name in enabled and name not in ordered:
+                ordered.append(name)
+        ordered.extend(name for name in sorted(enabled, key=_priority_key)
+                       if name not in ordered)
+
+        migrated = copy.deepcopy(user_config)
+        migrated["任务预设队列"] = ordered
+        self.logger.info(
+            "已将旧「任务执行顺序/是否启用」迁移为「任务预设队列」: %s",
+            " -> ".join(ordered) or "空")
+        return migrated
+
     def _merge_v3_configs(self, user_config: Dict[str, Any], default_config: Dict[str, Any]) -> Dict[str, Any]:
         """递归合并V3配置：用户配置覆盖默认配置，缺失项用默认配置补充"""
+        user_config = self._migrate_legacy_preset_queue(user_config, default_config)
         merged = copy.deepcopy(default_config)
         # DefaultConfig 的新用户默认是明确雷电；V17/旧配置没有该键时保持
         # “自动按截图模式推断”，否则升级后会被默认值改成雷电而与 MuMu 截图冲突。
@@ -240,6 +302,12 @@ class Config:
 
                     default_tasks[task_name] = merged_task
 
+        # 任务预设队列：保持列表顺序与重复项，仅收敛掉明显非法元素
+        queue = merged.get("任务预设队列", [])
+        if not isinstance(queue, (list, tuple)):
+            queue = []
+        merged["任务预设队列"] = [item for item in queue
+                                 if isinstance(item, str) and item]
         return merged
 
     def load_and_merge_config(self):

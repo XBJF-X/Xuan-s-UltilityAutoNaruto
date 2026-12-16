@@ -149,8 +149,13 @@ class ActivationManager:
     # ---------------- 用户手动启用/禁用 ----------------
 
     def toggle(self, task_name: str, state: bool) -> None:
-        """切换启用/禁用（与原版 toggle_task_activation 一致）"""
+        """切换启用/禁用（与原版 toggle_task_activation 一致）。"""
         service = self.service
+        if getattr(service, "run_once", False):
+            self.logger.warning(
+                "[预设模式] 不支持单独启用/禁用任务 %s（执行只由任务预设队列决定）",
+                task_name)
+            return
         self.config.set_task_base_config(task_name, "是否启用", state)
         if state:
             # v0.18：用户手动重新启用 → 清除"本次运行内已关闭"的条幅，恢复正常调度
@@ -178,6 +183,15 @@ class ActivationManager:
     # ---------------- 待激活登记与调度（阶段 4.4b） ----------------
 
     def on_task_activate_request(self, task_name: str, next_execute_time=None) -> None:
+        """其他任务请求激活指定任务（预设模式一律忽略，只按队列执行）。"""
+        if getattr(self.service, "run_once", False):
+            self.logger.info(
+                "[预设模式] 忽略跨任务激活请求: %s（仅按任务预设队列顺序执行）",
+                task_name)
+            return
+        return self._on_task_activate_request_impl(task_name, next_execute_time)
+
+    def _on_task_activate_request_impl(self, task_name: str, next_execute_time=None) -> None:
         """其他任务请求激活指定任务。
 
         两种方式（由 next_execute_time 区分）：
@@ -201,6 +215,11 @@ class ActivationManager:
 
     def schedule_task_activation(self, task_name: str, next_execute_time) -> None:
         """指定被激活任务的下次执行时间（不登记立即执行，当前任务无需停留等待）。"""
+        if getattr(self.service, "run_once", False):
+            self.logger.info(
+                "[预设模式] 忽略延迟激活请求: %s（预设不写入/不依赖下次执行时间）",
+                task_name)
+            return
         service = self.service
         if next_execute_time.tzinfo is None:
             next_execute_time = next_execute_time.replace(
@@ -234,6 +253,13 @@ class ActivationManager:
         """
         service = self.service
         activated: set[str] = set()
+        if getattr(service, "run_once", False):
+            if self.pending_activate_tasks:
+                self.logger.info(
+                    "[预设模式] 忽略 %d 个跨任务待激活登记（仅按队列顺序执行）",
+                    len(self.pending_activate_tasks))
+                self.pending_activate_tasks.clear()
+            return activated
         if not self.pending_activate_tasks:
             return activated
         pending = list(self.pending_activate_tasks)

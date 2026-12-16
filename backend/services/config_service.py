@@ -94,6 +94,7 @@ class ConfigService:
                         "username": cfg.get_config("用户名", item.stem),
                         "path": str(item),
                         "config_type": cfg.config_type,
+                        "preset_queue_count": self._preset_queue_count(cfg),
                         "load_state": getattr(
                             getattr(cfg, "load_state", None), "value", "ok"),
                         "load_error": str(getattr(cfg, "load_error", "") or ""),
@@ -213,6 +214,7 @@ class ConfigService:
             "setting_dics": setting_dics,
             "tasks": cfg.tasks,
             "username": cfg.get_config("用户名", config_id),
+            "preset_queue": self.get_preset_queue(config_id) or [],
         }
 
     def get_task_schema(self) -> dict:
@@ -226,9 +228,9 @@ class ConfigService:
         cfg = self.get_config(config_id)
         if not cfg:
             return False
-        # 任务执行顺序只能走专用 task-order 接口（且仅临时预设可写），
+        # 任务预设队列只能走专用 /preset-queue 接口（且仅临时预设可写），
         # 防止通用设置接口把它当成普通配置项写入。
-        if key == "任务执行顺序":
+        if key == "任务预设队列":
             return False
         from backend.core.config_schema import validate_config_setting
         try:
@@ -275,8 +277,10 @@ class ConfigService:
         config_data["用户名"] = username
         config_data["配置类型"] = config_type
         if config_type == "临时":
-            # 任务预设：默认所有任务不启用、执行顺序为空，由前端勾选并拖拽排序后写入
-            config_data["任务执行顺序"] = []
+            # 任务预设：执行顺序只用「任务预设队列」，新配置默认空队列；
+            # 旧「任务执行顺序」已移除，是否启用也不再控制预设执行。
+            config_data["任务预设队列"] = []
+            config_data.pop("任务执行顺序", None)
             for task in config_data.get("任务", {}).values():
                 task["是否启用"] = False
         with open(cfg_path, "w", encoding="utf-8") as f:
@@ -328,23 +332,64 @@ class ConfigService:
         self._instances[new_id].logger.info(f"已复制配置 {config_id} → {new_id}")
         return new_id
 
-    def set_task_order(self, config_id: str, ordered_task_names: list[str]) -> bool:
-        """按顺序保存任务执行顺序（仅临时预设；账号配置不允许改）。"""
+    @staticmethod
+    def _preset_queue_count(cfg: Config) -> int:
+        if getattr(cfg, "config_type", "持久") != "临时":
+            return 0
+        queue = cfg.get_config("任务预设队列", []) or []
+        return len(queue) if isinstance(queue, (list, tuple)) else 0
+
+    def get_preset_queue(self, config_id: str) -> Optional[list[str]]:
+        """读取任务预设队列（原始顺序与重复项，不做去重/排序）。"""
         cfg = self.get_config(config_id)
-        if not cfg or cfg.config_type != "临时":
+        if not cfg:
+            return None
+        queue = cfg.get_config("任务预设队列", []) or []
+        if not isinstance(queue, (list, tuple)):
+            return []
+        return [str(item) for item in queue if isinstance(item, str)]
+
+    @staticmethod
+    def validate_preset_queue(cfg: Config, queue: Any) -> list[str]:
+        """校验任务预设队列：任务名列表，顺序保留、允许重复、允许空。
+
+        只接受配置中真实存在的任务名；``是否启用`` 与 ``是否临时`` 不参与校验，
+        预设执行只看队列。非法时抛 ValueError（API 转为 400）。
+        """
+        if not isinstance(queue, (list, tuple)):
+            raise ValueError("任务预设队列必须是任务名列表")
+        known = set((getattr(cfg, "tasks", None) or {}).keys())
+        result: list[str] = []
+        for item in queue:
+            if not isinstance(item, str) or not item:
+                raise ValueError("任务预设队列只能包含非空任务名字符串")
+            if item not in known:
+                raise ValueError(f"任务预设队列包含不存在的任务：{item}")
+            result.append(item)
+        return result
+
+    def set_preset_queue(self, config_id: str, queue: list[str]) -> bool:
+        """保存任务预设队列（仅临时预设；单次写当前配置，不重载所有配置）。
+
+        校验失败抛 ValueError；配置不存在/类型不符/写盘失败返回 False。
+        写盘失败时回滚内存队列，保证与磁盘一致。
+        """
+        cfg = self.get_config(config_id)
+        if not cfg:
             return False
-        # 只接受配置中真实启用过的任务名，顺序去重后保存；未列出的任务运行时按
-        # 基础优先级补到末尾，避免旧顺序/名称残留造成脏数据。
-        enabled = {name for name, info in cfg.tasks.items()
-                   if info.get("是否启用", False)}
-        order = []
-        for name in ordered_task_names or []:
-            name = str(name)
-            if name in enabled and name not in order:
-                order.append(name)
-        cfg.setting_dics["任务执行顺序"] = order
-        cfg.save_config_to_file()
-        cfg.logger.debug(f"已更新配置 {config_id} 的任务执行顺序: {order}")
+        if cfg.config_type != "临时":
+            raise ValueError("只有任务预设配置可以写入任务预设队列")
+        normalized = self.validate_preset_queue(cfg, queue)
+        had_key = "任务预设队列" in cfg.setting_dics
+        old_value = cfg.setting_dics.get("任务预设队列", [])
+        cfg.setting_dics["任务预设队列"] = normalized
+        if not cfg.save_config_to_file():
+            if had_key:
+                cfg.setting_dics["任务预设队列"] = old_value
+            else:
+                cfg.setting_dics.pop("任务预设队列", None)
+            return False
+        cfg.logger.debug(f"已更新配置 {config_id} 的任务预设队列: {normalized}")
         return True
 
     def validate_config(self, config_id: str) -> list[str] | None:

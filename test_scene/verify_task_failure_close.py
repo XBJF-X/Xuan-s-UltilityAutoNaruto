@@ -194,13 +194,19 @@ class SchedulerFailureTest(unittest.TestCase):
         self.assertEqual(self.svc._take_framework_stop_request(), "",
                          "任务级失败不得请求停止调度器")
 
-    def test_task_failure_preset_removes_from_pending(self):
+    def test_task_failure_preset_keeps_saved_queue(self):
+        """预设队列改造：失败不删保存队列；本轮由 PresetRunner 关闭任务名并跳过后续同名。"""
         self.svc.run_once = True
-        self.svc._preset_runner_instance = SimpleNamespace(pending_tasks=["A", "编号任务"])
+        self.svc._preset_runner_instance = SimpleNamespace(
+            pending_tasks=["A", "编号任务"], failed_names=set())
         failure = tf.build_failure(StepFailedError("x"))
         self.svc._handle_task_failure(_make_task(failure=failure))
-        self.assertEqual(self.svc.preset_runner.pending_tasks, ["A"],
-                         "临时预设：只从本次队列移除，不写预设文件")
+        self.assertEqual(self.svc.preset_runner.pending_tasks,
+                         ["A", "编号任务"],
+                         "失败不直接从保存/当前队列删除；下一轮仍会重试")
+        alerts = self.svc.task_failure_store.snapshot()
+        self.assertEqual(alerts[0]["scope"], "task")
+        self.assertEqual(alerts[0]["task_name"], "编号任务")
 
     def test_framework_failure_requests_stop_and_notifies(self):
         failure = tf.build_failure(TransitionFailedError("无 忍界指引 → 丰饶之间 的路径"))

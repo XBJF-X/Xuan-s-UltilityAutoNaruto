@@ -83,9 +83,15 @@ ACCOUNT_ACTIONS = [
     ("open_log", "日志打包…", "FolderOpenOutlined"),
 ]
 
-#: 右键菜单（任务预设模式）
+#: 右键菜单（任务预设模式）：按队列执行一次 + 暂停 + 模拟器/火影/一键启动 + 预约
 PRESET_ACTIONS = [
-    ("run_once", "执行一次", "PlayArrowOutlined"),
+    ("start", "执行一次", "PlayArrowOutlined"),
+    ("pause", "暂停执行", "PauseOutlined"),
+    (None, None, None),
+    ("emu_start", "启动模拟器", "RestartAltOutlined"),
+    ("emu_stop", "关闭模拟器", "CloseOutlined"),
+    ("game_start", "启动火影", "OpenInNewOutlined"),
+    ("launch_chain", "一键启动（模拟器+火影+执行预设）", "SystemUpdateOutlined"),
     ("schedule_start", "预约启动…", "RefreshOutlined"),
     (None, None, None),
     ("copy", "复制预设", "ContentCopyOutlined"),
@@ -108,6 +114,10 @@ class CardData:
     subtitle: str = ""              # 额外一行（如"12 个任务"）
     current_task: str = ""          # 正在执行的任务名（运行中优先显示它）
     tags: list[str] = field(default_factory=list)
+    #: 任务数（预设队列总数；放在进度区显示）与失败标签（卡片失败状态/标签）
+    task_count: int = 0
+    failed_count: int = 0
+    failed_label: str = ""
 
 
 def _cover_path(rect: QRectF, radius: float = 0.0) -> QPainterPath:
@@ -240,20 +250,93 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), text)
         painter.restore()
 
-    # ---- 底部信息行：只保留用户名（用户要求：卡片下方就这一行，不要进度数字）----
+    # ---- 失败标签（封面右上角，运行中失败也能看到；不占模式标识）----
+    if data.failed_count > 0 or data.failed_label:
+        fail_text = "失败"
+        if data.failed_count > 1:
+            fail_text = f"失败 {data.failed_count}"
+        elif data.failed_label:
+            label = data.failed_label
+            fail_text = "失败" if len(label) > 6 else f"失败·{label}"
+        fail_font = QFont(painter.font())
+        fail_font.setPixelSize(px(11))
+        fail_font.setBold(True)
+        fm = QFontMetrics(fail_font)
+        fail_text = fm.elidedText(fail_text, Qt.TextElideMode.ElideRight, px(110))
+        fw = fm.horizontalAdvance(fail_text) + px(16)
+        fh = px(20)
+        fail_rect = QRectF(cover_rect.right() - fw - px(8), cover_rect.top() + px(8), fw, fh)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["danger"]))
+        painter.drawRoundedRect(fail_rect, fh / 2, fh / 2)
+        painter.setFont(fail_font)
+        painter.setPen(QPen(QColor(COLORS["on_primary"])))
+        painter.drawText(fail_rect, int(Qt.AlignmentFlag.AlignCenter), fail_text)
+        painter.restore()
+
+    # ---- 底部信息行：用户名 +（进度/任务数）----
     row_y = rect.top() + COVER_H + px(8)
     row_h = px(18)
     name_font = QFont(painter.font())
     name_font.setPixelSize(px(15))
     name_font.setBold(True)
+    progress = str(data.progress or "").strip()
+    if not progress and data.task_count > 0:
+        progress = f"共 {data.task_count} 个任务"
+    progress_w = 0
+    progress_font = QFont(painter.font())
+    progress_font.setPixelSize(px(12))
+    progress_font.setBold(False)
+    progress_metrics = QFontMetrics(progress_font)
+    if progress:
+        shown_progress = progress_metrics.elidedText(
+            progress, Qt.TextElideMode.ElideRight, int(width * 0.58))
+        progress_w = progress_metrics.horizontalAdvance(shown_progress)
+        painter.setFont(progress_font)
+        painter.setPen(QPen(QColor(COLORS["danger"]
+                                   if data.failed_count > 0 else COLORS["text_tertiary"])))
+        painter.drawText(
+            QRect(left + width - progress_w, row_y, progress_w, row_h),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            shown_progress)
+    else:
+        shown_progress = ""
 
     painter.setFont(name_font)
     painter.setPen(QPen(QColor(COLORS["text"])))
-    name_rect = QRect(left, row_y, width, row_h)
+    name_w = max(px(30), width - (progress_w + px(8) if progress_w else 0))
+    name_rect = QRect(left, row_y, name_w, row_h)
     painter.drawText(name_rect,
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                      QFontMetrics(name_font).elidedText(
                          data.name, Qt.TextElideMode.ElideRight, name_rect.width()))
+
+    # 执行进度细条（仅进度形如 a/b 时绘制；预设空闲时只有"共 N 个任务"）
+    frac = None
+    if "/" in shown_progress:
+        head, _, tail = shown_progress.partition("/")
+        try:
+            a, b = int(head.strip()), int(tail.split()[0])
+            if b > 0:
+                frac = max(0.0, min(1.0, a / b))
+        except (TypeError, ValueError):
+            frac = None
+    if frac is not None:
+        bar_y = rect.bottom() - px(6)
+        bar_rect = QRect(left, bar_y, width, px(3))
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["surface_alt"]))
+        painter.drawRoundedRect(QRectF(bar_rect), 1.5, 1.5)
+        if frac > 0:
+            painter.setBrush(QColor(COLORS["danger"] if data.failed_count > 0
+                                    else COLORS["primary"]))
+            painter.drawRoundedRect(
+                QRectF(bar_rect.left(), bar_rect.top(),
+                       max(2.0, bar_rect.width() * frac), bar_rect.height()),
+                1.5, 1.5)
+        painter.restore()
     painter.restore()
 
 
@@ -272,6 +355,6 @@ def make_demo_cards() -> list[CardData]:
         CardData("Config_3", "小号A", "account", "idle", "3/14", "05:01"),
         CardData("Config_4", "小号B", "account", "error", "", ""),
         CardData("Config_5", "MuMu主号", "account", "starting", "0/14", ""),
-        CardData("Preset_1", "每日一条龙", "preset", "idle", "", "",
-                 subtitle="12 个任务"),
+        CardData("Preset_1", "每日一条龙", "preset", "idle",
+                 "共 12 个任务", "", subtitle="12 个任务", task_count=12),
     ]

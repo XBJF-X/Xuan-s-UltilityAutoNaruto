@@ -46,7 +46,13 @@ class CardModel(QAbstractListModel):
         if role == Qt.ItemDataRole.DisplayRole:
             return card.name
         if role == Qt.ItemDataRole.ToolTipRole:
-            return f"{card.name}（{card.id}）"
+            text = f"{card.name}（{card.id}）"
+            if card.failed_count > 0 or card.failed_label:
+                label = card.failed_label or "任务失败"
+                text += f" · 失败：{label}"
+                if card.failed_count > 1:
+                    text += f"（{card.failed_count} 项）"
+            return text
         return None
 
     # ---- 写入 ----
@@ -380,5 +386,15 @@ def cards_from_configs(configs: list[dict]) -> list[CardData]:
         if not cfg_id:
             continue
         kind = "preset" if str(cfg.get("config_type") or "") == "临时" else "account"
-        cards.append(CardData(cfg_id, str(cfg.get("username") or cfg_id), kind))
+        count = 0
+        try:
+            count = max(0, int(cfg.get("preset_queue_count") or 0))
+        except (TypeError, ValueError):
+            count = 0
+        card = CardData(
+            cfg_id, str(cfg.get("username") or cfg_id), kind,
+            task_count=count if kind == "preset" else 0,
+            progress=(f"共 {count} 个任务" if kind == "preset" else ""),
+        )
+        cards.append(card)
     return cards

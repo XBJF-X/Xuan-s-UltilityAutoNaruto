@@ -51,6 +51,7 @@ class ActivationEndpointTest(unittest.TestCase):
         writes = self.writes
 
         class _FakeConfig:
+            config_type = "持久"
             def set_task_base_config(self, task_name, key, value):
                 writes[(task_name, key)] = value
 

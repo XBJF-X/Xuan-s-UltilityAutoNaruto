@@ -29,8 +29,8 @@ from PySide6.QtWidgets import (
 
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
+from ui.widgets.alerts import TaskAlertBanner, alert_map
 from ui.widgets.cards import STATE_BADGE, CardData, badge_for
-from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.switch import LineSwitch
@@ -63,6 +63,8 @@ class DetailPage(QWidget):
     task_params_saved = Signal(str, str, list)
     #: 键位配置预检失败（原因）→ app 弹 toast
     keymap_failed = Signal(str)
+    #: 失败条幅点击「关闭」：(config_id, alert_key)
+    alert_dismissed = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -70,6 +72,7 @@ class DetailPage(QWidget):
         self._all_tasks: list[TaskRow] = []
         self._current_group: str | None = None
         self._switches: dict[str, LineSwitch] = {}
+        self._alerts: list[dict] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(14), px(10), px(14), px(12))
@@ -121,6 +124,11 @@ class DetailPage(QWidget):
         head.addWidget(self.btn_config)
         root.addLayout(head)
 
+        # 失败条幅（账号配置 / 任务预设共用；失败原因来自后端 alerts）
+        self.alert_banner = TaskAlertBanner(self)
+        self.alert_banner.dismiss_requested.connect(self._on_alert_dismiss)
+        root.addWidget(self.alert_banner)
+
         # 兼容旧接口（app.py 会 set_connection 更新"实时/离线"提示）
         self.log_hint = QLabel("")
         self.log_hint.setVisible(False)
@@ -142,10 +150,6 @@ class DetailPage(QWidget):
         left_title.setProperty("role", "panel_title")
         left_head.addWidget(left_title)
         left_head.addStretch(1)
-        self.show_disabled = CheckMark("显示禁用")
-        self.show_disabled.setToolTip("任务树与任务队列是否显示已禁用的任务")
-        self.show_disabled.toggled.connect(self._on_show_disabled)
-        left_head.addWidget(self.show_disabled)
         left_layout.addLayout(left_head)
 
         self.tree = QTreeWidget()
@@ -296,7 +300,8 @@ class DetailPage(QWidget):
         - 变了 → 才重建树（并保留滚动位置）。
         """
         def _tree_sig(items: list[TaskRow]):
-            return tuple(sorted((r.name, r.group, bool(r.enabled)) for r in items))
+            return tuple(sorted((r.name, r.group, bool(r.enabled), bool(r.failed),
+                                 r.failure_label) for r in items))
 
         old_sig = _tree_sig(self._all_tasks)
         self._all_tasks = list(rows)
@@ -398,7 +403,6 @@ class DetailPage(QWidget):
             old_expanded[item.data(0, Qt.ItemDataRole.UserRole)] = item.isExpanded()
         self.tree.clear()
         self._switches.clear()
-        show_disabled = self.show_disabled.isChecked()
         group_font = QFont(self.font())
         group_font.setPixelSize(px(15))
         group_font.setBold(True)
@@ -413,17 +417,23 @@ class DetailPage(QWidget):
                                          if kv[0] in self.GROUP_ORDER
                                          else len(self.GROUP_ORDER)))
         for group, rows in ordered:
-            visible = [r for r in rows if show_disabled or r.enabled]
+            # 两种模式都显示全部任务（含禁用）；不再提供「显示禁用」开关
             item = QTreeWidgetItem([f"{group} ({len(rows)})"])
             item.setData(0, Qt.ItemDataRole.UserRole, group)
             item.setFont(0, group_font)
             item.setSizeHint(0, QSize(0, px(32)))
-            for row in visible:
+            for row in rows:
                 child = QTreeWidgetItem([row.name])
                 child.setData(0, Qt.ItemDataRole.UserRole, ("task", row.name))
                 child.setFont(0, child_font)
                 child.setSizeHint(0, QSize(0, px(34)))       # 子项上下间距加大
-                if not row.enabled:
+                if row.failed:
+                    child.setForeground(0, QColor(COLORS["danger"]))
+                    tip = f"{row.name}：{row.failure_label or '失败'}"
+                    if row.failure_reason:
+                        tip += f" — {row.failure_reason}"
+                    child.setToolTip(0, tip)
+                elif not row.enabled:
                     child.setForeground(0, QColor(COLORS["text_tertiary"]))
                 item.addChild(child)
                 switch = LineSwitch()
@@ -434,7 +444,15 @@ class DetailPage(QWidget):
                 holder = QWidget()
                 holder_layout = QHBoxLayout(holder)
                 holder_layout.setContentsMargins(0, 0, px(4), 0)
+                holder_layout.setSpacing(px(4))
                 holder_layout.addStretch(1)
+                if row.failed:
+                    badge = QLabel(row.failure_label or "失败")
+                    badge.setStyleSheet(
+                        f"color: {COLORS['danger']}; background: {COLORS['danger_bg']}; "
+                        f"border-radius: 7px; padding: 1px 6px; font-size: {px(10)}px;")
+                    badge.setToolTip(row.failure_reason or row.failure_label)
+                    holder_layout.addWidget(badge)
                 holder_layout.addWidget(switch)
                 self.tree.setItemWidget(child, 0, holder)
                 self._switches[row.name] = switch
@@ -454,26 +472,56 @@ class DetailPage(QWidget):
             item.setExpanded(not item.isExpanded())
 
     def _on_tree_toggle(self, name: str, enabled: bool) -> None:
+        had_failure = False
         for row in self._all_tasks:
             if row.name == name:
+                had_failure = row.failed
                 row.enabled = enabled
                 row.status = "waiting" if enabled else "disabled"
+                if enabled:
+                    row.failed = False
+                    row.failure_label = ""
+                    row.failure_reason = ""
                 break
+        if had_failure:
+            self._rebuild_tree()
         self.filter_group(self._current_group)
         if self.card is not None:
             self.toggle_task.emit(self.card.id, name, enabled)
 
-    def _on_show_disabled(self, _checked: bool) -> None:
-        self._rebuild_tree()
-        self.filter_group(self._current_group)
+    # ---------------------------------------------------------------- 失败条幅/标签
+    def set_alerts(self, alerts: list[dict] | None) -> None:
+        """更新失败条幅与任务树/队列失败标签（两模式共用；不因旧缓存回退丢失）。"""
+        self._alerts = [dict(a) for a in (alerts or []) if isinstance(a, dict)]
+        self.alert_banner.set_alerts(self._alerts)
+        amap = alert_map(self._alerts)
+        changed = False
+        for row in self._all_tasks:
+            alert = amap.get(row.name)
+            if not alert:
+                continue
+            label = str(alert.get("label") or "失败")
+            reason = str(alert.get("reason") or "")
+            if (not row.failed or row.status != "failed"
+                    or row.failure_label != label or row.failure_reason != reason):
+                row.failed = True
+                row.status = "failed"
+                row.failure_label = label
+                row.failure_reason = reason
+                changed = True
+        if changed:
+            self._rebuild_tree()
+            self.filter_group(self._current_group)
+
+    def _on_alert_dismiss(self, key: str) -> None:
+        if self.card is not None:
+            self.alert_dismissed.emit(self.card.id, str(key))
 
     def filter_group(self, group: str | None) -> None:
-        """队列只显示**已启用**任务（是否包含禁用由"显示禁用"决定）。"""
+        """账号模式任务队列：显示当前分组内**已启用**任务（任务树始终显示全部任务）。"""
         self._current_group = group
-        show_disabled = self.show_disabled.isChecked()
         rows = [r for r in self._all_tasks
-                if (group is None or r.group == group)
-                and (show_disabled or r.enabled)]
+                if (group is None or r.group == group) and r.enabled]
         rows = sort_task_rows(rows)
         if rows != self.task_model.rows():
             selected = self.current_task_name()
