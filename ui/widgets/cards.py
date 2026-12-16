@@ -275,15 +275,13 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.drawText(fail_rect, int(Qt.AlignmentFlag.AlignCenter), fail_text)
         painter.restore()
 
-    # ---- 底部信息行：用户名 +（进度/任务数）----
+    # ---- 底部信息行：用户名 +（仅任务预设卡片显示进度/任务数）----
     row_y = rect.top() + COVER_H + px(8)
     row_h = px(18)
     name_font = QFont(painter.font())
     name_font.setPixelSize(px(15))
     name_font.setBold(True)
-    progress = str(data.progress or "").strip()
-    if not progress and data.task_count > 0:
-        progress = f"共 {data.task_count} 个任务"
+    progress = card_progress_text(data)
     progress_w = 0
     progress_font = QFont(painter.font())
     progress_font.setPixelSize(px(12))
@@ -338,6 +336,20 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                 1.5, 1.5)
         painter.restore()
     painter.restore()
+
+
+def card_progress_text(data: CardData) -> str:
+    """首页卡片右下角进度文本：**仅任务预设卡片**显示。
+
+    账号配置卡片保持原样：不绘制进度条，也不显示「启用任务数/所有任务数」；
+    即便 ``CardData.progress`` 仍由状态同步保留，也只在预设卡片上渲染。
+    """
+    if data.kind != "preset":
+        return ""
+    progress = str(data.progress or "").strip()
+    if not progress and data.task_count > 0:
+        progress = f"共 {data.task_count} 个任务"
+    return progress
 
 
 def card_center() -> QPointF:

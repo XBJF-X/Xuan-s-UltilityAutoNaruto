@@ -490,6 +490,47 @@ class PresetCardsAndAppTest(unittest.TestCase):
             painter.end()
         self.assertFalse(pm.isNull())
 
+    def test_only_preset_cards_show_progress_and_task_count(self):
+        """账号配置首页卡片保持原样：不画进度条/启用任务数；预设卡片正常显示。"""
+        from PySide6.QtGui import QPainter, QPixmap
+        from ui.widgets.cards import (
+            CARD_H, CARD_W, CardData, card_progress_text, draw_card,
+        )
+        account = CardData("Config_1", "账号", "account", "running",
+                           "3/14", "", task_count=14)
+        account_plain = CardData("Config_1", "账号", "account", "running",
+                                 "", "", task_count=0)
+        self.assertEqual(card_progress_text(account), "",
+                         "账号卡片不得输出启用任务数/所有任务数或进度文本")
+        self.assertEqual(card_progress_text(account_plain), "")
+        preset_running = CardData("Preset_1", "预设", "preset", "running",
+                                  "2/4", "", task_count=4)
+        preset_idle = CardData("Preset_2", "预设2", "preset", "idle",
+                               "", "", task_count=3)
+        self.assertEqual(card_progress_text(preset_running), "2/4")
+        self.assertEqual(card_progress_text(preset_idle), "共 3 个任务")
+
+        def _render(card):
+            pm = QPixmap(CARD_W, CARD_H)
+            pm.fill()
+            painter = QPainter(pm)
+            try:
+                draw_card(painter, pm.rect(), card)
+            finally:
+                painter.end()
+            return pm.toImage()
+
+        # 账号卡片：带/不带 progress/task_count 绘制结果必须完全一致（不绘制进度）
+        self.assertEqual(_render(account), _render(account_plain),
+                         "账号配置卡片不应因 progress/task_count 改变绘制结果")
+        # 预设卡片：运行进度/空闲任务组必须参与绘制
+        self.assertNotEqual(_render(preset_running),
+                            _render(CardData("Preset_1", "预设", "preset",
+                                             "running", "", "")))
+        self.assertNotEqual(_render(preset_idle),
+                            _render(CardData("Preset_2", "预设2", "preset",
+                                             "idle", "", "")))
+
     def test_pause_card_action_stops_preset_scheduler(self):
         from ui.app import MainWindow
         window = MainWindow(demo=True)
