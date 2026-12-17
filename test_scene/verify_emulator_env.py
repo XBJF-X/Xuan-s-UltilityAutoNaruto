@@ -15,11 +15,12 @@
 6. 用户可见文案未被这次重构改变（抽样断言）。
 """
 import logging
-import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -175,6 +176,192 @@ class CallSiteBehaviorTest(unittest.TestCase):
     def test_precheck_ok_for_non_emulator_mode(self):
         from backend.api.scheduler import _precheck_screenshot_path
         self.assertEqual(_precheck_screenshot_path(self._FakeCfg({"截图模式": 2})), [])
+
+
+class MuMuManagerCliTest(unittest.TestCase):
+    """MuMuManager 6.x `control` 语法 + 旧版顶层动作回退（2026-12-17 反馈）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.manager = Path(self.tmp.name) / "MuMuManager.exe"
+        self.manager.write_bytes(b"")
+
+    def _run(self, action="shutdown", index=3):
+        return env.run_mumu_manager_action(self.manager, action, index,
+                                           timeout=5)
+
+    def test_commands_prefer_control_then_legacy(self):
+        cmds = env.build_mumu_control_commands(self.manager, "shutdown", 3)
+        self.assertEqual(cmds[0][1:], ["control", "-v", "3", "shutdown"])
+        self.assertEqual(cmds[1][1:], ["shutdown", "-v", "3"])
+
+    def test_new_control_success_parses_json(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(
+                returncode=0, stdout='{"errcode": 0, "errmsg": ""}', stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run()
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1:], ["control", "-v", "3", "shutdown"])
+
+    def test_new_control_json_error_is_reported_without_fallback(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(
+                returncode=-200,
+                stdout='{"errcode": -200, "errmsg": "player index not found"}',
+                stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run()
+        self.assertFalse(ok)
+        self.assertIn("player index not found", detail)
+        self.assertIn("-200", detail)
+        self.assertEqual(len(calls), 1, "已识别新版 JSON 结果时不得回退旧语法")
+
+    def test_old_manager_falls_back_to_top_level_action(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[1] == "control":
+                return SimpleNamespace(
+                    returncode=-1,
+                    stdout="\nOVERVIEW: A utility for control mumu player.\n"
+                           "USAGE: <subcommand>\n",
+                    stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run(action="launch")
+        self.assertTrue(ok, detail)
+        self.assertEqual([c[1:] for c in calls], [
+            ["control", "-v", "3", "launch"],
+            ["launch", "-v", "3"],
+        ])
+
+    def test_help_output_with_zero_returncode_still_falls_back(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[1] == "control":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="OVERVIEW: A utility\nUSAGE: <subcommand>\n",
+                    stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run(action="launch")
+        self.assertTrue(ok, detail)
+        self.assertEqual([c[1:] for c in calls], [
+            ["control", "-v", "3", "launch"], ["launch", "-v", "3"]],
+            "帮助页即使返回 0 也不能当作启动成功")
+
+    def test_help_only_failure_is_readable_not_help_tail(self):
+        def fake(cmd, **kwargs):
+            return SimpleNamespace(
+                returncode=-1,
+                stdout="OVERVIEW: A utility\nUSAGE: <subcommand>\n"
+                       "  main                               Control main application.\n",
+                stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run()
+        self.assertFalse(ok)
+        self.assertIn("不支持当前命令", detail)
+        self.assertNotIn("Control main application", detail)
+
+    def test_concrete_error_preferred_over_fallback_help(self):
+        calls = []
+
+        def fake(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[1] == "control":
+                return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            return SimpleNamespace(returncode=-1, stdout="OVERVIEW:\nUSAGE:\n",
+                                   stderr="")
+
+        with mock.patch.object(env.subprocess, "run", side_effect=fake):
+            ok, detail = self._run()
+        self.assertFalse(ok)
+        self.assertEqual(detail, "boom")
+        self.assertEqual(len(calls), 2)
+
+    def test_timeout_and_missing_manager(self):
+        def timeout(cmd, **kwargs):
+            raise env.subprocess.TimeoutExpired(cmd, 5)
+
+        with mock.patch.object(env.subprocess, "run", side_effect=timeout):
+            ok, detail = self._run()
+        self.assertFalse(ok)
+        self.assertIn("超时", detail)
+        ok, detail = env.run_mumu_manager_action("", "shutdown", 3)
+        self.assertFalse(ok)
+        self.assertIn("未找到", detail)
+
+
+class MuMuLegacyScreenControlTest(unittest.TestCase):
+    """旧 Device/Screen 路径的 MuMu `_manager_cmd` 也使用统一 CLI 封装。"""
+
+    class _Cfg:
+        def __init__(self, values):
+            self.values = values
+
+        def get_config(self, key, default=None):
+            return self.values.get(key, default)
+
+    def _screen(self, root, index=3):
+        from _factories import bare_new
+        from backend.core.legacy.Screen.MuMu import MuMu
+
+        screen = bare_new(MuMu)
+        screen.config = self._Cfg({"MuMu安装路径": str(root),
+                                   "MuMu实例索引": index})
+        screen.logger = SimpleNamespace(
+            info=lambda *a, **k: None, warning=lambda *a, **k: None,
+            error=lambda *a, **k: None, debug=lambda *a, **k: None)
+        screen.mumu_handle = 0
+        screen.inited = False
+        screen.disconnect_func = lambda _h: None
+        return screen
+
+    def test_manager_cmd_uses_control_and_returns_false_on_json_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nx_main").mkdir()
+            (root / "nx_main" / "MuMuManager.exe").write_bytes(b"")
+            screen = self._screen(root, index=3)
+            calls = []
+
+            def fake(cmd, **kwargs):
+                calls.append(list(cmd))
+                return SimpleNamespace(
+                    returncode=-200,
+                    stdout='{"errcode": -200, "errmsg": "player index not found"}',
+                    stderr="")
+
+            with mock.patch.object(env.subprocess, "run", side_effect=fake):
+                self.assertFalse(screen._manager_cmd("shutdown"))
+            self.assertEqual(calls[0][1:], ["control", "-v", "3", "shutdown"])
+
+            def fake_ok(cmd, **kwargs):
+                calls.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(env.subprocess, "run", side_effect=fake_ok):
+                self.assertTrue(screen._manager_cmd("launch"))
+            self.assertEqual(calls[-1][1:], ["control", "-v", "3", "launch"])
 
 
 if __name__ == "__main__":

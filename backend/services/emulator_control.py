@@ -13,7 +13,8 @@
 命令形态（与 ``Screen/LD.py`` / ``Screen/MuMu.py`` 里既有实现一致）：
 
 * 雷电：``ldconsole.exe launch|quit --index <n>``
-* MuMu：``MuMuManager.exe launch|shutdown -v <n>``
+* MuMu：``MuMuManager.exe control -v <n> launch|shutdown``（6.x 新语法；旧版
+  ``launch|shutdown -v <n>`` 由 ``emulator_env.run_mumu_manager_action`` 自动回退）
 """
 
 from __future__ import annotations
@@ -25,7 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from backend.core.emulator_env import (
-    KIND_LD, KIND_MUMU, detect_emulator_kind, find_ld_console, find_mumu_manager,
+    KIND_LD, KIND_MUMU, build_mumu_control_commands, detect_emulator_kind,
+    find_ld_console, find_mumu_manager, run_mumu_manager_action,
 )
 from backend.runtime.adb_env import build_adb_command
 
@@ -96,16 +98,25 @@ class EmulatorController:
         return (f"{self.target.kind} 实例 {self.target.index} "
                 f"（{Path(self.target.exe).name}）")
 
-    def build_command(self, action: str) -> list[str]:
-        """拼命令（纯函数，便于离线断言）。action: ``start`` / ``stop``。"""
+    def build_commands(self, action: str) -> list[list[str]]:
+        """返回执行候选命令（MuMu 新版优先、旧版兜底；雷电只有一条）。"""
         actions = _ACTION.get(self.target.kind)
         if actions is None or self.target.exe is None:
             return []
         cli = actions[action]
-        argv = [str(self.target.exe), cli, "-v", str(self.target.index)]
-        if self.target.kind == KIND_LD:
-            argv = [str(self.target.exe), cli, "--index", str(self.target.index)]
-        return argv
+        if self.target.kind == KIND_MUMU:
+            return build_mumu_control_commands(
+                self.target.exe, cli, self.target.index)
+        return [[str(self.target.exe), cli, "--index", str(self.target.index)]]
+
+    def build_command(self, action: str) -> list[str]:
+        """拼首选命令（纯函数，便于离线断言）。action: ``start`` / ``stop``。
+
+        MuMu 首选新版 ``control -v <n> launch|shutdown``；旧版顶层动作由
+        ``build_commands`` 第二项/runtime 回退覆盖。
+        """
+        commands = self.build_commands(action)
+        return commands[0] if commands else []
 
     # ---------------------------------------------------------------- 执行
     def start(self, timeout: int = DEFAULT_START_TIMEOUT) -> tuple[bool, str]:
@@ -117,6 +128,15 @@ class EmulatorController:
     def _run(self, action: str, timeout: int) -> tuple[bool, str]:
         if not self.supported:
             return False, self.describe()
+        actions = _ACTION.get(self.target.kind) or {}
+        cli = actions.get(action, action)
+        if self.target.kind == KIND_MUMU:
+            ok, detail = run_mumu_manager_action(
+                self.target.exe, cli, self.target.index,
+                timeout=timeout, creationflags=_CREATE_NO_WINDOW)
+            if ok:
+                return True, f"{self.describe()} → {cli}"
+            return False, f"{Path(self.target.exe).name} {cli} 失败: {detail}"
         argv = self.build_command(action)
         try:
             done = subprocess.run(argv, capture_output=True, timeout=timeout,

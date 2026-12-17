@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -232,6 +233,119 @@ def probe_ld_instances(console: str | os.PathLike,
     return parse_ld_list2(_run([str(console), "list2"], timeout=timeout))
 
 
+# ===== MuMuManager 启停命令（2026-12-17：适配 MuMuManager 6.x control 语法） =====
+# 新版（6.8.8 实测）把 launch/shutdown 收进 `control` 子命令，且 -v 在子命令前：
+#   MuMuManager.exe control -v <index> launch|shutdown
+# 旧版是顶层动作：
+#   MuMuManager.exe launch|shutdown -v <index>
+# 旧写法在新版上会打印整页帮助并返回非 0（反馈现场返回码 -1，错误被截成帮助
+# 最后一行 "main Control main application."）。这里统一按“新版优先、旧版回退”，
+# 并把新版 JSON `{errcode, errmsg}` 解析成可读失败原因。
+MUMU_CONTROL_ACTIONS = ("launch", "shutdown")
+
+
+def build_mumu_control_commands(manager: str | os.PathLike,
+                                action: str, index: int) -> list[list[str]]:
+    """返回 MuMu 启动/关闭命令候选（新版 control 优先，旧版顶层动作兜底）。"""
+    exe = str(manager)
+    idx = str(index)
+    return [
+        [exe, "control", "-v", idx, action],
+        [exe, action, "-v", idx],
+    ]
+
+
+def _parse_mumu_control_json(output: str) -> Optional[tuple[int, str]]:
+    """解析新版 MuMuManager 动作输出 JSON（``errcode`` / ``errmsg``）。
+
+    返回 ``(errcode, errmsg)``；非 JSON 或无 errcode 字段返回 None。
+    """
+    text = str(output or "").strip().lstrip("\ufeff")
+    if not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "errcode" not in data:
+        return None
+    try:
+        code = int(data.get("errcode") or 0)
+    except (TypeError, ValueError):
+        code = -1
+    return code, str(data.get("errmsg") or "")
+
+
+def _is_mumu_help_output(stdout: str, stderr: str) -> bool:
+    """输出是否为 MuMuManager 的帮助/用法页（子命令不被识别）。"""
+    joined = f"{stdout or ''}\n{stderr or ''}"
+    return "OVERVIEW:" in joined or "USAGE:" in joined
+
+
+def _mumu_control_error_detail(stdout: str, stderr: str,
+                               returncode: int) -> str:
+    """从非 JSON 输出提取一行错误；整页帮助/用法输出给出可读提示。"""
+    if _is_mumu_help_output(stdout, stderr):
+        return "MuMuManager 不支持当前命令（版本不兼容或命令写法变化）"
+    text = str(stderr or "").strip() or str(stdout or "").strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        return lines[-1]
+    return f"退出码 {returncode}"
+
+
+def run_mumu_manager_action(manager: str | os.PathLike, action: str, index: int,
+                            *, timeout: int = 30,
+                            creationflags: int = 0) -> tuple[bool, str]:
+    """执行 MuMu 实例启动/关闭，兼容新旧 MuMuManager 并返回可读错误。
+
+    返回 ``(ok, detail)``：
+    - 成功时 ``detail=""``；
+    - 失败时 ``detail`` 为错误原因（不含 ``MuMuManager.exe <action> 失败:`` 前缀，
+      由调用方按各自界面拼装日志/接口文案）。
+
+    新旧回退规则：
+    - 新版命令返回 JSON ``errcode`` → 结果确定（0 成功，非 0 直接失败，不回退）；
+    - 新版命令返回非 0 且无 JSON（旧版不认识 ``control`` 时打印帮助/用法）→ 尝试
+      旧版顶层动作；
+    - 若两轮都失败，优先返回非“帮助/不支持”的具体错误，避免再次把帮助最后一行
+      当失败原因展示给用户。
+    """
+    if not manager:
+        return False, "未找到 MuMuManager.exe"
+    commands = build_mumu_control_commands(manager, action, index)
+    failures: list[str] = []
+    for argv in commands:
+        try:
+            done = subprocess.run(
+                argv, capture_output=True, timeout=timeout,
+                creationflags=creationflags,
+                encoding="utf-8", errors="ignore")
+        except subprocess.TimeoutExpired:
+            return False, f"超时（{timeout}s）"
+        except Exception as e:
+            return False, f"执行失败: {e}"
+        stdout = getattr(done, "stdout", "") or ""
+        stderr = getattr(done, "stderr", "") or ""
+        returncode = int(getattr(done, "returncode", 0) or 0)
+        parsed = _parse_mumu_control_json(stdout)
+        if parsed is not None:
+            errcode, errmsg = parsed
+            if errcode == 0:
+                return True, ""
+            reason = errmsg or "MuMuManager 返回错误"
+            return False, f"{reason}（errcode {errcode}）"
+        if returncode == 0 and not _is_mumu_help_output(stdout, stderr):
+            # 旧版成功可能无输出；新版成功由上面的 JSON 分支覆盖。
+            # 某些旧版对不认识的子命令可能打印帮助仍返回 0，需继续回退。
+            return True, ""
+        failures.append(_mumu_control_error_detail(stdout, stderr, returncode))
+    concrete = [item for item in failures
+                if "不支持当前命令" not in item]
+    return False, (concrete[-1] if concrete else
+                   (failures[-1] if failures else "MuMuManager 执行失败"))
+
+
 # ===== 模拟器类型（v0.18：卡死恢复按类型选择"关闭/启动实例"的实现） =====
 KIND_MUMU = "mumu"
 KIND_LD = "ld"
@@ -280,4 +394,6 @@ __all__ = [
     "find_ld_console", "missing_files", "check_mumu_files", "check_ld_files",
     "MumuInstanceInfo", "LdInstanceInfo", "parse_mumu_info", "parse_ld_list2",
     "probe_mumu_instance", "probe_ld_instances",
+    "MUMU_CONTROL_ACTIONS", "build_mumu_control_commands",
+    "run_mumu_manager_action",
 ]

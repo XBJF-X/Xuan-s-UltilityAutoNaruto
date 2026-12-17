@@ -3,7 +3,8 @@
 
 覆盖：
 1. `emulator_env.detect_emulator_kind`：显式配置优先、自动按截图模式推断、非法值兜底；
-2. MuMu：`stop_emulator` / `start_emulator` 用 MuMuManager + 实例索引，`restart` = stop→start；
+2. MuMu：`stop_emulator` / `start_emulator` 用 MuMuManager + 实例索引（新版
+   `control -v <n> launch|shutdown`，旧版顶层动作兜底），`restart` = stop→start；
 3. 雷电：同上，用 ldconsole quit/launch --index；
 4. 基类（其它模拟器）：`stop_emulator` / `start_emulator` 返回 False（恢复流程会降级到 adb 重启）；
 5. `ScreenManager` / `Device`：启停委托、`reconnect()` 顺序（先截图实例重建、再控制实例）、
@@ -117,14 +118,53 @@ class MuMuControlTest(unittest.TestCase):
     def test_stop_and_start_use_instance_index(self):
         self.assertTrue(self.screen.stop_emulator())
         self.assertTrue(self.screen.start_emulator())
-        self.assertEqual(self.commands[0], ["C:/mumu/MuMuManager.exe", "shutdown", "-v", "3"])
-        self.assertEqual(self.commands[1], ["C:/mumu/MuMuManager.exe", "launch", "-v", "3"])
+        self.assertEqual(self.commands[0], [
+            "C:/mumu/MuMuManager.exe", "control", "-v", "3", "shutdown"])
+        self.assertEqual(self.commands[1], [
+            "C:/mumu/MuMuManager.exe", "control", "-v", "3", "launch"])
 
     def test_restart_is_stop_then_start(self):
         with mock.patch("time.sleep", lambda _s: None):
             self.assertTrue(self.screen.restart_emulator())
-        actions = [cmd[1] for cmd in self.commands]
+        actions = [cmd[-1] for cmd in self.commands]
         self.assertEqual(actions, ["shutdown", "launch"])
+
+    def test_old_manager_falls_back_to_legacy_syntax(self):
+        """旧版 MuMuManager 不认 control：打印帮助/非 0 → 回退旧版顶层动作。"""
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[1] == "control":
+                return SimpleNamespace(
+                    returncode=-1,
+                    stdout="OVERVIEW: A utility for control mumu player.\n"
+                           "USAGE: <subcommand>\n",
+                    stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            self.assertTrue(self.screen.stop_emulator())
+            self.assertTrue(self.screen.start_emulator())
+        self.assertEqual([c[1:] for c in calls], [
+            ["control", "-v", "3", "shutdown"], ["shutdown", "-v", "3"],
+            ["control", "-v", "3", "launch"], ["launch", "-v", "3"],
+        ])
+
+    def test_new_cli_json_error_returns_false_without_fallback(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(
+                returncode=-200,
+                stdout='{"errcode": -200, "errmsg": "player index not found"}',
+                stderr="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            self.assertFalse(self.screen.stop_emulator())
+        self.assertEqual(len(calls), 1, "新版已识别 control 命令时不要回退旧语法")
+        self.assertEqual(calls[0][1:], ["control", "-v", "3", "shutdown"])
 
     def test_missing_manager_returns_false(self):
         with mock.patch.object(emulator_env, "find_mumu_manager", return_value=None):

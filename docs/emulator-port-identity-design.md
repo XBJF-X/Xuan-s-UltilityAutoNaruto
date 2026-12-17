@@ -134,6 +134,15 @@ backend/core/emulator_ports.py
 进程/监听端口映射比“配置串口在 adb 里”更可靠，因为它能回答
 **“这个 serial 到底是哪个实例的”**。
 
+> **MuMuManager 启停命令版本差异（2026-12-17 真机 6.8.8 验证）**：
+> 新版（6.8.8）把启动/关闭收进 `control` 子命令，且 `-v` 位于动作前：
+> `MuMuManager.exe control -v <实例索引> launch|shutdown`；旧版是顶层动作
+> `MuMuManager.exe launch|shutdown -v <实例索引>`。旧写法在新版上会打印整页帮助并
+> 返回非 0，导致「启动模拟器 / 关闭模拟器 / 一键启动」失败。
+> 统一由 `core/emulator_env.py::run_mumu_manager_action` 执行：新版 `control` 优先，
+> 返回非 0 且非 JSON（帮助页）时回退旧版顶层动作；新版 JSON `{errcode, errmsg}`
+> 直接解析为结果/可读错误。`MuMuManager info -v <index|all>` 两版写法一致，无需回退。
+
 ### 4.2 解析流程
 
 ```text

@@ -167,8 +167,47 @@ class EmulatorControllerTest(unittest.TestCase):
             exe.write_bytes(b"")
             ctl = EmulatorController(EmulatorTarget(KIND_MUMU, exe, 3, "127.0.0.1:7555", tmp))
             self.assertTrue(ctl.supported)
-            self.assertEqual(ctl.build_command("start")[1:], ["launch", "-v", "3"])
-            self.assertEqual(ctl.build_command("stop")[1:], ["shutdown", "-v", "3"])
+            # 首选 MuMuManager 6.x 的 control 语法；旧版顶层动作作为候补
+            self.assertEqual(ctl.build_command("start")[1:],
+                             ["control", "-v", "3", "launch"])
+            self.assertEqual(ctl.build_command("stop")[1:],
+                             ["control", "-v", "3", "shutdown"])
+            self.assertEqual([c[1:] for c in ctl.build_commands("start")], [
+                ["control", "-v", "3", "launch"], ["launch", "-v", "3"],
+            ])
+            self.assertEqual([c[1:] for c in ctl.build_commands("stop")], [
+                ["control", "-v", "3", "shutdown"], ["shutdown", "-v", "3"],
+            ])
+
+    def test_mumu_controller_uses_shared_action_helper(self):
+        import tempfile
+        from unittest import mock
+
+        from backend.core.emulator_env import KIND_MUMU
+        from backend.services import emulator_control as ec
+        from backend.services.emulator_control import (
+            EmulatorController, EmulatorTarget,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "MuMuManager.exe"
+            exe.write_bytes(b"")
+            ctl = EmulatorController(EmulatorTarget(KIND_MUMU, exe, 3, "x", tmp))
+            with mock.patch.object(ec, "run_mumu_manager_action",
+                                   return_value=(True, "")) as run:
+                ok, message = ctl.stop()
+            self.assertTrue(ok)
+            self.assertIn("shutdown", message)
+            args, kwargs = run.call_args
+            self.assertEqual(args[:3], (exe, "shutdown", 3))
+            self.assertIn("creationflags", kwargs)
+            with mock.patch.object(
+                    ec, "run_mumu_manager_action",
+                    return_value=(False, "player index not found（errcode -200）")):
+                ok, message = ctl.start()
+            self.assertFalse(ok)
+            self.assertIn("MuMuManager.exe launch 失败", message)
+            self.assertIn("player index not found", message)
 
     def test_missing_console_reports_reason(self):
         import tempfile

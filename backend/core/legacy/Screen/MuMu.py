@@ -273,20 +273,21 @@ class MuMu(Screen):
         return manager
 
     def _manager_cmd(self, action: str, timeout: int = 30) -> bool:
-        """执行 `MuMuManager.exe <action> -v <实例索引>`；失败返回 False。"""
-        import subprocess
+        """执行 MuMuManager 启动/关闭（兼容新版 ``control`` 与旧版直接动作）。
+
+        失败返回 False；新版 JSON 的 ``errmsg``（如实例索引不存在）会记录到日志。
+        """
         manager = self._manager_path()
         if not manager:
             return False
         inst_index = self.config.get_config("MuMu实例索引", 0)
-        try:
-            subprocess.run(
-                [str(manager), action, "-v", str(inst_index)],
-                capture_output=True, timeout=timeout)
-            return True
-        except Exception as e:
-            self.logger.error(f"MuMuManager {action} 执行失败: {e}")
-            return False
+        from backend.core.emulator_env import run_mumu_manager_action
+
+        ok, detail = run_mumu_manager_action(
+            manager, action, inst_index, timeout=timeout)
+        if not ok:
+            self.logger.error(f"MuMuManager {action} 执行失败: {detail}")
+        return ok
 
     def emulator_state(self) -> EmulatorRuntimeState:
         """MuMuManager info 状态；解析不到时用 adb boot_completed 回退。"""
