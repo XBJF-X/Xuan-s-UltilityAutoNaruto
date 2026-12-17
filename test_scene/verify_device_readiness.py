@@ -65,10 +65,18 @@ class _Config:
         return self.serial if key == "串口" else default
 
 
+class _AutoLdConfig:
+    """雷电自动串口：串口留空 + 显式雷电类型。"""
+
+    def get_config(self, key, default=None):
+        return {"串口": "", "模拟器类型": 1, "截图模式": 4}.get(key, default)
+
+
 class _Service:
-    def __init__(self, device=None, *, init_raises=None, serial="emulator-5560"):
+    def __init__(self, device=None, *, init_raises=None, serial="emulator-5560",
+                 config=None):
         self.logger = _Logger()
-        self.config = _Config(serial)
+        self.config = config if config is not None else _Config(serial)
         self.device = device
         self.init_raises = init_raises
         self.lazy_calls = 0
@@ -144,6 +152,49 @@ class DeviceReadinessTest(unittest.TestCase):
         self.assertIs(readiness.state, DeviceReadinessState.FAILED)
         self.assertEqual(service.lazy_calls, 0)
         self.assertIn("格式不正确", readiness.snapshot()["error"])
+
+    def test_auto_ld_empty_serial_resolves_before_validation(self):
+        """雷电留空=自动：先解析出实际串口，不能被“未填写串口”误拦截。"""
+        from unittest import mock
+
+        service = _Service(_Device(), config=_AutoLdConfig())
+        target = SimpleNamespace(conflict="", actual_serial="emulator-5560", note="")
+        with mock.patch("backend.core.emulator_ports.resolve_target",
+                        return_value=target):
+            readiness = DeviceReadiness(service)
+            self.assertIs(readiness.ensure_ready(), service.modules)
+        self.assertIs(readiness.state, DeviceReadinessState.READY)
+        self.assertEqual(service.lazy_calls, 1)
+        self.assertEqual(readiness.snapshot()["error"], "")
+
+    def test_auto_ld_unresolved_serial_fails_with_note(self):
+        from unittest import mock
+
+        service = _Service(_Device(), config=_AutoLdConfig())
+        target = SimpleNamespace(
+            conflict="", actual_serial="",
+            note="无法按雷电实例索引 1000 推算串口；请手动填写")
+        with mock.patch("backend.core.emulator_ports.resolve_target",
+                        return_value=target):
+            readiness = DeviceReadiness(service)
+            self.assertIsNone(readiness.ensure_ready())
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertEqual(service.lazy_calls, 0)
+        self.assertIn("无法按雷电实例索引", readiness.snapshot()["error"])
+
+    def test_auto_ld_conflict_fails_before_device_init(self):
+        from unittest import mock
+
+        service = _Service(_Device(), config=_AutoLdConfig())
+        target = SimpleNamespace(conflict="自动解析冲突", actual_serial="",
+                                 note="")
+        with mock.patch("backend.core.emulator_ports.resolve_target",
+                        return_value=target):
+            readiness = DeviceReadiness(service)
+            self.assertIsNone(readiness.ensure_ready())
+        self.assertIs(readiness.state, DeviceReadinessState.FAILED)
+        self.assertEqual(service.lazy_calls, 0)
+        self.assertIn("自动解析冲突", readiness.snapshot()["error"])
 
     def test_reset_returns_idle(self):
         readiness = DeviceReadiness(_Service(_Device()))

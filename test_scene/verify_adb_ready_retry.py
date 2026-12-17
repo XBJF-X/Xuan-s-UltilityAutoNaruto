@@ -259,17 +259,18 @@ class _FakeCfg:
 
 class PrecheckClassificationTest(unittest.TestCase):
 
-    def _precheck(self, serials, mode=2, serial="emulator-5560"):
+    def _precheck(self, serials, mode=2, serial="emulator-5560", resolved=None):
         from backend.api import scheduler as sched_api
         cfg = _FakeCfg({"串口": serial, "截图模式": mode})
         class _Target:
             conflict = ""
             note = ""
             actual_serial = serial
+        target = resolved if resolved is not None else _Target()
         with mock.patch("backend.api.device.get_adb_serials",
                         lambda **kwargs: list(serials)), \
                 mock.patch("backend.core.emulator_ports.resolve_target",
-                           lambda *a, **k: _Target()), \
+                           lambda *a, **k: target), \
                 mock.patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
                            lambda *a, **k: False):
             return sched_api._precheck_serial(cfg)
@@ -291,6 +292,24 @@ class PrecheckClassificationTest(unittest.TestCase):
         errors, _ = self._precheck([], serial="")
         self.assertTrue(errors)
         self.assertIn("未填写串口", errors[0])
+
+    def test_auto_ld_empty_serial_uses_resolved_serial(self):
+        from types import SimpleNamespace
+        target = SimpleNamespace(conflict="", note="",
+                                 actual_serial="emulator-5560", family="ld")
+        errors, _warnings = self._precheck(
+            ["emulator-5560"], mode=4, serial="", resolved=target)
+        self.assertEqual(errors, [],
+                         "雷电留空=自动时先用解析出的串口预检，不能报未填写串口")
+
+    def test_auto_ld_unresolved_serial_reports_note(self):
+        from types import SimpleNamespace
+        target = SimpleNamespace(
+            conflict="", actual_serial="", family="ld",
+            note="无法按雷电实例索引 1000 推算串口；请手动填写")
+        errors, _warnings = self._precheck([], mode=4, serial="", resolved=target)
+        self.assertTrue(errors)
+        self.assertIn("无法按雷电实例索引", errors[0])
 
     def test_invalid_serial_format_is_distinct_error(self):
         errors, _ = self._precheck([], serial="emulator-abc")

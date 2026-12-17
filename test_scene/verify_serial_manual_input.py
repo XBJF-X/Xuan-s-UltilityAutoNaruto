@@ -72,14 +72,16 @@ class ConfigSerialManualInputTest(unittest.TestCase):
         from ui.app import build_app
         cls.app = build_app(["test"])
 
-    def _page(self):
+    def _page(self, **overrides):
         from ui.views.config_page import ConfigSettingsPage
+        fields = {"串口": "emulator-5560", "截图模式": 4, "模拟器类型": 3}
+        fields.update(overrides)
         payload = {
             "id": "Config_1",
             "username": "测试",
             "config_type": "持久",
             "tasks": {},
-            "setting_dics": {"串口": "emulator-5560", "截图模式": 4, "模拟器类型": 3},
+            "setting_dics": fields,
         }
         return ConfigSettingsPage("Config_1", payload, None)
 
@@ -112,6 +114,28 @@ class ConfigSerialManualInputTest(unittest.TestCase):
             self.assertEqual(page.validate([("串口", "emulator-abc")]),
                              "emulator 串口格式不正确：应为 emulator-数字（如 emulator-5560）")
             self.assertEqual(page.validate([("串口", "127.0.0.1:16384")]), "")
+        finally:
+            page.deleteLater()
+
+    def test_ld_manual_serial_editable_with_serial_list(self):
+        page = self._page(模拟器类型=1)
+        try:
+            self.assertTrue(page.serial.isEnabled(), "雷电允许手动编辑串口")
+            self.assertTrue(page.serial_pick.isVisibleTo(page), "雷电应显示串口列表按钮")
+            page.serial.setEditText("127.0.0.1:5557")
+            self.assertEqual(dict(page.changes())["串口"], "127.0.0.1:5557")
+            self.assertEqual(page.serial_error.text(), "")
+        finally:
+            page.deleteLater()
+
+    def test_mumu_serial_stays_read_only(self):
+        page = self._page(模拟器类型=2, 截图模式=3)
+        try:
+            self.assertFalse(page.serial.isEnabled(), "MuMu 保持自动串口")
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            page.serial.setEditText("emulator-5599")
+            self.assertNotIn("串口", dict(page.changes()),
+                             "MuMu 不提交手动串口（切到 MuMu 时只清空残留）")
         finally:
             page.deleteLater()
 

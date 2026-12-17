@@ -159,22 +159,123 @@ class ConfigPageTest(unittest.TestCase):
         self.assertTrue(any(p.endswith("/preset-queue") for p in paths),
                         "任务预设队列专用接口应存在（/api/configs/{config_id}/preset-queue）")
 
-    def test_explicit_type_uses_index_and_disables_manual_serial(self):
+    def test_ld_serial_editable_with_list_and_index_limit(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 1})
         page = self._make(payload)
         try:
-            self.assertFalse(page.serial.isEnabled(),
-                             "雷电类型应由实例索引自动解析串口")
-            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertTrue(page.serial.isEnabled(),
+                            "雷电应允许手动填写串口（留空=自动）")
+            self.assertTrue(page.serial_pick.isVisibleTo(page),
+                            "雷电应显示「串口列表」按钮")
+            self.assertIn("留空自动", page.serial_label.text())
+            self.assertEqual(page.ld_index.maximum(), 9999,
+                             "雷电实例索引输入上限应为 9999")
+            self.assertEqual(page.ld_index.value(), 3)
+            page.ld_index.setValue(9999)
+            changes = dict(page.changes())
+            self.assertEqual(changes.get("雷电实例索引"), 9999)
             self.assertEqual(page.screen_mode.currentData(), 4)
-            self.assertFalse(page.screen_mode.isEnabled())
-            page.emulator_type.setCurrentIndex(page.emulator_type.findData(2))
-            self.assertEqual(page.screen_mode.currentData(), 3)
-            self.assertTrue(page.mumu_index.isVisibleTo(page))
-            self.assertFalse(page.ld_index.isVisibleTo(page))
+            self.assertFalse(page.screen_mode.isEnabled(),
+                             "显式雷电类型仍锁定 LD 截图")
+        finally:
+            page.deleteLater()
+
+    def test_ld_manual_serial_changes_and_clear_to_auto(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 1})
+        page = self._make(payload)
+        try:
+            page.serial.setCurrentText("127.0.0.1:16384")
+            changes = dict(page.changes())
+            self.assertEqual(changes.get("串口"), "127.0.0.1:16384")
+            self.assertIn("手动串口", page.serial_auto.text())
+            page.serial.setCurrentText("")
+            changes = dict(page.changes())
+            self.assertEqual(changes.get("串口"), "",
+                             "清空雷电串口应提交空值，让后端回到自动解析")
             self.assertIn("自动解析", page.serial_auto.text())
+        finally:
+            page.deleteLater()
+
+    def test_ld_empty_serial_saves_as_auto(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 1})
+        page = self._make(payload)
+        puts = []
+
+        class _Http:
+            def put(self, path, data=None, **_k):
+                puts.append((path, data))
+                return {"ok": True}
+
+            def get(self, *_a, **_k):
+                return None
+
+        try:
+            page._http = _Http()
+            page.serial.setCurrentText("")
+            page._on_save()
+            self.assertEqual([(d or {}).get("key") for _, d in puts], ["串口"])
+            self.assertEqual((puts[0][1] or {}).get("value"), "")
+            self.assertIn("已保存", page.hint.text())
+        finally:
+            page.deleteLater()
+
+    def test_ld_invalid_serial_blocks_save(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 1})
+        page = self._make(payload)
+        puts = []
+
+        class _Http:
+            def put(self, path, data=None, **_k):
+                puts.append((path, data))
+                return {"ok": True}
+
+            def get(self, *_a, **_k):
+                return None
+
+        try:
+            page._http = _Http()
+            page.serial.setCurrentText("emulator-abc")
+            page._on_save()
+            self.assertEqual(puts, [], "非法串口不应提交")
+            self.assertIn("格式", page.hint.text())
+        finally:
+            page.deleteLater()
+
+    def test_mumu_auto_only_and_switch_clears_manual_serial(self):
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 2, "截图模式": 3})
+        page = self._make(payload)
+        try:
+            self.assertFalse(page.serial.isEnabled(), "MuMu 保持自动串口")
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertIn("自动", page.serial_label.text())
+            page.serial.setCurrentText("emulator-5599")
+            self.assertNotIn("串口", dict(page.changes()))
+        finally:
+            page.deleteLater()
+
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 1})
+        page = self._make(payload)
+        try:
+            page.emulator_type.setCurrentIndex(
+                page.emulator_type.findData(2))   # 雷电 → MuMu
+            changes = dict(page.changes())
+            self.assertEqual(changes.get("串口"), "",
+                             "从雷电手动模式切到 MuMu 应清空残留手动串口")
+            self.assertFalse(page.serial.isEnabled())
+            self.assertIn("自动解析", page.serial_auto.text())
+            self.assertEqual(page.screen_mode.currentData(), 3)
         finally:
             page.deleteLater()
 
@@ -202,13 +303,14 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_auto_type_does_not_submit_stale_serial(self):
+    def test_auto_ld_type_allows_manual_serial_change(self):
         page = self._make()
         try:
-            # type=0 + 截图模式=4 → 自动 LD，串口不应被提交
+            # type=0 + 截图模式=4 → 兼容旧自动 LD，也应允许手动串口（留空=自动）
+            self.assertTrue(page.serial.isEnabled())
             page.serial.setCurrentText("emulator-5599")
             changes = dict(page.changes())
-            self.assertNotIn("串口", changes)
+            self.assertEqual(changes.get("串口"), "emulator-5599")
         finally:
             page.deleteLater()
 

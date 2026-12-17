@@ -39,7 +39,8 @@ from ui.serial_format import (
 )
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
-#: 模拟器定位方式：标准路径用实例索引，只有“其他/手动”才让用户填串口。
+#: 模拟器定位方式：雷电按实例索引自动解析，同时允许手动填写串口（留空=自动）；
+#: MuMu 只用实例索引自动解析；其他（手动串口）必须填写串口。
 #: 0 仅用于兼容旧配置（按截图模式推断），新建配置默认由 DefaultConfig 给出明确类型。
 EMULATOR_TYPES = [
     ("自动（按截图模式，旧配置）", 0),
@@ -188,7 +189,7 @@ class ConfigSettingsPage(QWidget):
         self.serial.setEditable(True)
         self.serial.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.serial.lineEdit().setPlaceholderText(
-            "手动输入：emulator-5560 或 127.0.0.1:16384")
+            "手动输入：emulator-5560 或 127.0.0.1:16384（雷电留空=自动）")
         fit_combo(self.serial)
         current = normalize_serial_value(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
@@ -233,7 +234,7 @@ class ConfigSettingsPage(QWidget):
         self.screen_mode.currentIndexChanged.connect(self._apply_mode_visibility)
         form.addRow(QLabel("截图模式"), self.screen_mode)
 
-        self.ld_index = self._int_spin(self.fields.get("雷电实例索引"), 0, 99)
+        self.ld_index = self._int_spin(self.fields.get("雷电实例索引"), 0, 9999)
         self.ld_index.valueChanged.connect(self._on_emulator_index_changed)
         self.ld_row_label = QLabel("雷电实例索引")
         form.addRow(self.ld_row_label, self.ld_index)
@@ -407,9 +408,13 @@ class ConfigSettingsPage(QWidget):
             return "other"
         return {MODE_MUMU: "mumu", MODE_LD: "ld"}.get(self._screen_mode_value(), "other")
 
-    def _serial_is_manual(self) -> bool:
-        """LD/MuMu 标准路径自动解析；只有其他/无法推断时才允许手工串口。"""
-        return self._emulator_family() not in ("ld", "mumu")
+    def _serial_editable(self) -> bool:
+        """雷电与其他（手动串口）可编辑；MuMu 只自动解析。"""
+        return self._emulator_family() in ("ld", "other")
+
+    def _serial_required(self) -> bool:
+        """只有「其他（手动串口）」必须填写；雷电留空表示自动。"""
+        return self._emulator_family() == "other"
 
     def _expected_serial_for_index(self) -> str:
         family = self._emulator_family()
@@ -419,7 +424,9 @@ class ConfigSettingsPage(QWidget):
             index = self.mumu_index.value() if hasattr(self, "mumu_index") else 0
         else:
             return ""
-        return f"emulator-{5554 + 2 * max(0, int(index))}"
+        # 与后端 expected_serial 对齐：仅普通索引范围内给预期提示，超出不伪造串口。
+        port = 5554 + 2 * max(0, int(index))
+        return f"emulator-{port}" if port <= 5600 else ""
 
     def _on_emulator_index_changed(self, *_args) -> None:
         self._target_payload = {}
@@ -458,7 +465,7 @@ class ConfigSettingsPage(QWidget):
         family = self._emulator_family()
         show_ld = family == "ld"
         show_mumu = family == "mumu"
-        manual = family not in ("ld", "mumu")
+        editable = family in ("ld", "other")
         if hasattr(self, "ld_row_label"):
             self.ld_row_label.setVisible(show_ld)
             self.ld_index.setVisible(show_ld)
@@ -468,35 +475,66 @@ class ConfigSettingsPage(QWidget):
             # 显式 LD/MuMu 类型固定截图模式；旧自动/其他才允许改截图模式。
             self.screen_mode.setEnabled(self._emulator_type_value() in (0, EMULATOR_TYPE_OTHER))
         if hasattr(self, "serial"):
-            self.serial.setEnabled(manual)
-            self.serial_pick.setVisible(manual)
-            self.serial_label.setText("串口（手动）" if manual else "串口（自动）")
-            self.serial_auto.setVisible(not manual)
-            if manual:
-                self.serial_auto.setText("")
-                self.serial_hint.setText(
-                    "当前为其他模拟器/手动模式：请填写 emulator-数字 或 "
-                    "127.0.0.1:端口；支持从串口列表选择")
-                self._validate_serial_inline()
+            self.serial.setEnabled(editable)
+            self.serial_pick.setVisible(editable)
+            if family == "ld":
+                self.serial_label.setText("串口（手动/留空自动）")
+            elif family == "mumu":
+                self.serial_label.setText("串口（自动）")
             else:
-                expected = self._expected_serial_for_index()
-                target = getattr(self, "_target_payload", None) or {}
-                conflict = str(target.get("conflict") or "")
-                actual = str(target.get("actual_serial") or "")
+                self.serial_label.setText("串口（手动）")
+            self.serial_auto.setVisible(family in ("ld", "mumu"))
+            target = getattr(self, "_target_payload", None) or {}
+            conflict = str(target.get("conflict") or "")
+            actual = str(target.get("actual_serial") or "")
+            expected = (str(target.get("expected_serial") or "")
+                        or self._expected_serial_for_index())
+            serial_text = normalize_serial_value(self.serial.currentText())
+            if family == "ld":
+                ld_index = getattr(self, "ld_index", None)
+                index_text = str(ld_index.value()) if ld_index is not None else "?"
+                if conflict:
+                    self.serial_auto.setText(f"⚠ {conflict}")
+                elif serial_text:
+                    self.serial_auto.setText(
+                        f"手动串口：{serial_text}（优先使用；与实例索引不一致时会提示冲突）")
+                elif actual:
+                    self.serial_auto.setText(
+                        f"目标：ld 实例 {index_text} · 实际串口 {actual}")
+                elif expected:
+                    self.serial_auto.setText(
+                        f"按实例索引自动解析；预期串口 {expected}（以运行时实际为准）")
+                else:
+                    self.serial_auto.setText(
+                        "按实例索引自动解析；当前索引未推算到固定串口，以运行时实际解析为准，"
+                        "也可手动填写")
+                self.serial_hint.setText(
+                    "雷电：留空按实例索引自动解析；也可手动填写或点「串口列表」选择（手动串口优先）。"
+                    "实例索引仍用于雷电启停与 LD 截图")
+                self._validate_serial_inline()
+            elif family == "mumu":
+                mumu_index = getattr(self, "mumu_index", None)
+                index_text = str(mumu_index.value()) if mumu_index is not None else "?"
                 if conflict:
                     self.serial_auto.setText(f"⚠ {conflict}")
                 elif actual:
                     self.serial_auto.setText(
-                        f"目标：{family} 实例 "
-                        f"{self.ld_index.value() if family == 'ld' else self.mumu_index.value()} "
-                        f"· 实际串口 {actual}")
-                else:
+                        f"目标：mumu 实例 {index_text} · 实际串口 {actual}")
+                elif expected:
                     self.serial_auto.setText(
                         f"按实例索引自动解析；预期串口 {expected}（以运行时实际为准）")
+                else:
+                    self.serial_auto.setText("按实例索引自动解析；以运行时实际结果为准")
                 self.serial_hint.setText(
-                    "LD/MuMu 由实例索引自动定位串口；串口只在运行时解析，不需要手动维护。"
-                    "需要手动指定时请选择「其他（手动串口）」")
+                    "MuMu 由实例索引自动定位串口；串口只在运行时解析，不需要手动维护"
+                    "（如需手动填写请选择「其他（手动串口）」）")
                 self.serial_error.setVisible(False)
+            else:
+                self.serial_auto.setText("")
+                self.serial_hint.setText(
+                    "当前为其他/手动模式：请填写 emulator-数字 或 "
+                    "127.0.0.1:端口；支持从串口列表选择")
+                self._validate_serial_inline()
         if hasattr(self, "mode_hint"):
             if show_ld:
                 self.mode_hint.setText("当前使用 LD：请确认雷电实例索引与多开器一致")
@@ -529,7 +567,7 @@ class ConfigSettingsPage(QWidget):
 
     def _on_serial_text_changed(self, text: str) -> None:
         """输入时自动把全角冒号换成半角，并实时显示格式提示。"""
-        if not self._serial_is_manual():
+        if not self._serial_editable():
             return
         fixed = normalize_serial_value(text)
         if fixed != text:
@@ -542,10 +580,12 @@ class ConfigSettingsPage(QWidget):
                     line.setCursorPosition(max(0, pos + len(fixed) - len(text)))
                 finally:
                     self.serial.blockSignals(False)
-        self._validate_serial_inline(fixed)
+        # 手输/清空串口后旧的解析/冲突结果不再对应当前输入；刷新提示，保存后再向后端确认。
+        self._target_payload = {}
+        self._apply_mode_visibility()
 
     def _validate_serial_inline(self, text: str | None = None) -> bool:
-        if not self._serial_is_manual():
+        if not self._serial_editable():
             if hasattr(self, "serial_error"):
                 self.serial_error.setText("")
                 self.serial_error.setVisible(False)
@@ -558,8 +598,9 @@ class ConfigSettingsPage(QWidget):
         return not error
 
     def _open_serial_list(self) -> None:
-        if not self._serial_is_manual():
-            self.hint.setText("LD/MuMu 使用实例索引自动定位串口；如需手动填写请切换为「其他」")
+        if not self._serial_editable():
+            self.hint.setText(
+                "MuMu 使用实例索引自动定位串口；如需手动填写请选择雷电或「其他（手动串口）」")
             return
         if self._http is None:
             self.hint.setText("未连接后端，无法获取串口列表")
@@ -675,13 +716,12 @@ class ConfigSettingsPage(QWidget):
     def _on_save(self) -> None:
         if self._http is None:
             return
-        if self._serial_is_manual():
-            if not self.serial.currentText().strip():
-                self.hint.setText("当前为其他/手动模式：必须填写串口")
-                return
-            if not self._validate_serial_inline():
-                self.hint.setText(serial_error(self.serial.currentText()))
-                return
+        if self._serial_required() and not normalize_serial_value(self.serial.currentText()):
+            self.hint.setText("当前为其他/手动模式：必须填写串口")
+            return
+        if self._serial_editable() and not self._validate_serial_inline():
+            self.hint.setText(serial_error(self.serial.currentText()))
+            return
         changes = self.changes()
         if not changes:
             self.hint.setText("没有改动")
@@ -723,13 +763,16 @@ class ConfigSettingsPage(QWidget):
             if value != int(self._original.get("MuMu实例索引") or 0):
                 out.append(("MuMu实例索引", value))
 
-        # 标准 LD/MuMu 的串口是运行时解析结果，不提交/不覆盖；
-        # 只有其他/手动模式才保存串口。
-        if self._serial_is_manual():
+        # 雷电/其他：提交串口改动（雷电留空 = 回到自动；清空旧手动值也要提交）。
+        # MuMu：只自动解析，不提交串口；从其他类型切换到 MuMu 时清空残留手动串口。
+        if self._serial_editable():
             serial_text = normalize_serial_value(self.serial.currentText())
-            if serial_text and serial_text != normalize_serial_value(
-                    self._original.get("串口") or ""):
+            original_serial = normalize_serial_value(self._original.get("串口") or "")
+            if serial_text != original_serial:
                 out.append(("串口", serial_text))
+        elif family == "mumu" and type_value != original_type:
+            if normalize_serial_value(self._original.get("串口") or ""):
+                out.append(("串口", ""))
 
         if self.scan_interval.value() != int(self._original.get("扫描间隔") or 0):
             out.append(("扫描间隔", self.scan_interval.value()))

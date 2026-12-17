@@ -506,9 +506,13 @@ def clean_stale_contacts(config_id: str):
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
 
-    serial = str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
+    target = _resolved_target(cfg)
+    if target.conflict:
+        raise HTTPException(status_code=409, detail=target.conflict)
+    serial = target.usable_serial
     if not serial:
-        raise HTTPException(status_code=400, detail="未配置串口，无法清理残留触点")
+        detail = target.note or "未配置串口，无法清理残留触点"
+        raise HTTPException(status_code=400, detail=detail)
 
     from backend.core.legacy.Control import touch_residue
 
@@ -763,10 +767,15 @@ def _run_launch_chain(config_id: str) -> None:
             _launch_update(config_id, phase="error", ok=False,
                            message=target.conflict)
             return
+        if target.actual_serial and not serial:
+            serial = target.actual_serial
+        # 标准模拟器自动模式若仍未解析出串口，不能把任意在线 ADB 设备当成目标。
+        standard_auto_unresolved = (
+            getattr(target, "family", "") in ("ld", "mumu") and not serial)
 
         _launch_update(config_id, phase="emulator", ok=None,
                        message=f"检查模拟器连接…（{emulator.describe()}；"
-                               f"期望串口 {target.expected_serial or serial}）")
+                               f"串口 {serial or target.expected_serial or '待解析'}）")
         if not target.running:
             _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
             ok, message = emulator.start()
@@ -794,15 +803,24 @@ def _run_launch_chain(config_id: str) -> None:
                     return
                 if resolved.actual_serial:
                     serial = resolved.actual_serial
+                standard_auto_unresolved = (
+                    getattr(resolved, "family", "") in ("ld", "mumu")
+                    and not serial)
                 next_resolve = time.time() + 1.0
-            ready = serial in serials if serial else bool(serials)
+            ready = (serial in serials if serial
+                     else (False if standard_auto_unresolved else bool(serials)))
             if ready:
                 break
             time.sleep(1.0)
         if not ready:
+            if standard_auto_unresolved and not serial:
+                detail = ("无法解析目标模拟器的串口；请确认实例索引与多开器一致、"
+                          "模拟器已启动，或在配置页手动填写串口 / 从串口列表选择")
+            else:
+                detail = f"串口 {serial or '未配置'} 未出现在 adb devices 里"
             _launch_update(config_id, phase="error", ok=False,
                            message=f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）："
-                                   f"串口 {serial or '未配置'} 未出现在 adb devices 里")
+                                   f"{detail}")
             return
 
         # 启动后重新解析：MuMu 端口可能因占用自动 +1，必须用真实归属串口

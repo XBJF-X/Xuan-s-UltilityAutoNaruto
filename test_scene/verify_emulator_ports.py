@@ -39,6 +39,12 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(expected_serial(KIND_LD, 1), "emulator-5556")
         self.assertEqual(expected_serial(KIND_MUMU, 2), "emulator-5558")
 
+    def test_expected_serial_large_index_is_unknown(self):
+        self.assertEqual(expected_serial(KIND_LD, 24), "",
+                         "超出常规端口范围不应伪造串口")
+        self.assertEqual(expected_serial(KIND_LD, 1000), "")
+        self.assertEqual(expected_serial(KIND_LD, 9999), "")
+
     def test_explicit_type_screenshot_mismatch_is_conflict(self):
         cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 3,
                       "雷电实例索引": 3, "串口": "emulator-5560"})
@@ -100,6 +106,70 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertTrue(target.running)
         self.assertFalse(target.verified)
 
+    def test_ld_manual_serial_alias_matches_index_binding(self):
+        """雷电手动串口为 ADB 别名时，与索引绑定的实际串口视为同一设备。"""
+        bindings = [EmulatorBinding(KIND_LD, 1, "emulator-5556", source="process")]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 1, "串口": "127.0.0.1:5557"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5556": "device"})
+        self.assertFalse(target.conflict)
+        self.assertTrue(target.running)
+        self.assertTrue(target.verified)
+        self.assertEqual(target.actual_serial, "emulator-5556",
+                         "手动填的是离线别名时，实际使用在线的同设备串口")
+        self.assertIn("别名", target.note)
+
+    def test_ld_manual_serial_conflicts_with_index_binding(self):
+        """手动串口与索引绑定不是同一设备时必须冲突并阻止启动。"""
+        bindings = [EmulatorBinding(KIND_LD, 1, "emulator-5556", source="process")]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 1, "串口": "emulator-5560"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5556": "device"})
+        self.assertTrue(target.conflict)
+        self.assertIn("手动串口", target.conflict)
+        self.assertIn("5560", target.conflict)
+        self.assertIn("5556", target.conflict)
+        self.assertFalse(target.running)
+        self.assertEqual(target.usable_serial, "")
+
+    def test_ld_manual_serial_without_binding_is_unverified(self):
+        """无绑定事实时允许手动串口，但标记未验证归属。"""
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 2, "串口": "emulator-5599"})
+        target = resolve_target(cfg, bindings=[], states={})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "emulator-5599")
+        self.assertEqual(target.usable_serial, "emulator-5599")
+        self.assertFalse(target.running)
+        self.assertFalse(target.verified)
+        self.assertIn("未能确认", target.note)
+
+    def test_ld_auto_large_index_does_not_fabricate_serial(self):
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 1000, "串口": ""})
+        target = resolve_target(cfg, bindings=[], states={})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.expected_serial, "")
+        self.assertEqual(target.actual_serial, "")
+        self.assertEqual(target.usable_serial, "")
+        self.assertIn("无法按雷电实例索引", target.note)
+        self.assertIn("手动填写", target.note)
+
+    def test_ld_auto_large_index_uses_runtime_binding(self):
+        bindings = [EmulatorBinding(KIND_LD, 1000, "emulator-5554",
+                                    source="process")]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 1000, "串口": ""})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5554": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.expected_serial, "")
+        self.assertEqual(target.actual_serial, "emulator-5554")
+        self.assertTrue(target.running)
+        self.assertTrue(target.verified)
+
     def test_process_ports_form_bindings(self):
         processes = [{
             "pid": 123,
@@ -113,8 +183,30 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(bindings[0].index, 1)
         self.assertEqual(bindings[0].serial, "emulator-5556")
 
+    def test_process_bindings_four_digit_ld_index(self):
+        processes = [{
+            "pid": 456,
+            "name": "Ld9BoxHeadless.exe",
+            "cmdline": ["...", "--comment", "leidian1000"],
+        }]
+        connections = [_Conn(456, 5555)]
+        bindings = _process_bindings(processes, connections)
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0].family, KIND_LD)
+        self.assertEqual(bindings[0].index, 1000)
+        self.assertEqual(bindings[0].serial, "emulator-5554")
+
 
 class ConfigDefaultMergeTest(unittest.TestCase):
+    def test_ld_index_schema_limit_is_9999(self):
+        from backend.core.config_schema import (
+            get_config_field, normalize_config_value,
+        )
+        field = get_config_field("雷电实例索引")
+        self.assertEqual(field.maximum, 9999)
+        self.assertEqual(normalize_config_value("雷电实例索引", 9999), 9999)
+        self.assertEqual(normalize_config_value("雷电实例索引", 12000), 9999)
+
     def test_default_config_uses_explicit_ld(self):
         import json
         from backend.core.config_schema import get_config_field

@@ -193,15 +193,10 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
 
     serial = str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
-    from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
-    format_ok, format_hint = validate_serial_format(serial)
-    if not format_ok:
-        errors.append(format_hint)
-        return errors, warnings
-
     # 先解析"配置实例 → 真实 adb 串口"。必须阻止串口归属冲突：
     # 例如配置要求雷电实例 1（5556），但 5556 实际属于 MuMu 实例 1；
     # 仅凭 adb devices 里存在 5556 就启动，控制信号会打到另一台模拟器。
+    # 自动模式（雷电/MuMu 串口留空）也必须先解析出串口，再做格式校验。
     try:
         from backend.core.emulator_ports import resolve_target
 
@@ -213,8 +208,17 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
             warnings.append(target.note)
         if target.actual_serial:
             serial = target.actual_serial
+        elif not serial and getattr(target, "family", "") in ("ld", "mumu"):
+            errors.append(target.note or "未能解析目标模拟器串口")
+            return errors, warnings
     except Exception as e:
         _logger.debug(f"模拟器实例归属解析失败（继续按配置串口预检）: {e}")
+
+    from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
+    format_ok, format_hint = validate_serial_format(serial)
+    if not format_ok:
+        errors.append(format_hint)
+        return errors, warnings
 
     # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
     for other_id, other in scheduler_manager.items():

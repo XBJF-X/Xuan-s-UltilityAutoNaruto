@@ -210,7 +210,7 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("窗口标题", KIND_LIST, (), writable=False),
     ConfigField("MuMu实例索引", KIND_INT, 0, minimum=0, maximum=999),
     ConfigField("MuMu操作应用包名", KIND_TEXT, "com.tencent.KiHan"),
-    ConfigField("雷电实例索引", KIND_INT, 0, minimum=0, maximum=999),
+    ConfigField("雷电实例索引", KIND_INT, 0, minimum=0, maximum=9999),
     ConfigField("扫描间隔", KIND_INT, 1000, minimum=100, maximum=10000),
     ConfigField("保存截图", KIND_INT, 0, minimum=0, maximum=1),
     ConfigField("结束后执行", KIND_CHOICE, "none",

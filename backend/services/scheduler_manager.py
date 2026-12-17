@@ -525,12 +525,14 @@ class SchedulerManager:
         with self.config_lock(key):
             sched = self.ensure(key)
             serial = self._instance_serial_text(sched)
+            resolution_note = ""
             # 启动前按"模拟器实例 → 真实 adb 串口"解析；串口归属冲突必须拦在
             # 这里，不能把控制信号发给另一台 MuMu/雷电实例。
             try:
                 from backend.core.emulator_ports import resolve_target
 
                 target = resolve_target(getattr(sched, "config", None))
+                resolution_note = str(getattr(target, "note", "") or "")
                 if target.conflict:
                     logger.warning("配置 %s 启动被串口归属冲突拦截：%s",
                                    key, target.conflict)
@@ -542,9 +544,12 @@ class SchedulerManager:
             except Exception as e:
                 logger.debug("串口归属解析跳过（按配置串口启动）: %s", e)
             if not serial:
+                detail = "配置未填写串口，无法检查串口占用，已拒绝启动"
+                if resolution_note:
+                    detail = f"{detail}（{resolution_note}）"
                 return StartOutcome(
                     ok=False, code=START_CODE_SERIAL_MISSING,
-                    detail="配置未填写串口，无法检查串口占用，已拒绝启动")
+                    detail=detail)
             conflict = self.reserve_serial(key, serial)
             if conflict is not None:
                 detail = conflict.as_detail()

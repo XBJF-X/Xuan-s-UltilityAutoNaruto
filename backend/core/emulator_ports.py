@@ -41,6 +41,7 @@ from typing import Any, Iterable, Optional
 from backend.core.emulator_env import (
     KIND_LD, KIND_MUMU, KIND_OTHER, detect_emulator_kind,
 )
+from backend.core.legacy.Control.adb_bootstrap import serial_aliases
 
 logger = logging.getLogger("EmulatorPorts")
 
@@ -97,10 +98,22 @@ class EmulatorTarget:
 
 
 def expected_serial(family: str, index: int) -> str:
-    """LD/MuMu 默认 adb 串口：``emulator-(5554 + 2*index)``。"""
-    if family in (KIND_LD, KIND_MUMU):
-        return f"emulator-{BASE_CONSOLE_PORT + 2 * max(0, int(index))}"
-    return ""
+    """LD/MuMu 普通实例索引的预期 adb 串口：``emulator-(5554 + 2*index)``。
+
+    仅对推算端口仍位于常规模拟器端口范围（``_PORT_MIN.._PORT_MAX``）的索引起作用；
+    超出范围的索引没有可靠公式，返回空串（由运行时绑定解析或手动串口兜底），
+    不伪造 ``emulator-7554`` 之类的错误串口。
+    """
+    if family not in (KIND_LD, KIND_MUMU):
+        return ""
+    try:
+        idx = max(0, int(index))
+    except (TypeError, ValueError):
+        return ""
+    port = BASE_CONSOLE_PORT + 2 * idx
+    if port > _PORT_MAX:
+        return ""
+    return f"emulator-{port}"
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -108,6 +121,13 @@ def _as_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _serials_same_device(first: str, second: str) -> bool:
+    """两个串口写法是否指向同一设备（含 emulator-N ↔ 127.0.0.1:(N+1) 别名）。"""
+    if not first or not second:
+        return False
+    return bool(serial_aliases(first) & serial_aliases(second))
 
 
 def _ld_index_from_cmdline(cmdline: str) -> int:
@@ -365,8 +385,33 @@ def resolve_target(config, bindings: list[EmulatorBinding] | None = None,
     # 先看配置串口的归属；只有配置串口没有归属时才看期望串口。
     serial_owner = next((b for b in bindings if b.serial == configured), None) \
         or next((b for b in bindings if b.serial == expected), None)
+    manual_ld = family == KIND_LD and bool(configured)
 
-    if target_binding is not None:
+    if manual_ld and target_binding is not None:
+        if _serials_same_device(configured, target_binding.serial):
+            # 手动串口优先；若手动填的是离线别名而实例绑定串口在线，则用在线那个。
+            actual = configured
+            if (states.get(target_binding.serial) == "device"
+                    and states.get(configured) != "device"):
+                actual = target_binding.serial
+            target.actual_serial = actual
+            target.binding = target_binding
+            target.verified = target_binding.source == "process" or bool(
+                states.get(target_binding.serial) == "device")
+            target.running = bool(target_binding.running)
+            if actual != configured:
+                target.note = (
+                    f"手动串口 {configured} 与实例实际串口 {actual} 为同一设备的 ADB 别名，"
+                    f"运行时使用在线串口 {actual}")
+            return target
+        target.conflict = (
+            f"手动串口 {configured} 与{target.family_label}实例 {index} 的实际串口 "
+            f"{target_binding.serial} 不一致；请核对串口或实例索引，避免控制信号发到错误的模拟器")
+        target.actual_serial = configured
+        target.running = False
+        return target
+
+    if not manual_ld and target_binding is not None:
         target.actual_serial = target_binding.serial
         target.binding = target_binding
         target.verified = target_binding.source == "process" or bool(
@@ -385,6 +430,10 @@ def resolve_target(config, bindings: list[EmulatorBinding] | None = None,
             target.binding = serial_owner
             target.running = bool(serial_owner.running)
             target.verified = True
+            if manual_ld and configured != serial_owner.serial:
+                target.note = (
+                    f"手动串口 {configured} 与实例实际串口 {serial_owner.serial} "
+                    f"为同一设备的 ADB 别名")
             return target
         target.conflict = (
             f"串口 {serial_owner.serial} 当前属于 {serial_owner.family_label}"
@@ -396,6 +445,16 @@ def resolve_target(config, bindings: list[EmulatorBinding] | None = None,
         target.running = False
         return target
 
+    if manual_ld:
+        # 无绑定/归属事实（模拟器未运行或运行时未识别）：手动串口仍可用，但标记未验证。
+        target.actual_serial = configured
+        if states.get(configured) == "device":
+            target.running = True
+            target.note = "按手动串口使用；adb 在线，但未能确认它属于配置的雷电实例"
+        else:
+            target.note = "按手动串口使用；未能确认串口归属（模拟器可能未运行或未识别到该实例）"
+        return target
+
     # 没有进程/端口事实：只能用 adb 在线状态做弱判断（保留旧行为，避免误伤真机）
     if configured and states.get(configured) == "device":
         target.running = True
@@ -403,6 +462,10 @@ def resolve_target(config, bindings: list[EmulatorBinding] | None = None,
         target.note = "adb 中存在该串口，但未能确认它属于配置的模拟器实例"
         return target
     target.actual_serial = expected or configured
+    if family == KIND_LD and not configured and not expected:
+        target.note = (
+            f"无法按雷电实例索引 {index} 推算串口；请启动模拟器由运行时解析，"
+            f"或在配置页手动填写串口 / 从串口列表选择")
     return target
 
 
@@ -413,8 +476,12 @@ def describe_target(target: EmulatorTarget) -> str:
     if target.running:
         return (f"{target.family_label} 实例 {target.index} 运行中，"
                 f"实际串口 {target.actual_serial}")
-    return (f"{target.family_label} 实例 {target.index} 未运行，"
-            f"预期串口 {target.expected_serial or target.configured_serial}")
+    if target.family == KIND_LD and target.configured_serial:
+        return (f"{target.family_label} 实例 {target.index} 未运行，"
+                f"手动串口 {target.configured_serial}")
+    serial = target.expected_serial or target.configured_serial
+    tail = f"预期串口 {serial}" if serial else "串口待运行时解析"
+    return f"{target.family_label} 实例 {target.index} 未运行，{tail}"
 
 
 __all__ = [

@@ -124,12 +124,40 @@ class DeviceReadiness:
         attempt = 1
         # 串口填写问题属于永久配置错误：不进入任何重试，直接给出可操作提示。
         serial = ""
+        config = getattr(self.service, "config", None)
         try:
-            config = getattr(self.service, "config", None)
             if config is not None:
                 serial = str(config.get_config("串口", "") or "")
         except Exception as e:
             self.logger.debug("读取配置串口失败（交给后续设备初始化报错）: %s", e)
+        if not serial and config is not None:
+            # 雷电/MuMu 自动模式：配置串口留空，先按实例索引/运行时绑定解析出实际串口，
+            # 否则 MiniTouch 初始化前的格式校验会把合法的自动配置误判为“未填写串口”。
+            try:
+                from backend.core.emulator_env import (
+                    KIND_LD, KIND_MUMU, detect_emulator_kind,
+                )
+                from backend.core.emulator_ports import resolve_target
+
+                if detect_emulator_kind(config) in (KIND_LD, KIND_MUMU):
+                    target = resolve_target(config)
+                    if target.conflict:
+                        self.logger.error("设备就绪失败：%s", target.conflict)
+                        self._set(DeviceReadinessState.FAILED, stage="serial",
+                                  message="串口配置不正确", attempt=0,
+                                  elapsed=0.0, deadline=deadline,
+                                  error=target.conflict)
+                        return None
+                    serial = target.actual_serial or ""
+                    if not serial:
+                        detail = target.note or "未能解析目标模拟器串口"
+                        self.logger.error("设备就绪失败：%s", detail)
+                        self._set(DeviceReadinessState.FAILED, stage="serial",
+                                  message="串口配置不正确", attempt=0,
+                                  elapsed=0.0, deadline=deadline, error=detail)
+                        return None
+            except Exception as e:
+                self.logger.debug("自动串口解析不可用（回退原串口校验）: %s", e)
         try:
             from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
             format_ok, format_hint = validate_serial_format(serial)
