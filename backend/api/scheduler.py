@@ -5,6 +5,10 @@ import time
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
+from backend.services.scheduler.failure_persistence import (
+    load_saved_alerts,
+    remove_saved_alert,
+)
 from backend.services.scheduler_manager import configure_scheduler_manager
 # 阶段 3.4：版本工具的唯一实现在 core/version_info（不再经由 api.utils 中转）
 from backend.core.version_info import (
@@ -556,6 +560,9 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
             status_code=400,
             detail="任务预设模式由任务预设队列决定执行顺序与条目，不支持单独启用/禁用任务")
     cfg.set_task_base_config(task_name, "是否启用", state)
+    if state:
+        # 离线重新启用任务：同步清除 Config 中该任务的历史错误条幅
+        remove_saved_alert(cfg, task_name)
     return {"ok": True, "synced": False}
 
 
@@ -566,13 +573,17 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
 async def get_task_failures(config_id: str):
     """错误条幅列表（只读，不创建调度器实例）。
 
-    条目 `scope="task"` 表示该任务本次运行内已被关闭（需手动重新启用）；
-    `scope="system"` 表示调度器已因框架级错误停止（条幅上可一键重启）。
+    条目 `scope="task"` 表示该任务出错（`active=true` 为本轮已关闭，需手动重新
+    启用；`active=false` 为历史持久化条幅，只展示）；`scope="system"` 表示调度器
+    已因框架级错误停止。调度器未运行/已停止时从 Config 的「任务错误记录」读取。
     """
     sched = peek_scheduler(config_id)
-    if sched is None:
+    if sched is not None:
+        return {"ok": True, "alerts": sched.task_failures()}
+    cfg = _config_service.get_config(config_id)
+    if cfg is None:
         return {"ok": True, "alerts": []}
-    return {"ok": True, "alerts": sched.task_failures()}
+    return {"ok": True, "alerts": load_saved_alerts(cfg)}
 
 
 @router.post("/task-failures/{config_id}/{key}/dismiss")
@@ -580,8 +591,13 @@ async def dismiss_task_failure(config_id: str, key: str):
     """关闭单条错误条幅（key = 任务名或 `system`）。
 
     只移除提示，不改变任务启用状态：任务级关闭仍需用户到任务配置里重新启用。
+    调度器未运行/已停止时也支持关闭 Config 中持久化的历史条幅。
     """
     sched = peek_scheduler(config_id)
-    if sched is None:
-        raise HTTPException(status_code=404, detail="调度器未运行，没有可关闭的错误条幅")
-    return sched.dismiss_task_failure(key)
+    if sched is not None:
+        return sched.dismiss_task_failure(key)
+    cfg = _config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    removed = remove_saved_alert(cfg, key)
+    return {"ok": removed, "alerts": load_saved_alerts(cfg)}

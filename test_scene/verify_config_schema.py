@@ -45,13 +45,25 @@ class ConfigSchemaContractTest(unittest.TestCase):
             cs.normalize_config_value("不存在", 1)
 
     def test_read_only_keys_rejected_by_generic_setter(self):
-        for key in ("任务", "键位", "任务预设队列", "配置文件版本", "预约启动"):
+        for key in ("任务", "键位", "任务预设队列", "配置文件版本", "预约启动",
+                    "任务错误记录"):
             with self.assertRaises(ValueError):
                 cs.normalize_config_value(key, [] if key != "任务" else {})
         with self.assertRaises(ValueError):
             cs.validate_config_setting("任务预设队列", ["任务A"])
+        with self.assertRaises(ValueError):
+            cs.validate_config_setting("任务错误记录", [])
         self.assertNotIn("任务执行顺序", cs.CONFIG_SCHEMA,
                          "旧任务执行顺序已移除，只保留任务预设队列")
+
+    def test_failure_records_field_schema(self):
+        """任务错误记录：DefaultConfig 空列表 + schema 只读列表（专用持久化层写）。"""
+        data = json.loads((ROOT / "src" / "DefaultConfig.json").read_text(
+            encoding="utf-8"))
+        self.assertEqual(data.get("任务错误记录"), [])
+        field = cs.CONFIG_SCHEMA["任务错误记录"]
+        self.assertEqual(field.kind, cs.KIND_LIST)
+        self.assertFalse(field.writable, "只能由错误条幅持久化层写入")
 
     def test_schedule_field_schema(self):
         """预约启动：DefaultConfig 默认空列表 + schema 只读列表字段（专用服务写）。"""

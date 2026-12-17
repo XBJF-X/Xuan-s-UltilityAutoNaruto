@@ -308,6 +308,11 @@ class Config:
             queue = []
         merged["任务预设队列"] = [item for item in queue
                                  if isinstance(item, str) and item]
+        # 任务错误记录：仅接受对象列表；字段级清洗/去重由持久化层负责
+        records = merged.get("任务错误记录", [])
+        if not isinstance(records, (list, tuple)):
+            records = []
+        merged["任务错误记录"] = [item for item in records if isinstance(item, dict)]
         return merged
 
     def load_and_merge_config(self):

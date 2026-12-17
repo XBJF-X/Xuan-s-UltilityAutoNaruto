@@ -243,6 +243,9 @@ def handle_task_exceptions(func):
         finally:
             try:
                 self.bool_click = False
+                # 本轮结果显式暴露给调度器（成功完成才清除该任务的历史错误条幅）：
+                # 不能用 last_failure is None 推断，窗口截止/停止同样不是失败。
+                self.last_execute_outcome = str(reason or "")
                 self.logger.debug("任务结束回调执行")
                 self.callback(self)
             except Exception as e:
@@ -378,6 +381,8 @@ class BaseTask(DefaultTransitionHandlers):
         # 停止原因（Exceptions.STOP_REASON_*）：卡死类停止由 recovery 流程接管，
         # Stop 分支只做清理（不再按原因重排期）
         self.stop_reason = ""
+        # 本轮执行结果（完成/任务失败/窗口超时/被停止…），供调度器成功后清历史条幅
+        self.last_execute_outcome = ""
 
         # 日志/渲染恢复的跨轮状态（批次 C2：从 __dict__ 动态属性提升为显式字段）
         self._logged_once_keys: set = set()

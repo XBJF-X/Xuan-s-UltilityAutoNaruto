@@ -45,7 +45,6 @@ from backend.services.scheduler.preset_runner import (  # noqa: E402
 )
 from backend.services.scheduler.scan_loop import ScanLoop  # noqa: E402
 from backend.services.scheduler_service import SchedulerService  # noqa: E402
-from backend.utils import get_real_path  # noqa: E402
 
 
 def _logger(name="verify.preset_queue"):
@@ -391,7 +390,6 @@ def _make_scan_service(queue_names, task_specs):
     """装配一个最小「扫描循环 + 失败处置」服务替身（绑定真实方法）。"""
     tasks = [_FakeTask(name, **task_specs.get(name, {})) for name in task_specs]
     store = TaskFailureStore(SimpleNamespace(logger=_logger("verify.pq.store")))
-    stopped = []
     svc = SimpleNamespace(
         logger=_logger("verify.pq.scan"), config=SimpleNamespace(config_type="临时"),
         run_once=True, running=True,
@@ -694,7 +692,7 @@ class PresetStartFailureResetTest(unittest.TestCase):
             _init_device_with_retry=lambda: None,
         )
         svc._task_state_store_instance = _Store()
-        svc._task_failure_store_instance = SimpleNamespace(reset=lambda: None)
+        svc._task_failure_store_instance = SimpleNamespace(begin_run=lambda: None)
         svc._device_readiness_instance = SimpleNamespace(
             snapshot=lambda: {"error": "设备未就绪"})
         outcome = svc.start_with_outcome()

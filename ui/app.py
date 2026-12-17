@@ -1275,6 +1275,8 @@ class MainWindow(QMainWindow):
             if self._http is not None:
                 # 配置详情：调度器没在跑时用它渲染任务队列（离线也能看清单）
                 self._http.get(f"/api/configs/{card.id}")
+                # 持久化任务错误条幅：重启后调度器未运行也能恢复条幅/卡片失败标记
+                self._http.get(f"/api/scheduler/task-failures/{card.id}")
         self._status(f"已加载 {len(cards)} 个配置")
 
     def _request_state(self, config_id: str) -> None:
@@ -1749,8 +1751,12 @@ class MainWindow(QMainWindow):
             if isinstance(snap.get("alerts"), list) else self._alerts.get(cid, [])
         # 先保存并展示失败条幅/标签（停止后快照无 tasks 时也保留）
         self._apply_alerts(cid, alerts, update_card=False)
-        failed_map = {str(a.get("task_name") or ""): a for a in alerts
-                      if str(a.get("scope") or "") == "task"}
+        all_failed_map = {str(a.get("task_name") or ""): a for a in alerts
+                          if str(a.get("scope") or "") == "task"}
+        # 历史持久化条幅（active=False）只展示，不把该任务算作本轮已关闭；
+        # 缺 active 字段按 true 兼容旧快照/旧测试。
+        failed_map = {name: alert for name, alert in all_failed_map.items()
+                      if alert.get("active", True) is not False}
         failed = set(failed_map.keys())
         failed |= {str(t.get("name") or "") for t in tasks
                    if t.get("failed") or str(t.get("status_name") or "") == "failed"}
@@ -1816,7 +1822,7 @@ class MainWindow(QMainWindow):
             card.state = "error"
         elif running:
             card.state = "running"
-        elif failed:
+        elif all_failed_map:
             card.state = "error"
         elif self._ui_get(cid, "was_running", False):
             # 用户口径：暂停 = 未运行 = "未启动"，不再单独一个"已暂停"灰态
@@ -1838,10 +1844,11 @@ class MainWindow(QMainWindow):
                     self.toast(f"{cid}：{'已启动' if running else '已停止'}",
                                "success" if running else "info")
 
-        # 失败标签/卡片失败状态（两模式共用；窗口失败等任务级条幅也在其中）
-        card.failed_count = len(failed_map)
-        card.failed_label = str(next(iter(failed_map.values()), {}).get("label") or "") \
-            if failed_map else ""
+        # 失败标签/卡片失败状态（两模式共用；窗口失败等任务级条幅也在其中）。
+        # 卡片角标包含持久化历史条幅；进度/下次执行只排除本轮活跃失败或快照失败。
+        card.failed_count = len(all_failed_map)
+        card.failed_label = str(next(iter(all_failed_map.values()), {}).get("label") or "") \
+            if all_failed_map else ""
         entries = snap.get("preset_queue") if isinstance(snap.get("preset_queue"), list) else None
         preset_progress = snap.get("preset_progress") if isinstance(
             snap.get("preset_progress"), dict) else {}
@@ -2108,6 +2115,14 @@ class MainWindow(QMainWindow):
         flag = "true" if enabled else "false"
         self._http.put(
             f"/api/scheduler/tasks/{config_id}/{task_name}/activation?state={flag}")
+        if enabled:
+            # 重新启用任务会清除该任务的错误条幅（后端同步写回配置）；
+            # 先本地移除，避免离线/停止状态下旧条幅继续显示。
+            current = self._alerts.get(config_id, [])
+            remaining = [a for a in current
+                         if not (str(a.get("scope") or "") == "task"
+                                 and str(a.get("task_name") or "") == task_name)]
+            self._apply_alerts(config_id, remaining)
         self._status(f"{config_id}：{'启用' if enabled else '禁用'} {task_name}")
 
     # ---- 弹窗：更新 / 任务参数 / 启动引导 / 截图超限 ----

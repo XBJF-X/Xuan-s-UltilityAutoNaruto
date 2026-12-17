@@ -704,7 +704,7 @@ class SchedulerService:
 
     @property
     def task_failure_store(self) -> TaskFailureStore:
-        """任务/框架级错误记录（v0.18：总览条幅 + 调度过滤，仅本次运行）"""
+        """任务/框架级错误记录（本轮活跃关闭 + 持久化历史条幅，写回 Config）。"""
         return self._collaborator("_task_failure_store_instance", TaskFailureStore)
 
     @property
@@ -1167,8 +1167,9 @@ class SchedulerService:
                     detail="调度器正在启动或已在运行中，请稍候（无需重复点击）")
             self.state.begin_start("start:prepare", "正在启动调度器…")
             self.notify_run_state("started")
-            # 新一轮运行：清空上一次运行留下的错误条幅与停止请求
-            self.task_failure_store.reset()
+            # 新一轮运行：历史错误条幅从配置重载为 active=False（保留展示、不阻塞
+            # 调度），只清理上一轮的停止请求；错误条幅持久化见 TaskFailureStore。
+            self.task_failure_store.begin_run()
             self._framework_stop_reason = ""
 
         # 依赖库版本拦截（兜底：API 层 start_scheduler 已拦截，这里防止绕过 API 直接调用，
@@ -2132,8 +2133,10 @@ class SchedulerService:
         """任务完成回调（完成 / 停止 / 失败统一出口）。
 
         v0.18：任务失败按 `task.last_failure["scope"]` 分流——
-        - `task` / `render`：本次运行内关闭该任务 + 任务条幅（不写配置）；
-        - `framework`：记系统条幅 + 通知，并请求停止调度器。
+        - `task` / `render`：本次运行内关闭该任务 + 任务条幅（条幅同步写入配置的
+          「任务错误记录」，不写 `是否启用`）；
+        - `framework`：记系统条幅 + 通知，并请求停止调度器；
+        - 下一次成功完成：清除该任务的历史条幅并写回配置。
         """
         # 任务已执行过（无论结果），清除"立即执行"标记
         task.force_execute_now = False
@@ -2149,6 +2152,18 @@ class SchedulerService:
 
         # v0.18：先按失败分级处置（关闭任务 / 请求停调度器），再走原有收尾流程
         self._handle_task_failure(task)
+
+        # 任务下一次成功完成：清除该任务的历史错误条幅（持久化写回 Config）。
+        # 只认显式成功结果；窗口截止/被停止等中性结果不清除。
+        try:
+            if (str(getattr(task, "last_execute_outcome", "") or "") == "完成"
+                    and not getattr(task, "last_failure", None)):
+                if self.task_failure_store.clear(task.task_name):
+                    self.logger.info(
+                        "[%s] 已成功完成，清除该任务的历史错误条幅",
+                        task.task_name)
+        except Exception as e:
+            self.logger.warning("成功完成后清除历史错误条幅失败（忽略）: %s", e)
 
         # 预设队列：把当前运行条目落为 done/failed（失败按任务名本轮关闭）
         if getattr(self, "run_once", False):

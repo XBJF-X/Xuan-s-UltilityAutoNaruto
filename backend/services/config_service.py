@@ -320,6 +320,8 @@ class ConfigService:
         data["用户名"] = f"{username}_副本"
         # 预约启动绑定配置与 Windows 任务计划任务名，复制配置不应复制预约
         data["预约启动"] = []
+        # 历史错误条幅属于原配置的运行记录，副本从干净状态开始
+        data["任务错误记录"] = []
         new_path = self._config_path(new_id)
         try:
             with open(new_path, "w", encoding="utf-8") as f:

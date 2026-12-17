@@ -224,6 +224,10 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     # 条目 schema 见 backend/services/start_schedule.py 与
     # docs/schedule-start-windows-task-scheduler.md；不存任务计划状态。
     ConfigField("预约启动", KIND_LIST, (), writable=False, label="预约启动"),
+    # 任务错误记录：持久化展示用的历史错误条幅（任务级/框架级），由
+    # failure_persistence/TaskFailureStore 专用写入，通用设置接口拒绝。
+    ConfigField("任务错误记录", KIND_LIST, (), writable=False,
+                label="任务错误记录"),
     ConfigField("任务", KIND_DICT, {}, writable=False),
 )
 

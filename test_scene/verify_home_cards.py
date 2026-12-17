@@ -366,5 +366,63 @@ class CardLayoutTest(unittest.TestCase):
                          "刷新配置后要按 id 恢复选中")
 
 
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")
+class PersistedAlertUiTest(unittest.TestCase):
+    """持久化错误条幅：重启后首页请求/展示；历史条幅不误算本轮关闭。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def _window(self):
+        from ui.app import MainWindow
+        window = MainWindow(demo=True)
+        self.addCleanup(window.deleteLater)
+        return window
+
+    def test_apply_configs_requests_persisted_task_failures(self):
+        class _Http:
+            def __init__(self):
+                self.gets = []
+
+            def get(self, path, *_a, **_k):
+                self.gets.append(path)
+                return None
+
+        window = self._window()
+        http = _Http()
+        window._http = http
+        window._apply_configs([{
+            "id": "Config_1", "username": "持久化测试", "config_type": "持久",
+        }])
+        self.assertIn("/api/scheduler/task-failures/Config_1", http.gets,
+                      "启动加载配置后应拉取持久化错误条幅（调度器未运行也可显示）")
+
+    def test_historical_alert_shown_but_not_counted_as_active_closed(self):
+        window = self._window()
+        window._http = None
+        window._apply_configs([{
+            "id": "Config_1", "username": "持久化测试", "config_type": "持久",
+        }])
+        historical = {
+            "scope": "task", "task_name": "天地战场", "kind": "data",
+            "label": "元素缺失", "reason": "上次失败", "active": False,
+            "count": 1,
+        }
+        window._apply_alerts("Config_1", [historical])
+        card = next(c for c in window._all_cards if c.id == "Config_1")
+        self.assertEqual(card.failed_count, 1, "历史条幅应展示在卡片失败角标")
+        window._apply_snapshot({
+            "config_id": "Config_1", "status": "running", "running": True,
+            "tasks": [{"name": "天地战场", "activated": True, "status": 2,
+                       "status_name": "waiting"}],
+            "alerts": [historical],
+        })
+        self.assertEqual(card.progress, "1/1",
+                         "历史条幅 active=False 不应把可运行任务算作已关闭")
+        self.assertEqual(card.failed_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -39,6 +39,8 @@ class ConfigSchemaFilesTest(unittest.TestCase):
         self.assertEqual(default["保存截图"], 0)
         self.assertIn("任务预设队列", default)
         self.assertEqual(default["任务预设队列"], [])
+        self.assertIn("任务错误记录", default)
+        self.assertEqual(default["任务错误记录"], [])
         self.assertNotIn("任务执行顺序", default,
                          "旧任务执行顺序已移除（只保留每配置的任务预设队列）")
         # 错误自动截图不再允许用户关闭：默认设置和 UI 都不应再声明
@@ -97,6 +99,9 @@ class ConfigLoadSafetyTest(unittest.TestCase):
             self.assertNotIn(key, disk)
         self.assertIn("保存截图", cfg.setting_dics)
         self.assertIn("任务预设队列", cfg.setting_dics)
+        self.assertIn("任务错误记录", cfg.setting_dics)
+        self.assertEqual(cfg.setting_dics.get("任务错误记录"), [],
+                         "旧配置缺任务错误记录时应由默认配置补空列表")
         self.assertNotIn("任务执行顺序", cfg.setting_dics,
                          "旧任务执行顺序已不是已声明字段，应从内存/磁盘清除")
         self.assertNotIn("任务执行顺序", disk)

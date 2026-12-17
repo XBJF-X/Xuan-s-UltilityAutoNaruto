@@ -3141,7 +3141,7 @@
     },
     "/api/scheduler/task-failures/{config_id}": {
       "get": {
-        "description": "错误条幅列表（只读，不创建调度器实例）。\n\n条目 `scope=\"task\"` 表示该任务本次运行内已被关闭（需手动重新启用）；\n`scope=\"system\"` 表示调度器已因框架级错误停止（条幅上可一键重启）。",
+        "description": "错误条幅列表（只读，不创建调度器实例）。\n\n条目 `scope=\"task\"` 表示该任务出错（`active=true` 为本轮已关闭，需手动重新\n启用；`active=false` 为历史持久化条幅，只展示）；`scope=\"system\"` 表示调度器\n已因框架级错误停止。调度器未运行/已停止时从 Config 的「任务错误记录」读取。",
         "operationId": "get_task_failures_api_scheduler_task_failures__config_id__get",
         "parameters": [
           {
@@ -3182,7 +3182,7 @@
     },
     "/api/scheduler/task-failures/{config_id}/{key}/dismiss": {
       "post": {
-        "description": "关闭单条错误条幅（key = 任务名或 `system`）。\n\n只移除提示，不改变任务启用状态：任务级关闭仍需用户到任务配置里重新启用。",
+        "description": "关闭单条错误条幅（key = 任务名或 `system`）。\n\n只移除提示，不改变任务启用状态：任务级关闭仍需用户到任务配置里重新启用。\n调度器未运行/已停止时也支持关闭 Config 中持久化的历史条幅。",
         "operationId": "dismiss_task_failure_api_scheduler_task_failures__config_id___key__dismiss_post",
         "parameters": [
           {

@@ -3,15 +3,17 @@
 
 覆盖：
 1. `core/task_failure.classify`：任务级 / 框架级 / 渲染 / 不算错误 的完整矩阵；
-2. `TaskFailureStore`：任务条累计、系统条覆盖、单条 dismiss、重新启用 clear、reset；
+2. `TaskFailureStore`：任务条累计、系统条覆盖、单条 dismiss、重新启用 clear、reset
+   （持久化到 Config 的跨启动行为见 `verify_persisted_task_alerts.py`）；
 3. `SchedulerService._handle_task_failure`：
    - 任务级 → 记录条幅、**不写 `是否启用`**、不排期；
    - 框架级 → 系统条幅 + 通知 + `request_stop`（不阻塞、不直接 stop）；
    - `_take_framework_stop_request` 消费后清空；
 4. 调度过滤：`ScanLoop.plan` 跳过错关闭任务；`execute_task_now` 拒绝直调；
 5. `ActivationManager.ensure_runnable` 拒绝被关闭任务；`toggle(True)` 清条幅；
-6. 快照：`TaskStateStore.push_snapshot` 带 `alerts`；`stop()` 不清空、`start()` 清空；
-7. API：`GET task-failures` / `POST .../dismiss` 的空实例降级与透传；
+6. 快照：`TaskStateStore.push_snapshot` 带 `alerts`；`stop()` 不清空、`start()` 保留
+   历史条幅并重置本轮 active；
+7. API：`GET task-failures` / `POST .../dismiss` 的调度器运行/离线 Config 回退；
 8. 前端接线：`TaskAlertBanner.vue`、Dashboard 过滤 + 重启按钮、schedulerApi 端点。
 """
 from _factories import bare_new
@@ -396,9 +398,42 @@ class SnapshotAlertsTest(unittest.TestCase):
 
 
 class ApiTest(unittest.TestCase):
-    def test_get_failures_without_scheduler(self):
+    @staticmethod
+    def _saved_cfg(records=None):
+        class _Cfg:
+            def __init__(self, items):
+                self.setting_dics = {"任务错误记录": list(items or [])}
+                self.saved = 0
+
+            def get_config(self, key, default=None):
+                return self.setting_dics.get(key, default)
+
+            def save_config_to_file(self):
+                self.saved += 1
+                return True
+
+        return _Cfg(records)
+
+    def test_get_failures_without_scheduler_reads_config(self):
         import backend.api.scheduler as api
-        with mock.patch.object(api, "peek_scheduler", return_value=None):
+        cfg = self._saved_cfg([{
+            "scope": "task", "task_name": "A", "label": "元素缺失",
+            "reason": "缺少元素", "count": 2,
+        }])
+        with mock.patch.object(api, "peek_scheduler", return_value=None), \
+                mock.patch.object(api, "_config_service",
+                                  SimpleNamespace(get_config=lambda _cid: cfg)):
+            result = asyncio.run(api.get_task_failures("Config_1"))
+        self.assertEqual(result["alerts"][0]["task_name"], "A")
+        self.assertFalse(result["alerts"][0]["active"],
+                         "调度器未运行时读取的历史条幅应标记 active=False")
+        self.assertEqual(result["alerts"][0]["count"], 2)
+
+    def test_get_failures_without_scheduler_missing_config(self):
+        import backend.api.scheduler as api
+        with mock.patch.object(api, "peek_scheduler", return_value=None), \
+                mock.patch.object(api, "_config_service",
+                                  SimpleNamespace(get_config=lambda _cid: None)):
             result = asyncio.run(api.get_task_failures("Config_1"))
         self.assertEqual(result, {"ok": True, "alerts": []})
 
@@ -409,13 +444,29 @@ class ApiTest(unittest.TestCase):
             result = asyncio.run(api.get_task_failures("Config_1"))
         self.assertEqual(result["alerts"][0]["task_name"], "A")
 
-    def test_dismiss_missing_scheduler_404(self):
+    def test_dismiss_missing_scheduler_and_config_404(self):
         import backend.api.scheduler as api
         from fastapi import HTTPException
-        with mock.patch.object(api, "peek_scheduler", return_value=None):
+        with mock.patch.object(api, "peek_scheduler", return_value=None), \
+                mock.patch.object(api, "_config_service",
+                                  SimpleNamespace(get_config=lambda _cid: None)):
             with self.assertRaises(HTTPException) as ctx:
                 asyncio.run(api.dismiss_task_failure("Config_1", "A"))
         self.assertEqual(ctx.exception.status_code, 404)
+
+    def test_dismiss_offline_removes_saved_alert(self):
+        import backend.api.scheduler as api
+        cfg = self._saved_cfg([
+            {"scope": "task", "task_name": "A", "label": "元素缺失"},
+            {"scope": "task", "task_name": "B", "label": "配置不可用"},
+        ])
+        with mock.patch.object(api, "peek_scheduler", return_value=None), \
+                mock.patch.object(api, "_config_service",
+                                  SimpleNamespace(get_config=lambda _cid: cfg)):
+            result = asyncio.run(api.dismiss_task_failure("Config_1", "A"))
+        self.assertTrue(result["ok"])
+        self.assertEqual([a["task_name"] for a in result["alerts"]], ["B"])
+        self.assertEqual(cfg.saved, 1, "离线关闭必须写回 Config")
 
     def test_dismiss_delegates(self):
         import backend.api.scheduler as api
@@ -434,11 +485,22 @@ class SourceGuardTest(unittest.TestCase):
                         "schedule_next_on_stuck", "冷却重试="):
             self.assertNotIn(removed, src, f"v0.18 已取消冷却重试：{removed}")
 
-    def test_start_resets_store(self):
+    def test_start_begins_new_run_and_keeps_history(self):
         src = (_PROJECT_ROOT / "backend/services/scheduler_service.py").read_text(encoding="utf-8")
         start_src = src.split("def start(self) -> bool:", 1)[1].split("def stop(", 1)[0]
-        self.assertIn("task_failure_store.reset()", start_src,
-                      "调度器 start 必须清空上一次运行的错误条幅")
+        self.assertIn("task_failure_store.begin_run()", start_src,
+                      "调度器 start 应重载历史条幅为 active=False，而不是清空历史")
+        self.assertNotIn("task_failure_store.reset()", start_src)
+
+    def test_success_outcome_clears_history_wiring(self):
+        base_src = (_PROJECT_ROOT / "backend/core/legacy/Task/BaseTask.py").read_text(
+            encoding="utf-8")
+        self.assertIn('last_execute_outcome = str(reason or "")', base_src,
+                      "BaseTask 必须在回调和汇总前记录本轮显式结果")
+        sched_src = (_PROJECT_ROOT / "backend/services/scheduler_service.py").read_text(
+            encoding="utf-8")
+        self.assertIn("last_execute_outcome", sched_src)
+        self.assertIn("清除该任务的历史错误条幅", sched_src)
 
     def test_scan_consumes_framework_stop(self):
         src = (_PROJECT_ROOT / "backend/services/scheduler/scan_loop.py").read_text(encoding="utf-8")
