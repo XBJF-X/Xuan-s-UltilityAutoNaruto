@@ -1901,6 +1901,26 @@ class SchedulerService:
         # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
         self.notify_run_state("finished")
 
+    def _reschedule_missed_window_task(self, task, now: datetime | None = None) -> None:
+        """扫描护栏命令：任务到期但窗口已过期 → 警告顺延下一窗口（不记失败）。"""
+        method = getattr(task, "reschedule_missed_window", None)
+        if not callable(method):
+            return
+        try:
+            next_dt = method(now)
+        except Exception as e:
+            self.logger.warning(
+                "任务 %s 过期窗口顺延失败（保持等待）: %s",
+                getattr(task, "task_name", ""), e)
+            return
+        if next_dt is None:
+            return
+        try:
+            self._sync_task_state(task)
+            self._push_snapshot()
+        except Exception as e:
+            self.logger.debug("过期窗口顺延后同步状态失败: %s", e)
+
     @property
     def _idle_notified(self) -> bool:
         """空闲通知去抖标记（阶段 4.3 起由 IdleNotifier 持有）"""

@@ -195,6 +195,38 @@ class ScanLoop:
 
     # ---------------- 决策与执行分离（阶段 4 收尾） ----------------
 
+    def _should_reschedule_missed_window(self, task, now: datetime) -> bool:
+        """到期任务是否已错过可执行窗口（需要警告顺延而非启动）。
+
+        - 立即执行/忽略窗口/预设等跳过窗口校验的任务不拦；
+        - 旧测试桩没有 ``probe_execute_window`` 或 ``reschedule_missed_window``
+          时保持旧行为，避免影响既有调度路径；
+        - 探测异常按旧行为放行并留 debug 痕迹。
+        """
+        if bool(getattr(task, "force_execute_now", False)):
+            return False
+        if bool(getattr(task, "ignore_time_window", False)):
+            return False
+        skip = getattr(task, "_should_skip_window_check", None)
+        if callable(skip):
+            try:
+                if skip():
+                    return False
+            except Exception:
+                pass
+        probe = getattr(task, "probe_execute_window", None)
+        reschedule = getattr(task, "reschedule_missed_window", None)
+        if not callable(probe) or not callable(reschedule):
+            return False
+        try:
+            runnable, _state = probe(now)
+        except Exception as e:
+            self.logger.debug(
+                "任务 %s 窗口预检失败，按旧行为继续启动: %s",
+                getattr(task, "task_name", ""), e)
+            return False
+        return not bool(runnable)
+
     def plan(self, now: datetime) -> list[tuple]:
         """**只做决策、不改任何状态**，返回本轮要执行的命令列表。
 
@@ -219,9 +251,15 @@ class ScanLoop:
             if self._is_failed(service, task.task_name):
                 continue
             # TaskPlanner 纯逻辑判断：已启用且下次执行时间已到
-            if service.planner.is_due(task, now):
-                due_tasks.append(task)
-                commands.append(("mark_ready", task))
+            if not service.planner.is_due(task, now):
+                continue
+            # 运行中扫描护栏：任务已到期但当前不在有效可执行窗口（如电脑睡眠
+            # 错过周三 21:00~21:30）→ 警告并顺延下一窗口，不启动、不记失败。
+            if self._should_reschedule_missed_window(task, now):
+                commands.append(("reschedule_missed_window", task, now))
+                continue
+            due_tasks.append(task)
+            commands.append(("mark_ready", task))
 
         # ---- 2. 就绪队列(1) → 执行(0)：模拟迁移后的就绪集合 ----
         ready_tasks = [task for task in service.task_queue.get_tasks_by_status(1)
@@ -295,6 +333,14 @@ class ScanLoop:
                 finish_check = getattr(service, "_maybe_finish_account_run", None)
                 if callable(finish_check):
                     finish_check(command[1])
+
+            elif kind == "reschedule_missed_window":
+                task, now = command[1], command[2]
+                handler = getattr(service, "_reschedule_missed_window_task", None)
+                if callable(handler):
+                    handler(task, now)
+                else:
+                    task.reschedule_missed_window(now)
 
             else:  # pragma: no cover - 规划器只产出上面几种命令
                 raise ValueError(f"未知的扫描命令: {kind!r}")

@@ -1524,9 +1524,98 @@ class BaseTask(DefaultTransitionHandlers):
                                                after_cycle=completed)
         return start
 
+    def _probe_window_safe(
+            self, moment: datetime.datetime) -> Tuple[bool, str]:
+        """探测当前是否在可执行窗口内；探测异常按旧行为放行。"""
+        probe = getattr(self, "probe_execute_window", None)
+        if not callable(probe):
+            return True, ""
+        try:
+            return probe(moment)
+        except Exception as e:
+            self.logger.debug(f"可执行窗口探测失败（按旧行为继续）: {e}")
+            return True, ""
+
+    def next_window_start(
+            self, now: datetime.datetime | None = None
+    ) -> datetime.datetime | None:
+        """返回 now 之后（或当前尚未结束窗口）最早的可执行窗口起点。
+
+        用于“过期排期且当前不在有效窗口内”的顺延：必须跨到后续周期找未来窗口，
+        不能只用当前周期起点（WeeklySlot 会再次得到本周已过去的周三 21:00）。
+        """
+        moment = (self._ensure_tz_aware(now) if now is not None
+                  else datetime.datetime.now(self.tz_info))
+        base = moment
+        for _ in range(8):
+            try:
+                windows = list(self._get_execute_window(base))
+            except Exception as e:
+                self.logger.debug(f"计算下一可执行窗口失败: {e}")
+                return None
+            candidates: List[datetime.datetime] = []
+            for start_dt, end_dt in windows:
+                if start_dt is not None:
+                    start_dt = self._ensure_tz_aware(start_dt)
+                if end_dt is not None:
+                    end_dt = self._ensure_tz_aware(end_dt)
+                if start_dt is None and end_dt is None:
+                    return moment
+                if end_dt is not None and moment >= end_dt:
+                    continue
+                if start_dt is None or start_dt <= moment:
+                    return moment
+                candidates.append(start_dt)
+            if candidates:
+                return min(candidates)
+            try:
+                next_base = self.get_next_cycle_day(base)
+            except Exception as e:
+                self.logger.debug(f"计算下一周期失败: {e}")
+                return None
+            if next_base is None:
+                return None
+            next_base = self._ensure_tz_aware(next_base)
+            if next_base <= base:
+                return None
+            base = next_base
+        return None
+
+    def reschedule_missed_window(
+            self, now: datetime.datetime | None = None
+    ) -> datetime.datetime | None:
+        """运行中扫描护栏：到期任务当前不在可执行窗口时，警告并顺延下一窗口。
+
+        不抛任务错误、不写失败记录/错误截图；返回顺延后的时间（当前已可执行时
+        返回 None，由调用方按正常路径继续）。
+        """
+        moment = (self._ensure_tz_aware(now) if now is not None
+                  else datetime.datetime.now(self.tz_info))
+        runnable, state = self._probe_window_safe(moment)
+        if runnable:
+            return None
+        next_window = self.next_window_start(moment)
+        if next_window is None:
+            self.logger.warning(
+                "任务到期时当前不在可执行窗口（%s），无法计算下一窗口，按下一周期重排",
+                state or "窗口外")
+            next_window = self.get_cycle_execute_time(moment, completed=True)
+        else:
+            self.logger.warning(
+                "任务到期时当前不在可执行窗口（%s），本次不执行，"
+                "已顺延到下一可执行窗口 %s",
+                state or "窗口外", next_window.strftime("%Y-%m-%d %H:%M:%S"))
+        self._save_next_execute_time(next_window)
+        return next_window
+
     def _handle_initialization(
             self, current_time: datetime.datetime) -> datetime.datetime:
-        """处理任务初始化时的时间设置"""
+        """处理任务初始化时的时间设置。
+
+        v0.19：若配置的下次执行时间已过期且当前不在任何有效可执行窗口内
+        （如错过周三 21:00~21:30 的 WeeklySlot），直接警告并顺延到下一可执行
+        窗口，不把过期任务当正常排期启动后再报窗口超时/失败条幅。
+        """
         # 读取配置中的时间
         next_exec_ts = self.config.get_task_base_config(self.task_name, "下次执行时间")
 
@@ -1538,6 +1627,25 @@ class BaseTask(DefaultTransitionHandlers):
         except Exception as e:
             self.logger.warning(f"解析下次执行时间戳失败: {next_exec_ts}, 错误: {e}")
             return self.get_cycle_execute_time(current_time)
+        current_dt = self._ensure_tz_aware(current_time)
+        if next_exec_dt <= current_dt:
+            runnable, state = self._probe_window_safe(current_dt)
+            if not runnable:
+                next_window = self.next_window_start(current_dt)
+                if next_window is not None:
+                    self.logger.warning(
+                        "配置中的下次执行时间 %s 已过期且当前不在可执行窗口（%s），"
+                        "已顺延到下一可执行窗口 %s",
+                        next_exec_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                        state or "窗口外",
+                        next_window.strftime("%Y-%m-%d %H:%M:%S"))
+                    return next_window
+                self.logger.warning(
+                    "配置中的下次执行时间 %s 已过期且当前不在可执行窗口（%s），"
+                    "无法计算下一窗口，按下一周期重排",
+                    next_exec_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    state or "窗口外")
+                return self.get_cycle_execute_time(current_dt, completed=True)
         if self._check_window_invalid(next_exec_dt) and self._check_window_invalid(next_exec_dt,self.get_next_cycle_day(self.last_run_time)):
             self.logger.warning(f"配置中的下次执行时间 {next_exec_dt} 超前或已过期")
         else:
