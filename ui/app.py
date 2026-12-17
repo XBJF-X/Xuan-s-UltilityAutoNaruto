@@ -747,6 +747,8 @@ class MainWindow(QMainWindow):
         self._detail_cid = card_id
         self.detail = page
         page.set_card(data)
+        # 仅“进入二级页”恢复默认自动滚动；之后快照/日志刷新 set_card 不得重置开关
+        page.logs.reset_follow()
         page.show_work_page()      # 进卡片时总是先看任务队列（别停在配置页）
         if self.demo:
             if is_preset:

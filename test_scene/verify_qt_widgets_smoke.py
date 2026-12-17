@@ -797,6 +797,62 @@ class Round8LayoutTest(unittest.TestCase):
         finally:
             view.deleteLater()
 
+    def test_card_refresh_does_not_reenable_log_autoscroll(self):
+        """2026-12-17：关闭自动滚动后，新增日志/快照刷新不得重新启用并滚到底。"""
+        import time
+
+        from PySide6.QtWidgets import QApplication
+
+        from ui.views.detail import DetailPage
+        from ui.views.preset_detail import PresetDetailPage
+        from ui.widgets.cards import CardData
+
+        for page in (DetailPage(), PresetDetailPage()):
+            self.addCleanup(page.deleteLater)
+            kind = "preset" if isinstance(page, PresetDetailPage) else "account"
+            page.resize(900, 600)
+            page.show()
+            page.set_card(CardData("Config_1", "用户", kind, "running"))
+            for i in range(80):
+                page.append_log("INFO", f"第 {i} 条 " + "x" * 40, time.time())
+            QApplication.processEvents()
+
+            if page.logs.follow_btn.isChecked():
+                page.logs.follow_btn.click()        # 用户手动关闭自动滚动
+            bar = page.logs.view.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 2, "需要足够日志产生滚动范围")
+            bar.setValue(bar.maximum() // 2)
+            QApplication.processEvents()
+            before = bar.value()
+
+            page.append_log("INFO", "关闭后新增日志", time.time())
+            # 模拟调度器快照/状态刷新反复调用 set_card（原 bug 在此 reset_follow）
+            page.set_card(CardData("Config_1", "用户", kind, "running",
+                                   current_task="任务A"))
+            QApplication.processEvents()
+
+            self.assertFalse(page.logs.follow_btn.isChecked(),
+                             "set_card 刷新不能重新启用自动滚动")
+            self.assertEqual(bar.value(), before,
+                             "快照刷新不能改变观看位置/滚到底部")
+            self.assertLess(bar.value(), bar.maximum())
+
+    def test_entering_detail_restores_autoscroll_default(self):
+        from PySide6.QtWidgets import QApplication
+
+        from ui.app import MainWindow
+
+        window = MainWindow(demo=True)
+        self.addCleanup(window.deleteLater)
+        card = window._all_cards[0]
+        window.open_detail(card.id)
+        page = window.detail
+        page.logs.follow_btn.setChecked(False)
+        QApplication.processEvents()
+        window.open_detail(card.id)
+        self.assertTrue(page.logs.follow_btn.isChecked(),
+                        "重新进入二级页应恢复默认自动滚动")
+
     def test_toggle_signal_carries_value(self):
         from ui.views.detail import DetailPage
         from ui.widgets.cards import CardData

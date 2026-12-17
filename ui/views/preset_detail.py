@@ -242,7 +242,8 @@ class PresetDetailPage(QWidget):
             self.btn_toggle.setToolTip("取消启动调度器")
         elif data.state == "stopping":
             self.btn_toggle.setToolTip("正在停止调度器…")
-        self.logs.reset_follow()
+        # 自动滚动只在进入二级页（MainWindow.open_detail）恢复默认；
+        # 快照/状态刷新调用 set_card 时不得重置用户手动关闭的开关。
         self.set_preview_state(data.state)
 
     def set_preview(self, pixmap: QPixmap) -> None:

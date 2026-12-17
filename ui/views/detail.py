@@ -251,8 +251,9 @@ class DetailPage(QWidget):
             self.btn_toggle.setToolTip("取消启动调度器")
         elif data.state == "stopping":
             self.btn_toggle.setToolTip("正在停止调度器…")
-        # 进入卡片默认恢复"自动滚动"（用户反馈：日志面板默认应该自动滚动）
-        self.logs.reset_follow()
+        # 不要在这里 reset_follow：set_card 会被每次调度器快照/生命周期刷新调用，
+        # 用户关闭「自动滚动」后会被重新勾选并滚到底部。进入二级页时由
+        # MainWindow.open_detail 显式恢复默认自动滚动。
         self.set_preview_state(data.state)
 
     # ---- 实时画面（队列上方那个 16:9 面板）----
