@@ -40,6 +40,10 @@ CONFIG_ROLE = Qt.ItemDataRole.UserRole + 4
 ROW_H = px(26)                 # 单行日志的最小行高（多行按文本自动加高）
 CHIP_W = px(20)                # 单字母圆形徽标（D/I/W/E），把宽度让给正文
 CHIP_H = px(18)
+# 日志时间带日期（不带年），便于区分今天/昨天的历史日志；delegate 会按实际
+# 字体宽度展开时间列，TIME_W 仅作最小宽度。
+CLOCK_FORMAT = "%m-%d %H:%M:%S"
+CLOCK_WIDTH_SAMPLE = "00-00 00:00:00"
 TIME_W = px(54)
 
 LEVEL_STYLE = {
@@ -78,7 +82,7 @@ class LogRow:
 
     @property
     def clock(self) -> str:
-        return time.strftime("%H:%M:%S", time.localtime(self.ts))
+        return time.strftime(CLOCK_FORMAT, time.localtime(self.ts))
 
 
 class LogModel(QAbstractListModel):
@@ -287,8 +291,18 @@ class LogDelegate(QStyledItemDelegate):
         font.setPixelSize(px(13))
         return font
 
-    def _message_left(self) -> int:
-        return px(6) + TIME_W + px(2) + CHIP_W + px(4)
+    def _time_font(self, option) -> QFont:
+        font = QFont(option.font if option is not None else QFont())
+        font.setPixelSize(px(11))
+        return font
+
+    def _time_width(self, option) -> int:
+        """时间列宽按 `MM-DD HH:MM:SS` 实测宽度自适应，避免日期被裁切。"""
+        metrics = QFontMetrics(self._time_font(option))
+        return max(TIME_W, metrics.horizontalAdvance(CLOCK_WIDTH_SAMPLE) + px(2))
+
+    def _message_left(self, option=None) -> int:
+        return px(6) + self._time_width(option) + px(2) + CHIP_W + px(4)
 
     def _message_width(self, option) -> int:
         view = getattr(option, "widget", None)
@@ -298,7 +312,7 @@ class LogDelegate(QStyledItemDelegate):
             total = option.rect.width()
         if total <= 0:
             total = px(600)
-        return max(px(120), total - self._message_left() - px(8))
+        return max(px(120), total - self._message_left(option) - px(8))
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
         message = str(index.data(MESSAGE_ROLE) or "")
@@ -329,11 +343,11 @@ class LogDelegate(QStyledItemDelegate):
 
         # 时间戳 + 级别色块贴在第一行顶部（多行正文时不会漂到行中间）
         line_center = rect.top() + ROW_H // 2
-        time_font = QFont(option.font)
-        time_font.setPixelSize(px(11))
+        time_font = self._time_font(option)
         painter.setFont(time_font)
         painter.setPen(QPen(QColor(COLORS["text_tertiary"])))
-        time_rect = QRect(rect.left() + px(6), rect.top(), TIME_W, ROW_H)
+        time_rect = QRect(rect.left() + px(6), rect.top(),
+                          self._time_width(option), ROW_H)
         painter.drawText(time_rect, int(Qt.AlignmentFlag.AlignVCenter), time_text)
 
         fg, _bg = LEVEL_STYLE.get(level, LEVEL_STYLE["INFO"])
@@ -354,7 +368,7 @@ class LogDelegate(QStyledItemDelegate):
         painter.setFont(msg_font)
         color = COLORS["danger"] if level == "ERROR" else COLORS["text"]
         painter.setPen(QPen(QColor(color)))
-        body = QRect(self._message_left(), rect.top() + px(3),
+        body = QRect(self._message_left(option), rect.top() + px(3),
                      self._message_width(option), max(ROW_H, rect.height() - px(6)))
         painter.drawText(body, int(Qt.AlignmentFlag.AlignLeft
                                    | Qt.AlignmentFlag.AlignTop

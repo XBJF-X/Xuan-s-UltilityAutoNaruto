@@ -100,6 +100,32 @@ class LogFoldTest(unittest.TestCase):
         _time.sleep(0.01)
         self.assertEqual(row.clock, first, "同一条日志的时间不能每次显示都变化")
 
+    def test_clock_carries_date_without_year(self):
+        """日志面板时间带日期（不带年），便于区分今天/昨天日志。"""
+        import time as _time
+
+        from ui.widgets.log_view import LogRow
+
+        ts = _time.mktime((2026, 12, 17, 5, 6, 21, 0, 0, -1))
+        row = LogRow("INFO", "带日期", ts)
+        self.assertEqual(row.clock, "12-17 05:06:21")
+        self.assertNotIn("2026", row.clock, "时间戳不带年份")
+        self.assertRegex(row.clock, r"^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+    def test_time_column_wide_enough_for_dated_clock(self):
+        from PySide6.QtGui import QFontMetrics
+        from PySide6.QtWidgets import QStyleOptionViewItem
+
+        from ui.widgets.log_view import CLOCK_WIDTH_SAMPLE, LogDelegate
+
+        delegate = LogDelegate()
+        option = QStyleOptionViewItem()
+        self.assertGreaterEqual(
+            delegate._time_width(option),
+            QFontMetrics(delegate._time_font(option)).horizontalAdvance(
+                CLOCK_WIDTH_SAMPLE),
+            "时间列宽必须容纳 MM-DD HH:MM:SS，避免日期被裁切/压到正文")
+
     def test_filter_keeps_all_matching_rows(self):
         view = self._view()
         view.append("INFO", "重复", 0.0)
