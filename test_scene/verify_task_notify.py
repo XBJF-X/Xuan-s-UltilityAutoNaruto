@@ -323,6 +323,94 @@ class SchedulerNotifyTest(unittest.TestCase):
                          "回调替补上任务后不得发出告一段落通知")
 
 
+    # ---- 通知时机与提前结束判定分离（2026-12-17 用户确认）----
+    def test_notice_at_0530_does_not_finish_while_today_tasks_pending(self):
+        """Config_1 现场：05:30 发告一段落通知，但今天还有 4 个任务 → 不得结束。"""
+        now = datetime(2026, 12, 17, 5, 30, tzinfo=TZ)
+        for name, when in (
+            ("排行榜点赞", datetime(2026, 12, 17, 8, 0, tzinfo=TZ)),
+            ("消耗体力", datetime(2026, 12, 17, 8, 8, tzinfo=TZ)),
+            ("一乐外卖", datetime(2026, 12, 17, 11, 0, tzinfo=TZ)),
+            ("高级忍者招募", datetime(2026, 12, 17, 13, 39, tzinfo=TZ)),
+        ):
+            self.sched.task_queue.enqueue(self._FakeTask(name, next_execute_time=when))
+        events = []
+        self.sched.notify_run_state = events.append
+        self.sched._completed_count = 1
+
+        self.sched._notify_account_idle(now)
+        self.sched._maybe_finish_account_run(now)
+
+        self.assertEqual(len(self.notifications), 1, "告一段落通知仍应发出")
+        self.assertIn("告一段落", self.notifications[0][0])
+        self.assertEqual(events, [], "今天还有任务，不能触发 finished/结束动作")
+        self.assertFalse(self.sched._finished_naturally)
+
+    def test_finish_triggers_when_only_tomorrow_tasks_remain(self):
+        now = datetime(2026, 12, 17, 13, 40, tzinfo=TZ)
+        self.sched.task_queue.enqueue(self._FakeTask(
+            "排行榜点赞",
+            next_execute_time=datetime(2026, 12, 18, 5, 1, tzinfo=TZ)))
+        events = []
+        self.sched.notify_run_state = events.append
+        self.sched._completed_count = 1
+
+        self.sched._notify_account_idle(now)
+        self.sched._maybe_finish_account_run(now)
+        self.sched._maybe_finish_account_run(now)
+
+        self.assertEqual(events, ["finished"], "只剩明天任务 → 结束事件只发一次")
+        self.assertTrue(self.sched._finished_naturally)
+        self.assertEqual(len(self.notifications), 1, "1 小时后有任务仍会发告一段落通知")
+
+    def test_finish_does_not_depend_on_one_hour_notice(self):
+        """明天 00:00 的任务在 1 小时内（不发通知），但今天已无任务 → 仍要结束。"""
+        now = datetime(2026, 12, 17, 23, 30, tzinfo=TZ)
+        self.sched.task_queue.enqueue(self._FakeTask(
+            "排行榜点赞",
+            next_execute_time=datetime(2026, 12, 18, 0, 0, tzinfo=TZ)))
+        events = []
+        self.sched.notify_run_state = events.append
+        self.sched._completed_count = 1
+
+        self.sched._notify_account_idle(now)
+        self.assertEqual(self.notifications, [], "1 小时内有任务，不发告一段落通知")
+        self.sched._maybe_finish_account_run(now)
+        self.assertEqual(events, ["finished"])
+
+    def test_finish_blocked_by_overdue_task_from_earlier_day(self):
+        """昨天/更早逾期未处理的任务仍属待执行，不能提前结束。"""
+        now = datetime(2026, 12, 17, 5, 30, tzinfo=TZ)
+        self.sched.task_queue.enqueue(self._FakeTask(
+            "天地战场",
+            next_execute_time=datetime(2026, 12, 16, 21, 0, tzinfo=TZ)))
+        events = []
+        self.sched.notify_run_state = events.append
+        self.sched._maybe_finish_account_run(now)
+        self.assertEqual(events, [])
+
+    def test_finish_ignores_failed_and_disabled_tasks(self):
+        now = datetime(2026, 12, 17, 13, 40, tzinfo=TZ)
+        failed_task = self._FakeTask(
+            "失败任务", next_execute_time=datetime(2026, 12, 17, 9, 0, tzinfo=TZ))
+        failed_task.failed = True
+        self.sched.task_queue.enqueue(failed_task)
+        self.sched.task_queue.enqueue(self._FakeTask(
+            "禁用任务", activated=False,
+            next_execute_time=datetime(2026, 12, 17, 10, 0, tzinfo=TZ)))
+        events = []
+        self.sched.notify_run_state = events.append
+        self.sched._maybe_finish_account_run(now)
+        self.assertEqual(events, ["finished"],
+                         "失败关闭/禁用任务不算当前可执行任务")
+
+    def test_quiescent_ignores_one_hour_threshold(self):
+        """协调器 quiescent 不再掺入 1 小时阈值（未来任务仍由 finished 判定负责）。"""
+        self.sched._completed_count = 1
+        self.sched.task_queue.enqueue(self._FakeTask(
+            "一乐外卖", next_execute_time=datetime.now(TZ) + timedelta(hours=5)))
+        self.assertTrue(self.sched.is_quiescent())
+
     def test_preset_mode_does_not_use_idle_notify(self):
         self.sched.run_once = True
         self.sched._completed_count = 1

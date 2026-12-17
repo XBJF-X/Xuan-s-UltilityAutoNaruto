@@ -544,7 +544,15 @@ def _(self):
 - 阈值与去抖：`IDLE_NOTIFY_THRESHOLD = timedelta(hours=1)`（模块级常量）；
   同一段空闲只通知一次（`SchedulerService._idle_notified`），一旦有任务进入执行/就绪队列即重新武装；
   另外**本次启动后尚未执行过任何任务时不会通知**（避免刚启动就弹窗）。
-- 相关验证：`test_scene/verify_task_notify.py`。
+- **通知时机与提前结束判定分离（2026-12-17 用户确认）**：1 小时阈值**只决定
+  「任务告一段落」通知是否发送，不再触发结束后动作**。是否提前收尾由
+  `IdleNotifier.account_run_finished(now)` 独立判定：执行/就绪队列为空、无待激活任务，
+  且等待队列中没有“已启用且未被本轮失败关闭、`next_execute_time` 早于次日 00:00
+  （当前自然日结束）”的任务时，才由 `SchedulerService._maybe_finish_account_run`
+  置 `_finished_naturally` 并上报 `finished`，再由 `RunFinishedCoordinator` 执行
+  `结束后执行`（关闭调度器/模拟器/全局动作）。因此当天还有 08:00、11:00 等后续任务时，
+  即使下一个任务在 1 小时之后，也只发通知、不关闭调度器或模拟器。
+- 相关验证：`test_scene/verify_task_notify.py`、`test_scene/verify_run_finished_actions.py`。
 
 ---
 

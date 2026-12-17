@@ -781,18 +781,6 @@ class SchedulerService:
                 return False
             if self.task_queue.get_tasks_by_status(1):
                 return False
-            # 与 IdleNotifier 的“告一段落”口径一致：1 小时内还有已启用排期，
-            # 说明这一段运行没有真正结束，不参与全局结束动作。
-            from datetime import datetime
-            from backend.services.scheduler.constants import IDLE_NOTIFY_THRESHOLD
-            now = datetime.now()
-            for task in self.task_queue.get_tasks_by_status(2):
-                if not getattr(task, "is_activated", False):
-                    continue
-                next_execute = getattr(task, "next_execute_time", None)
-                if (isinstance(next_execute, datetime)
-                        and next_execute <= now + IDLE_NOTIFY_THRESHOLD):
-                    return False
         except Exception:
             return False
         return True
@@ -1879,21 +1867,39 @@ class SchedulerService:
             self.notify_run_state("finished")
 
     def _notify_account_idle(self, now: datetime) -> None:
-        """账号配置模式：执行告一段落时通知用户——实现见 IdleNotifier
+        """账号配置模式：执行告一段落时通知用户——实现见 IdleNotifier。
 
-        只有"这一次真的判定为告一段落"（notifier 返回 True）才执行运行结束动作，
-        避免每次扫描都重复触发。
+        只负责 1 小时空闲通知，**不触发结束动作**；真正何时收尾由
+        ``_maybe_finish_account_run`` 按“当前自然日是否还有可执行任务”独立判断。
         """
         action = getattr(self, "_task_finish_action", None)
         if action is not None and action.active:
             # 任务级结束动作等待/准备中：这不是“自然告一段落”，不能触发全局结束
             return
-        notified = self.idle_notifier.notify_account_idle(now)
-        if notified:
-            # 只有“账号配置下一小时内无活跃任务”才是结束事件。
-            self._finished_naturally = True
-            # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
-            self.notify_run_state("finished")
+        self.idle_notifier.notify_account_idle(now)
+
+    def _maybe_finish_account_run(self, now: datetime) -> None:
+        """账号配置模式：当前自然日无待执行任务时触发自然结束事件。
+
+        与 1 小时“告一段落”通知解耦：即使下一个任务在 1 小时内（通知不发），
+        只要今天已经没有剩余可执行任务，也要走结束后动作；反之即使已经
+        告一段落（1 小时后才有任务），只要今天还有任务，就绝不结束。
+        """
+        if getattr(self, "run_once", False):
+            return
+        if not bool(getattr(self, "running", False)):
+            return
+        if getattr(self, "_finished_naturally", False):
+            return
+        action = getattr(self, "_task_finish_action", None)
+        if action is not None and action.active:
+            return
+        if not self.idle_notifier.account_run_finished(now):
+            return
+        self._finished_naturally = True
+        self.logger.info("当前自然日已无待执行任务，触发运行结束动作")
+        # 事件只通知全局协调器；具体动作由 RunFinishedCoordinator 统一执行。
+        self.notify_run_state("finished")
 
     @property
     def _idle_notified(self) -> bool:
@@ -2175,7 +2181,9 @@ class SchedulerService:
             return
         # 空闲通知判定放在激活回调之后：被激活任务此刻已进入就绪/执行队列，
         # 避免"就绪队列刚空就发通知、下一刻又被替补任务填上"的误报
-        self._notify_account_idle(datetime.now(ZoneInfo("Asia/Shanghai")))
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        self._notify_account_idle(now)
+        self._maybe_finish_account_run(now)
         # 推送完整状态快照（任务回到等待态）
         self._push_snapshot()
 

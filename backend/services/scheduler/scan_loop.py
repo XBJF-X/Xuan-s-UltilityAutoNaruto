@@ -290,6 +290,11 @@ class ScanLoop:
 
             elif kind == "notify_idle":
                 service._notify_account_idle(command[1])
+                # 通知时机（1 小时告一段落）与提前结束判定分离：
+                # 后者只看当前自然日是否还有可执行任务。
+                finish_check = getattr(service, "_maybe_finish_account_run", None)
+                if callable(finish_check):
+                    finish_check(command[1])
 
             else:  # pragma: no cover - 规划器只产出上面几种命令
                 raise ValueError(f"未知的扫描命令: {kind!r}")

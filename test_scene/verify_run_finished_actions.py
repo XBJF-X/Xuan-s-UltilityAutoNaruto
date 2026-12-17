@@ -257,14 +257,19 @@ class GlobalGateTest(CoordinatorTestBase):
 
 
 class NaturalFinishSourceGuardTest(unittest.TestCase):
-    def test_only_two_natural_events_mark_finished(self):
+    def test_only_explicit_natural_checks_mark_finished(self):
         import inspect
         from backend.services.scheduler_service import SchedulerService
         preset = inspect.getsource(SchedulerService._notify_preset_finished)
         idle = inspect.getsource(SchedulerService._notify_account_idle)
+        finish = inspect.getsource(SchedulerService._maybe_finish_account_run)
         stop = inspect.getsource(SchedulerService.stop)
         self.assertIn("_finished_naturally = True", preset)
-        self.assertIn("_finished_naturally = True", idle)
+        self.assertNotIn("_finished_naturally = True", idle,
+                         "1 小时告一段落通知不得触发结束动作")
+        self.assertNotIn("notify_run_state(\"finished\")", idle)
+        self.assertIn("_finished_naturally = True", finish)
+        self.assertIn("notify_run_state(\"finished\")", finish)
         self.assertNotIn("_finished_naturally = True", stop)
 
 

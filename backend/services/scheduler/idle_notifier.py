@@ -7,14 +7,22 @@
 `task_queue` / `_completed_count` / `_preset_total`）与去抖标记 `_idle_notified`，
 全部经 `service` 回指实时读取；`_idle_notified` 由本类持有，服务侧以同名 property 暴露
 （含 setter，测试会直接写）。
+
+`notify_account_idle` **只负责 1 小时“告一段落”桌面通知**；是否触发结束后动作由
+`account_run_finished` 独立判断：按自然日（到次日 00:00）检查是否还有已启用且未被
+本轮失败关闭的待执行任务，不再用 1 小时阈值代替“全部结束”。
 """
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
+from backend.core.task_state import TaskStatus
 from backend.services.scheduler.constants import IDLE_NOTIFY_THRESHOLD
+
+_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class IdleNotifier:
@@ -135,4 +143,70 @@ class IdleNotifier:
             f"「{earliest.task_name}」将于 "
             f"{earliest.next_execute_time.strftime('%m-%d %H:%M')} 执行"
             f"（约 {hours:.1f} 小时后）")
+        return True
+
+    def _is_task_failed(self, task: Any) -> bool:
+        """任务是否属于本轮失败关闭（历史持久化条幅不算）。"""
+        if getattr(task, "status", None) is TaskStatus.FAILED:
+            return True
+        if bool(getattr(task, "failed", False)):
+            return True
+        store = getattr(self.service, "task_failure_store", None)
+        if store is not None:
+            try:
+                return bool(store.is_failed(str(getattr(task, "task_name", "") or "")))
+            except Exception:
+                return False
+        return False
+
+    def account_run_finished(self, now: datetime) -> bool:
+        """账号配置模式：当前自然日是否已没有可执行任务。
+
+        与 ``notify_account_idle`` 的 1 小时“告一段落”通知彻底分离：本方法
+        不看 1 小时阈值，只判断“今天（本地自然日，到次日 00:00）是否还有
+        已启用且未被本轮失败关闭的待执行任务”。
+
+        - 执行/就绪队列或待激活任务非空 → 未结束；
+        - 等待队列中任意已启用、未失败任务的 ``next_execute_time`` 早于
+          明天 00:00（含今天剩余与更早逾期未处理的）→ 未结束；
+        - 否则 → 当前没有可执行任务，可触发结束后动作。
+
+        预设模式（``run_once``）不走本判定，仍由预设完成逻辑负责。
+        """
+        service = self.service
+        if getattr(service, "run_once", False):
+            return False
+        if getattr(service, "_pending_activate_tasks", None):
+            return False
+        try:
+            if (service.task_queue.get_tasks_by_status(0)
+                    or service.task_queue.get_tasks_by_status(1)):
+                return False
+        except Exception:
+            return False
+
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_TZ)
+        else:
+            now = now.astimezone(_TZ)
+        day_end = datetime.combine(now.date() + timedelta(days=1),
+                                   time.min, tzinfo=_TZ)
+        try:
+            waiting = list(service.task_queue.get_tasks_by_status(2))
+        except Exception:
+            return False
+        for task in waiting:
+            if not getattr(task, "is_activated", False):
+                continue
+            if self._is_task_failed(task):
+                continue
+            next_execute = getattr(task, "next_execute_time", None)
+            if not isinstance(next_execute, datetime):
+                continue
+            if next_execute.tzinfo is None:
+                next_execute = next_execute.replace(tzinfo=_TZ)
+            else:
+                next_execute = next_execute.astimezone(_TZ)
+            if next_execute < day_end:
+                return False
         return True
