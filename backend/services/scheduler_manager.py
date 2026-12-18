@@ -526,8 +526,10 @@ class SchedulerManager:
             sched = self.ensure(key)
             serial = self._instance_serial_text(sched)
             resolution_note = ""
+            target = None
             # 启动前按"模拟器实例 → 真实 adb 串口"解析；串口归属冲突必须拦在
-            # 这里，不能把控制信号发给另一台 MuMu/雷电实例。
+            # 这里，不能把控制信号发给另一台 MuMu/雷电实例。该快照会随启动请求
+            # 下传给 SchedulerService→Device→MiniTouch，执行层不再自行读空串。
             try:
                 from backend.core.emulator_ports import resolve_target
 
@@ -556,6 +558,16 @@ class SchedulerManager:
                 logger.warning("配置 %s 启动被串口互斥拦截：%s", key, detail)
                 return StartOutcome(
                     ok=False, code=START_CODE_SERIAL_CONFLICT, detail=detail)
+            if target is not None:
+                if resolution_note:
+                    logger.info("配置 %s 串口解析：%s", key, resolution_note)
+                setter = getattr(sched, "set_start_target", None)
+                if callable(setter):
+                    try:
+                        setter(target)
+                    except Exception as e:
+                        logger.debug("配置 %s 启动快照注入失败（由服务层兜底解析）: %s",
+                                     key, e)
             try:
                 outcome = sched.start_async()
             except Exception:

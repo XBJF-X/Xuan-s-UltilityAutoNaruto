@@ -233,6 +233,39 @@ def probe_ld_instances(console: str | os.PathLike,
     return parse_ld_list2(_run([str(console), "list2"], timeout=timeout))
 
 
+def probe_mumu_instances(manager: str | os.PathLike,
+                         timeout: int = _PROBE_TIMEOUT,
+                         ) -> dict[int, MumuInstanceInfo]:
+    """一次 ``MuMuManager info -v all`` 解析全部实例。
+
+    MuMu 6.x 的 ``info -v all`` 返回 ``{"索引": {is_android_started, ...}}``，包含每个
+    实例的 running/resolution 字段；集中一次调用可避免“先 all 拿索引、再逐实例
+    ``info -v N``”的 1+N 次子进程开销（launch-chain 每秒重解析时尤其重要）。
+    旧版/异常输出无法解析时返回空字典，由调用方回退逐实例探测。
+    """
+    if not manager:
+        return {}
+    if not Path(manager).exists():
+        return {}
+    output = _run([str(manager), "info", "-v", "all"], timeout=timeout)
+    text = str(output or "").strip().lstrip("\ufeff")
+    if not text.startswith("{"):
+        return {}
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[int, MumuInstanceInfo] = {}
+    for key, value in data.items():
+        if not str(key).isdigit():
+            continue
+        if isinstance(value, dict):
+            out[int(key)] = parse_mumu_info(json.dumps(value, ensure_ascii=False))
+    return out
+
+
 # ===== MuMuManager 启停命令（2026-12-17：适配 MuMuManager 6.x control 语法） =====
 # 新版（6.8.8 实测）把 launch/shutdown 收进 `control` 子命令，且 -v 在子命令前：
 #   MuMuManager.exe control -v <index> launch|shutdown
@@ -395,5 +428,5 @@ __all__ = [
     "MumuInstanceInfo", "LdInstanceInfo", "parse_mumu_info", "parse_ld_list2",
     "probe_mumu_instance", "probe_ld_instances",
     "MUMU_CONTROL_ACTIONS", "build_mumu_control_commands",
-    "run_mumu_manager_action",
+    "run_mumu_manager_action", "probe_mumu_instances",
 ]

@@ -31,22 +31,34 @@ class DeviceRuntime:
         return getattr(self.service, "device", None)
 
     def device_serial(self) -> str:
-        """当前配置的串口（供残留触点自检/清理使用，取不到时返回空串）。"""
+        """当前实际串口（供残留触点自检/清理、连点引擎分桶使用）。
+
+        顺序：活动设备控制实例的真实串口（端口漂移/别名后仍正确）→ ``device.serial``
+        → 启动边界快照 → 原始配置（仅兼容旧测试/未初始化路径）。
+        """
         serial = ""
-        try:
-            serial = self.config.get_config("串口", "") or ""
-        except Exception as e:
-            self.logger.debug(f"读取串口配置失败（按空串处理）: {e}")
-            serial = ""
+        device = self.device
+        if device is not None:
+            try:
+                from backend.core.control_health import resolve_control_serial
+
+                serial = resolve_control_serial(device) or ""
+            except Exception as e:
+                self.logger.debug("读取设备实际串口失败（回退 device.serial）: %s", e)
+            if not serial:
+                serial = str(getattr(device, "serial", "") or "")
         if not serial:
-            device = self.device
-            if device is not None:
-                try:
-                    control = device.control_manager.get_current_control()
-                except Exception as e:
-                    self.logger.debug(f"从控制管理器取串口失败（按空串处理）: {e}")
-                    control = None
-                serial = getattr(control, "serial", "") or ""
+            target = (getattr(self.service, "start_target", None)
+                      or getattr(self.service, "active_target", None))
+            if target is not None:
+                serial = str(getattr(target, "actual_serial", "")
+                             or getattr(target, "configured_serial", "") or "")
+        if not serial:
+            try:
+                serial = self.config.get_config("串口", "") or ""
+            except Exception as e:
+                self.logger.debug(f"读取串口配置失败（按空串处理）: {e}")
+                serial = ""
         return str(serial).strip().replace("：", ":")
 
     def shutdown_clicker_engine(self) -> None:

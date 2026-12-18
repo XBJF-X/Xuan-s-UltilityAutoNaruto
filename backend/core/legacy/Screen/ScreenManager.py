@@ -31,9 +31,12 @@ class ScreenSelection:
 class ScreenManager:
     """截图实例管理器"""
 
-    def __init__(self, config: Config, parent_logger=None):
+    def __init__(self, config: Config, parent_logger=None, *, serial: str = ""):
         self.config = config
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
+        # 启动边界解析出的有效串口：旧截图/回退后端（adb 重启、boot_completed、U2 等）共用，
+        # 不再各自读原始配置空串。
+        self.serial = str(serial or "").strip().replace("：", ":")
         self.requested_mode = ScreenMode(self.config.get_config('截图模式'))
         # 兼容既有消费方：control_mode 表示当前实际生效的模式。
         self.control_mode = self.requested_mode
@@ -78,7 +81,7 @@ class ScreenManager:
     def _try_create(self, mode: ScreenMode):
         """尝试创建指定模式的截图实例"""
         if mode == ScreenMode.DroidCastRaw:
-            screen = DroidCastRaw(self.config, self.logger)
+            screen = DroidCastRaw(self.config, self.logger, serial=self.serial)
         elif mode == ScreenMode.MuMu:
             screen = MuMu(self.config, self.logger)
         elif mode == ScreenMode.LD:
@@ -86,9 +89,11 @@ class ScreenManager:
         elif mode == ScreenMode.WindowCapture:
             screen = WindowCapture(self.config, self.logger)
         elif mode == ScreenMode.U2:
-            screen = U2(self.config, self.logger)
+            screen = U2(self.config, self.logger, serial=self.serial)
         else:
-            screen = U2(self.config, self.logger)
+            screen = U2(self.config, self.logger, serial=self.serial)
+        # 旧基类 adb 重启/boot_completed 也统一使用有效串口
+        screen._effective_serial = self.serial
         screen.init()
         if screen.ready:
             self.logger.info(f"[{mode.name}] 截图实例创建并初始化完成")

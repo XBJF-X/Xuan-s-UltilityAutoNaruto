@@ -128,14 +128,15 @@ class ConfigSerialManualInputTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_mumu_serial_stays_read_only(self):
-        page = self._page(模拟器类型=2, 截图模式=3)
+    def test_mumu_serial_manual_fallback_editable(self):
+        page = self._page(模拟器类型=2, 截图模式=3, 串口="")
         try:
-            self.assertFalse(page.serial.isEnabled(), "MuMu 保持自动串口")
-            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertTrue(page.serial.isEnabled(),
+                            "MuMu 支持手动兜底优先（留空=自动）")
+            self.assertTrue(page.serial_pick.isVisibleTo(page))
             page.serial.setEditText("emulator-5599")
-            self.assertNotIn("串口", dict(page.changes()),
-                             "MuMu 不提交手动串口（切到 MuMu 时只清空残留）")
+            self.assertEqual(dict(page.changes())["串口"], "emulator-5599")
+            self.assertEqual(page.serial_error.text(), "")
         finally:
             page.deleteLater()
 

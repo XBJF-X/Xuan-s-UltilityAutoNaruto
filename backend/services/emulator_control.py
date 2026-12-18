@@ -64,7 +64,7 @@ class EmulatorController:
 
     # ---------------------------------------------------------------- 构造
     @classmethod
-    def from_config(cls, cfg) -> EmulatorController:
+    def from_config(cls, cfg, *, serial: str = "") -> EmulatorController:
         kind = detect_emulator_kind(cfg)
         install_path = ""
         exe: Path | None = None
@@ -77,8 +77,8 @@ class EmulatorController:
             install_path = str(cfg.get_config("雷电安装路径", "") or "")
             exe = find_ld_console(install_path)
             index = _as_int(cfg.get_config("雷电实例索引", 0))
-        serial = str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
-        return cls(EmulatorTarget(kind, exe, index, serial, install_path))
+        effective = str(serial or cfg.get_config("串口", "") or "").strip().replace("：", ":")
+        return cls(EmulatorTarget(kind, exe, index, effective, install_path))
 
     # ---------------------------------------------------------------- 查询
     @property

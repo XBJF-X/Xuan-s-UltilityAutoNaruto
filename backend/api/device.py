@@ -82,12 +82,20 @@ def _capture_frame(config_id: str, cfg=None):
     if frame is None and not scheduler_active:
         from backend.core.legacy.Device import Device
 
+        target = None
+        if hasattr(cfg, "get_config"):
+            try:
+                target = _resolved_target(cfg)
+            except Exception as e:
+                logger.debug("预览串口快照解析失败（由 Device 兜底）: %s", e)
         device = None
         try:
             # Device 类型标注指向 legacy Config，但实际仅使用 get_config 等
             # backend Config 同样具备的方法；scheduler_service 亦以相同方式
             # （backend Config 实例化 Device）工作，运行时兼容。
-            device = Device(cfg, logger)  # type: ignore[arg-type]
+            # 预览同样透传启动边界同款 TargetSnapshot，避免自动空串在 MiniTouch
+            # 首次校验被误拒绝。
+            device = Device(cfg, logger, target=target)  # type: ignore[arg-type]
             sm = getattr(device, "screen_manager", None)
             if sm is not None:
                 frame = sm.screencap()
@@ -119,78 +127,44 @@ def _wait_adb_serials(fetch_states, wait_seconds: float,
                       poll_seconds: float,
                       settle_seconds: float = _ADB_SERIAL_SETTLE_SECONDS
                       ) -> list[str]:
-    """等待 adb 设备状态稳定并返回在线 serials。
+    """等待 adb 设备状态稳定并返回在线 serials（实现已收口到 SerialAuthority）。
 
-    ``fetch_states`` 必须返回 ``[(serial, state), ...]``。
-    不能只看 adb.device_list()：它只返回当前 online 的实例，adb server 冷启动时
-    其余实例还在 offline，会被直接漏掉（现场两个雷电实例只列出前两个的根因）。
-    这里等所有可见设备都变成 device；若有设备长期 offline，则超时后返回已在线项。
+    ``fetch_states`` 必须返回 ``[(serial, state), ...]``；保留本函数作为兼容入口，
+    供旧测试/调用方注入 fetch_states 使用稳定等待算法。
     """
-    # deadline 从**第一次查询返回后**开始算：adb server 冷启动时第一次
-    # adb.list() 可能自己就阻塞 4s，若从调用开始计时会在拿到第一批设备后
-    # 立刻超时返回，仍然只列出部分实例。
-    deadline: float | None = None
-    last_online: list[str] = []
-    all_ready_since: float | None = None
-    last_count = -1
-    while True:
-        try:
-            rows = list(fetch_states())
-        except Exception:
-            rows = []
-        now = time.monotonic()
-        if deadline is None:
-            deadline = now + max(0.0, float(wait_seconds))
-        online = [str(serial) for serial, state in rows if state == "device"]
-        if online:
-            last_online = online
-        all_ready = bool(rows) and all(
-            state == "device" for _serial, state in rows)
-        if all_ready:
-            # 设备数量变化说明 server 还在陆续发现实例，重新开始稳定计时。
-            if len(online) != last_count:
-                last_count = len(online)
-                all_ready_since = now
-            elif (all_ready_since is not None
-                  and now - all_ready_since >= max(
-                      0.0, float(settle_seconds))):
-                return online
-        else:
-            all_ready_since = None
-            last_count = -1
-        if now >= deadline:
-            return last_online
-        time.sleep(max(0.05, float(poll_seconds)))
+    from backend.core.serial_authority import wait_adb_serials_stable
+
+    return wait_adb_serials_stable(
+        fetch_states, wait_seconds, poll_seconds, settle_seconds)
+
+
+def _serial_authority():
+    from backend.core.serial_authority import get_serial_authority
+
+    return get_serial_authority()
+
+
+def _invalidate_authority(reason: str) -> None:
+    """模拟器启停/ADB 重置后让串口事实缓存失效；失败只记 debug，不影响主流程。"""
+    try:
+        _serial_authority().invalidate("all", reason=reason)
+    except Exception as e:
+        logger.debug("串口权威缓存失效失败（忽略）: %s", e)
 
 
 
 
 def get_adb_serials(wait_seconds: float = _ADB_SERIAL_WAIT_SECONDS) -> list[str]:
-    """通过 adbutils 获取已连接的 ADB 设备序列号列表。
+    """获取已连接的 ADB 设备序列号列表（统一走 SerialAuthority 列举）。
 
     不能只查一次：adb server 冷启动时先返回部分实例，剩余 LD/MuMu 实例
-    0.5~3s 后才上线；旧实现会让串口列表少设备。
+    0.5~3s 后才上线；权威类负责稳定等待与 adb 列举实现。
     """
     try:
-        from adbutils import adb, AdbError
-    except ImportError:
-        logger.warning("adbutils 未安装，无法枚举设备")
-        return []
-
-    def _fetch_states() -> list[tuple[str, str]]:
-        rows: list[tuple[str, str]] = []
-        # adb.list() 包含 offline/unauthorized 状态；device_list() 会过滤掉它们，
-        # 冷启动时只看 device_list 会少设备。
-        for item in adb.list():
-            rows.append((str(item.serial), str(item.state)))
-        return rows
-
-    try:
-        return _wait_adb_serials(
-            _fetch_states, wait_seconds, _ADB_SERIAL_POLL_SECONDS)
-    except AdbError as e:
-        logger.error(f"ADB命令执行失败: {e}")
-        return []
+        return _serial_authority().list_adb_serials(
+            wait_seconds=wait_seconds,
+            poll_seconds=_ADB_SERIAL_POLL_SECONDS,
+            settle_seconds=_ADB_SERIAL_SETTLE_SECONDS)
     except Exception as e:
         logger.exception(f"获取ADB设备列表时发生未知错误: {e}")
         return []
@@ -201,8 +175,10 @@ def restart_adb_server():
     try:
         from backend.core.legacy.Control.adb_supervisor import get_adb_supervisor
 
-        return get_adb_supervisor().reset_server(
+        ok = get_adb_supervisor().reset_server(
             force=True, reason="API /api/device 重启 ADB 服务", logger=logger)
+        _invalidate_authority("API /api/device 重启 ADB 服务")
+        return ok
     except Exception as e:
         logger.exception(f"重启ADB服务失败: {e}")
         return False
@@ -375,19 +351,13 @@ def get_emulator_target(config_id: str):
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     target = _resolved_target(cfg)
-    return {
-        "ok": not bool(target.conflict),
-        "family": target.family,
-        "family_label": target.family_label,
-        "instance_index": target.index,
-        "configured_serial": target.configured_serial,
-        "expected_serial": target.expected_serial,
-        "actual_serial": target.actual_serial,
-        "running": target.running,
-        "verified": target.verified,
-        "conflict": target.conflict,
-        "note": target.note,
-    }
+    from backend.core.serial_authority import target_snapshot_dict
+
+    data = target_snapshot_dict(target)
+    # 兼容旧字段名（instance_index 对外沿用）；新增 serial_source/manual/
+    # running_source/observed_at/snapshot_id/aliases 供配置页展示“预期 vs 已确认”。
+    data["instance_index"] = data.get("instance_index", getattr(target, "index", 0))
+    return data
 
 
 @router.get("/{config_id}/runtime-state")
@@ -409,6 +379,8 @@ def get_runtime_state(config_id: str):
     verified = False
     family = ""
     instance_index = 0
+    serial_source = ""
+    running_source = ""
     # V19：不能只看"配置串口在 adb 里"就认为目标模拟器已就绪。
     # 串口可能属于另一台 MuMu/雷电实例（MuMu 端口被占会 +1），必须按
     # 终端管理器 + VM LISTEN 端口解析实际归属。
@@ -420,6 +392,8 @@ def get_runtime_state(config_id: str):
         instance_index = target.index
         conflict = target.conflict
         verified = target.verified
+        serial_source = str(getattr(target, "serial_source", "") or "")
+        running_source = str(getattr(target, "running_source", "") or "")
         if target.actual_serial:
             serial = target.actual_serial
         if conflict:
@@ -474,6 +448,8 @@ def get_runtime_state(config_id: str):
         "instance_index": instance_index,
         "verified": verified,
         "conflict": conflict,
+        "serial_source": serial_source,
+        "running_source": running_source,
     }
 
 
@@ -607,14 +583,15 @@ def get_thumbnail(config_id: str):
                     headers={"Cache-Control": "no-store", "X-Xuan-Thumb": "1"})
 
 
-def _emulator(config_id: str):
+def _emulator(config_id: str, target=None):
     """取该配置的模拟器控制器（只读安装路径/索引，不构造 Device）。"""
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
     from backend.services.emulator_control import EmulatorController
 
-    return EmulatorController.from_config(cfg)
+    serial = str(getattr(target, "actual_serial", "") or "") if target is not None else ""
+    return EmulatorController.from_config(cfg, serial=serial)
 
 
 @router.post("/{config_id}/emulator/start")
@@ -625,7 +602,7 @@ def start_emulator(config_id: str):
     target = _resolved_target(cfg)
     if target.conflict:
         raise HTTPException(status_code=409, detail=target.conflict)
-    controller = _emulator(config_id)
+    controller = _emulator(config_id, target)
     if target.running:
         return {"ok": True, "action": "emulator.start",
                 "message": f"{target.family_label} 实例 {target.index} 已在运行"
@@ -633,6 +610,7 @@ def start_emulator(config_id: str):
     ok, message = controller.start()
     if not ok:
         raise HTTPException(status_code=500, detail=f"启动模拟器失败：{message}")
+    _invalidate_authority("API /emulator/start 启动模拟器")
     return {"ok": True, "action": "emulator.start", "message": message,
             "expected_serial": target.expected_serial}
 
@@ -648,9 +626,10 @@ def stop_emulator(config_id: str):
     if not target.running:
         return {"ok": True, "action": "emulator.stop",
                 "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
-    ok, message = _emulator(config_id).stop()
+    ok, message = _emulator(config_id, target).stop()
     if not ok:
         raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
+    _invalidate_authority("API /emulator/stop 关闭模拟器")
     return {"ok": True, "action": "emulator.stop", "message": message}
 
 
@@ -761,14 +740,15 @@ def _run_launch_chain(config_id: str) -> None:
         from backend.services.emulator_control import EmulatorController
 
         emulator = EmulatorController.from_config(cfg)
-        serial = _config_serial(cfg)
         target = _resolved_target(cfg)
         if target.conflict:
             _launch_update(config_id, phase="error", ok=False,
                            message=target.conflict)
             return
-        if target.actual_serial and not serial:
-            serial = target.actual_serial
+        # 启动边界同样以解析后的有效串口为准（手动别名/端口漂移/自动 expected）。
+        serial = str(getattr(target, "actual_serial", "") or "")
+        if not serial:
+            serial = _config_serial(cfg)
         # 标准模拟器自动模式若仍未解析出串口，不能把任意在线 ADB 设备当成目标。
         standard_auto_unresolved = (
             getattr(target, "family", "") in ("ld", "mumu") and not serial)
@@ -783,6 +763,7 @@ def _run_launch_chain(config_id: str) -> None:
                 _launch_update(config_id, phase="error", ok=False,
                                message=f"启动模拟器失败：{message}")
                 return
+            _invalidate_authority("launch-chain 启动模拟器")
         else:
             _launch_update(config_id, phase="emulator",
                            message="模拟器已在运行，跳过启动")

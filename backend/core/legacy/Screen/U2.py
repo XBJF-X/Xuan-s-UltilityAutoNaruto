@@ -6,11 +6,11 @@ from backend.core.legacy.Screen import Screen
 
 
 class U2(Screen):
-    def __init__(self, config: Config, parent_logger):
+    def __init__(self, config: Config, parent_logger, *, serial: str = ""):
         super().__init__(config, parent_logger)
         self.logger = parent_logger.getChild(self.__class__.__name__ + "_Screen")
         try:
-            self.serial = config.get_config("串口")
+            self.serial = serial or config.get_config("串口")
             self.u2_device: u2.Device = None
             self.screen_size = None
             self._ready = False

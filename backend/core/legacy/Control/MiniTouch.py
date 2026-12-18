@@ -100,12 +100,19 @@ class MiniTouch(Control):
     基于minidevice.MiniTouch封装的控制器
     """
 
-    def __init__(self, config: Config, parent_logger=None, serial: str = ""):
+    def __init__(self, config: Config, parent_logger=None, serial: str = "",
+                 *, target=None, authority=None):
         super().__init__(config, parent_logger)
         self._released = False
         self._mt_core = None
         self._core_lock = threading.RLock()
         self._shutdown_requested = threading.Event()
+        # 启动边界解析出的权威快照（Device→ControlManager→MiniTouch 显式透传）；
+        # 首次校验只认快照里的有效串口，不再直接拿配置原始空串判“未填写”。
+        self._target = target
+        self._authority = authority
+        # 预置 serial：冲突/格式错误提前抛出时 release() 仍需要读取它做健康桶清理。
+        self.serial = ""
         # 重连退避（用户第十二轮反馈）：以前没有冷却，点一次 10053 就 kill 设备端
         # minitouch 重建一次，游戏加载期会形成"每 4 秒一轮"的风暴。
         self._reconnect_streak = 0
@@ -119,8 +126,40 @@ class MiniTouch(Control):
             from backend.core.legacy.Control.adb_bootstrap import (
                 validate_serial_format as _validate_serial_format,
             )
-            self.serial = str(serial or config.get_config("串口") or "")
+            initial_serial = str(serial or "")
+            # 没有显式快照/串口时，在格式校验之前用权威解析器无条件解析一次
+            # （空白自动模式也能得到实际串口；冲突在这里直接暴露，不误报“未填写串口”）。
+            if self._target is None and not initial_serial:
+                try:
+                    from backend.core.serial_authority import get_serial_authority
+
+                    self._authority = self._authority or get_serial_authority()
+                    self._target = self._authority.resolve_target(config)
+                except Exception as e:
+                    self.logger.debug("初始串口目标解析失败（按配置串口继续）: %s", e)
+            if self._target is not None:
+                conflict = str(getattr(self._target, "conflict", "") or "")
+                if conflict:
+                    raise MiniTouchInitError(
+                        "串口归属检查",
+                        initial_serial or str(getattr(
+                            self._target, "configured_serial", "") or ""),
+                        RuntimeError(conflict))
+                resolved = str(getattr(self._target, "actual_serial", "") or "")
+                if not initial_serial and resolved:
+                    initial_serial = resolved
+                if not initial_serial:
+                    initial_serial = str(getattr(
+                        self._target, "configured_serial", "") or "")
+            fallback = ""
+            if config is not None:
+                try:
+                    fallback = str(config.get_config("串口") or "")
+                except Exception as e:
+                    self.logger.debug("读取配置串口失败（按已解析串口继续）: %s", e)
+            self.serial = str(initial_serial or fallback)
             self.serial = self.serial.strip().replace("：", ":")
+            # 首轮校验使用解析后的有效串口；仍保留格式校验兜底非法值。
             _format_ok, _format_hint = _validate_serial_format(self.serial)
             if not _format_ok:
                 raise InvalidSerialError(_format_hint)
@@ -162,22 +201,8 @@ class MiniTouch(Control):
             validate_serial_format,
         )
 
-        # 先按模拟器实例身份解析目标串口，不能用"配置串口恰好在线"就开控制：
-        # 否则 MuMu 端口 +1 时控制信号会发到雷电/另一个 MuMu 实例上。
-        try:
-            from backend.core.emulator_ports import resolve_target
-
-            target = resolve_target(self.config)
-            if target.conflict:
-                raise MiniTouchInitError(
-                    "串口归属检查", self.serial, RuntimeError(target.conflict))
-            if target.actual_serial:
-                self.serial = target.actual_serial
-        except MiniTouchInitError:
-            raise
-        except Exception as e:
-            self.logger.debug("模拟器实例归属解析跳过（按配置串口继续）: %s", e)
-
+        # 初始目标解析已在 __init__ 完成（使用启动边界传入的快照或权威解析器）；
+        # 这里只做格式兜底与连接/等待，运行时端口漂移由 _resolve_serial_if_needed 处理。
         format_ok, format_hint = validate_serial_format(self.serial)
         if not format_ok:
             raise InvalidSerialError(format_hint)
@@ -250,39 +275,27 @@ class MiniTouch(Control):
         raise RuntimeError("MiniTouch 初始化失败：重试流程未产生异常，请检查 adb 与模拟器状态")
 
     def _resolve_serial_if_needed(self) -> None:
-        """按“真实在线”解析串口；实例索引离线时不得覆盖在线别名。
+        """运行时重解析（重连/端口漂移）：委托权威类 ``resolve_runtime``。
 
-        2026-12-15 现场：``emulator-5556`` 掉线后恢复连接了
-        ``127.0.0.1:5557``；实例索引仍返回 ``emulator-5556``，旧实现无条件
-        切回该离线串口，下一轮再 connect 5557，形成重建 ping-pong。
-        这里先取当前 adb 列表，只允许切到真实在线的候选；当前在线则不动，
-        全部离线则保持原串口交给等待/报错路径。
+        首次启动串口由启动边界快照确定；这里仅用于初始化重试与重连。规则沿用
+        2026-12-15 现场修复：``emulator-5556`` 掉线后连接了 ``127.0.0.1:5557`` 时
+        只允许切到真实在线的候选，当前在线则不动，全部离线保持原串口交由等待/
+        报错路径；发现归属冲突时只记录错误、不静默切换到其他实例。
         """
-        target_serial = ""
         try:
-            from backend.core.emulator_ports import resolve_target
+            from backend.core.serial_authority import get_serial_authority
 
-            target = resolve_target(self.config)
-            if target.conflict:
-                self.logger.error("串口归属冲突：%s", target.conflict)
-                return
-            target_serial = str(target.actual_serial or "")
+            authority = (getattr(self, "_authority", None)
+                         or get_serial_authority())
+            resolved = authority.resolve_runtime(self.config, self.serial)
         except Exception as e:
-            self.logger.debug("模拟器实例归属解析跳过，使用当前串口/ADB 别名: %s", e)
-
-        try:
-            from backend.core.legacy.Control.adb_bootstrap import (
-                adb_device_states,
-                choose_online_serial,
-            )
-
-            states = adb_device_states()
-        except Exception as e:
-            self.logger.debug("查询 adb 设备列表失败，串口解析暂不切换: %s", e)
+            self.logger.debug("运行时串口解析失败，保持当前串口: %s", e)
             return
-
-        chosen, note = choose_online_serial(
-            self.serial, target_serial, states=states)
+        if getattr(resolved, "conflict", ""):
+            self.logger.error("串口归属冲突：%s", resolved.conflict)
+            return
+        chosen = str(getattr(resolved, "serial", "") or "")
+        note = str(getattr(resolved, "note", "") or "")
         if chosen and chosen != self.serial:
             self.logger.warning("%s", note or (
                 f"配置串口 {self.serial} 不在线，已改用 {chosen}"))

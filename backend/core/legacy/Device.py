@@ -35,16 +35,36 @@ class ReconnectResult:
 class Device:
     resolution = (1600, 900)
 
-    def __init__(self, config: Config, parent_logger=None):
+    def __init__(self, config: Config, parent_logger=None, *,
+                 target=None, authority=None, serial: str = ""):
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
         self.package_name = "com.tencent.KiHan"
         # 帧中枢的键（同一配置的识别线程与推送线程共用一条"最新帧"）
         self.config_id = str(getattr(config, "config_id", "") or "")
-        # 串口：输入通道健康总线按它分桶（多配置并行时互不干扰）
-        try:
-            self.serial = str(config.get_config("串口", "") or "").strip().replace("：", ":")
-        except Exception:
-            self.serial = ""
+        # 串口权威：启动边界解析出的快照随构造链透传；直接调用/测试未传时由权威类解析一次。
+        from backend.core.serial_authority import get_serial_authority
+
+        self._authority = authority or get_serial_authority()
+        self.target = target
+        if self.target is None:
+            try:
+                self.target = self._authority.resolve_target(config)
+            except Exception as e:
+                self.logger.debug("Device 初始串口快照解析失败（继续按配置串口）: %s", e)
+        # 串口：输入通道健康总线按它分桶（多配置并行时互不干扰）；使用快照的有效串口。
+        effective = ""
+        if self.target is not None:
+            effective = str(getattr(self.target, "actual_serial", "") or "")
+            if not effective:
+                effective = str(getattr(self.target, "configured_serial", "") or "")
+        if not effective:
+            effective = str(serial or "")
+        if not effective:
+            try:
+                effective = str(config.get_config("串口", "") or "")
+            except Exception as e:
+                self.logger.debug("读取配置串口失败（按空处理）: %s", e)
+        self.serial = effective.strip().replace("：", ":")
         # 两个子管理器都**先置 None**：任何一边构造抛异常时，device_ready / screen_cap
         # 必须能安全判空。旧实现只 `self.logger.error(e)`，属性根本没被赋值 →
         # `device.device_ready` 属性访问抛 AttributeError → /scheduler/start 变 500，
@@ -66,7 +86,9 @@ class Device:
         except Exception:
             pass
         try:
-            self.control_manager = ControlManager(config, self.logger)
+            self.control_manager = ControlManager(
+                config, self.logger, target=self.target,
+                authority=self._authority)
         except Exception as e:
             self.init_error = f"控制实例初始化异常: {type(e).__name__}: {e}"
             self.logger.error(self.init_error)
@@ -77,7 +99,8 @@ class Device:
         except Exception:
             pass
         try:
-            self.screen_manager = ScreenManager(config, self.logger)
+            self.screen_manager = ScreenManager(
+                config, self.logger, serial=self.serial)
         except Exception as e:
             msg = f"截图实例初始化异常: {type(e).__name__}: {e}"
             if isinstance(e, ValueError):

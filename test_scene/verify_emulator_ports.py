@@ -88,16 +88,118 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(target.actual_serial, "emulator-5560")
 
     def test_mumu_shifted_port_uses_actual_serial(self):
-        # MuMu 实例 1 预期 5556；端口被占后实际是 5555（host 5556）
+        # MuMu 实例 1 预期 5556；端口被占后实际是 5555（host 5556）。
+        # 新语义：串口留空=自动，绑定串口优先；手动非空=手动兜底（见下方冲突用例）。
         bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5555",
-                                    source="process")]
-        cfg = _Cfg(**{"截图模式": 3, "MuMu实例索引": 1, "串口": "emulator-5556"})
+                                    source="process", port=5555)]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 1, "串口": ""})
         target = resolve_target(cfg, bindings=bindings,
                                 states={"emulator-5555": "device"})
         self.assertFalse(target.conflict)
         self.assertTrue(target.running)
         self.assertEqual(target.actual_serial, "emulator-5555")
         self.assertTrue(target.note)
+        self.assertEqual(target.serial_source, "process")
+        self.assertTrue(target.verified)
+
+    def test_mumu_manual_conflicts_with_shifted_binding(self):
+        """MuMu 手动兜底优先，但与实例绑定不是同一设备时必须冲突阻止。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5555",
+                                    source="process", port=5555)]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 1, "串口": "emulator-5556"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5555": "device"})
+        self.assertTrue(target.conflict)
+        self.assertIn("手动串口", target.conflict)
+        self.assertIn("5556", target.conflict)
+        self.assertIn("5555", target.conflict)
+        self.assertFalse(target.running)
+        self.assertEqual(target.usable_serial, "")
+
+    def test_mumu_manual_without_binding_is_priority_but_unverified(self):
+        """MuMu 串口非空=手动兜底优先：无绑定事实时采用手动串口并标未验证。"""
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 1, "串口": "emulator-5555"})
+        target = resolve_target(cfg, bindings=[], states={"emulator-5555": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "emulator-5555")
+        self.assertTrue(target.manual)
+        self.assertEqual(target.serial_source, "manual")
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+        self.assertIn("未能确认", target.note)
+
+    def test_alias_owner_conflict_without_target_binding(self):
+        """P1-4：手动串口是其他实例的 ADB 别名、当前无绑定时也必须判冲突。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5556",
+                                    source="process", port=5556)]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 0, "串口": "127.0.0.1:5557"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"127.0.0.1:5557": "device"})
+        self.assertTrue(target.conflict)
+        self.assertIn("MuMu", target.conflict)
+        self.assertIn("5556", target.conflict)
+        self.assertEqual(target.usable_serial, "")
+
+    def test_auto_expected_alias_owner_conflict(self):
+        """自动模式的 expected 串口别名属于其他实例/family 时同样冲突。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 1, "127.0.0.1:5555",
+                                    source="process", port=5555)]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 0, "串口": ""})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"127.0.0.1:5555": "device"})
+        self.assertTrue(target.conflict)
+        self.assertIn("MuMu", target.conflict)
+        self.assertIn("5554", target.conflict)
+
+    def test_manager_only_binding_confirms_running_but_not_verified(self):
+        """P1-3：只有管理器运行事实时 running=true、verified=false、来源=manager。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5556",
+                                    source="manager")]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 1, "串口": ""})
+        target = resolve_target(cfg, bindings=bindings, states={})
+        self.assertFalse(target.conflict)
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+        self.assertEqual(target.actual_serial, "emulator-5556")
+        self.assertEqual(target.serial_source, "manager")
+        self.assertEqual(target.running_source, "manager")
+        self.assertIn("管理器", target.note)
+
+    def test_process_port_binding_beats_manager_binding(self):
+        """P1-3：进程+监听端口绑定优先于管理器运行实例。"""
+        bindings = [
+            EmulatorBinding(KIND_LD, 0, "emulator-5554",
+                            source="process", port=5554),
+            EmulatorBinding(KIND_LD, 0, "emulator-5556",
+                            source="manager"),
+        ]
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 0, "串口": ""})
+        target = resolve_target(cfg, bindings=bindings, states={})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "emulator-5554")
+        self.assertEqual(target.serial_source, "process")
+        self.assertEqual(target.running_source, "process")
+        self.assertTrue(target.verified)
+
+    def test_adb_weak_online_fallback(self):
+        """P1-3：无绑定/管理器事实时 adb 在线只是弱判断。"""
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 1, "串口": ""})
+        target = resolve_target(cfg, bindings=[], states={"emulator-5556": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "emulator-5556")
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+        self.assertEqual(target.serial_source, "adb")
+        self.assertEqual(target.running_source, "adb")
+        self.assertIn("未能确认", target.note)
 
     def test_unknown_owner_still_allows_serial_online(self):
         cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 1, "串口": "emulator-5556"})

@@ -197,6 +197,10 @@ class SchedulerService:
         self.transition_manager = None
         self.operationer = None
         self.device = None
+        # 启动边界解析出的串口快照：Manager 启动前 set_start_target 注入，
+        # _consume_start_target 消费到 _active_target 后透传 Device→ControlManager→MiniTouch。
+        self._start_target = None
+        self._active_target = None
         # 超时监视器（_lazy_init 时创建，随调度器 start/stop 启停）
         self.watchdog = None
 
@@ -462,7 +466,12 @@ class SchedulerService:
         memory_probe.mark("scheduler:transition_manager", logger_=self.logger)
         self.device = None
         try:
-            self.device = Device(self.config, parent_logger=self.logger)
+            from backend.core.serial_authority import get_serial_authority
+
+            target = self.start_target
+            self.device = Device(
+                self.config, parent_logger=self.logger,
+                target=target, authority=get_serial_authority())
         finally:
             memory_probe.mark(
                 "scheduler:device", logger_=self.logger,
@@ -592,6 +601,12 @@ class SchedulerService:
 
         control_mode = _to_int(cfg.get_config("控制模式", 0))
         screen_mode = _to_int(cfg.get_config("截图模式", 0))
+        target = self.start_target
+        serial_text = cfg.get_config("串口", "")
+        if target is not None:
+            serial_text = (getattr(target, "actual_serial", "")
+                           or getattr(target, "configured_serial", "")
+                           or serial_text)
         width = 56
         lines = [
             "=" * width,
@@ -602,7 +617,7 @@ class SchedulerService:
             f"配置类型: {cfg.get_config('配置类型', '')}",
             f"控制模式: {_CONTROL_MODE_NAMES.get(control_mode, '未知')} ({control_mode})",
             f"截图模式: {_SCREEN_MODE_NAMES.get(screen_mode, '未知')} ({screen_mode})",
-            f"串口: {cfg.get_config('串口', '')}",
+            f"串口: {serial_text}",
             f"模拟器分辨率: {cfg.get_config('模拟器分辨率', '')}",
             f"调试模式: {cfg.get_config('调试模式', 0)}",
             f"执行模式: {'预设模式' if self.run_once else '持久模式'}",
@@ -1208,6 +1223,8 @@ class SchedulerService:
             # 设备未就绪/环境检测失败等启动失败路径同样保持进度已清理；停止时还会再重置一次。
             self._reset_once_progress()
 
+        # 启动边界快照（Manager 已解析并注入；直接调用时在设备初始化前补解析一次）。
+        self._consume_start_target()
         self.logger.info("正在启动调度器...")
         self._set_phase("start", "start:device", "正在连接模拟器（MiniTouch）…")
         init_result = self._init_device_with_retry()
@@ -1468,13 +1485,65 @@ class SchedulerService:
     # ----------------------------------------------------------------
     # 设备初始化（含就绪等待与有界重试）
     # ----------------------------------------------------------------
+    @property
+    def start_target(self):
+        """本次启动的串口快照（未消费的 Manager 注入优先于已激活快照）。"""
+        return (getattr(self, "_start_target", None)
+                or getattr(self, "_active_target", None))
+
+    def set_start_target(self, target) -> None:
+        """由 SchedulerManager 在受理启动时注入启动边界解析快照。"""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._start_target = target
+        else:
+            self._start_target = target
+
+    def _consume_start_target(self) -> None:
+        """把 Manager 注入的启动快照转为本次运行的 active target；无注入则清空旧值。"""
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                target = getattr(self, "_start_target", None)
+                self._start_target = None
+                self._active_target = target
+        else:
+            target = getattr(self, "_start_target", None)
+            self._start_target = None
+            self._active_target = target
+
+    def _ensure_start_target(self):
+        """返回启动边界快照；直接调用 start 且无 Manager 注入时补解析一次。"""
+        target = self.start_target
+        if target is not None:
+            return target
+        config = getattr(self, "config", None)
+        if config is None:
+            return None
+        try:
+            from backend.core.emulator_ports import resolve_target
+
+            target = resolve_target(config)
+        except Exception as e:
+            self.logger.debug("启动边界串口解析失败（交由设备初始化诊断）: %s", e)
+            return None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._active_target = target
+        else:
+            self._active_target = target
+        return target
+
     def _init_device_with_retry(self):
         """初始化设备；委托 `DeviceReadiness`（阶段/重试/快照唯一 owner）。
 
         Returns:
             ``(TASK_TYPE_MAP, BaseTask, TaskType)``；失败返回 None。
         """
-        modules = self.device_readiness.ensure_ready()
+        target = self._ensure_start_target()
+        modules = self.device_readiness.ensure_ready(target=target)
         if modules is not None:
             return modules
         # 兼容既有测试/日志：把 Device.init_error 带进错误上下文

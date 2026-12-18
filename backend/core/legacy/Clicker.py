@@ -47,7 +47,11 @@ class Clicker:
         # U2 已弃用：存量配置里的 1 归一化为 MiniTouch（见 resolve_control_mode）
         self.control_mode = resolve_control_mode(
             self.config.get_config('控制模式'), self.logger)
-        self.device_serial = self.config.get_config("串口")
+        # 设备已持有启动边界解析出的有效串口；仅在旧测试/无 device 时回退配置。
+        device = getattr(operationer, "device", None)
+        self.device_serial = str(
+            getattr(device, "serial", "") or self.config.get_config("串口", "") or ""
+        ).strip().replace("：", ":")
 
         self.running = False
 

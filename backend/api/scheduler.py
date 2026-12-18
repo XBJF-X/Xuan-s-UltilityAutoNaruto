@@ -224,18 +224,9 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
         errors.append(format_hint)
         return errors, warnings
 
-    # 同一个串口只能被一个调度器连接：检查其他运行中调度器是否占用同一串口
-    for other_id, other in scheduler_manager.items():
-        if other_id == cfg.config_path.stem or not getattr(other, "running", False):
-            continue
-        other_serial = str(
-            other.config.get_config("串口", "") or "").strip().replace("：", ":")
-        if other_serial and other_serial.lower() == serial.lower():
-            errors.append(
-                f"串口 {serial} 已被配置「{other_id}」的调度器占用，"
-                f"请先停止对应调度器或改用其他串口")
-            break
-
+    # 串口互斥不在预检里用“原始配置串口”重复比较：Manager 租约是唯一权威，
+    # 且按解析后的 serial + ADB 别名集合判断（自动空白/端口漂移/手动别名都覆盖）。
+    # 这里只做只读提示，真正启动时 SchedulerManager 还会原子复查一次。
     if errors:
         return errors, warnings
 
@@ -244,7 +235,7 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
     try:
         from backend.services.port_inspector import check_port_conflict
 
-        conflict = check_port_conflict(cfg)
+        conflict = check_port_conflict(cfg, serial=serial)
         if conflict:
             warnings.append(conflict)
     except Exception as e:

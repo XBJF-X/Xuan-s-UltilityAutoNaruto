@@ -36,9 +36,9 @@ class DroidCastRaw(Screen):
     class ForwardPort(Exception):
         pass
 
-    def __init__(self, config: Config, parent_logger):
+    def __init__(self, config: Config, parent_logger, *, serial: str = ""):
         super().__init__(config, parent_logger)
-        self.serial = config.get_config("串口")  # 设备序列号
+        self.serial = serial or config.get_config("串口")  # 设备序列号（优先有效快照）
         # 实例级覆盖：统一使用项目自带 adb（类属性保留仅为兼容旧引用）
         self.adb_command = [get_adb_executable()]
         self.device_port = 8080  # 设备上的服务端口

@@ -122,10 +122,12 @@ def inspect_serial(serial: str, expected_kind: str = "", connections=None) -> di
     return result
 
 
-def check_port_conflict(config) -> str:
+def check_port_conflict(config, serial: str = "") -> str:
     """预检用一站式检查：返回提示文案（空串表示没问题）。
 
     期望家族取「模拟器类型」/「截图模式」推断（复用 `core/emulator_env` 的口径）。
+    ``serial`` 由启动预检传入解析后的有效串口（含端口漂移/别名/手动兜底）；
+    缺省才回退原始配置（兼容旧调用/测试）。
     """
     try:
         from backend.core.emulator_env import KIND_OTHER, detect_emulator_kind
@@ -136,10 +138,13 @@ def check_port_conflict(config) -> str:
     except Exception as e:
         logger.debug("推断模拟器类型失败（跳过端口占用检查）: %s", e)
         return ""
-    try:
-        serial = str(config.get_config("串口", "") or "").strip().replace("：", ":")
-    except Exception:
-        return ""
+    if not serial:
+        try:
+            serial = str(config.get_config("串口", "") or "").strip().replace("：", ":")
+        except Exception as e:
+            logger.debug("读取配置串口失败（跳过端口占用检查）: %s", e)
+            return ""
+    serial = str(serial).strip().replace("：", ":")
     result = inspect_serial(serial, expected)
     return result.get("message", "") if result.get("conflict") else ""
 

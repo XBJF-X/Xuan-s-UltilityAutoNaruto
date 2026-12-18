@@ -249,33 +249,62 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_mumu_auto_only_and_switch_clears_manual_serial(self):
+    def test_mumu_manual_fallback_editable_and_switch_clears_serial(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
-                                       **{"模拟器类型": 2, "截图模式": 3})
+                                       **{"模拟器类型": 2, "截图模式": 3,
+                                          "串口": ""})
         page = self._make(payload)
         try:
-            self.assertFalse(page.serial.isEnabled(), "MuMu 保持自动串口")
-            self.assertFalse(page.serial_pick.isVisibleTo(page))
-            self.assertIn("自动", page.serial_label.text())
+            self.assertTrue(page.serial.isEnabled(),
+                            "MuMu 支持手动兜底优先（留空=自动）")
+            self.assertTrue(page.serial_pick.isVisibleTo(page))
+            self.assertIn("留空自动", page.serial_label.text())
             page.serial.setCurrentText("emulator-5599")
-            self.assertNotIn("串口", dict(page.changes()))
+            self.assertEqual(dict(page.changes()).get("串口"), "emulator-5599",
+                             "MuMu 手动串口应作为兜底值保存")
+            self.assertIn("手动串口", page.serial_auto.text())
+            page.serial.setCurrentText("")
+            self.assertIn("自动解析", page.serial_auto.text())
         finally:
             page.deleteLater()
 
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
-                                       **{"模拟器类型": 1})
+                                       **{"模拟器类型": 1,
+                                          "串口": "emulator-5560"})
         page = self._make(payload)
         try:
             page.emulator_type.setCurrentIndex(
                 page.emulator_type.findData(2))   # 雷电 → MuMu
             changes = dict(page.changes())
             self.assertEqual(changes.get("串口"), "",
-                             "从雷电手动模式切到 MuMu 应清空残留手动串口")
-            self.assertFalse(page.serial.isEnabled())
+                             "切换家族到 MuMu 应清空旧手动串口（之后可重新填写兜底值）")
+            self.assertTrue(page.serial.isEnabled())
             self.assertIn("自动解析", page.serial_auto.text())
             self.assertEqual(page.screen_mode.currentData(), 3)
+        finally:
+            page.deleteLater()
+
+    def test_mumu_target_payload_marks_manual_and_source(self):
+        """目标解析结果带 source/verified/running 时，配置页展示手动/自动来源。"""
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 2, "截图模式": 3,
+                                          "串口": "emulator-5599"})
+        page = self._make(payload)
+        try:
+            page._http = None
+            page._on_json("/api/device/Config_1/emulator-target", {
+                "family": "mumu", "instance_index": 1,
+                "actual_serial": "emulator-5599", "expected_serial": "emulator-5556",
+                "configured_serial": "emulator-5599", "manual": True,
+                "serial_source": "manual", "running": True,
+                "running_source": "adb", "verified": False, "conflict": "",
+                "note": "", "observed_at": 1.0, "snapshot_id": "1-1000",
+            })
+            self.assertIn("手动串口", page.serial_auto.text())
+            self.assertIn("阻止启动", page.serial_auto.text())
         finally:
             page.deleteLater()
 

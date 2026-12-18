@@ -21,9 +21,13 @@ class ControlManager:
     负责：实例初始化、模式切换、统一调用控制接口
     """
 
-    def __init__(self, config: Config, parent_logger=None):
+    def __init__(self, config: Config, parent_logger=None, *,
+                 target=None, authority=None):
         self.logger = parent_logger.getChild(self.__class__.__name__) if parent_logger else logging.getLogger(self.__class__.__name__)
         self.config = config
+        # 启动边界解析出的串口快照 + 权威解析器：透传给 MiniTouch，避免各层再读原始空串。
+        self.target = target
+        self._authority = authority
         # U2 已弃用：存量配置里的 1 在这里被归一化为 MiniTouch（见 resolve_control_mode）
         self.control_mode = resolve_control_mode(
             self.config.get_config('控制模式'), self.logger)
@@ -62,7 +66,9 @@ class ControlManager:
             # 按配置走 MiniTouch 分支却拿到 U2 实例调用 multi_tap 崩溃刷屏；
             # 失败由上层 Device.device_ready / 调度器启动检测拦截，停止调度器。
             from backend.core.legacy.Control.MiniTouch import MiniTouch
-            control = MiniTouch(self.config, self.logger)
+            control = MiniTouch(self.config, self.logger,
+                                target=getattr(self, "target", None),
+                                authority=getattr(self, "_authority", None))
 
             if control.ready:
                 self.logger.info(f"[{self.control_mode.name}]控制实例初始化完成")

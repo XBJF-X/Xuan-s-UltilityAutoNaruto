@@ -104,11 +104,14 @@ class DeviceReadiness:
         with self._lock:
             self._snapshot = ReadinessSnapshot()
 
-    def ensure_ready(self) -> Optional[Any]:
+    def ensure_ready(self, target: Optional[Any] = None) -> Optional[Any]:
         """推进设备到 READY；成功返回 `_lazy_init()` 的模块三元组，失败返回 None。
 
         重试单一 owner：物理连接重试只在 MiniTouch/AdbTransport 内部发生；
         这里只做一次完整初始化 + 阶段校验，失败即释放半初始化实例并返回 None。
+
+        ``target`` 为启动边界解析出的串口快照（生产由 SchedulerService 传入）；
+        不再在 readiness 里另起一套空白串口解析。
         """
         # 单 owner：并发启动只让一个线程推进（调度器本身已有 start 锁，这里兜底）
         if not self._run_lock.acquire(blocking=False):
@@ -125,39 +128,39 @@ class DeviceReadiness:
         # 串口填写问题属于永久配置错误：不进入任何重试，直接给出可操作提示。
         serial = ""
         config = getattr(self.service, "config", None)
-        try:
-            if config is not None:
-                serial = str(config.get_config("串口", "") or "")
-        except Exception as e:
-            self.logger.debug("读取配置串口失败（交给后续设备初始化报错）: %s", e)
-        if not serial and config is not None:
-            # 雷电/MuMu 自动模式：配置串口留空，先按实例索引/运行时绑定解析出实际串口，
-            # 否则 MiniTouch 初始化前的格式校验会把合法的自动配置误判为“未填写串口”。
+        if target is None:
+            target = getattr(self.service, "start_target", None)
+        if target is None and config is not None:
+            # 兼容直接调用/旧测试：无启动快照时由权威解析器补解析一次；生产路径由
+            # SchedulerService 传入启动边界快照，readiness 不再自行重复解析。
             try:
-                from backend.core.emulator_env import (
-                    KIND_LD, KIND_MUMU, detect_emulator_kind,
-                )
                 from backend.core.emulator_ports import resolve_target
 
-                if detect_emulator_kind(config) in (KIND_LD, KIND_MUMU):
-                    target = resolve_target(config)
-                    if target.conflict:
-                        self.logger.error("设备就绪失败：%s", target.conflict)
-                        self._set(DeviceReadinessState.FAILED, stage="serial",
-                                  message="串口配置不正确", attempt=0,
-                                  elapsed=0.0, deadline=deadline,
-                                  error=target.conflict)
-                        return None
-                    serial = target.actual_serial or ""
-                    if not serial:
-                        detail = target.note or "未能解析目标模拟器串口"
-                        self.logger.error("设备就绪失败：%s", detail)
-                        self._set(DeviceReadinessState.FAILED, stage="serial",
-                                  message="串口配置不正确", attempt=0,
-                                  elapsed=0.0, deadline=deadline, error=detail)
-                        return None
+                target = resolve_target(config)
             except Exception as e:
-                self.logger.debug("自动串口解析不可用（回退原串口校验）: %s", e)
+                self.logger.debug("串口目标解析不可用（回退原串口校验）: %s", e)
+        if target is not None:
+            conflict = str(getattr(target, "conflict", "") or "")
+            if conflict:
+                self.logger.error("设备就绪失败：%s", conflict)
+                self._set(DeviceReadinessState.FAILED, stage="serial",
+                          message="串口配置不正确", attempt=0,
+                          elapsed=0.0, deadline=deadline, error=conflict)
+                return None
+            serial = str(getattr(target, "actual_serial", "") or "")
+            if not serial:
+                note = str(getattr(target, "note", "") or "")
+                if note:
+                    self.logger.error("设备就绪失败：%s", note)
+                    self._set(DeviceReadinessState.FAILED, stage="serial",
+                              message="串口配置不正确", attempt=0,
+                              elapsed=0.0, deadline=deadline, error=note)
+                    return None
+        if not serial and config is not None:
+            try:
+                serial = str(config.get_config("串口", "") or "")
+            except Exception as e:
+                self.logger.debug("读取配置串口失败（交给后续设备初始化报错）: %s", e)
         try:
             from backend.core.legacy.Control.adb_bootstrap import validate_serial_format
             format_ok, format_hint = validate_serial_format(serial)

@@ -17,10 +17,16 @@ class ADB(Control):
     基于原生 ADB 命令实现所有设备控制操作，兼容安卓设备
     """
 
-    def __init__(self, config: Config, parent_logger=None, device_serial: str = ""):
+    def __init__(self, config: Config, parent_logger=None, device_serial: str = "",
+                 *, target=None):
         super().__init__(config, parent_logger)
-        # 从配置中获取设备序列号（多设备必备）
-        self.device_serial = device_serial if device_serial else self.config.get_config("串口")
+        # 优先使用启动边界解析出的有效 serial/快照；旧调用未传时才回退配置。
+        resolved = (device_serial
+                    or str(getattr(target, "actual_serial", "") or "")
+                    or str(getattr(target, "configured_serial", "") or ""))
+        if not resolved:
+            resolved = self.config.get_config("串口") or ""
+        self.device_serial = str(resolved).strip().replace("：", ":")
         # 初始化 ADB 基础命令前缀（指定设备）
         self.adb_prefix = self._build_adb_prefix()
         self.screen_size = self.get_screen_size()

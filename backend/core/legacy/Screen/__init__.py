@@ -50,7 +50,8 @@ class Screen(abc.ABC):
         基类默认实现：通过 adb 命令重启（适用于普通模拟器截图模式 0/1/2）。
         返回 True 表示重启指令已发出。
         """
-        serial = self.config.get_config("串口", "")
+        serial = str(getattr(self, "_effective_serial", "")
+                     or self.config.get_config("串口", "") or "").strip().replace("：", ":")
         if not serial:
             self.logger.warning("未配置串口，无法通过 adb 重启模拟器")
             return False
@@ -90,7 +91,8 @@ class Screen(abc.ABC):
 
     def adb_boot_completed(self) -> bool | None:
         """通过 adb 查询系统启动完成；查询失败返回 None。"""
-        serial = str(self.config.get_config("串口", "") or "").strip().replace("：", ":")
+        serial = str(getattr(self, "_effective_serial", "")
+                     or self.config.get_config("串口", "") or "").strip().replace("：", ":")
         if not serial:
             return None
         try:
