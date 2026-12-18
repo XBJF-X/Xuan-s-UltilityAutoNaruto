@@ -853,6 +853,111 @@ class Round8LayoutTest(unittest.TestCase):
         self.assertTrue(page.logs.follow_btn.isChecked(),
                         "重新进入二级页应恢复默认自动滚动")
 
+    def test_log_resize_anchors_bottom_and_preserves_bottom_distance(self):
+        """高度调整以底部为基准：自动滚动开启贴底；关闭则保持距底部距离。"""
+        import time
+
+        from PySide6.QtWidgets import QApplication
+
+        from ui.widgets.log_view import LogView
+
+        view = LogView(max_rows=500, title="t")
+        try:
+            view.resize(600, 300)
+            view.show()
+            for i in range(80):
+                view.append("INFO", f"第 {i} 条 " + "x" * 40, time.time())
+            QApplication.processEvents()
+            bar = view.view.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 0, "需要足够日志产生滚动范围")
+            self.assertTrue(view.follow_btn.isChecked())
+            self.assertEqual(bar.value(), bar.maximum(), "默认自动滚动应贴底")
+
+            view.resize(600, 520)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            self.assertTrue(view.follow_btn.isChecked())
+            self.assertEqual(bar.value(), bar.maximum(), "放大面板后应保持贴底")
+
+            view.resize(600, 250)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            self.assertTrue(view.follow_btn.isChecked())
+            self.assertEqual(bar.value(), bar.maximum(),
+                             "缩小面板后不能停在旧位置，最新日志应仍在底部")
+
+            # 关闭自动滚动：以底部为基准保持距底部距离（而非顶部偏移）
+            view.follow_btn.click()
+            bar.setValue(bar.maximum() // 2)
+            QApplication.processEvents()
+            before_distance = bar.maximum() - bar.value()
+            self.assertGreater(before_distance, 0)
+            view.resize(600, 520)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            self.assertFalse(view.follow_btn.isChecked())
+            self.assertEqual(bar.maximum() - bar.value(), before_distance,
+                             "关闭自动滚动放大面板后应保持距底部距离")
+            view.resize(600, 260)
+            QApplication.processEvents()
+            QApplication.processEvents()
+            self.assertEqual(bar.maximum() - bar.value(), before_distance,
+                             "关闭自动滚动缩小面板后也应保持距底部距离")
+        finally:
+            view.deleteLater()
+
+    def test_main_splitter_and_detail_height_resize_keep_log_bottom(self):
+        """主界面拖动分隔条 / 详情页高度变化：日志面板保持底部可见。"""
+        import time
+
+        from PySide6.QtWidgets import QApplication
+
+        from ui.app import MainWindow
+        from ui.views.detail import DetailPage
+        from ui.widgets.cards import CardData
+
+        window = MainWindow(demo=True)
+        self.addCleanup(window.deleteLater)
+        window.resize(1280, 800)
+        window.show()
+        QApplication.processEvents()
+        for i in range(80):
+            window.main_logs.append("INFO", f"主日志 {i} " + "x" * 40, time.time())
+        QApplication.processEvents()
+        bar = window.main_logs.view.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        sizes = window.split.sizes()
+        self.assertGreaterEqual(len(sizes), 2)
+        window.split.setSizes([sizes[0] + 90, max(150, sizes[1] - 90)])
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.assertTrue(window.main_logs.follow_btn.isChecked())
+        self.assertEqual(bar.value(), bar.maximum(),
+                         "主界面缩小日志面板后应保持贴底")
+        window.split.setSizes([sizes[0], sizes[1]])
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.assertEqual(bar.value(), bar.maximum(),
+                         "主界面恢复日志面板高度后应保持贴底")
+
+        page = DetailPage()
+        self.addCleanup(page.deleteLater)
+        page.resize(1200, 760)
+        page.show()
+        page.set_card(CardData("Config_1", "用户", "account", "running"))
+        for i in range(80):
+            page.append_log("INFO", f"详情日志 {i} " + "x" * 40, time.time())
+        QApplication.processEvents()
+        pbar = page.logs.view.verticalScrollBar()
+        self.assertGreater(pbar.maximum(), 0)
+        self.assertEqual(pbar.value(), pbar.maximum())
+        page.resize(1200, 520)
+        QApplication.processEvents()
+        QApplication.processEvents()
+        self.assertTrue(page.logs.follow_btn.isChecked())
+        self.assertEqual(pbar.value(), pbar.maximum(),
+                         "详情界面高度缩小后日志应保持贴底")
+
     def test_toggle_signal_carries_value(self):
         from ui.views.detail import DetailPage
         from ui.widgets.cards import CardData

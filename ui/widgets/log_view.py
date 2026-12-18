@@ -22,6 +22,7 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractListModel, QAbstractProxyModel, QModelIndex, QRect, QSize, Qt,
+    QTimer,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -390,11 +391,35 @@ class _LogListView(QListView):
         self.verticalScrollBar().setSingleStep(ROW_H)
         self._press_pos = None
         self._press_mods = Qt.KeyboardModifier.NoModifier
+        self._bottom_anchor: int | None = None
+        #: 由 LogView 注入：自动滚动开启时高度变化始终贴底；关闭时保留距底部距离
+        self._follow_active = None
 
     def resizeEvent(self, event) -> None:  # noqa: N802
-        """宽度变化后重新计算多行日志高度（正文自动换行依赖视口宽度）。"""
+        """宽度变化后重新计算多行日志高度（正文自动换行依赖视口宽度）。
+
+        高度变化时以**底部为基准**：记住调整前距底部的距离，布局更新后按
+        “新 maximum - 原距离”恢复滚动位置；原本贴底（自动滚动开启）时继续
+        保持贴底，缩小面板后底部最新日志不会被裁掉、不需要再手动翻到底。
+        """
+        bar = self.verticalScrollBar()
+        following = bool(self._follow_active and self._follow_active())
+        self._bottom_anchor = 0 if following else max(
+            0, bar.maximum() - bar.value())
         super().resizeEvent(event)
         self.scheduleDelayedItemsLayout()
+        self._restore_bottom_anchor()
+        # 多行日志的延迟布局可能稍后才更新滚动范围，下一轮事件循环再校正一次
+        QTimer.singleShot(0, self._restore_bottom_anchor)
+
+    def _restore_bottom_anchor(self) -> None:
+        anchor = self._bottom_anchor
+        if anchor is None:
+            return
+        bar = self.verticalScrollBar()
+        target = max(bar.minimum(), bar.maximum() - anchor)
+        if bar.value() != target:
+            bar.setValue(target)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         bar = self.verticalScrollBar()
@@ -491,6 +516,8 @@ class LogView(QWidget):
 
         # ---- 列表 / 空态 ----
         self.view = _LogListView()
+        # 高度调整的锚点策略：自动滚动开启 → 始终贴底；关闭 → 保持距底部距离
+        self.view._follow_active = self.follow_btn.isChecked
         self.view.setModel(self.proxy)
         self.view.setItemDelegate(LogDelegate(self.view))
         self.view.setUniformItemSizes(False)      # 展开行需要不同行高
