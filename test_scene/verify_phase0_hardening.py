@@ -9,7 +9,8 @@
    并用模块级锁串行化（旧实现 `open('w')` 截断式写入）。
 3. **SettingsService 进程级单例**：`get_settings()`/`SettingsService()` 共用唯一实例，
    `path=` 参数保留测试隔离能力，`reset_settings_cache()` 可复位。
-4. **后台循环健壮性**：`扫描间隔` / `超时检测-检测间隔秒` 填成非数字时，循环不再因
+4. **后台循环健壮性**：原 `扫描间隔` 配置项已移除、扫描周期硬编码 1000ms；
+   `超时检测-检测间隔秒` 填成非数字时，循环不再因
    `try` 块外的类型转换异常静默死亡；致命异常会置停机并上报。
 5. **MiJingTanXian 单参数异常**：`TaskCompleted` 只接受 1 个参数，旧实现传 2 个会抛
    TypeError 被误判成"未捕获异常"。
@@ -148,13 +149,13 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
         def get_config(self, key, default=None):
             return self._values.get(key, default)
 
-    def _scan_scheduler(self, scan_impl, scan_interval):
+    def _scan_scheduler(self, scan_impl, config=None):
         from backend.services.scheduler_service import SchedulerService
 
         sched = bare_new(SchedulerService)
         sched.running = True
         sched.logger = logging.getLogger("verify_scan_loop")
-        sched.config = self._FakeConfig({"扫描间隔": scan_interval})
+        sched.config = config or self._FakeConfig({})
         sched.task_queue = type("Q", (), {"heap": []})()
         sched.scan = scan_impl
         sched._report_loop_death = lambda name: (
@@ -162,16 +163,25 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
         sched.death_reported = None
         return sched
 
-    def test_illegal_scan_interval_does_not_kill_loop(self):
-        """扫描间隔='abc'：不得抛异常，循环继续（本轮降级为默认等待）"""
+    def test_fixed_scan_interval_ignores_legacy_config(self):
+        """扫描周期已硬编码 1000ms；旧「扫描间隔」配置不再读取、坏值也不影响循环。"""
+        from backend.services.scheduler import scan_loop
+
+        self.assertEqual(scan_loop.SCAN_INTERVAL_MS, 1000)
+
+        class _ExplodingConfig:
+            def get_config(self, key, default=None):
+                raise AssertionError("扫描循环不应再读取配置")
+
         calls = []
 
         def scan():
             calls.append(1)
             sched.running = False      # 一轮后退出，避免测试等待
 
-        sched = self._scan_scheduler(scan, "abc")
-        sched._scan_loop()             # 旧实现：这里会抛 TypeError 让线程静默死亡
+        sched = self._scan_scheduler(
+            scan, config=_ExplodingConfig())  # 连 config 属性都不再被访问
+        sched._scan_loop()
         self.assertEqual(len(calls), 1)
         self.assertIsNone(sched.death_reported)
 
@@ -180,7 +190,7 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
         def scan():
             raise KeyboardInterrupt("boom")
 
-        sched = self._scan_scheduler(scan, 1000)
+        sched = self._scan_scheduler(scan)
         sched._scan_loop()
         self.assertFalse(sched.running)
         self.assertEqual(sched.death_reported, "扫描循环")
@@ -195,7 +205,7 @@ class BackgroundLoopHardeningTest(unittest.TestCase):
                 sched.running = False
             raise RuntimeError("transient")
 
-        sched = self._scan_scheduler(scan, 100)
+        sched = self._scan_scheduler(scan)
         sched._scan_loop()
         self.assertEqual(len(calls), 2, "普通异常不应终止循环")
         self.assertIsNone(sched.death_reported)

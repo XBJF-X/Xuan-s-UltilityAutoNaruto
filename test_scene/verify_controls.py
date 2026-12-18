@@ -203,7 +203,7 @@ class DenseControlsTest(unittest.TestCase):
         page.show()
         self.app.processEvents()
         for widget in (page.serial, page.screen_mode, page.password,
-                       page.ld_index, page.mumu_index, page.scan_interval):
+                       page.ld_index, page.mumu_index):
             self.assertEqual(widget.height(), self._height())
         self.assertEqual(page.save_btn.height(), self._height())
         page.deleteLater()

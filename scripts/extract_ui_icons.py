@@ -27,6 +27,9 @@ DEFAULT_ICONS = [
     # 顶栏（Layout.vue 原有顺序）
     "RefreshOutlined", "CameraOutlined", "FolderOpenOutlined", "HelpOutlineOutlined",
     "HubOutlined", "SystemUpdateOutlined", "SettingsOutlined",
+    # 2026-12-18 顶栏：Q&A / 场景资源 / 检查更新（GitHub 品牌图标为手工维护的
+    # ui/resources/icons/GitHub.svg，不在 @vicons/material 中）
+    "QuestionAnswerOutlined", "AccountTreeOutlined", "CloudDownloadOutlined",
     # 卡片 / 右键菜单 / 弹窗
     "AddOutlined", "DeleteOutlined", "ContentCopyOutlined", "EditOutlined",
     "MoreVertOutlined", "PlayArrowOutlined", "PauseOutlined", "CloseOutlined",

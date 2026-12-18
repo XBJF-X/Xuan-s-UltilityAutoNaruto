@@ -58,10 +58,33 @@ class TopBarGitHubTest(unittest.TestCase):
         bar = window.topbar
         tips = [btn.toolTip() for btn in bar.findChildren(QPushButton)]
         self.assertIn("打开 GitHub 项目页", tips)
+        self.assertIn("Q&A", tips)
         self.assertNotIn("截图当前配置", tips,
                          "用户要求删除主界面截图键，改 GitHub 跳转")
+        self.assertNotIn("刷新", tips, "用户要求删除顶栏刷新按钮")
+        self.assertFalse(hasattr(bar, "refresh"), "刷新按钮/信号应已删除")
         self.assertTrue(hasattr(bar, "github"))
+        self.assertTrue(hasattr(bar, "help"))
         self.assertFalse(hasattr(bar, "screenshot"))
+
+    def test_topbar_order_and_icons(self):
+        """顶栏顺序：深浅切换 → GitHub → Q&A → 场景资源 → 检查更新 → 设置。"""
+        window = self._window()
+        bar = window.topbar
+        layout = bar.layout()
+        order = []
+        for i in range(layout.count()):
+            widget = layout.itemAt(i).widget()
+            if isinstance(widget, QPushButton):
+                order.append(widget)
+        self.assertEqual(
+            order,
+            [bar.theme_btn, bar.github_btn, bar.help_btn,
+             bar.graph_btn, bar.update_btn, bar.settings_btn],
+            "顶栏按钮顺序应与用户指定一致，且不含刷新按钮")
+        for button in order:
+            self.assertFalse(button.icon().isNull(),
+                             f"顶栏按钮缺少图标：{button.toolTip()}")
 
     def test_open_github_uses_browser_and_falls_back_to_clipboard(self):
         from ui.app import GITHUB_URL
@@ -85,6 +108,29 @@ class TopBarGitHubTest(unittest.TestCase):
                       return_value=_FakeClipboard()):
             window._open_github()
         self.assertEqual(copied, [GITHUB_URL], "打不开浏览器时复制地址兜底")
+
+    def test_qa_opens_readme_section_and_falls_back_to_clipboard(self):
+        from ui.app import QA_URL
+
+        window = self._window()
+        opened = []
+        with patch("ui.app.QDesktopServices.openUrl",
+                   side_effect=lambda url: opened.append(url.toString()) or True):
+            window.topbar.help_btn.click()
+        self.assertEqual(opened, [QA_URL])
+        self.assertIn("#常见问题和注意事项", opened[0])
+
+        copied = []
+
+        class _FakeClipboard:
+            def setText(self, text):
+                copied.append(text)
+
+        with patch("ui.app.QDesktopServices.openUrl", return_value=False), \
+                patch("ui.app.QGuiApplication.clipboard",
+                      return_value=_FakeClipboard()):
+            window._open_qa()
+        self.assertEqual(copied, [QA_URL], "Q&A 打不开浏览器时复制地址兜底")
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 测试")

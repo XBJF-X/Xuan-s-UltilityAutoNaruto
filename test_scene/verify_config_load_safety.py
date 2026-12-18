@@ -43,6 +43,8 @@ class ConfigSchemaFilesTest(unittest.TestCase):
         self.assertEqual(default["任务错误记录"], [])
         self.assertNotIn("任务执行顺序", default,
                          "旧任务执行顺序已移除（只保留每配置的任务预设队列）")
+        self.assertNotIn("扫描间隔", default,
+                         "旧扫描间隔已移除（扫描周期硬编码 1000ms）")
         # 错误自动截图不再允许用户关闭：默认设置和 UI 都不应再声明
         default_setting = (_PROJECT_ROOT / "src" / "DefaultSetting.ini").read_text(
             encoding="utf-8")
@@ -89,13 +91,16 @@ class ConfigLoadSafetyTest(unittest.TestCase):
             "自动更新": False,
             "错误自动截图": True,
             "未知旧参数": 123,
+            "扫描间隔": 500,
         }
         self.path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         cfg = Config(parent_logger=_logger(), config_path=self.path)
-        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数"):
+        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数",
+                    "扫描间隔"):
             self.assertNotIn(key, cfg.setting_dics, f"未注册键 {key} 必须清除")
         disk = json.loads(self.path.read_text(encoding="utf-8"))
-        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数"):
+        for key in ("启动就绪等待秒", "自动更新", "错误自动截图", "未知旧参数",
+                    "扫描间隔"):
             self.assertNotIn(key, disk)
         self.assertIn("保存截图", cfg.setting_dics)
         self.assertIn("任务预设队列", cfg.setting_dics)

@@ -4,8 +4,8 @@
 
 搬走：
 - `start_scan_loop`（原 `_start_scan_loop`）：启动后台线程
-- `run_loop`（原 `_scan_loop`）：按「扫描间隔」循环；间隔读取与换算**在 try 内**，
-  非法值只降级为本轮默认等待，致命异常（BaseException）留痕并经
+- `run_loop`（原 `_scan_loop`）：按固定周期（`SCAN_INTERVAL_MS`，1s）循环；
+  不再读取已移除的「扫描间隔」配置；致命异常（BaseException）留痕并经
   `service._report_loop_death` 上报后退出
 - `report_loop_death`（原 `_report_loop_death`）
 - `scan`（原 `scan`）：等待队列(2) → 就绪队列(1) → 执行队列(0) 三态推进 + 抢占 + 空闲通知
@@ -30,6 +30,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from backend.core.task_state import TaskStatus, task_status as status_of
+
+#: 后台扫描固定周期（毫秒）。原「扫描间隔」配置项属于旧遗留，已从配置/schema/UI 移除；
+#: 扫描节奏统一硬编码，不再读取配置（旧 Config JSON 中残留的同名键直接忽略）。
+SCAN_INTERVAL_MS = 1000
 
 
 class ScanLoop:
@@ -69,10 +73,6 @@ class ScanLoop:
     def logger(self) -> logging.Logger:
         return self.service.logger
 
-    @property
-    def config(self):
-        return getattr(self.service, "config", None)
-
     # ---------------- 后台线程 ----------------
 
     def start_scan_loop(self) -> None:
@@ -81,25 +81,17 @@ class ScanLoop:
         self.thread.start()
 
     def run_loop(self) -> None:
-        """后台扫描循环（和原版 Scheduler 一样持续循环，按间隔等待）
+        """后台扫描循环：按固定 `SCAN_INTERVAL_MS` 等待后进入下一轮。
 
-        健壮性：间隔的**读取与换算也在 try 内**。旧实现把它们放在 try 之外，用户把
-        「扫描间隔」填成非数字时 `scan_interval / 1000.0` 会抛 TypeError 让扫描线程
-        静默死亡——而 `running` 仍为 True，表现为"界面显示运行中、却永远不执行任务、
-        无任何报错"。现在：非法间隔只降级为本轮默认等待；致命异常留痕 + 上报 + 停机。
+        扫描周期已硬编码，不再读取旧「扫描间隔」配置；致命异常留痕 + 上报 + 停机，
+        普通异常只留痕并继续下一轮（保持既有语义）。
         """
         service = self.service
+        wait_time = SCAN_INTERVAL_MS / 1000.0
         while service.running:
             try:
                 service.scan()
                 # 等待下一个扫描周期（用短循环代替 sleep 以支持快速退出）
-                scan_interval = self.config.get_config("扫描间隔", 1000)
-                try:
-                    wait_time = max(0.1, float(scan_interval) / 1000.0)
-                except (TypeError, ValueError):
-                    self.logger.warning(
-                        "扫描间隔配置非法（%r），本轮按默认 1000ms 处理", scan_interval)
-                    wait_time = 1.0
                 deadline = time.time() + wait_time
                 while service.running and time.time() < deadline:
                     time.sleep(0.05)

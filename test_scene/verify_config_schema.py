@@ -28,8 +28,10 @@ class ConfigSchemaContractTest(unittest.TestCase):
             self.assertEqual(normalized, value, f"{key} 默认值应已归一化")
 
     def test_normalize_types_and_ranges(self):
-        self.assertEqual(cs.normalize_config_value("扫描间隔", "50"), 100)
-        self.assertEqual(cs.normalize_config_value("扫描间隔", 99999), 10000)
+        self.assertNotIn("扫描间隔", cs.CONFIG_SCHEMA,
+                         "旧「扫描间隔」配置项应已移除（扫描循环固定 1000ms）")
+        with self.assertRaises(ValueError):
+            cs.normalize_config_value("扫描间隔", 1000)
         self.assertEqual(cs.normalize_config_value("配置类型", "临时"), "临时")
         with self.assertRaises(ValueError):
             cs.normalize_config_value("配置类型", "动态")

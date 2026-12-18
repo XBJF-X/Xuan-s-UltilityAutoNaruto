@@ -166,7 +166,8 @@ class WidgetSmokeTest(unittest.TestCase):
         names = ["RefreshOutlined", "CameraOutlined", "SettingsOutlined",
                  "SystemUpdateOutlined", "FolderOpenOutlined", "HubOutlined",
                  "HelpOutlineOutlined", "AddOutlined", "DeleteOutlined",
-                 "PlayArrowOutlined"]
+                 "PlayArrowOutlined", "GitHub", "QuestionAnswerOutlined",
+                 "AccountTreeOutlined", "CloudDownloadOutlined"]
         for name in names:
             with self.subTest(icon=name):
                 self.assertTrue(icons.available(name), f"缺少图标 {name}.svg")
@@ -294,7 +295,7 @@ class DetailPageTest(unittest.TestCase):
             page.set_card(CardData("Config_1", "玄不救非", "account", "running"))
             payload = {"username": "玄不救非", "config_type": "持久",
                        "setting_dics": {"串口": "emulator-5560", "截图模式": 4,
-                                        "雷电实例索引": 3, "扫描间隔": 1000}}
+                                        "雷电实例索引": 3}}
             page.show_config_page(payload, None)
             self.assertIsNot(page.right_stack.currentWidget(), page.right_stack.widget(0))
             page.show_work_page()

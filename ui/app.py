@@ -46,6 +46,8 @@ RESOURCES = Path(__file__).resolve().parent / "resources"
 
 #: 顶栏 GitHub 按钮打开的项目主页（与 README 一致）
 GITHUB_URL = "https://github.com/XBJF-X/Xuan-s-UltilityAutoNaruto"
+#: 顶栏 Q&A 按钮打开的 README「常见问题和注意事项」锚点
+QA_URL = GITHUB_URL + "#常见问题和注意事项"
 
 #: 右键菜单动作 → 状态栏提示文案
 ACTION_LABEL = {
@@ -100,11 +102,11 @@ class TopBar(QFrame):
     否则用户会以为"更新日志"在二级页也能看到（实际归主程序日志）。
     """
 
-    refresh = Signal()
     graph = Signal()
     update = Signal()
     settings = Signal()
     github = Signal()
+    help = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -136,24 +138,29 @@ class TopBar(QFrame):
 
         from ui.widgets.theme_button import ThemeButton
 
-        for name, tip, signal in (
-            ("RefreshOutlined", "刷新", self.refresh),
-            ("HubOutlined", "场景资源", self.graph),
-            ("OpenInNewOutlined", "打开 GitHub 项目页", self.github),
-            ("SystemUpdateOutlined", "检查更新", self.update),
-        ):
-            btn = icon_button(name, tip)
-            btn.clicked.connect(signal)
-            layout.addWidget(btn)
+        # 顺序：深浅切换 → GitHub 主页 → Q&A → 场景资源 → 检查更新 → 设置
         self.theme_btn = ThemeButton()
         layout.addWidget(self.theme_btn)
 
-        settings_btn = icon_button("SettingsOutlined", "设置")
-        settings_btn.clicked.connect(self.settings)
-        layout.addWidget(settings_btn)
+        self.github_btn = icon_button("GitHub", "打开 GitHub 项目页")
+        self.github_btn.clicked.connect(self.github)
+        layout.addWidget(self.github_btn)
 
-        help_btn = icon_button("HelpOutlineOutlined", "Q&A")
-        layout.addWidget(help_btn)
+        self.help_btn = icon_button("QuestionAnswerOutlined", "Q&A")
+        self.help_btn.clicked.connect(self.help)
+        layout.addWidget(self.help_btn)
+
+        self.graph_btn = icon_button("AccountTreeOutlined", "场景资源")
+        self.graph_btn.clicked.connect(self.graph)
+        layout.addWidget(self.graph_btn)
+
+        self.update_btn = icon_button("CloudDownloadOutlined", "检查更新")
+        self.update_btn.clicked.connect(self.update)
+        layout.addWidget(self.update_btn)
+
+        self.settings_btn = icon_button("SettingsOutlined", "设置")
+        self.settings_btn.clicked.connect(self.settings)
+        layout.addWidget(self.settings_btn)
 
     def set_connected(self, ok: bool) -> None:
         self.conn.setText("已连接" if ok else "未连接")
@@ -346,10 +353,10 @@ class MainWindow(QMainWindow):
         outer.setSpacing(0)
 
         self.topbar = TopBar()
-        self.topbar.refresh.connect(self._refresh_all)
         self.topbar.settings.connect(self.open_settings)
         self.topbar.update.connect(self._open_update_dialog)
         self.topbar.github.connect(self._open_github)
+        self.topbar.help.connect(self._open_qa)
 
         # 设置页（与首页/详情页同一个 QStackedWidget）
         self.settings_page = SettingsPage()
@@ -925,21 +932,26 @@ class MainWindow(QMainWindow):
         self._status(f"已补 {len(rows)} 条历史日志")
 
     # ---- 顶栏 ----
-    def _open_github(self) -> None:
-        """顶栏 GitHub 按钮：用系统浏览器打开项目主页（失败时复制地址兜底）。"""
-        if QDesktopServices.openUrl(QUrl(GITHUB_URL)):
-            self._status("已在浏览器打开 GitHub 项目页")
+    def _open_external_url(self, url: str, opened_status: str,
+                           fallback_label: str) -> None:
+        """用系统浏览器打开外部地址；失败时复制地址并 toast 提示。"""
+        if QDesktopServices.openUrl(QUrl(url)):
+            self._status(opened_status)
             return
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
-            clipboard.setText(GITHUB_URL)
-        self.toast("无法打开浏览器，GitHub 地址已复制到剪贴板", "error", 5000)
+            clipboard.setText(url)
+        self.toast(f"无法打开浏览器，{fallback_label}已复制到剪贴板", "error", 5000)
 
-    def _refresh_all(self) -> None:
-        self._load_configs()
-        if self.stack.currentWidget() is self.detail and self._detail_cid:
-            self._request_state(self._detail_cid)
-        self._status("已刷新")
+    def _open_github(self) -> None:
+        """顶栏 GitHub 按钮：用系统浏览器打开项目主页（失败时复制地址兜底）。"""
+        self._open_external_url(GITHUB_URL, "已在浏览器打开 GitHub 项目页",
+                                "GitHub 地址")
+
+    def _open_qa(self) -> None:
+        """顶栏 Q&A 按钮：打开 README 常见问题（失败时复制地址兜底）。"""
+        self._open_external_url(QA_URL, "已在浏览器打开 Q&A 常见问题",
+                                "Q&A 地址")
 
     def _save_screenshot(self, config_id: str, announce_global: bool = False) -> None:
         if self._http is None:

@@ -56,12 +56,12 @@ class MaskHelperTest(unittest.TestCase):
     def test_sensitive_key_set(self):
         self.assertIn("二级密码", CONFIG_SENSITIVE_KEYS)
         self.assertTrue(is_sensitive_config_key("二级密码"))
-        self.assertFalse(is_sensitive_config_key("扫描间隔"))
+        self.assertFalse(is_sensitive_config_key("保存截图"))
 
     def test_mask_only_non_empty(self):
-        masked = mask_secret_settings({"二级密码": "123456", "扫描间隔": 1000})
+        masked = mask_secret_settings({"二级密码": "123456", "保存截图": 0})
         self.assertEqual(masked["二级密码"], MASK)
-        self.assertEqual(masked["扫描间隔"], 1000)
+        self.assertEqual(masked["保存截图"], 0)
         self.assertEqual(mask_secret_settings({"二级密码": ""})["二级密码"], "")
 
 
@@ -225,7 +225,7 @@ class ConfigPagePasswordTest(unittest.TestCase):
             "串口": "emulator-5560",
             "截图模式": 4,
             "雷电实例索引": 3,
-            "扫描间隔": 1000,
+            "保存截图": 0,
             "二级密码": MASK,
             "键位": [],
         },
@@ -310,7 +310,7 @@ class ConfigPagePasswordTest(unittest.TestCase):
             "id": "Config_1", "username": "u", "config_type": "持久", "tasks": {},
             "setting_dics": {"用户名": "u", "串口": "emulator-5560",
                              "截图模式": 4, "雷电实例索引": 3,
-                             "扫描间隔": 1000, "二级密码": "111111", "键位": []},
+                             "保存截图": 0, "二级密码": "111111", "键位": []},
         }
         page = self._page(payload=payload)
         self.assertFalse(page._password_masked)
@@ -322,7 +322,7 @@ class ConfigPagePasswordTest(unittest.TestCase):
             "id": "Config_1", "username": "u", "config_type": "持久", "tasks": {},
             "setting_dics": {"用户名": "u", "串口": "emulator-5560",
                              "截图模式": 4, "雷电实例索引": 3,
-                             "扫描间隔": 1000, "二级密码": "", "键位": []},
+                             "保存截图": 0, "二级密码": "", "键位": []},
         }
         page = self._page(payload=payload)
         self.assertFalse(page._password_masked)

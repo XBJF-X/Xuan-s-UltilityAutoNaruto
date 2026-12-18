@@ -421,9 +421,13 @@ test_scene/_run_verify_batch.py 157/157 PASS（新增用例后）
   保留 `_resolve_serial_if_needed()` 走 `resolve_runtime` 处理重连/端口漂移。
 - MuMu 手动兜底：LD/MuMu/other 统一“串口非空 = 手动兜底优先、留空 = 自动”；归属冲突先按
   `serial_aliases()` 交集判定（其他实例/family → conflict），目标索引绑定不一致（非别名）
-  → conflict，无绑定/归属事实才放行并标未验证。配置页 MuMu 串口可编辑；切换家族清空旧
-  手动串口；旧 MuMu 残留串口由 `ConfigService._migrate_mumu_serial_auto_once()` 一次性
-  清空（标记 `log/.v18_mumu_serial_auto`，写迁移日志）。
+  → conflict，无绑定/归属事实才放行并标未验证。配置页各类型串口标签统一为「串口」；
+  LD/MuMu 输入框占位符为「留空自动解析，可手动填写」，其他模式提示必填；原串口下方长说明
+  与解析小字已移除，自动预期/实际串口/手动优先/冲突状态改在截图区实例索引输入框右侧紧凑
+  展示（完整冲突放 tooltip，保存/启动仍返回完整原因）；实例索引提示统一为「请确认实例索引
+  与多开器内显示一致」。切换家族清空旧手动串口；旧 MuMu 残留串口由
+  `ConfigService._migrate_mumu_serial_auto_once()` 一次性清空（标记
+  `log/.v18_mumu_serial_auto`，写迁移日志）。
 - 其他清理：启动预检不再用其他配置原始串口做重复占用比较（Manager 租约按解析 serial +
   别名集合权威判断）；启动横幅使用有效串口；`runtime-state`/`emulator-target` 返回
   source/running_source 等字段；`device_readiness` 不再自行重复解析空白串口。

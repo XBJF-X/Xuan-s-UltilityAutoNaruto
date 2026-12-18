@@ -44,7 +44,6 @@ class ConfigPageFlashTest(unittest.TestCase):
             "setting_dics": {
                 "用户名": card.name, "串口": "emulator-5554",
                 "截图模式": 4, "雷电实例索引": 0, "二级密码": "123456",
-                "扫描间隔": 500,
             },
         }
         from PySide6.QtCore import QObject, Signal
