@@ -381,6 +381,11 @@ source, ignore_window)`：
     静止 **或** 未知已超过 180s）。后者避免把长加载动画当成卡死；
   - **画面停滞（PICTURE_FROZEN）**：帧差无变化 ≥ `WATCHDOG_STATIC_SECONDS`（固定 60s）
     → 探针点击（X_探针1/2、返回）→ 仍静止才告警；
+  - **任务级静止豁免**：任务可声明 `BaseTask.static_picture_scenes`（默认空；或覆盖
+    `allows_static_picture(scene)`）列出“任务设计上就要长时间静止”的已知场景。命中时跳过
+    `PICTURE_FROZEN` 判定与探针点击并重置静止计时；`UNRECOGNIZED`、输入通道失效、截图失败
+    检测不受影响，离开这些场景后重新累计 60s。例：`DongRiYanHuaJi` 声明
+    `冬日烟花季-主页`（点亮烟火后连点领取/关闭红包，任务本身要停留约 3h，画面可能全静止）；
   - **模拟器冻结（EMULATOR_FROZEN）**：截图连续失败达到 `WATCHDOG_SCREENSHOT_FAIL_LIMIT`（固定 3）。
 - 告警后调度器**先停止当前任务**（`STOP_REASON_STUCK` / `STOP_REASON_FROZEN`），再在
   独立线程里按固定升级链恢复：

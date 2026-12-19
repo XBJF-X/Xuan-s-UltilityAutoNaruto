@@ -7,7 +7,10 @@
 2. **无法识别（UNRECOGNIZED）**：`未知场景` / `未知含X场景` 连续超过 `T_UNKNOWN`（60s），
    且（画面最近 `STATIC_RECENT`（30s）无明显变化 **或** 未知已超过 `T_UNKNOWN_HARD`（180s））。
    后半个条件避免把"长加载动画/过场"当成卡死。
-3. **画面停滞（PICTURE_FROZEN）**：全局判定（与场景无关）。画面帧差无变化 ≥
+3. **画面停滞（PICTURE_FROZEN）**：全局判定（与场景无关）；但任务可通过
+   `static_picture_scenes` / `allows_static_picture(scene)` 声明“任务设计上就要在此场景
+   长时间静止”（如冬日烟花季主页连点约 3 小时），命中时跳过 PICTURE_FROZEN 与探针点击并
+   重置静止计时（无法识别/输入通道/截图失败检测保留）。其余情况帧差无变化 ≥
    `WATCHDOG_STATIC_SECONDS`（固定 60s）→ 探针点击（X_探针1/2、返回）→ 仍静止才告警。
 4. **冷启动冻结（SUSPENDED）**：重启游戏/模拟器期间不判任何事故；看到第一个可识别画面
    （连续 `SUSPEND_CONFIRM_FRAMES` 帧）自动解冻；`T_SUSPEND_MAX`（300s）兜底解冻。
@@ -167,6 +170,8 @@ class TimeoutWatchdog:
         self._last_frame: Optional[np.ndarray] = None
         self._static_since: float = time.monotonic()
         self._capture_fail_count: int = 0
+        # 当前处于“任务声明允许长时间静止”的场景（仅用于一次性日志/离开提示）
+        self._static_exempt_scene: Optional[str] = None
 
         # ---- 告警状态机 ----
         self._awaiting_recovery = False
@@ -227,6 +232,7 @@ class TimeoutWatchdog:
         with self._lock:
             self._current_task = None
             self._suspend.reset()
+            self._static_exempt_scene = None
         self.logger.info("超时监视器已停止")
 
     def attach_task(self, task: "BaseTask"):
@@ -244,6 +250,7 @@ class TimeoutWatchdog:
             self._last_frame = None
             self._capture_fail_count = 0
             self._awaiting_recovery = False
+            self._static_exempt_scene = None
             self._suspend.clear_confirm()
             self._scene_hold.clear()
             self._warned_keys.clear()
@@ -256,6 +263,7 @@ class TimeoutWatchdog:
             if self._current_task is task:
                 self._current_task = None
                 self._unknown_since = None
+                self._static_exempt_scene = None
                 self._suspend.clear_confirm()
                 self._scene_hold.clear()
         task.detach_watchdog()
@@ -354,6 +362,7 @@ class TimeoutWatchdog:
             self._unknown_since = None
             self._last_frame = None
             self._static_since = now
+            self._static_exempt_scene = None
         self.logger.info(f"监视器已冻结（{self._suspend.reason}，最多 {limit:.0f}s，"
                          f"识别到第一个可操作场景后解冻）")
 
@@ -366,6 +375,7 @@ class TimeoutWatchdog:
             self._last_frame = None
             self._static_since = now
             self._capture_fail_count = 0
+            self._static_exempt_scene = None
             # 显式 resume 也解除场景 hold；若当前仍是登录/更新页，下一次 heartbeat 会重新 hold
             self._scene_hold.clear()
         if was:
@@ -443,6 +453,7 @@ class TimeoutWatchdog:
             self._capture_fail_count = 0
             self._static_since = now
             self._unknown_since = None
+            self._static_exempt_scene = None
             self._suspend.clear_confirm()
             if level == FreezeLevel.GAME_FROZEN:
                 self._last_game_restart = now
@@ -502,6 +513,8 @@ class TimeoutWatchdog:
         with self._lock:
             if self._current_task is None or self._awaiting_recovery:
                 return
+            task = self._current_task
+            last_scene = self._last_scene or ""
             suspended = self._suspend.active(now)
             suspend_until = self._suspend.until
             unknown_since = self._unknown_since
@@ -560,12 +573,48 @@ class TimeoutWatchdog:
                         f"（最近静止 {static_seconds:.0f}s），任务可能卡在渲染异常/加载页"))
             return
 
-        # ---- 3. 画面停滞判定（全局，与场景无关）----
+        # ---- 3. 画面停滞判定（全局；任务声明允许静止的场景除外）----
+        if self._task_allows_static_picture(task, last_scene):
+            # 任务设计上就要在此场景长时间静止（如冬日烟花季主页连点约 3h）：
+            # 不判 PICTURE_FROZEN、也不做探针点击；持续重置静止计时，离开后重新按 60s 观察。
+            if self._static_exempt_scene != last_scene:
+                self._static_exempt_scene = last_scene
+                task_name = str(getattr(task, "task_name", "") or "")
+                self.logger.info(
+                    "任务 [%s] 在场景 [%s] 声明允许长时间静止：跳过 PICTURE_FROZEN/探针点击"
+                    "（无法识别、输入通道与截图失败检测保留）", task_name, last_scene)
+            with self._lock:
+                self._last_frame = small
+                self._static_since = now
+            return
+        if self._static_exempt_scene is not None:
+            self.logger.info(
+                "离开允许静止场景 [%s]，恢复 PICTURE_FROZEN 判定（重新累计 60s 静止）",
+                self._static_exempt_scene)
+            self._static_exempt_scene = None
         if static_seconds >= self.static_threshold():
             if self._probe_and_still_static(small):
                 self._raise(
                     FreezeLevel.PICTURE_FROZEN,
                     detail=f"画面静止已超过 {static_seconds:.0f} 秒，探针点击无反应")
+
+    def _task_allows_static_picture(self, task, scene_name: str) -> bool:
+        """任务是否声明当前场景可以长时间画面静止（默认不允许）。
+
+        优先调用任务方法 ``allows_static_picture(scene)``；兼容仅声明
+        ``static_picture_scenes`` 的轻量对象/测试替身。
+        """
+        if task is None or not scene_name:
+            return False
+        checker = getattr(task, "allows_static_picture", None)
+        if callable(checker):
+            try:
+                return bool(checker(scene_name))
+            except Exception as e:
+                self.logger.debug("任务静止豁免检查失败（按不允许处理）: %s", e)
+                return False
+        scenes = getattr(task, "static_picture_scenes", ()) or ()
+        return scene_name in scenes
 
     def _try_autoresume(self, now: float, suspend_until: float) -> None:
         """冻结期间：识别到连续已知场景自动解冻；到兜底时间强制解冻。"""

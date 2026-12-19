@@ -289,6 +289,14 @@ class BaseTask(DefaultTransitionHandlers):
     task_max_duration: timedelta = timedelta(minutes=10)
     """任务最长执行时间（无DDL的情况下生效）"""
 
+    static_picture_scenes: Tuple[str, ...] = ()
+    """任务设计上允许画面长时间静止的已知场景名（默认空）。
+
+    典型场景：冬日烟花季点亮烟火后在主页连点领取/关闭红包，任务本身就要在该场景停留约
+    3 小时，画面可能长时间完全静止。命中这些场景时超时监视器跳过 ``PICTURE_FROZEN``
+    判定与探针点击；无法识别、输入通道失效、截图失败检测仍保留。离开后重新累计 60s 静止。
+    """
+
     tz_info = ZoneInfo("Asia/Shanghai")
 
     UNREGISTER_SCENE_MAX_TIME = 15
@@ -501,6 +509,10 @@ class BaseTask(DefaultTransitionHandlers):
     def detach_watchdog(self):
         """任务结束/被停止后由调度器收回超时监视器"""
         self.watchdog = None
+
+    def allows_static_picture(self, scene_name: str = "") -> bool:
+        """当前场景是否属于任务声明的「允许画面长时间静止」场景。"""
+        return bool(scene_name) and scene_name in self.static_picture_scenes
 
     # ------------------------------------------------------------------ #
     #                        声明式排期（Schedule）                        #
