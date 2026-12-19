@@ -10,9 +10,6 @@ class DongRiYanHuaJi(BaseTask):
     # 每日限时活动：窗口 19:00 ~ 22:00
     schedule = Daily(at=time(19, 0), until=time(22, 0))
     task_max_duration = timedelta(hours=3)
-    # 任务设计：点亮烟火后持续连点领取/关闭红包，整个过程约 3 小时停留在「冬日烟花季-主页」，
-    # 画面可能长时间完全静止；声明允许静止，避免看门狗把正常活动等待误判为 PICTURE_FROZEN。
-    static_picture_scenes = ("冬日烟花季-主页",)
 
     def run(self):
         self.bool_light_fireworks = False

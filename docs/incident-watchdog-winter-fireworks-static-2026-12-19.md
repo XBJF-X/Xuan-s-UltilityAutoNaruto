@@ -20,38 +20,54 @@
   帧差无变化 ≥ 60s → 探针点击（`X_探针1/2`、`返回`）→ 仍静止即告警。
 - 探针坐标取自 `主场景`，在 `冬日烟花季-主页` 上点击不会产生画面变化；而任务本身就在
   该场景长期停留、连点空白坐标，于是 `19:16:54` 被误判为画面冻结并触发恢复。
-- 任务侧此前只有 `expect_restart()`（重启期间冻结监视器），没有“本任务在该场景允许
-  长时间画面静止”的声明入口。
+- 看门狗原本已有「场景分类冻结」机制（`SceneCategory` / `SceneHoldState` +
+  `SCENE_LOGIN_PREFIXES` / `SCENE_UPDATE_NAMES` / `SCENE_LOADING_NAMES` /
+  `SCENE_MAINTENANCE_NAMES`），这些场景期间跳过 `UNRECOGNIZED` / `PICTURE_FROZEN`；
+  但 `冬日烟花季-主页` 不在任何分类表中，落入 `NORMAL`，因此按全局静止判定误报。
+
+## 既有机制审查
+
+| 现有机制 | 结论 |
+| --- | --- |
+| `SceneCategory` / `SceneHoldState` + `SCENE_*_NAMES` 场景分类冻结（`f95fd289`） | **直接适用**：注释即约定“后续补充加载/维护场景名时直接扩展”；命中后跳过 `UNRECOGNIZED`/`PICTURE_FROZEN`（含探针），保留控制通道失效/截图失败检测，回到可操作场景自动解除并重置计时。 |
+| `BaseTask.expect_restart` / `suspend_watchdog` / `resume_watchdog` | 面向重启窗口的主动冻结：连续 2 帧可操作场景自动解冻、默认 300s 兜底，且冻结期间控制/截图失败也不判；不适合 3h 静止等待。 |
+| 旧 `declare_waiting` / `wait_for` / “连点视为等待” | v0.18 已整体删除；旧语义只放宽 `SCENE_STUCK` 场景停滞阈值，**不豁免** `PICTURE_FROZEN`/`GAME_FROZEN`，不能解决本事故。 |
+
+结论：复用既有场景分类冻结，不新增任务级静止声明或看门狗并行状态。
 
 ## 修复
 
-- `BaseTask` 新增任务级声明：
-  - `static_picture_scenes: Tuple[str, ...] = ()`（默认空，不改变任何既有任务）；
-  - `allows_static_picture(scene_name)` 判断当前场景是否命中声明。
-- `DongRiYanHuaJi` 声明 `static_picture_scenes = ("冬日烟花季-主页",)`：
-  主页连点等待最长约 3 小时，允许画面静止；`冬日烟花季-点燃免费爆竹` 初始弹窗不豁免，
-  若卡住仍按原逻辑检测。
-- `TimeoutWatchdog._check_once()`：在 `UNRECOGNIZED` 判定之后、`PICTURE_FROZEN` 之前检查
-  任务声明；命中时跳过探针点击与 `PICTURE_FROZEN`，并持续重置静止计时（离开后重新
-  累计 60s）。`UNRECOGNIZED`、`CONTROL_LOST`、`EMULATOR_FROZEN`（连续截图失败）检测
-  保留，不因豁免关闭。
-- 兼容：无 `allows_static_picture` 方法但带 `static_picture_scenes` 的轻量对象也可生效；
-  默认任务行为不变。
+- 在 `watchdog_service.py` 现有场景名表 `SCENE_LOADING_NAMES`（加载/长等待场景集合）加入
+  `冬日烟花季-主页`，并注明原因；`冬日烟花季-点燃免费爆竹` 初始弹窗不加入，若卡住仍按
+  原逻辑检测。
+- 未改 `BaseTask` / `DongRiYanHuaJi` / `TimeoutWatchdog` 状态机：命中后由既有
+  `heartbeat()` → `_apply_scene_category_locked()` → `SceneHoldState` 生效：
+  - `_check_once()` 的既有 `scene_held` 分支跳过场景相关判定（因此不判
+    `UNRECOGNIZED` / `PICTURE_FROZEN`，也不做探针点击）；
+  - 控制通道失效、连续截图失败（`EMULATOR_FROZEN`）仍在 `scene_held` 之前检测；
+  - 回到普通可操作场景时解除 hold，重置 `_last_frame` / `_static_since`，重新累计 60s。
+- 初次实现曾新增 `BaseTask.static_picture_scenes` / `allows_static_picture` 与看门狗
+  `_static_exempt_scene`；审查后已移除，改为上述既有机制复用。
 
 ## 回归
 
-- `test_scene/verify_watchdog_incidents.py` 新增 5 项：
-  - 任务声明与主页/非主页场景判定；
-  - 声明场景静置 61s 不触发、不调用探针、静止计时重置；离开到主场景后仍正常触发；
-  - 仅带 `static_picture_scenes` 的轻量对象兼容；
-  - 声明场景下连续截图失败仍触发 `EMULATOR_FROZEN`；
-  - 未声明的普通任务仍触发 `PICTURE_FROZEN`。
-- 文档同步：`docs/task-schedule-guide.md` 的卡死恢复章节、`BaseTask.static_picture_scenes`
-  注释与 watchdog 模块说明。
+- `test_scene/verify_watchdog_incidents.py` 新增 `WinterFireworksSceneHoldTest`：
+  - 主页在 `SCENE_LOADING_NAMES`、初始弹窗不在；
+  - 主页 hold 期间静置 61s 不判 `PICTURE_FROZEN`、不探针；回到主场景后重新按 60s + 探针
+    正常触发 `PICTURE_FROZEN`；
+  - 场景 hold 下连续截图失败仍触发 `EMULATOR_FROZEN`；
+  - 初始弹窗（不在分类表）静态 61s 仍正常触发 `PICTURE_FROZEN`。
+- 既有 `test_scene/verify_watchdog_scene_hold.py` 覆盖场景 hold 的通用语义（含未知场景
+  不提前解除 hold、更新/登录分类、暂停恢复确认），无需改动。
+- 文档同步：`docs/task-schedule-guide.md` 的卡死恢复章节补充场景分类冻结说明。
 
 ## 边界
 
-- 若游戏在允许静止场景上真的卡死但画面仍被识别为同一场景，`PICTURE_FROZEN` 不会触发；
-  仍由截图失败/输入通道失效/无法识别检测以及任务 `task_max_duration`（3h）兜底。
-- 豁免只在任务当前心跳场景命中声明时生效；切到其他场景、未知场景或恢复流程接管后
-  自动恢复原有判定。
+- 这是既有场景分类冻结的语义：`冬日烟花季-主页` 进入 hold 后，若画面卡到未知场景，
+  `UNRECOGNIZED` 也不会触发，且 hold 不会因未知画面提前解除（与版本更新/加载页一致）；
+  仍由控制通道失效、连续截图失败以及任务 `task_max_duration`（3h）兜底。若后续需要
+  “允许静止但未知超时仍能脱困”，应扩展既有场景分类/hold 的语义，而不是另起任务级表。
+- `冬日烟花季-主页` 在分类上属于 `LOADING`（非 `NORMAL`），因此
+  `TimeoutWatchdog._is_playable_scene()` 不把它视为可操作画面；L2/L3 重启后游戏回到
+  主场景，`wait_recognizable` / 恢复等待不受影响。正常执行期间任务以心跳维持该场景
+  hold 与 `_check_once` 跳过判定。

@@ -208,43 +208,38 @@ class StaticPictureTest(unittest.TestCase):
         self.assertEqual(events[0].level, wd.FreezeLevel.EMULATOR_FROZEN)
 
 
-class StaticPictureExemptionTest(unittest.TestCase):
-    """任务声明允许长时间静止的已知场景：不判 PICTURE_FROZEN/不探针，其他检测保留。"""
+class WinterFireworksSceneHoldTest(unittest.TestCase):
+    """复用既有场景分类冻结（SceneCategory/SCENE_LOADING_NAMES）处理冬日烟花季主页静止。"""
 
-    def test_dongri_task_declares_home_static_scene(self):
-        from backend.core.legacy.Task.DongRiYanHuaJi import DongRiYanHuaJi
+    def test_home_scene_uses_existing_loading_hold_list(self):
+        from backend.services import watchdog_service as wd
 
-        task = bare_new(DongRiYanHuaJi)
-        self.assertIn("冬日烟花季-主页", task.static_picture_scenes)
-        self.assertTrue(task.allows_static_picture("冬日烟花季-主页"))
-        self.assertFalse(task.allows_static_picture("主场景"))
-        self.assertFalse(task.allows_static_picture("冬日烟花季-点燃免费爆竹"),
-                         "初始弹窗若长时间不动仍应被正常检测")
-        self.assertEqual(task.task_max_duration.total_seconds(), 3 * 3600)
+        self.assertIn("冬日烟花季-主页", wd.SCENE_LOADING_NAMES)
+        self.assertNotIn("冬日烟花季-点燃免费爆竹", wd.SCENE_LOADING_NAMES,
+                         "初始弹窗若长时间不动仍应由正常判定兜住")
 
-    def test_declared_scene_skips_probe_and_freezes_only_that_scene(self):
-        from backend.core.legacy.Task.DongRiYanHuaJi import DongRiYanHuaJi
-
+    def test_home_scene_hold_skips_probe_and_releases_on_normal(self):
         events, probes = [], []
         watchdog, _device, _op = _make_watchdog(
             frames=[_frame(200)], on_freeze=events.append)
-        task = bare_new(DongRiYanHuaJi)
-        task.task_name = "冬日烟花季"
-        watchdog._current_task = task
         watchdog._probe_and_still_static = (
             lambda _ref: probes.append(1) or True)
         watchdog.heartbeat("冬日烟花季-主页")
+        self.assertTrue(watchdog.is_scene_held(),
+                        "冬日烟花季主页应进入既有场景冻结 hold")
+        self.assertIs(watchdog._scene_hold.category, wd.SceneCategory.LOADING)
+
+        # 模拟任务在主页连点 3h、画面长期静止超过 60s：hold 期间不探针、不判 PICTURE_FROZEN
         watchdog._static_since = wd.time.monotonic() - 61
         watchdog._last_frame = _frame(200)
         with _freeze_now():
             watchdog._check_once()
-        self.assertEqual(events, [], "冬日烟花季主页静止属于任务设计内等待")
-        self.assertEqual(probes, [], "允许静止场景不应做探针点击")
-        self.assertLess(watchdog.get_status()["static_seconds"], 5.0,
-                        "豁免期间应重置静止计时，离开后重新累计 60s")
+        self.assertEqual(events, [], "场景 hold 期间不判 PICTURE_FROZEN")
+        self.assertEqual(probes, [], "场景 hold 期间不应做探针点击")
 
-        # 离开声明场景后（主场景）仍按既有的 60s + 探针校验判 PICTURE_FROZEN
+        # 回到普通可操作场景：既有机制解除 hold 并重置静止计时；重新静止 60s 后正常告警
         watchdog.heartbeat("主场景")
+        self.assertFalse(watchdog.is_scene_held())
         watchdog._static_since = wd.time.monotonic() - 61
         watchdog._last_frame = _frame(200)
         with _freeze_now():
@@ -253,41 +248,13 @@ class StaticPictureExemptionTest(unittest.TestCase):
         self.assertEqual(events[0].level, wd.FreezeLevel.PICTURE_FROZEN)
         self.assertEqual(probes, [1])
 
-        # 再次进入声明场景：不因旧告警状态/旧计时误触发（重置后正常跳过）
-        events.clear()
-        watchdog._awaiting_recovery = False
-        watchdog.heartbeat("冬日烟花季-主页")
-        watchdog._static_since = wd.time.monotonic() - 61
-        watchdog._last_frame = _frame(200)
-        with _freeze_now():
-            watchdog._check_once()
-        self.assertEqual(events, [])
-
-    def test_static_picture_scenes_attr_fallback_without_method(self):
-        """兼容只带 static_picture_scenes 的轻量任务对象/测试替身。"""
-        events = []
-        watchdog, _device, _op = _make_watchdog(
-            frames=[_frame(200)], on_freeze=events.append)
-        watchdog._current_task = SimpleNamespace(
-            task_name="轻量任务", static_picture_scenes=("冬日烟花季-主页",))
-        watchdog._last_scene = "冬日烟花季-主页"
-        watchdog._static_since = wd.time.monotonic() - 61
-        watchdog._last_frame = _frame(200)
-        with _freeze_now():
-            watchdog._check_once()
-        self.assertEqual(events, [])
-
-    def test_exempt_scene_still_raises_emulator_frozen_on_capture_failures(self):
-        """静止豁免只跳过 PICTURE_FROZEN；截图连续失败仍应告警恢复。"""
-        from backend.core.legacy.Task.DongRiYanHuaJi import DongRiYanHuaJi
-
+    def test_home_scene_hold_keeps_emulator_frozen_capture_failure(self):
+        """场景 hold 只跳过场景相关判定；连续截图失败仍应告警。"""
         events = []
         watchdog, device, _op = _make_watchdog(
             frames=[None], on_freeze=events.append)
-        task = bare_new(DongRiYanHuaJi)
-        task.task_name = "冬日烟花季"
-        watchdog._current_task = task
         watchdog.heartbeat("冬日烟花季-主页")
+        self.assertTrue(watchdog.is_scene_held())
         device.frames = [None]
         with _freeze_now():
             for _ in range(3):
@@ -295,12 +262,13 @@ class StaticPictureExemptionTest(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].level, wd.FreezeLevel.EMULATOR_FROZEN)
 
-    def test_default_task_without_declaration_still_raises(self):
-        """未声明静止豁免的普通任务：原 PICTURE_FROZEN 行为不变。"""
+    def test_home_scene_hold_does_not_mask_initial_popup_or_other_scenes(self):
+        """只有主页在既有加载/长等待列表中；初始弹窗与普通场景仍按原逻辑检测。"""
         events = []
         watchdog, _device, _op = _make_watchdog(
             frames=[_frame(200)], on_freeze=events.append)
-        watchdog._last_scene = "主场景"
+        watchdog.heartbeat("冬日烟花季-点燃免费爆竹")
+        self.assertFalse(watchdog.is_scene_held())
         watchdog._static_since = wd.time.monotonic() - 61
         watchdog._last_frame = _frame(200)
         with _freeze_now():
