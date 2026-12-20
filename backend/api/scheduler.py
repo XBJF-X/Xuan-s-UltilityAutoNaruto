@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+from urllib.parse import quote
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
@@ -432,7 +433,7 @@ async def start_scheduler(config_id: str):
         return JSONResponse(
             status_code=202,
             content={"ok": True, "accepted": True, "state": "starting"},
-            headers={"Location": f"/api/scheduler/status/{config_id}"},
+            headers={"Location": f"/api/scheduler/status/{quote(config_id, safe='')}"},
         )
     if outcome.already_running or outcome.code in ("already_stopping",):
         raise HTTPException(status_code=409, detail=outcome.detail or "调度器正在启动中，请稍候")
@@ -465,7 +466,7 @@ async def stop_scheduler(config_id: str):
     return JSONResponse(
         status_code=202,
         content={"ok": True, "accepted": True, "state": "stopping"},
-        headers={"Location": f"/api/scheduler/status/{config_id}"},
+        headers={"Location": f"/api/scheduler/status/{quote(config_id, safe='')}"},
     )
 
 

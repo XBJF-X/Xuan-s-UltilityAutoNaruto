@@ -1,3 +1,4 @@
+import socket
 import time
 import threading
 import traceback
@@ -12,6 +13,7 @@ from backend.runtime.adb_env import ensure_bundled_adb
 ensure_bundled_adb()
 
 from adbutils import adb
+import minidevice.touch.minitouch as _minidevice_minitouch_module
 from minidevice import MiniTouch as MiniTouchCore
 from minidevice.utils.command_builder_utils import CommandBuilder
 
@@ -23,6 +25,48 @@ from backend.core.legacy.Control.adb_bootstrap import ensure_adb_device
 
 # 设备端 minitouch 可执行文件路径（minidevice 的推送目标）
 _MINITOUCH_REMOTE_PATH = "/data/local/tmp/minitouch"
+
+# ---- 诊断：捕获 minidevice 启动 minitouch 的子进程（仅在 _build_core 线程内启用）----
+# minidevice 把 Popen 的 stdout/stderr 固定为 DEVNULL；这里只在当前线程设置了
+# capture sink 时临时改为管道并记录句柄，失败后由 _diagnose_minitouch_failure
+# 读取退出码/stdout/stderr；无 sink 时完全透传，不改变正常调用语义。
+# minitouch 协议走 localabstract socket 而非 stdio，改管道不参与协议交互。
+_MINITOUCH_START_CAPTURE = threading.local()
+
+
+class _MinitouchPopenProxy:
+    """只包装 minidevice.touch.minitouch 模块里的 subprocess.Popen。"""
+
+    def __init__(self, real_subprocess):
+        self._real = real_subprocess
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def Popen(self, *args, **kwargs):
+        sink = getattr(_MINITOUCH_START_CAPTURE, "sink", None)
+        if sink is None:
+            return self._real.Popen(*args, **kwargs)
+        captured_kwargs = dict(kwargs)
+        captured_kwargs["stdout"] = self._real.PIPE
+        captured_kwargs["stderr"] = self._real.PIPE
+        try:
+            proc = self._real.Popen(*args, **captured_kwargs)
+        except Exception as e:
+            sink.append({"args": list(args), "proc": None,
+                         "error": f"{type(e).__name__}: {e}"})
+            raise
+        sink.append({"args": list(args), "proc": proc})
+        return proc
+
+
+def _install_minitouch_start_capture() -> None:
+    real = getattr(_minidevice_minitouch_module, "subprocess", None)
+    if real is not None and not isinstance(real, _MinitouchPopenProxy):
+        _minidevice_minitouch_module.subprocess = _MinitouchPopenProxy(real)
+
+
+_install_minitouch_start_capture()
 
 
 class MiniTouchState(Enum):
@@ -105,6 +149,8 @@ class MiniTouch(Control):
         super().__init__(config, parent_logger)
         self._released = False
         self._mt_core = None
+        #: 最近一次 minitouch 启动子进程诊断摘要（退出码/stdout/stderr 尾部）
+        self._last_minitouch_start = ""
         self._core_lock = threading.RLock()
         self._shutdown_requested = threading.Event()
         # 启动边界解析出的权威快照（Device→ControlManager→MiniTouch 显式透传）；
@@ -209,6 +255,7 @@ class MiniTouch(Control):
 
         last_error: Exception | None = None
         for attempt in range(1, _INIT_ATTEMPTS + 1):
+            self._last_minitouch_start = ""
             wait_timeout = _INIT_WAIT_TIMEOUTS[
                 min(attempt - 1, len(_INIT_WAIT_TIMEOUTS) - 1)]
             # MuMu 端口被占会自动 +1：配置里留着的偶数端口连不上、而 +1 在线时自动改用
@@ -374,28 +421,199 @@ class MiniTouch(Control):
                 f"无法识别的路径状态：{state[:200] or '空'}")
         return state
 
-    def _diagnose_minitouch_failure(self, step: str) -> None:
-        """初始化失败时补充设备端关键状态（不抛异常，只记日志）。
+    def _summarize_start_capture(self, capture: list) -> str:
+        """把本次 minitouch 启动子进程状态汇总成一行诊断日志。
 
-        socket 握手失败时原生异常缺少上下文；这里把「路径类型 / 进程 / ABI」
-        打出来，便于区分「目录占位」「进程残留」「二进制不兼容」等原因。
+        能拿到退出码则同时读取 stdout/stderr 尾部；进程仍在运行（典型的
+        「minitouch 已启动但 socket 握手无有效响应」）则明确记录「未退出」。
         """
+        if not capture:
+            return "未捕获到 minitouch 启动子进程（失败发生在前置步骤或 Popen 未被调用）"
+        item = capture[-1] or {}
+        proc = item.get("proc")
+        if proc is None:
+            return f"启动子进程异常: {item.get('error', '未知错误')}"
+        raw_args = item.get("args") or []
+        if len(raw_args) == 1 and isinstance(raw_args[0], (list, tuple)):
+            raw_args = raw_args[0]
+        cmd = " ".join(str(a) for a in raw_args)
+        parts = [f"cmd={cmd[:240]}"]
+        try:
+            exit_code = proc.poll()
+        except Exception as e:
+            parts.append(f"poll 异常={type(e).__name__}: {e}")
+            return "; ".join(parts)
+        if exit_code is None:
+            parts.append("exit_code=<未退出：进程仍在运行>")
+            return "; ".join(parts)
+        parts.append(f"exit_code={exit_code}")
+        try:
+            out, err = proc.communicate(timeout=1.0)
+        except Exception as e:
+            parts.append(f"读取输出失败={type(e).__name__}: {e}")
+            return "; ".join(parts)
+        for label, data in (("stdout_tail", out), ("stderr_tail", err)):
+            if data:
+                if isinstance(data, (bytes, bytearray)):
+                    text = bytes(data[-500:]).decode("utf-8", errors="replace")
+                else:
+                    text = str(data)[-500:]
+                parts.append(f"{label}={text!r}")
+            else:
+                parts.append(f"{label}=空")
+        return "; ".join(parts)
+
+    def _log_start_process_status(self, step: str) -> None:
+        detail = (getattr(self, "_last_minitouch_start", "")
+                  or "未捕获到 minitouch 启动子进程（失败发生在前置步骤或 Popen 未被调用）")
+        self.logger.warning(f"MiniTouch 诊断[{step}] 启动进程: {detail}")
+
+    def _collect_host_forward_diagnostics(self, step: str) -> list:
+        """记录 ``adb forward --list`` 中本设备/minitouch 相关转发并返回匹配项。"""
+        try:
+            forwards = list(adb.forward_list())
+        except Exception as e:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] adb forward --list 失败: {e}")
+            return []
+        if not forwards:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] adb forward --list: 空（当前无任何转发）")
+            return []
+        matched = []
+        for item in forwards:
+            serial = str(getattr(item, "serial", "") or "")
+            local = str(getattr(item, "local", "") or "")
+            remote = str(getattr(item, "remote", "") or "")
+            if serial == self.serial or "minitouch" in remote:
+                matched.append(item)
+                self.logger.warning(
+                    f"MiniTouch 诊断[{step}] adb forward --list: "
+                    f"serial={serial or '空'} local={local or '空'} remote={remote or '空'}")
+        if not matched:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] adb forward --list: 未发现本设备/minitouch "
+                f"转发（共 {len(forwards)} 条）")
+        return matched
+
+    def _probe_raw_handshake(self, step: str, forwards: list) -> None:
+        """复用 minidevice 已建的 forward 读取两行握手原始字节（只读诊断）。"""
+        target = None
+        for item in forwards or []:
+            if str(getattr(item, "serial", "") or "") != self.serial:
+                continue
+            local = str(getattr(item, "local", "") or "")
+            remote = str(getattr(item, "remote", "") or "")
+            if "minitouch" in remote and local.startswith("tcp:"):
+                target = item
+        if target is None:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] 握手原始字节: 无可用 minitouch forward，跳过探测")
+            return
+        local = str(getattr(target, "local", ""))
+        remote = str(getattr(target, "remote", ""))
+        try:
+            port = int(local.split(":", 1)[1])
+        except Exception as e:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] 握手原始字节: forward 地址无法解析（{local}）: {e}")
+            return
+        reader = None
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+                sock.settimeout(1.0)
+                reader = sock.makefile("rb")
+                raw_lines = []
+                for _ in range(2):
+                    line = reader.readline()
+                    raw_lines.append(line)
+                    if not line:
+                        break
+            for idx, raw in enumerate(raw_lines, 1):
+                self.logger.warning(
+                    f"MiniTouch 诊断[{step}] 握手原始 line{idx} len={len(raw)} "
+                    f"repr={raw[:200]!r} hex={raw[:80].hex() or '空'}")
+            if not raw_lines:
+                self.logger.warning(
+                    f"MiniTouch 诊断[{step}] 握手原始字节: 未读到任何数据")
+        except Exception as e:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] 握手原始字节探测失败"
+                f"(local={local} remote={remote}): {e}")
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except Exception as e:
+                    self.logger.debug("关闭握手诊断 reader 失败（忽略）: %s", e)
+
+    def _log_filtered_shell(self, device, step: str, command: str,
+                            filter_fn=None, empty_hint: str = "空") -> str:
+        try:
+            output = self._shell_text(device, command).strip()
+        except Exception as e:
+            self.logger.warning(
+                f"MiniTouch 诊断[{step}] $ {command} -> <执行失败: {e}>")
+            return ""
+        if filter_fn is not None:
+            output = "\n".join(
+                line for line in output.splitlines() if filter_fn(line)).strip()
+        self.logger.warning(
+            f"MiniTouch 诊断[{step}] $ {command} -> {output[:500] or empty_hint}")
+        return output
+
+    def _diagnose_minitouch_failure(self, step: str) -> None:
+        """初始化失败时补充关键现场（不抛异常，只记日志）。
+
+        除既有「路径类型 / 进程 / ABI」外，新增四类用户反馈所需信息：
+        1. minitouch 启动子进程退出码/是否仍在运行 + stdout/stderr 尾部；
+        2. 握手原始响应字节（长度/repr/hex）；
+        3. ``adb forward --list`` 中本设备相关转发；
+        4. 旧抽象 socket/进程占用（``ps``、``/proc/net/unix``、PID 的 status/fd）。
+        """
+        try:
+            self._log_start_process_status(step)
+        except Exception as e:
+            self.logger.warning(f"MiniTouch 诊断[{step}] 启动进程信息记录失败: {e}")
+        try:
+            forwards = self._collect_host_forward_diagnostics(step)
+            self._probe_raw_handshake(step, forwards)
+        except Exception as e:
+            self.logger.warning(f"MiniTouch 诊断[{step}] 主机侧信息采集失败: {e}")
         try:
             device = adb.device(self.serial)
             if getattr(device, "shell", None) is None:
+                self.logger.warning(
+                    f"MiniTouch 诊断[{step}] 无可用设备 shell，跳过设备侧采集")
                 return
+            pidof_output = ""
             for command in (
                 f"ls -ld {_MINITOUCH_REMOTE_PATH}",
                 "pidof minitouch",
                 "getprop ro.product.cpu.abi",
                 "getprop ro.build.version.sdk",
             ):
-                try:
-                    output = self._shell_text(device, command).strip()
-                except Exception as e:
-                    output = f"<执行失败: {e}>"
-                self.logger.warning(
-                    f"MiniTouch 诊断[{step}] $ {command} -> {output[:300] or '空'}")
+                output = self._log_filtered_shell(device, step, command)
+                if command == "pidof minitouch":
+                    pidof_output = output
+            self._log_filtered_shell(
+                device, step, "ps -A",
+                filter_fn=lambda line: "minitouch" in line.lower(),
+                empty_hint="无 minitouch 进程行")
+            self._log_filtered_shell(
+                device, step, "cat /proc/net/unix",
+                filter_fn=lambda line: "minitouch" in line.lower(),
+                empty_hint="无 minitouch 抽象 socket 行")
+            for pid in [p for p in pidof_output.split() if p.isdigit()][:4]:
+                self._log_filtered_shell(
+                    device, step, f"cat /proc/{pid}/status",
+                    filter_fn=lambda line: line.strip().startswith(
+                        ("Name:", "State:", "PPid:", "Uid:")),
+                    empty_hint="无 status 输出")
+                self._log_filtered_shell(
+                    device, step, f"ls -l /proc/{pid}/fd",
+                    filter_fn=lambda line: "socket" in line.lower(),
+                    empty_hint="无 socket fd")
         except Exception as e:
             self.logger.warning(f"MiniTouch 诊断信息采集失败: {e}")
 
@@ -421,14 +639,21 @@ class MiniTouch(Control):
         这一段抛出的原生异常（尤其是 socket 解包错误）不含任何上下文，这里补上
         串口与设备端路径，便于定位。
         """
+        self._last_minitouch_start = ""
+        capture: list = []
+        _MINITOUCH_START_CAPTURE.sink = capture
         try:
-            self._mt_core = MiniTouchCore(self.serial)
-        except Exception as e:
-            raise RuntimeError(
-                f"minidevice.MiniTouch 构造失败（串口={self.serial}，"
-                f"设备端路径={_MINITOUCH_REMOTE_PATH}，adb={adb.__class__.__module__}）："
-                f"{type(e).__name__}: {e}"
-            ) from e
+            try:
+                self._mt_core = MiniTouchCore(self.serial)
+            except Exception as e:
+                self._last_minitouch_start = self._summarize_start_capture(capture)
+                raise RuntimeError(
+                    f"minidevice.MiniTouch 构造失败（串口={self.serial}，"
+                    f"设备端路径={_MINITOUCH_REMOTE_PATH}，adb={adb.__class__.__module__}）："
+                    f"{type(e).__name__}: {e}"
+                ) from e
+        finally:
+            _MINITOUCH_START_CAPTURE.sink = None
         self._max_contacts = int(self._mt_core.max_contacts)
         self.max_pressure = int(self._mt_core.max_pressure)
         self._released = False
