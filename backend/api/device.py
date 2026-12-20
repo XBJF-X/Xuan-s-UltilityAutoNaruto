@@ -648,24 +648,19 @@ def _serial_has_game(serial: str) -> bool:
     """目标串口上是否安装了火影（失败时返回 False，由调用方给可操作提示）。"""
     if not serial:
         return False
-    from backend.runtime.adb_env import build_adb_command
+    from backend.runtime.app_launcher import package_installed
 
-    cmd = build_adb_command("shell", "pm", "list", "packages",
-                            "com.tencent.KiHan")
-    if not cmd:
-        return False
-    cmd = [cmd[0], "-s", serial, *cmd[1:]]
-    try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=12,
-                              encoding="utf-8", errors="ignore")
-        return done.returncode == 0 and "com.tencent.KiHan" in (done.stdout or "")
-    except Exception:
-        return False
+    return package_installed(serial, "com.tencent.KiHan", timeout=12.0)
 
 
 def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
-    """用 adb 直接拉起游戏（不依赖 MiniTouch 是否初始化）。"""
-    from backend.runtime.adb_env import build_adb_command
+    """用 adb 拉起游戏（不依赖 MiniTouch 是否初始化）。
+
+    启动方式统一交给 ``backend.runtime.app_launcher.launch_app``：
+    ``resolve-activity → am start -n → 隐式 am start → monkey 兜底``；
+    Android 14 镜像可能没有 monkey，不能再以 monkey 为主路径。
+    """
+    from backend.runtime.app_launcher import launch_app
 
     target = _resolved_target(cfg)
     if target.conflict:
@@ -678,24 +673,7 @@ def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
             f"串口 {serial} 上没有检测到火影（com.tencent.KiHan）；"
             f"请先在 {target.family_label} 实例 {target.index} 安装/更新火影，"
             f"或确认配置的模拟器类型/实例索引/串口是否一致")
-    # 注意：build_adb_command 是**变参**（`*args`）。传列表会拼出
-    # `[adb, ["shell", ...]]`，subprocess 直接报
-    # "expected str, bytes or os.PathLike object, not list"（M3 真机踩过）。
-    cmd = build_adb_command("shell", "monkey", "-p", "com.tencent.KiHan",
-                            "-c", "android.intent.category.LAUNCHER", "1")
-    if serial and cmd:
-        cmd = [cmd[0], "-s", serial, *cmd[1:]]
-    try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=25,
-                              encoding="utf-8", errors="ignore")
-    except subprocess.TimeoutExpired:
-        return False, "启动火影超时（adb 无响应）"
-    except Exception as e:
-        return False, f"启动火影失败: {e}"
-    if done.returncode != 0:
-        err = (done.stderr or done.stdout or "").strip().splitlines()
-        return False, f"启动火影失败: {err[-1] if err else 'adb 返回非 0'}"
-    return True, "已发送启动指令"
+    return launch_app(serial, "com.tencent.KiHan", timeout=25.0)
 
 
 @router.post("/{config_id}/game/start")

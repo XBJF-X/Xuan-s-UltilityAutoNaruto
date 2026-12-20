@@ -249,27 +249,18 @@ class EmulatorControllerTest(unittest.TestCase):
 
 
 class LaunchGameArgvTest(unittest.TestCase):
-    """启动火影的 argv 必须是**扁平字符串列表**。
+    """启动火影：API 层委托共享 helper（不再直接拼 monkey 命令）。
 
-    回归：`build_adb_command` 是变参（`*args`），早期代码传了一个 list →
-    拼出 `[adb, ["shell", ...]]` → subprocess 报
-    ``expected str, bytes or os.PathLike object, not list``（M3 真机验证第一颗地雷）。
+    启动方式细节（resolve-activity / am start / monkey 兜底）在
+    ``verify_app_launcher.py`` 里用假 runner 逐条覆盖；这里只钉住 API 层
+    串口/包名/超时透传与返回值。
     """
 
-    def test_argv_is_flat_and_has_serial(self):
+    def test_delegates_to_shared_launcher_with_serial(self):
         from backend.api import device as device_api
+        from backend.runtime import app_launcher
 
         captured = {}
-
-        class _Done:
-            returncode = 0
-            stdout = "Events injected: 1"
-            stderr = ""
-
-        def _fake_run(cmd, **kwargs):
-            captured["cmd"] = cmd
-            captured["kwargs"] = kwargs
-            return _Done()
 
         class _Cfg:
             def get_config(self, key, default=None):
@@ -282,28 +273,27 @@ class LaunchGameArgvTest(unittest.TestCase):
             index = 0
             usable_serial = "127.0.0.1:5555"
 
-        orig = device_api.subprocess.run
+        def fake_launch(serial, package, *, timeout=25.0):
+            captured.update(serial=serial, package=package, timeout=timeout)
+            return True, "已启动 com.tencent.KiHan（am start -n com.tencent.KiHan/.Main）"
+
         orig_target = device_api._resolved_target
         orig_has_game = device_api._serial_has_game
-        device_api.subprocess.run = _fake_run
+        orig_launch = app_launcher.launch_app
         device_api._resolved_target = lambda cfg: _Target()
         device_api._serial_has_game = lambda serial: True
+        app_launcher.launch_app = fake_launch
         try:
             ok, message = device_api._launch_game(_Cfg())
         finally:
-            device_api.subprocess.run = orig
             device_api._resolved_target = orig_target
             device_api._serial_has_game = orig_has_game
+            app_launcher.launch_app = orig_launch
         self.assertTrue(ok, message)
-        cmd = captured["cmd"]
-        self.assertIsInstance(cmd, list)
-        for item in cmd:
-            self.assertIsInstance(item, str, f"argv 里混进了非字符串：{item!r}")
-        self.assertIn("-s", cmd)
-        self.assertIn("127.0.0.1:5555", cmd)
-        self.assertIn("monkey", cmd)
-        self.assertIn("com.tencent.KiHan", cmd)
-        self.assertIn("timeout", captured["kwargs"])
+        self.assertEqual(captured.get("serial"), "127.0.0.1:5555")
+        self.assertEqual(captured.get("package"), "com.tencent.KiHan")
+        self.assertEqual(captured.get("timeout"), 25.0)
+        self.assertIn("am start", message)
 
     def test_config_serial_normalizes_fullwidth_colon(self):
         from backend.api import device as device_api

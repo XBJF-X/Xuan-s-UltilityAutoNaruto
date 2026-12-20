@@ -123,10 +123,14 @@ class ADB(Control):
         self.logger.info(f"已停止应用: {package_name}")
 
     def app_start(self, package_name: str):
-        """启动应用（通过包名启动默认Activity）"""
-        cmd = f"{self.adb_prefix} shell monkey -p {package_name} -c android.intent.category.LAUNCHER 1"
-        self._run_cmd(cmd)
-        self.logger.info(f"已启动应用: {package_name}")
+        """启动应用（统一走 runtime.app_launcher，避免依赖 Android 14 已移除的 monkey）"""
+        from backend.runtime.app_launcher import launch_app
+
+        ok, message = launch_app(self.device_serial, package_name)
+        if not ok:
+            self.logger.error(message)
+            raise RuntimeError(message)
+        self.logger.info("已启动应用: %s（%s）", package_name, message)
 
     def current_app(self) -> Tuple[str, str]:
         """

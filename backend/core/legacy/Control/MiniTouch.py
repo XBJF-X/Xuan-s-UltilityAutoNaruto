@@ -1281,7 +1281,19 @@ class MiniTouch(Control):
         self.adb.app_stop(package_name)
 
     def app_start(self, package_name: str):
-        self.adb.app_start(package_name)
+        """启动应用（统一走 runtime.app_launcher，兼容 Android 14 无 monkey）。
+
+        旧实现 ``self.adb.app_start()`` 最终调用 ``monkey``，且 adbutils
+        ``shell()`` 不检查退出码 → Android 14 上静默失败；这里改为显式返回/抛错，
+        让启动门禁、恢复 L2 与任务层能感知失败。
+        """
+        from backend.runtime.app_launcher import launch_app
+
+        ok, message = launch_app(self.serial, package_name)
+        if not ok:
+            self.logger.warning("启动应用失败: %s", message)
+            raise RuntimeError(message)
+        self.logger.info("启动应用成功: %s", message)
 
     def current_app(self):  # type: ignore[override]
         front_app = self.adb.app_current()
