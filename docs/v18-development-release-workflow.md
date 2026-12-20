@@ -347,6 +347,8 @@ V17 不会回退去更早 Release 找安装包，因为旧代码只检查 `relea
    并设置为 GitHub latest，让 V17 能正常升级。
 2. **后续纯 app/deps 更新不要让无安装包的 Release 成为 latest**：
    - GitHub：构建上传时 `make_latest=false`；promote 时纯 app 更新也必须 `false`；
+   - 2026-12-19 起 V18 `v0.18.7` 已接任 latest；后续带 installer 的 V18 正式版 promote
+     可设 `make_latest=true`，保持 latest 为最新 V18 版本；
    - V18 不使用 Gitee；
    - V18 客户端使用独立签名 manifest，不依赖 `releases/latest`。
 3. **V18 manifest 固定入口**：
