@@ -24,11 +24,13 @@ from PySide6.QtGui import QFont
 ICON_DIR = (Path(__file__).resolve().parent / "icons").as_posix()
 
 #: 全局缩放（字/图标/间距/行高一起放大）。默认 1.25 —— 用户在 1920×1080 上
-#: 觉得原来的 15px 基准偏小。可用环境变量 ``XUAN_UI_SCALE`` 临时改（1.0~2.0）。
+#: 觉得原来的 15px 基准偏小。可用环境变量 ``XUAN_UI_SCALE`` 覆盖（0.8~2.0）；
+#: 2026-12-21 起正常启动由 ui/main.py 按屏幕可用区域自动选档（0.90~1.25），
+#: 截图/离屏自动化保持默认 1.25 以便产物稳定。
 #: 说明：**所有像素尺寸都必须走 ``px()``**，否则缩放不彻底（delegate 里的
 #: 硬编码像素最容易漏）。
 SCALE = float(os.environ.get("XUAN_UI_SCALE") or 1.25)
-SCALE = min(2.0, max(1.0, SCALE))
+SCALE = min(2.0, max(0.8, SCALE))
 
 
 def px(value: float) -> int:

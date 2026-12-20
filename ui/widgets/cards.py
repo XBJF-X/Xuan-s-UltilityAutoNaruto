@@ -28,6 +28,69 @@ COVER_H = px(135)      # 16:9
 CARD_H = COVER_H + px(34)  # 封面 + 用户名一行（2026-12-08 用户：去掉多余留白与进度数字）
 PAD = px(12)
 
+#: 卡片档位（2026-12-21 用户决策）
+#: 大 = 当前档（带预览）；中 = 线性 ×0.75（用户确认）；小 = 无预览的两行紧凑卡。
+CARD_MODE_LARGE = "large"
+CARD_MODE_MEDIUM = "medium"
+CARD_MODE_SMALL = "small"
+CARD_MODES = (CARD_MODE_LARGE, CARD_MODE_MEDIUM, CARD_MODE_SMALL)
+CARD_MODE_LABELS = {
+    CARD_MODE_LARGE: "大",
+    CARD_MODE_MEDIUM: "中",
+    CARD_MODE_SMALL: "小",
+}
+MEDIUM_SCALE = 0.75
+#: 小档紧凑两行卡（基准像素；随全局 SCALE 缩放）
+SMALL_W = px(200)
+SMALL_H = px(60)
+
+
+def normalize_card_mode(mode: str) -> str:
+    text = str(mode or "").strip().lower()
+    return text if text in CARD_MODES else CARD_MODE_LARGE
+
+
+@dataclass(frozen=True)
+class CardMetrics:
+    """单张卡片的布局度量（delegate / CardView 网格共用）。"""
+
+    mode: str
+    width: int
+    height: int
+    cover_h: int
+    pad: int
+    factor: float
+    show_cover: bool
+
+
+def card_metrics(mode: str = CARD_MODE_LARGE) -> CardMetrics:
+    """返回某档位的卡片尺寸/封面高度/内边距。"""
+    normalized = normalize_card_mode(mode)
+    if normalized == CARD_MODE_MEDIUM:
+        return CardMetrics(
+            mode=normalized,
+            width=max(1, round(CARD_W * MEDIUM_SCALE)),
+            height=max(1, round(CARD_H * MEDIUM_SCALE)),
+            cover_h=max(1, round(COVER_H * MEDIUM_SCALE)),
+            pad=max(1, round(PAD * MEDIUM_SCALE)),
+            factor=MEDIUM_SCALE,
+            show_cover=True,
+        )
+    if normalized == CARD_MODE_SMALL:
+        return CardMetrics(
+            mode=normalized, width=SMALL_W, height=SMALL_H,
+            cover_h=0, pad=px(8), factor=0.0, show_cover=False,
+        )
+    return CardMetrics(
+        mode=CARD_MODE_LARGE, width=CARD_W, height=CARD_H,
+        cover_h=COVER_H, pad=PAD, factor=1.0, show_cover=True,
+    )
+
+
+def _fpx(value: float, factor: float) -> int:
+    """按卡片档位缩放一个基准像素（大档 factor=1 = px()）。"""
+    return max(1, int(round(px(value) * float(factor))))
+
 #: 卡片状态 → (角标文字, tag 颜色)
 #
 # 用户口径（第十轮）：只区分 **未启动 / 执行中 / 空闲**，不再有"已暂停"
@@ -153,10 +216,37 @@ def _default_cover_gradient(rect: QRectF, state: str) -> tuple[QLinearGradient, 
     return grad, QColor(COLORS["text_tertiary"])
 
 
-def draw_cover(painter: QPainter, rect: QRect, data: CardData) -> None:
+def _failure_text(data: CardData) -> str:
+    """失败标签文案（大/中/小档共用同一规则）。"""
+    if not (data.failed_count > 0 or data.failed_label):
+        return ""
+    if data.failed_count > 1:
+        return f"失败 {data.failed_count}"
+    if data.failed_label:
+        label = data.failed_label
+        return "失败" if len(label) > 6 else f"失败·{label}"
+    return "失败"
+
+
+def _progress_fraction(progress: str):
+    """从 ``a/b`` 形式的进度文本解析 0~1 比例；不是该形式返回 ``None``。"""
+    if "/" not in (progress or ""):
+        return None
+    head, _, tail = progress.partition("/")
+    try:
+        a, b = int(head.strip()), int(tail.split()[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if b <= 0:
+        return None
+    return max(0.0, min(1.0, a / b))
+
+
+def draw_cover(painter: QPainter, rect: QRect, data: CardData,
+               factor: float = 1.0) -> None:
     """画封面区：有实时画面就用它，否则画"一个字 + 渐变"的默认封面。"""
     cover_rect = QRectF(rect)
-    path = _cover_path(cover_rect)
+    path = _cover_path(cover_rect, radius=_fpx(8, factor))
     painter.save()
     painter.setClipPath(path)
     if data.cover is not None and not data.cover.isNull():
@@ -170,7 +260,7 @@ def draw_cover(painter: QPainter, rect: QRect, data: CardData) -> None:
         grad, fg = _default_cover_gradient(cover_rect, data.state)
         painter.fillPath(path, QBrush(grad))
         big = QFont(painter.font())
-        big.setPixelSize(px(52))
+        big.setPixelSize(_fpx(52, factor))
         big.setBold(True)
         painter.setFont(big)
         painter.setPen(QPen(fg))
@@ -179,69 +269,234 @@ def draw_cover(painter: QPainter, rect: QRect, data: CardData) -> None:
     painter.restore()
 
 
-def _draw_badge(painter: QPainter, rect: QRect, text: str, fg: str) -> None:
+def _draw_badge(painter: QPainter, rect: QRect, text: str, fg: str,
+                factor: float = 1.0) -> None:
     """状态角标：画在封面左上角（半透明深底 + 状态色圆点）。"""
     font = QFont(painter.font())
-    font.setPixelSize(px(12))
+    font.setPixelSize(_fpx(12, factor))
     font.setBold(False)
     metrics = QFontMetrics(font)
-    dot = px(6)
-    width = int(metrics.horizontalAdvance(text) + px(18) + dot + px(6))
-    height = px(20)
-    badge = QRectF(rect.left() + px(8), rect.top() + px(8), width, height)
+    dot = _fpx(6, factor)
+    pad_x = _fpx(8, factor)
+    width = int(metrics.horizontalAdvance(text) + _fpx(18, factor) + dot + _fpx(6, factor))
+    height = _fpx(20, factor)
+    badge = QRectF(rect.left() + pad_x, rect.top() + pad_x, width, height)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(0, 0, 0, 96))        # 半透明底：画面上也看得清
     painter.drawRoundedRect(badge, height / 2, height / 2)
     painter.setBrush(QColor(fg))
-    painter.drawEllipse(QRectF(badge.left() + px(8),
+    painter.drawEllipse(QRectF(badge.left() + pad_x,
                                badge.center().y() - dot / 2, dot, dot))
     painter.setFont(font)
     painter.setPen(QPen(QColor(COLORS["on_primary"])))
-    painter.drawText(badge.adjusted(px(8) + dot + px(4), 0, 0, 0),
+    painter.drawText(badge.adjusted(pad_x + dot + _fpx(4, factor), 0, 0, 0),
                      int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
     painter.restore()
 
 
+def _draw_compact_badge(painter: QPainter, left: int, top: int, text: str,
+                        fg: str, bg: str) -> int:
+    """小档状态角标：浅色胶囊 + 状态色圆点 + 正文色文字（无封面也能看清）。"""
+    font = QFont(painter.font())
+    font.setPixelSize(px(10))
+    font.setBold(False)
+    metrics = QFontMetrics(font)
+    dot = px(5)
+    height = px(18)
+    width = int(metrics.horizontalAdvance(text) + px(7) * 2 + dot + px(4))
+    pill = QRectF(left, top, width, height)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(QColor(fg), 1))
+    painter.setBrush(QColor(bg))
+    painter.drawRoundedRect(pill, height / 2, height / 2)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(fg))
+    painter.drawEllipse(QRectF(pill.left() + px(7),
+                               pill.center().y() - dot / 2, dot, dot))
+    painter.setFont(font)
+    painter.setPen(QPen(QColor(COLORS["text"])))
+    painter.drawText(pill.adjusted(px(7) + dot + px(4), 0, 0, 0),
+                     int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+    painter.restore()
+    return width
+
+
+def _draw_compact_failure(painter: QPainter, right: int, top: int, text: str) -> int:
+    """小档失败标签（右上角）：返回占用宽度。"""
+    if not text:
+        return 0
+    font = QFont(painter.font())
+    font.setPixelSize(px(10))
+    font.setBold(True)
+    fm = QFontMetrics(font)
+    shown = fm.elidedText(text, Qt.TextElideMode.ElideRight, px(86))
+    height = px(18)
+    width = fm.horizontalAdvance(shown) + px(14)
+    rect = QRectF(right - width, top, width, height)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(COLORS["danger"]))
+    painter.drawRoundedRect(rect, height / 2, height / 2)
+    painter.setFont(font)
+    painter.setPen(QPen(QColor(COLORS["on_primary"])))
+    painter.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), shown)
+    painter.restore()
+    return width
+
+
+def _draw_small_card(painter: QPainter, rect: QRect, data: CardData,
+                     hovered: bool, selected: bool) -> None:
+    """小档：无封面、紧凑两行（第一行角标+用户名+失败标签，第二行任务/进度）。"""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    body = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
+    painter.setPen(QPen(QColor(COLORS["primary"] if (hovered or selected)
+                               else COLORS["border"]),
+                        px(2) if selected else 1))
+    painter.setBrush(QColor(COLORS["card_bg"]))
+    painter.drawRoundedRect(body, px(8), px(8))
+
+    pad_x = px(8)
+    pad_y = px(7)
+    left = rect.left() + pad_x
+    right = rect.right() - pad_x
+    top = rect.top() + pad_y
+
+    badge_text, badge_fg, badge_bg = badge_for(data.state, data.current_task)
+    badge_w = _draw_compact_badge(painter, left, top, badge_text, badge_fg, badge_bg)
+
+    fail_text = _failure_text(data)
+    fail_w = _draw_compact_failure(painter, right, top, fail_text) if fail_text else 0
+
+    name_left = left + badge_w + px(6)
+    name_right = right - (fail_w + px(6) if fail_w else 0)
+    name_w = max(px(20), name_right - name_left)
+    name_font = QFont(painter.font())
+    name_font.setPixelSize(px(13))
+    name_font.setBold(True)
+    name_rect = QRect(name_left, top, name_w, px(18))
+    painter.setFont(name_font)
+    painter.setPen(QPen(QColor(COLORS["text"])))
+    painter.drawText(
+        name_rect,
+        int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+        QFontMetrics(name_font).elidedText(
+            data.name, Qt.TextElideMode.ElideRight, name_rect.width()))
+
+    # ---- 第二行：任务名 / 下次时间 / 预设进度（进度始终保留）----
+    line_y = top + px(18) + px(4)
+    line_h = px(16)
+    progress = card_progress_text(data)
+    task_text = str(data.current_task or "").strip()
+    # 有任务名：任务在左、预设进度在右；预设无任务时进度直接左对齐（第二行更自然）。
+    left_text = task_text or ("" if progress else (
+        f"下次 {data.next_run}" if data.next_run else ""))
+    progress_w = 0
+    if progress:
+        pfont = QFont(painter.font())
+        pfont.setPixelSize(px(11))
+        pm = QFontMetrics(pfont)
+        max_progress_w = (
+            max(px(32), int((right - left) * 0.48)) if left_text else (right - left))
+        shown_progress = pm.elidedText(
+            progress, Qt.TextElideMode.ElideRight, max_progress_w)
+        progress_w = pm.horizontalAdvance(shown_progress)
+        painter.setFont(pfont)
+        painter.setPen(QPen(QColor(
+            COLORS["danger"] if data.failed_count > 0 else COLORS["text_tertiary"])))
+        if left_text:
+            progress_rect = QRect(right - progress_w, line_y, progress_w, line_h)
+            align = int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        else:
+            progress_rect = QRect(left, line_y, progress_w, line_h)
+            align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        painter.drawText(progress_rect, align, shown_progress)
+        if not left_text:
+            progress_w = 0  # 已左对齐，不再为右侧进度预留空间
+
+    if left_text:
+        lfont = QFont(painter.font())
+        lfont.setPixelSize(px(11))
+        lm = QFontMetrics(lfont)
+        avail_text_w = max(px(20), right - left - (
+            progress_w + px(6) if progress_w else 0))
+        painter.setFont(lfont)
+        painter.setPen(QPen(QColor(COLORS["text_secondary"])))
+        painter.drawText(
+            QRect(left, line_y, avail_text_w, line_h),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            lm.elidedText(left_text, Qt.TextElideMode.ElideRight, avail_text_w))
+
+    frac = _progress_fraction(card_progress_text(data))
+    if frac is not None:
+        bar_rect = QRect(left, rect.bottom() - px(6), right - left, px(3))
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["surface_alt"]))
+        painter.drawRoundedRect(QRectF(bar_rect), 1.5, 1.5)
+        if frac > 0:
+            painter.setBrush(QColor(COLORS["danger"] if data.failed_count > 0
+                                    else COLORS["primary"]))
+            painter.drawRoundedRect(
+                QRectF(bar_rect.left(), bar_rect.top(),
+                       max(2.0, bar_rect.width() * frac), bar_rect.height()),
+                1.5, 1.5)
+        painter.restore()
+    painter.restore()
+
+
 def draw_card(painter: QPainter, rect: QRect, data: CardData,
-              hovered: bool = False, selected: bool = False) -> None:
-    """把整张卡片画到 ``rect``（尺寸应等于 ``CARD_W × CARD_H``）。"""
+              hovered: bool = False, selected: bool = False,
+              mode: str = CARD_MODE_LARGE) -> None:
+    """把整张卡片画到 ``rect``（默认大档 ``CARD_W × CARD_H``）。"""
+    mode_key = normalize_card_mode(mode)
+    if mode_key == CARD_MODE_SMALL:
+        _draw_small_card(painter, rect, data, hovered, selected)
+        return
+    metrics_ = card_metrics(mode_key)
+    f = metrics_.factor
+    cover_h = metrics_.cover_h
+    pad = metrics_.pad
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     # 卡片底 + 边框（悬停/选中时主色描边）
     body = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
     painter.setPen(QPen(QColor(COLORS["primary"] if (hovered or selected)
-                               else COLORS["border"]), px(2) if selected else 1))
+                               else COLORS["border"]),
+                        _fpx(2, f) if selected else 1))
     painter.setBrush(QColor(COLORS["card_bg"]))
-    painter.drawRoundedRect(body, px(8), px(8))
+    painter.drawRoundedRect(body, _fpx(8, f), _fpx(8, f))
 
     # 封面
     draw_cover(painter, QRect(rect.left() + 1, rect.top() + 1,
-                              rect.width() - 2, COVER_H), data)
+                              rect.width() - 2, cover_h), data, factor=f)
 
-    left = rect.left() + PAD
-    width = rect.width() - PAD * 2
-    cover_rect = QRect(rect.left() + 1, rect.top() + 1, rect.width() - 2, COVER_H)
+    left = rect.left() + pad
+    width = rect.width() - pad * 2
+    cover_rect = QRect(rect.left() + 1, rect.top() + 1, rect.width() - 2, cover_h)
 
     # ---- 封面左上角：状态角标（未启动红 / 执行中黄 / 空闲绿）----
     badge_text, badge_fg, _badge_bg = badge_for(data.state, data.current_task)
-    _draw_badge(painter, cover_rect, badge_text, badge_fg)
+    _draw_badge(painter, cover_rect, badge_text, badge_fg, factor=f)
 
     # ---- 封面下沿居中：正在执行的任务名（只显示任务名，不带前缀）----
     if data.current_task:
         task_font = QFont(painter.font())
-        task_font.setPixelSize(px(13))
+        task_font.setPixelSize(_fpx(13, f))
         painter.setFont(task_font)
-        metrics = QFontMetrics(task_font)
-        text = metrics.elidedText(data.current_task, Qt.TextElideMode.ElideRight,
-                                  cover_rect.width() - px(20))
-        text_w = metrics.horizontalAdvance(text)
-        strip_h = px(22)
-        strip = QRectF(cover_rect.center().x() - text_w / 2 - px(8),
-                       cover_rect.bottom() - strip_h - px(6),
-                       text_w + px(16), strip_h)
+        qm = QFontMetrics(task_font)
+        text = qm.elidedText(data.current_task, Qt.TextElideMode.ElideRight,
+                             max(1, cover_rect.width() - _fpx(20, f)))
+        text_w = qm.horizontalAdvance(text)
+        strip_h = _fpx(22, f)
+        strip = QRectF(cover_rect.center().x() - text_w / 2 - _fpx(8, f),
+                       cover_rect.bottom() - strip_h - _fpx(6, f),
+                       text_w + _fpx(16, f), strip_h)
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 120))
@@ -251,21 +506,17 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.restore()
 
     # ---- 失败标签（封面右上角，运行中失败也能看到；不占模式标识）----
-    if data.failed_count > 0 or data.failed_label:
-        fail_text = "失败"
-        if data.failed_count > 1:
-            fail_text = f"失败 {data.failed_count}"
-        elif data.failed_label:
-            label = data.failed_label
-            fail_text = "失败" if len(label) > 6 else f"失败·{label}"
+    fail_text = _failure_text(data)
+    if fail_text:
         fail_font = QFont(painter.font())
-        fail_font.setPixelSize(px(11))
+        fail_font.setPixelSize(_fpx(11, f))
         fail_font.setBold(True)
         fm = QFontMetrics(fail_font)
-        fail_text = fm.elidedText(fail_text, Qt.TextElideMode.ElideRight, px(110))
-        fw = fm.horizontalAdvance(fail_text) + px(16)
-        fh = px(20)
-        fail_rect = QRectF(cover_rect.right() - fw - px(8), cover_rect.top() + px(8), fw, fh)
+        fail_text = fm.elidedText(fail_text, Qt.TextElideMode.ElideRight, _fpx(110, f))
+        fw = fm.horizontalAdvance(fail_text) + _fpx(16, f)
+        fh = _fpx(20, f)
+        fail_rect = QRectF(cover_rect.right() - fw - _fpx(8, f),
+                           cover_rect.top() + _fpx(8, f), fw, fh)
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(COLORS["danger"]))
@@ -276,15 +527,15 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
         painter.restore()
 
     # ---- 底部信息行：用户名 +（仅任务预设卡片显示进度/任务数）----
-    row_y = rect.top() + COVER_H + px(8)
-    row_h = px(18)
+    row_y = rect.top() + cover_h + _fpx(8, f)
+    row_h = _fpx(18, f)
     name_font = QFont(painter.font())
-    name_font.setPixelSize(px(15))
+    name_font.setPixelSize(_fpx(15, f))
     name_font.setBold(True)
     progress = card_progress_text(data)
     progress_w = 0
     progress_font = QFont(painter.font())
-    progress_font.setPixelSize(px(12))
+    progress_font.setPixelSize(_fpx(12, f))
     progress_font.setBold(False)
     progress_metrics = QFontMetrics(progress_font)
     if progress:
@@ -303,7 +554,7 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
 
     painter.setFont(name_font)
     painter.setPen(QPen(QColor(COLORS["text"])))
-    name_w = max(px(30), width - (progress_w + px(8) if progress_w else 0))
+    name_w = max(_fpx(30, f), width - (progress_w + _fpx(8, f) if progress_w else 0))
     name_rect = QRect(left, row_y, name_w, row_h)
     painter.drawText(name_rect,
                      int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -311,18 +562,10 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                          data.name, Qt.TextElideMode.ElideRight, name_rect.width()))
 
     # 执行进度细条（仅进度形如 a/b 时绘制；预设空闲时只有"共 N 个任务"）
-    frac = None
-    if "/" in shown_progress:
-        head, _, tail = shown_progress.partition("/")
-        try:
-            a, b = int(head.strip()), int(tail.split()[0])
-            if b > 0:
-                frac = max(0.0, min(1.0, a / b))
-        except (TypeError, ValueError):
-            frac = None
+    frac = _progress_fraction(shown_progress)
     if frac is not None:
-        bar_y = rect.bottom() - px(6)
-        bar_rect = QRect(left, bar_y, width, px(3))
+        bar_y = rect.bottom() - _fpx(6, f)
+        bar_rect = QRect(left, bar_y, width, _fpx(3, f))
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(COLORS["surface_alt"]))

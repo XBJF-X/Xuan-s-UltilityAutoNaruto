@@ -44,15 +44,20 @@ def main() -> int:
             })
         sections.append({"title": title, "fields": tuple(fields)})
 
+    # 隐藏字段（内部 UI 状态）只用于 DefaultSetting/setting.ini 校验与落盘，
+    # 不进入设置页生成数据。
+    visible_schema = {
+        key: field for key, field in SETTING_SCHEMA.items() if not field.hidden
+    }
     choices = {
         key: list(field.choices)
-        for key, field in SETTING_SCHEMA.items() if field.choices
+        for key, field in visible_schema.items() if field.choices
     }
     choice_labels = {
         key: [list(pair) for pair in field.choice_labels]
-        for key, field in SETTING_SCHEMA.items() if field.choice_labels
+        for key, field in visible_schema.items() if field.choice_labels
     }
-    hints = {key: field.hint for key, field in SETTING_SCHEMA.items() if field.hint}
+    hints = {key: field.hint for key, field in visible_schema.items() if field.hint}
 
     output = (
         "# -*- coding: utf-8 -*-\n"

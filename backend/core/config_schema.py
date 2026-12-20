@@ -39,6 +39,8 @@ class SettingField:
     group: str = ""
     section: str = SECTION
     choice_labels: tuple[tuple[str, str], ...] = ()
+    #: 内部 UI 状态（允许通过设置 API 读写并落盘到 setting.ini，但不在全局设置页显示）
+    hidden: bool = False
 
 
 #: 固定分组/顺序（UI 直接使用；后端校验不依赖分组）
@@ -93,6 +95,18 @@ SETTING_FIELDS: tuple[SettingField, ...] = (
                  hint="所有已启动配置运行结束后执行：关闭程序/关机；关机前会关闭所有模拟器",
                  choice_labels=(("无", "none"), ("关闭程序", "close_program"),
                                 ("关机", "shutdown"))),
+    # ---- 内部 UI 状态（2026-12-21 用户决策：放 DefaultSetting.ini 持久化，
+    #      但**不在全局设置页面显示**；故不进 SETTING_GROUPS / 生成 UI schema）----
+    SettingField("卡片大小", "卡片大小", KIND_CHOICE, "large",
+                 choices=("large", "medium", "small"), group="界面状态",
+                 hidden=True,
+                 hint="首页卡片档位：large/medium/small（内部 UI 状态，仅持久化）"),
+    SettingField("日志折叠", "日志折叠", KIND_BOOL, "False", group="界面状态",
+                 hidden=True,
+                 hint="主程序日志面板是否折叠（内部 UI 状态，仅持久化）"),
+    SettingField("日志高度", "日志高度", KIND_INT, "270",
+                 minimum=100, maximum=2000, group="界面状态", hidden=True,
+                 hint="主程序日志面板展开高度（内部 UI 状态，仅持久化）"),
 )
 
 SETTING_SCHEMA: dict[str, SettingField] = {f.key: f for f in SETTING_FIELDS}

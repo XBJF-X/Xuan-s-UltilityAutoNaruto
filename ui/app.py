@@ -15,7 +15,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+)
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QLinearGradient,
     QPainter, QPen, QPixmap, QPixmapCache,
@@ -34,8 +36,9 @@ from ui.resources.theme import COLORS, px
 from ui.views.detail import DetailPage, demo_logs, demo_tasks_for
 from ui.views.preset_detail import PresetDetailPage
 from ui.views.settings import SettingsPage
+from ui.widgets.card_size_selector import CardSizeSelector
 from ui.widgets.card_view import CardModel, CardView, cards_from_configs
-from ui.widgets.cards import make_demo_cards
+from ui.widgets.cards import make_demo_cards, normalize_card_mode
 from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.log_view import LogRow, LogView
@@ -334,6 +337,14 @@ class MainWindow(QMainWindow):
         #: 截图超限提醒队列（事件型，一次一条地弹）
         self._limit_queue: list = []
         self._limit_dialog = None
+        #: 隐藏 UI 状态（经 DefaultSetting/setting.ini 持久化；不在全局设置页显示）
+        self._ui_prefs_loaded = False
+        self._card_size_mode = "large"
+        self._log_collapsed = False
+        self._log_expanded_height = px(270)
+        self._log_anim: QVariantAnimation | None = None
+        self._log_restore_attempts = 0
+        self._pending_log_restore = None
         self._http: HttpClient | None = None
         self._ws: WsClient | None = None
         self._thumbs: ThumbnailPoller | None = None
@@ -388,6 +399,10 @@ class MainWindow(QMainWindow):
         self.tabs.changed.connect(self._on_mode_changed)
         head.addWidget(self.tabs)
         head.addStretch(1)
+        # 卡片档位选择器：首页顶部行右侧、新建按钮左边（用户确认位置）
+        self.card_size_selector = CardSizeSelector()
+        self.card_size_selector.changed.connect(self._on_card_size_changed)
+        head.addWidget(self.card_size_selector)
         self.new_btn = QPushButton("新建账号配置")
         self.new_btn.setProperty("variant", "primary")
         self.new_btn.setIcon(icons.icon("AddOutlined", "#ffffff", 16))
@@ -407,13 +422,16 @@ class MainWindow(QMainWindow):
         self.home.card_activated.connect(self._on_card_activated)
         self.home.card_action.connect(self._on_card_action)
 
-        # 主程序日志（页面底部）：标题与过滤项同一行，不再单独占一行
-        log_panel = QFrame()
-        log_panel.setObjectName("Panel")
+        # 主程序日志（页面底部）：标题与过滤项同一行，不再单独占一行。
+        # 2026-12-21 用户要求：主程序日志可向下折叠/恢复，折叠状态持久化。
+        self.log_panel = QFrame()
+        self.log_panel.setObjectName("Panel")
+        log_panel = self.log_panel
         log_layout = QVBoxLayout(log_panel)
         log_layout.setContentsMargins(px(10), px(8), px(10), px(8))
         log_layout.setSpacing(px(4))
-        self.main_logs = LogView(max_rows=500, title="主程序日志")
+        self.main_logs = LogView(max_rows=500, title="主程序日志", collapsible=True)
+        self.main_logs.collapsed_changed.connect(self._on_log_collapsed_changed)
         log_layout.addWidget(self.main_logs, 1)
 
         self.split = QSplitter(Qt.Orientation.Vertical)
@@ -489,6 +507,189 @@ class MainWindow(QMainWindow):
 
     def _on_mode_changed(self, kind: str) -> None:
         self._refresh_cards()
+
+    # ---- 隐藏 UI 状态（卡片档位 / 日志折叠）----
+    # 持久化到 DefaultSetting/setting.ini 的隐藏键（不在全局设置页显示）；
+    # 复用设置 API，不另建状态文件。
+    def _save_ui_setting(self, key: str, value) -> None:
+        if self._http is None:
+            return
+        self._http.put("/api/settings/", {
+            "section": "助手设置", "key": str(key), "value": str(value),
+        })
+
+    def _apply_hidden_ui_settings(self, data) -> None:
+        """首次收到 /api/settings/ 时恢复卡片档位与日志折叠状态（不播动画）。"""
+        if self._ui_prefs_loaded:
+            return
+        self._ui_prefs_loaded = True
+        section = data.get("助手设置") if isinstance(data, dict) else {}
+        if not isinstance(section, dict):
+            section = {}
+        mode = normalize_card_mode(section.get("卡片大小") or "large")
+        self.set_card_size_mode(mode, persist=False)
+        collapsed = str(section.get("日志折叠") or "False").strip().lower() in (
+            "true", "1", "yes", "on")
+        saved_h = None
+        raw_h = str(section.get("日志高度") or "").strip()
+        if raw_h:
+            try:
+                saved_h = max(100, min(2000, int(float(raw_h))))
+            except (TypeError, ValueError):
+                saved_h = None
+        self._apply_log_state(collapsed, saved_height=saved_h,
+                              animate=False, persist=False)
+
+    def set_card_size_mode(self, mode: str, *, persist: bool = True) -> None:
+        normalized = normalize_card_mode(mode)
+        self._card_size_mode = normalized
+        if persist:
+            self._ui_prefs_loaded = True
+        selector = getattr(self, "card_size_selector", None)
+        if selector is not None:
+            selector.set_mode(normalized)
+        if getattr(self, "home", None) is not None:
+            self.home.set_size_mode(normalized)
+        self._refresh_thumbs()
+        self._sync_video_subs()
+        if persist:
+            self._save_ui_setting("卡片大小", normalized)
+
+    def _on_card_size_changed(self, mode: str) -> None:
+        self.set_card_size_mode(mode, persist=True)
+
+    # ---- 主程序日志折叠/恢复（高度动画 + 持久化）----
+    def _on_log_collapsed_changed(self, collapsed: bool) -> None:
+        self._apply_log_state(bool(collapsed), animate=True, persist=True)
+
+    def _collapsed_log_height(self) -> int:
+        layout = self.log_panel.layout()
+        margins = layout.contentsMargins() if layout is not None else None
+        m_v = (margins.top() + margins.bottom()) if margins is not None else 0
+        header = self.main_logs.header_height() if self.main_logs is not None else px(24)
+        return max(px(36), int(m_v + header + px(4)))
+
+    def _stop_log_animation(self) -> None:
+        anim = self._log_anim
+        self._log_anim = None
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except Exception as e:
+                logging.getLogger("Xuan.UI").debug("停止日志折叠动画失败（忽略）: %s", e)
+
+    def _finish_log_state(self, collapsed: bool, target_sizes: list[int],
+                          target_collapsed: int) -> None:
+        self._log_anim = None
+        if len(target_sizes) >= 2:
+            self.split.setSizes([max(1, int(target_sizes[0])),
+                                 max(0, int(target_sizes[1]))])
+        handle = self.split.handle(1)
+        if collapsed:
+            self.log_panel.setMinimumHeight(int(target_collapsed))
+            self.log_panel.setMaximumHeight(int(target_collapsed))
+            if handle is not None:
+                handle.setEnabled(False)
+        else:
+            self.log_panel.setMinimumHeight(px(150))
+            self.log_panel.setMaximumHeight(16777215)
+            if handle is not None:
+                handle.setEnabled(True)
+            if self.main_logs is not None and self.main_logs.follow_btn.isChecked():
+                QTimer.singleShot(0, self.main_logs._scroll_to_bottom)
+
+    def _apply_log_state(self, collapsed: bool, *, saved_height: int | None = None,
+                         animate: bool = False, persist: bool = False) -> None:
+        """折叠/展开主日志面板（保留细条头部；动画只作用于用户点击）。
+
+        ``persist=True`` 时经隐藏设置保存 ``日志折叠`` / ``日志高度``；
+        启动恢复/外部同步传 ``persist=False``，避免回写。
+        """
+        collapsed = bool(collapsed)
+        self._log_collapsed = collapsed
+        if persist:
+            self._ui_prefs_loaded = True
+        if self.main_logs is not None and self.main_logs.is_collapsed() != collapsed:
+            self.main_logs.set_collapsed(collapsed, notify=False)
+        if saved_height is not None:
+            self._log_expanded_height = max(px(100), min(px(2000), int(saved_height)))
+
+        sizes = list(self.split.sizes())
+        total = sum(sizes) if len(sizes) >= 2 and sum(sizes) > 0 else 0
+        if total <= 0:
+            total = self.split.height()
+        if total <= 0:
+            # 窗口尚未完成布局（例如设置响应早于 show）：记下待恢复状态并有限次重试，
+            # 真正 show 后在 showEvent 里再补一次（托盘隐藏启动也能恢复）。
+            self._pending_log_restore = (collapsed, saved_height, persist)
+            if self._log_restore_attempts < 5:
+                self._log_restore_attempts += 1
+                QTimer.singleShot(
+                    30, lambda: self._apply_log_state(
+                        collapsed, saved_height=saved_height,
+                        animate=False, persist=persist))
+            return
+        self._log_restore_attempts = 0
+        self._pending_log_restore = None
+
+        target_collapsed = self._collapsed_log_height()
+        if len(sizes) < 2 or sum(sizes) <= 0:
+            sizes = [max(1, total - (target_collapsed if collapsed else self._log_expanded_height)),
+                     target_collapsed if collapsed else self._log_expanded_height]
+        current_h = int(sizes[1])
+        if collapsed:
+            if saved_height is None and current_h > target_collapsed:
+                self._log_expanded_height = max(px(100), current_h)
+            target_h = min(target_collapsed, max(1, total - 1))
+        else:
+            desired = int(self._log_expanded_height)
+            desired = max(px(100), min(px(2000), desired))
+            min_cards = min(px(160), max(1, total // 3))
+            target_h = max(target_collapsed,
+                           min(desired, max(target_collapsed, total - min_cards)))
+            target_h = min(target_h, max(1, total - 1))
+        start_sizes = [max(1, total - current_h), current_h]
+        target_sizes = [max(1, total - target_h), target_h]
+
+        self._stop_log_animation()
+        # 动画期间/折叠态允许面板收缩到目标高度；完成后再锁 min/max
+        self.log_panel.setMinimumHeight(0)
+        self.log_panel.setMaximumHeight(16777215)
+        handle = self.split.handle(1)
+        if handle is not None:
+            handle.setEnabled(not collapsed)
+
+        if animate and self.isVisible() and start_sizes != target_sizes:
+            anim = QVariantAnimation(self)
+            anim.setDuration(180)
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+            def _step(value) -> None:
+                f = float(value or 0.0)
+                s0 = int(round(start_sizes[0] + (target_sizes[0] - start_sizes[0]) * f))
+                s1 = int(round(start_sizes[1] + (target_sizes[1] - start_sizes[1]) * f))
+                self.split.setSizes([max(1, s0), max(0, s1)])
+
+            def _done(_value=None) -> None:
+                if self._log_anim is not anim:
+                    return
+                self._finish_log_state(collapsed, target_sizes, target_collapsed)
+
+            anim.valueChanged.connect(_step)
+            anim.finished.connect(_done)
+            self._log_anim = anim
+            anim.start()
+        else:
+            self.split.setSizes(target_sizes)
+            self._finish_log_state(collapsed, target_sizes, target_collapsed)
+
+        if persist:
+            self._save_ui_setting("日志折叠", "True" if collapsed else "False")
+            if collapsed:
+                self._save_ui_setting("日志高度", str(int(self._log_expanded_height)))
 
     def _on_card_activated(self, card_id: str) -> None:
         """双击卡片才进详情（单击只是选中，用户 2026-12-08 要求）。"""
@@ -1094,6 +1295,7 @@ class MainWindow(QMainWindow):
             if isinstance(data, dict) and data and all(isinstance(v, dict)
                                                        for v in data.values()):
                 self.settings_page.set_values(data)
+                self._apply_hidden_ui_settings(data)
                 self._maybe_show_startup_notice(data)
                 self._maybe_auto_check_update(data)
                 return
@@ -1957,6 +2159,10 @@ class MainWindow(QMainWindow):
     def _refresh_thumbs(self) -> None:
         if self._thumbs is None:
             return
+        # 小档不显示预览：停止卡片墙缩略图请求，节省带宽/CPU；详情页不受影响
+        if getattr(self, "home", None) is not None and not self.home.preview_enabled:
+            self._thumbs.set_ids([])
+            return
         # 已经在走 WS 实时画面的卡片不再走 HTTP 轮询（避免同一帧抓两遍）
         streaming = set(self._ws.video_subs) if self._ws is not None else set()
         # 只轮询 running：starting 期间调度器还没交出 device，缩略图接口只能 503；
@@ -1980,6 +2186,9 @@ class MainWindow(QMainWindow):
             # starting 不订阅：后端 _capture 要求 running；提前订阅会连续失败退避。
             if card is not None and card.state == "running":
                 return {self._detail_cid: 15}
+            return {}
+        # 卡片墙小档无预览：不订阅卡片墙的实时画面（详情页上面仍正常 15fps）
+        if getattr(self, "home", None) is not None and not self.home.preview_enabled:
             return {}
         wanted = {}
         for card in self._all_cards:
@@ -2611,6 +2820,20 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if getattr(self, "_pending_log_restore", None):
+            QTimer.singleShot(0, self._retry_pending_log_restore)
+
+    def _retry_pending_log_restore(self) -> None:
+        pending = self._pending_log_restore
+        if not pending:
+            return
+        self._log_restore_attempts = 0
+        collapsed, saved_h, persist = pending
+        self._apply_log_state(collapsed, saved_height=saved_h,
+                              animate=False, persist=persist)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._tray_enabled and not self._allow_close:

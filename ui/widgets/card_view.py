@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.widgets.cards import (
-    ACCOUNT_ACTIONS, CARD_H, CARD_W, PRESET_ACTIONS, CardData, draw_card,
+    ACCOUNT_ACTIONS, CARD_MODE_LARGE, CARD_MODE_SMALL, PRESET_ACTIONS,
+    CardData, card_metrics, draw_card, normalize_card_mode,
 )
 
 DATA_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -99,17 +100,30 @@ class CardModel(QAbstractListModel):
 
 
 class CardDelegate(QStyledItemDelegate):
+    def __init__(self, parent=None, mode: str = CARD_MODE_LARGE) -> None:
+        super().__init__(parent)
+        self._mode = normalize_card_mode(mode)
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = normalize_card_mode(mode)
+
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
-        return QSize(CARD_W, CARD_H)
+        m = card_metrics(self._mode)
+        return QSize(m.width, m.height)
 
     def paint(self, painter: QPainter, option, index) -> None:
         card = index.data(DATA_ROLE)
         if not isinstance(card, CardData):
             return
+        m = card_metrics(self._mode)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
-        rect = QRect(option.rect.left(), option.rect.top(), CARD_W, CARD_H)
-        draw_card(painter, rect, card, hovered=hovered, selected=selected)
+        rect = QRect(option.rect.left(), option.rect.top(), m.width, m.height)
+        draw_card(painter, rect, card, hovered=hovered, selected=selected,
+                  mode=self._mode)
 
 
 class CardView(QListView):
@@ -119,12 +133,15 @@ class CardView(QListView):
     card_activated = Signal(str)
     #: 右键菜单动作：选中卡片 id 列表 + 动作 key（单卡时列表长度为 1）
     card_action = Signal(list, str)
+    #: 卡片档位切换（large / medium / small）
+    size_mode_changed = Signal(str)
     #: 卡片之间的最小/最大间距（按视口宽度自适应，见 `_update_grid`）
     MIN_GAP = px(8)
     MAX_GAP = px(24)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._size_mode = CARD_MODE_LARGE
         self.setObjectName("CardWall")
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setFlow(QListView.Flow.LeftToRight)
@@ -141,7 +158,8 @@ class CardView(QListView):
         self.setContentsMargins(0, 0, 0, 0)
         self.viewport().setContentsMargins(0, 0, 0, 0)
         self.setMouseTracking(True)          # 悬停描边需要
-        self.setItemDelegate(CardDelegate(self))
+        self._card_delegate = CardDelegate(self, self._size_mode)
+        self.setItemDelegate(self._card_delegate)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
         self.doubleClicked.connect(self._on_double_clicked)
@@ -152,6 +170,31 @@ class CardView(QListView):
     def set_action_gate(self, gate) -> None:
         """由主窗口注入右键菜单门禁（启动前检查模拟器/火影状态）。"""
         self._action_gate = gate
+
+    # ---- 卡片档位 ----
+    def size_mode(self) -> str:
+        return self._size_mode
+
+    def card_metrics(self):
+        return card_metrics(self._size_mode)
+
+    @property
+    def preview_enabled(self) -> bool:
+        """小档（无预览）时卡片墙不应再请求缩略图/实时画面。"""
+        return self._size_mode != CARD_MODE_SMALL
+
+    def set_size_mode(self, mode: str) -> None:
+        """切换大/中/小三档：更新 delegate 尺寸、网格与布局，尽量保留选中。"""
+        normalized = normalize_card_mode(mode)
+        if normalized == self._size_mode:
+            return
+        self._size_mode = normalized
+        self._card_delegate.set_mode(normalized)
+        self._update_grid()
+        # QListView 会缓存 item size / 布局；切档后主动重排一次（保留选中集合）。
+        self.doItemsLayout()
+        self.viewport().update()
+        self.size_mode_changed.emit(normalized)
 
     # ---- 网格自适应 ----
     def _update_grid(self) -> None:
@@ -166,18 +209,20 @@ class CardView(QListView):
         # 用"视口宽 - 滚动条宽"做可用宽度：只看 viewport 会在滚动条首次出现时算错
         # （960 算 3 列，实际只有 948），最后一列被压到滚动条下面，看起来就像"只能放 2 张"。
         bar_w = self.verticalScrollBar().sizeHint().width()
+        m = card_metrics(self._size_mode)
+        card_w, card_h = m.width, m.height
         avail = self.viewport().width()
         if avail <= 0:
             avail = self.width() - bar_w - self.frameWidth() * 2
         if avail <= 0:
-            self.setGridSize(QSize(CARD_W + self.MIN_GAP, CARD_H + self.MIN_GAP))
+            self.setGridSize(QSize(card_w + self.MIN_GAP, card_h + self.MIN_GAP))
             return
         # 再留 4px 余量：整好整除时 Qt 会把最后一列换行
         avail = max(1, avail - bar_w - 4)
-        columns = max(1, avail // (CARD_W + self.MIN_GAP))
-        gap = int((avail - columns * CARD_W) / columns)
+        columns = max(1, avail // (card_w + self.MIN_GAP))
+        gap = int((avail - columns * card_w) / columns)
         gap = max(self.MIN_GAP, min(self.MAX_GAP, gap))
-        size = QSize(CARD_W + gap, CARD_H + gap)
+        size = QSize(card_w + gap, card_h + gap)
         if size != self.gridSize():          # 避免 rangeChanged → 再算 → 死循环
             self.setGridSize(size)
 

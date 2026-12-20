@@ -30,7 +30,9 @@ def _parse(argv: list[str]) -> argparse.Namespace:
                         help="渲染后保存 PNG 并退出")
     parser.add_argument("--offscreen", action="store_true",
                         help="使用 Qt offscreen 平台插件（无窗口）")
-    parser.add_argument("--size", default="1380x860", help="窗口尺寸 宽x高")
+    parser.add_argument("--size", default="",
+                        help="窗口尺寸 宽x高；留空=按屏幕可用区域自动计算"
+                             "（--offscreen/--screenshot 时沿用 1380x860）")
     parser.add_argument("--page", default="home",
                         choices=("home", "detail", "settings", "config", "task", "editor", "graph"),
                         help="启动后直接打开的页面（截图/评审用）")
@@ -121,11 +123,35 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QCursor, QGuiApplication
+    from PySide6.QtWidgets import QApplication
 
     # 必须在 QApplication 之前设置：per-monitor DPI，缩放 125%/150% 下不糊
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+
+    # 2026-12-21：启动自动 UI 缩放/窗口自适应。必须先创建 QApplication 拿到
+    # QScreen，再确定 SCALE 并设置 XUAN_UI_SCALE，最后才 import ui.app（theme /
+    # cards 的尺寸常量在导入期计算）；screenshot/offscreen 保持确定性默认档。
+    app = QApplication.instance() or QApplication(
+        [sys.argv[0] if sys.argv else "ui.main"])
+    deterministic = bool(args.screenshot or args.offscreen)
+    screen = None
+    try:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    except Exception as e:
+        print(f"[ui] 读取屏幕信息失败（按默认尺寸启动）: {e}", flush=True)
+        screen = None
+    avail = screen.availableGeometry() if screen is not None else None
+    if (not deterministic and avail is not None
+            and not str(os.environ.get("XUAN_UI_SCALE") or "").strip()):
+        from ui.startup import auto_scale_for_available
+
+        auto_scale = auto_scale_for_available(
+            avail.width(), avail.height(),
+            screen.devicePixelRatio() if screen is not None else 1.0)
+        # theme.py 在 import 时读取该环境变量；后续所有 px()/CARD_* 一致缩放
+        os.environ["XUAN_UI_SCALE"] = f"{auto_scale:.2f}"
 
     from ui.app import MainWindow, build_app
 
@@ -143,13 +169,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     app._single_server = single_server      # 保住引用，别被 GC
 
-    try:
-        width, height = (int(x) for x in args.size.lower().split("x", 1))
-    except ValueError:
-        width, height = 1300, 860
-
     window = MainWindow(port=args.port, demo=args.demo, sample=args.sample)
-    window.resize(width, height)
+    explicit_size = str(args.size or "").strip()
+    if explicit_size:
+        try:
+            width, height = (int(x) for x in explicit_size.lower().split("x", 1))
+        except ValueError:
+            width, height = 1300, 860
+        window.resize(width, height)
+    elif deterministic or avail is None:
+        # 截图/离屏自动化保持历史确定性尺寸（XUAN_UI_SCALE 仍可覆盖缩放宽高）
+        window.resize(1380, 860)
+    else:
+        from ui.resources import theme
+        from ui.startup import window_geometry_for_screen
+
+        geo = window_geometry_for_screen(
+            avail.x(), avail.y(), avail.width(), avail.height(),
+            scale=theme.SCALE)
+        window.setMinimumSize(geo.min_width, geo.min_height)
+        window.resize(geo.width, geo.height)
+        window.move(geo.x, geo.y)
     if single_server is not None:
         _wire_raise(single_server, window)
     if args.page == "detail":

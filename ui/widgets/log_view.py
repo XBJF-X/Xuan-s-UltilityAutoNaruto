@@ -22,7 +22,7 @@ from typing import Any
 
 from PySide6.QtCore import (
     QAbstractListModel, QAbstractProxyModel, QModelIndex, QRect, QSize, Qt,
-    QTimer,
+    QTimer, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -450,12 +450,18 @@ class _LogListView(QListView):
 class LogView(QWidget):
     """日志面板 = 过滤条（可带标题）+ 日志流 + 空态。"""
 
+    #: 折叠状态变化（True=已折叠）；主窗口据此动画/持久化 splitter 高度
+    collapsed_changed = Signal(bool)
+
     def __init__(self, parent: QWidget | None = None, max_rows: int = 800,
-                 title: str = "") -> None:
+                 title: str = "", collapsible: bool = False) -> None:
         super().__init__(parent)
         self.model = LogModel(max_rows, self)
         self.proxy = LogFilterProxy(self)
         self.proxy.setSourceModel(self.model)
+        self._collapsible = bool(collapsible)
+        self._collapsed = False
+        self._collapse_controls: list[QWidget] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -464,6 +470,7 @@ class LogView(QWidget):
         # ---- 过滤条（标题 + 级别 + 搜索 + 自动滚动 + 清空，同一行）----
         bar = QHBoxLayout()
         bar.setSpacing(px(4))
+        self._bar_layout = bar
         self.title_label = QLabel(title)
         self.title_label.setProperty("role", "section")
         if title:
@@ -512,6 +519,22 @@ class LogView(QWidget):
         self.clear_btn.setIconSize(QSize(px(15), px(15)))
         self.clear_btn.clicked.connect(self.clear)
         bar.addWidget(self.clear_btn)
+        self._collapse_controls = [
+            *self._chips.values(), self.search, self.follow_btn,
+            self._extra_box, self.clear_btn,
+        ]
+        self.collapse_btn: QPushButton | None = None
+        if self._collapsible:
+            # 折叠/展开按钮固定在日志容器右上角（最右侧）。
+            btn = QPushButton()
+            btn.setProperty("variant", "square")
+            btn.setFixedSize(px(24), px(24))
+            btn.setIconSize(QSize(px(15), px(15)))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(self._on_collapse_clicked)
+            bar.addWidget(btn)
+            self.collapse_btn = btn
+            self._apply_collapse_button()
         root.addLayout(bar)
 
         # ---- 列表 / 空态 ----
@@ -540,10 +563,59 @@ class LogView(QWidget):
         holder_layout.setContentsMargins(0, 0, 0, 0)
         holder_layout.addWidget(self.view)
         holder_layout.addWidget(self.empty)
+        self._holder = holder
         root.addWidget(holder, 1)
         self._update_empty()
 
     # ---- 对外接口 ----
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def header_height(self) -> int:
+        """折叠后应保留的头部高度（标题 + 折叠按钮所在行）。"""
+        self._bar_layout.invalidate()
+        hint = self._bar_layout.sizeHint().height()
+        return max(px(24), int(hint or 0))
+
+    def _apply_collapse_button(self) -> None:
+        btn = self.collapse_btn
+        if btn is None:
+            return
+        # 展开态：向上箭头（点击折叠成细条）；折叠态：向下箭头（点击展开）
+        name = "ExpandMoreOutlined" if self._collapsed else "ExpandLessOutlined"
+        tip = "展开日志" if self._collapsed else "折叠日志"
+        btn.setIcon(icons.icon(name, COLORS["text_secondary"], px(15)))
+        btn.setToolTip(tip)
+        btn.setAccessibleName(tip)
+
+    def _on_collapse_clicked(self) -> None:
+        self.set_collapsed(not self._collapsed, notify=True)
+
+    def set_collapsed(self, collapsed: bool, *, notify: bool = True) -> None:
+        """折叠/展开日志内容（保留头部标题与折叠按钮；不丢日志数据）。
+
+        ``notify=False`` 用于主窗口启动恢复/程序化同步，避免重复触发动画。
+        """
+        if not self._collapsible:
+            return
+        target = bool(collapsed)
+        changed = target != self._collapsed
+        self._collapsed = target
+        # 内容（列表/空态）整体隐藏；折叠时同时隐藏过滤/搜索/自动滚动/清空，
+        # 只保留左侧标题 + 右侧展开按钮，形成一条细栏。
+        self._holder.setVisible(not target)
+        for widget in self._collapse_controls:
+            widget.setVisible(not target)
+        self._apply_collapse_button()
+        self._bar_layout.invalidate()
+        if not target:
+            self._update_empty()
+            if self.follow_btn.isChecked():
+                QTimer.singleShot(0, self._scroll_to_bottom)
+        self.updateGeometry()
+        if notify and changed:
+            self.collapsed_changed.emit(target)
+
     def set_extra_widgets(self, items: list) -> None:
         """在「自动滚动」右侧插入额外控件：``[(文案, widget), ...]``。
 
