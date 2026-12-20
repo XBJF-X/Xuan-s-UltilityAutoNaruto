@@ -577,12 +577,19 @@ class LogView(QWidget):
         hint = self._bar_layout.sizeHint().height()
         return max(px(24), int(hint or 0))
 
+    def collapse_icon_name(self) -> str:
+        """按钮图标名：展开态=向下箭头（向下折叠）；折叠态=向上箭头（向上展开）。
+
+        注意方向语义（2026-12-21 用户纠正）：箭头指向“点击后的动作方向”——
+        展开时向下收起日志面板，折叠时向上展开日志面板。
+        """
+        return "ExpandLessOutlined" if self._collapsed else "ExpandMoreOutlined"
+
     def _apply_collapse_button(self) -> None:
         btn = self.collapse_btn
         if btn is None:
             return
-        # 展开态：向上箭头（点击折叠成细条）；折叠态：向下箭头（点击展开）
-        name = "ExpandMoreOutlined" if self._collapsed else "ExpandLessOutlined"
+        name = self.collapse_icon_name()
         tip = "展开日志" if self._collapsed else "折叠日志"
         btn.setIcon(icons.icon(name, COLORS["text_secondary"], px(15)))
         btn.setToolTip(tip)

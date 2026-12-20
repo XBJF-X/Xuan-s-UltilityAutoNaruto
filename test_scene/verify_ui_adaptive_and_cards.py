@@ -262,7 +262,6 @@ class LogCollapseTest(unittest.TestCase):
 
     def test_collapse_button_hides_controls_and_locks_panel(self):
         from ui.resources.theme import px
-        from ui.widgets.cards import CardData
 
         w = self._window()
         try:
@@ -270,6 +269,8 @@ class LogCollapseTest(unittest.TestCase):
             self.assertIsNotNone(logs.collapse_btn)
             self.assertFalse(logs.is_collapsed())
             self.assertEqual(logs.collapse_btn.toolTip(), "折叠日志")
+            self.assertEqual(logs.collapse_icon_name(), "ExpandMoreOutlined",
+                             "展开时应显示向下箭头（点击向下折叠）")
             for i in range(30):
                 logs.append("INFO", f"主日志 {i}", time.time())
             _wait(self.app, 80)
@@ -279,6 +280,8 @@ class LogCollapseTest(unittest.TestCase):
             _wait(self.app, 350)
             self.assertTrue(logs.is_collapsed())
             self.assertEqual(logs.collapse_btn.toolTip(), "展开日志")
+            self.assertEqual(logs.collapse_icon_name(), "ExpandLessOutlined",
+                             "折叠时应显示向上箭头（点击向上展开）")
             self.assertLessEqual(w.log_panel.height(), collapsed_h + 2,
                                  "折叠后日志面板应收成细条")
             self.assertEqual(w.log_panel.minimumHeight(), w.log_panel.maximumHeight())
@@ -295,6 +298,8 @@ class LogCollapseTest(unittest.TestCase):
             _wait(self.app, 400)
             self.assertFalse(logs.is_collapsed())
             self.assertEqual(logs.collapse_btn.toolTip(), "折叠日志")
+            self.assertEqual(logs.collapse_icon_name(), "ExpandMoreOutlined",
+                             "重新展开后应恢复向下箭头")
             self.assertTrue(w.split.handle(1).isEnabled())
             self.assertGreaterEqual(w.log_panel.height(), px(150) - 2)
             self.assertTrue(logs.follow_btn.isVisible())

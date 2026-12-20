@@ -168,6 +168,7 @@
 - `ui/widgets/log_view.py`：
   - `LogView(..., collapsible=False)`（默认关闭，详情页日志行为不变）；
   - 折叠按钮位于过滤条最右侧（标题右边保留标题；折叠时隐藏级别/搜索/自动滚动/extra/清空，只留“标题 + 展开按钮”细条）；图标复用 `ExpandLessOutlined`/`ExpandMoreOutlined`，tooltip 切换“折叠日志/展开日志”；
+  - **箭头方向（2026-12-21 用户纠正）**：展开态显示向下箭头 `ExpandMoreOutlined`（点击向下折叠）；折叠态显示向上箭头 `ExpandLessOutlined`（点击向上展开）；`collapse_icon_name()` 与测试锁定该语义；
   - 折叠只隐藏内容与控件，日志模型继续接收新日志，不丢数据；`header_height()` 提供头部高度；`collapsed_changed` 信号。
 - `ui/app.py`：
   - `log_panel` 保存为 `self.log_panel`；`main_logs = LogView(..., collapsible=True)`；
