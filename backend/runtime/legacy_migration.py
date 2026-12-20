@@ -88,18 +88,34 @@ def find_legacy_root(install_root: Path | None = None,
 
 
 def _merge_setting(old_path: Path, default_path: Path, target: Path) -> dict:
-    """旧设置优先，V18 默认值补齐；未知旧键保留。"""
+    """旧设置优先，V18 默认值补齐；未知旧键保留。
+
+    键名必须保留大小写（与 ``Setting._new_parser`` 同口径）：默认 ``ConfigParser``
+    会把 ``MuMu安装路径`` 等 option 转小写，而 V18 ``Setting._merge_configs`` 按
+    大小写精确合并，小写键会被当成未知键丢弃（V17→V18.7 MuMu 截图故障根因）。
+    旧文件中已小写的键（``mumu安装路径`` / ``githubpat``）按 V18 默认键名做
+    大小写不敏感归一；若旧文件同时存在规范键与小写别名，规范键优先（与
+    ``Setting._normalize_legacy_keys`` 行为一致）。
+    """
     merged = configparser.ConfigParser()
+    merged.optionxform = str  # type: ignore[assignment]
     if default_path.is_file():
         merged.read(default_path, encoding="utf-8-sig")
     if old_path.is_file():
         old = configparser.ConfigParser()
+        old.optionxform = str  # type: ignore[assignment]
         old.read(old_path, encoding="utf-8-sig")
         for section in old.sections():
             if not merged.has_section(section):
                 merged.add_section(section)
+            canonical_by_cf = {key.casefold(): key for key in merged.options(section)}
+            old_items = dict(old.items(section))
             for key, value in old.items(section):
-                merged.set(section, key, value)
+                target_key = canonical_by_cf.get(key.casefold(), key)
+                if target_key != key and target_key in old_items:
+                    # 旧文件已有 V18 规范键时，不让小写别名覆盖
+                    continue
+                merged.set(section, target_key, value)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:

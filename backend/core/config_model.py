@@ -97,10 +97,13 @@ class Config:
             try:
                 from backend.core.settings_store import SettingsService
                 value = SettingsService().get("助手设置", key)
-                return value if value else empty
+                if value:
+                    return str(value)
             except Exception as e:
                 self.logger.warning(f"读取 setting.ini 中 {key} 失败: {e}")
-                return empty
+            # 路径键必须是 str：默认 empty={} 是给非路径 dict 配置用的，不能传给
+            # os.path.join / 模拟器控制（V18.7 MuMu 截图 TypeError 的直接触发点）。
+            return empty if isinstance(empty, str) else ""
         return self.setting_dics.get(key, empty)
 
     def set_config(self, key: str, value: Any):

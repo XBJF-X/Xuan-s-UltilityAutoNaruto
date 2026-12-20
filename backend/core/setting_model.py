@@ -58,19 +58,24 @@ class Setting:
     # 历史遗留 key 别名：旧版 configparser 会把 MuMu安装路径 小写化为 mumu安装路径
     _LEGACY_ALIASES = {"mumu安装路径": "MuMu安装路径"}
 
-    def _normalize_legacy_keys(self):
-        """迁移历史遗留的小写 option key 为标准 key（一次性）"""
-        for section in self.config.sections():
+    def _normalize_legacy_keys(self, parser=None):
+        """迁移历史遗留的小写 option key 为标准 key。
+
+        必须在 ``_merge_configs`` **之前**对用户配置调用：否则小写旧键会因与默认
+        键大小写不一致被过滤掉，合并后再修正已看不到它（V17→V18.7 MuMu 截图故障）。
+        """
+        target = self.config if parser is None else parser
+        for section in target.sections():
             for old_key, new_key in self._LEGACY_ALIASES.items():
-                has_old = self.config.has_option(section, old_key)
-                has_new = self.config.has_option(section, new_key)
+                has_old = target.has_option(section, old_key)
+                has_new = target.has_option(section, new_key)
                 if has_old and not has_new:
-                    self.config.set(section, new_key, self.config.get(section, old_key))
-                    self.config.remove_option(section, old_key)
+                    target.set(section, new_key, target.get(section, old_key))
+                    target.remove_option(section, old_key)
                     self.logger.info(f"迁移历史遗留配置键 [{section}] {old_key} -> {new_key}")
                 elif has_old and has_new:
                     # 已有新键时删除冗余的小写键
-                    self.config.remove_option(section, old_key)
+                    target.remove_option(section, old_key)
 
     @staticmethod
     def _new_parser() -> "configparser.ConfigParser":
@@ -145,6 +150,7 @@ class Setting:
             parser = self._new_parser()
             if not parser.read(self.backup_path, encoding="utf-8"):
                 return False
+            self._normalize_legacy_keys(parser)
             default_config = self._load_default_config()
             self.config = self._merge_configs(parser, default_config)
             self._user_keys = {
@@ -198,6 +204,8 @@ class Setting:
 
         default_config = self._load_default_config()
         user_config = self._load_user_config()
+        # 先归一化旧键再合并：_merge_configs 按大小写精确匹配默认键
+        self._normalize_legacy_keys(user_config)
         self._user_keys = {
             (section, key)
             for section in user_config.sections()

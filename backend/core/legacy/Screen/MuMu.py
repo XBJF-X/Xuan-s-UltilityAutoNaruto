@@ -62,13 +62,18 @@ class MuMu(Screen):
     def init(self):
         """初始化 MuMu 模拟器连接"""
         try:
-            self.current_mumu_path = self.config.get_config('MuMu安装路径')
+            # 路径键统一收成字符串；空值/异常类型交给 _load_mumu_library 明确报错，
+            # 不能把 {} 传进 os.path.join（V17→V18.7 迁移丢失路径时的崩溃点）。
+            self.current_mumu_path = str(self.config.get_config('MuMu安装路径') or "").strip()
             self.current_inst_index = self.config.get_config('MuMu实例索引')
-            self.package_name = self.config.get_config('MuMu操作应用包名')
+            self.package_name = str(
+                self.config.get_config('MuMu操作应用包名') or "com.tencent.KiHan")
 
-            # 尝试加载 DLL
-            self.inited = self._load_mumu_library() and self._connect_mumu() and self._init_screencap()
-            self._ready = True
+            # 尝试加载 DLL；未完成初始化时 ready 必须为 False，让 ScreenManager
+            # 按既有回退流程处理，而不是假装就绪后在 screencap 里反复失败。
+            self.inited = bool(
+                self._load_mumu_library() and self._connect_mumu() and self._init_screencap())
+            self._ready = self.inited
 
         except Exception as e:
             self._ready = False
@@ -86,7 +91,14 @@ class MuMu(Screen):
         # DLL 候选相对路径由 core/emulator_env.py 单点提供（阶段 3 去重：
         # 此前 MuMu.py 的候选顺序与 validate/device/scheduler_service 不同）
         from backend.core.emulator_env import MUMU_DLL_CANDIDATES
-        lib_paths = [os.path.join(self.current_mumu_path, rel)
+        mumu_path = str(self.current_mumu_path or "").strip()
+        self.current_mumu_path = mumu_path
+        if not mumu_path:
+            self.logger.warning(
+                "未配置 MuMu安装路径，无法初始化 MuMu 截图；请在「设置 → 助手设置 → "
+                "MuMu 安装路径」选择 MuMu 根目录（目录内含 MuMuManager.exe）")
+            return False
+        lib_paths = [os.path.join(mumu_path, rel)
                      for rel in MUMU_DLL_CANDIDATES]
         no_exist_lib_paths = []
         load_failed_lib_paths = []

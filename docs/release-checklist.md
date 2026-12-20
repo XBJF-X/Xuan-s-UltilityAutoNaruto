@@ -203,7 +203,7 @@ net start winmgmt
 4. 用户（维护者）运行 `promote-release.yml`：
    - `release_tag`：本次预发布 tag；
    - `make_latest`：带 installer 的 V18 正式版填 `true`（2026-12-19 起 V18 已接任 latest，
-     当前为 `v0.18.7`）；无 installer 的纯 app 更新必须 `false`；
+     当前为 `v0.18.8`）；无 installer 的纯 app 更新必须 `false`；
    - `verify` job 会重新验签、校验 tag 与全部资产 SHA256；
    - 部署 Pages stable（本仓库由单人维护，`github-pages` 已关闭 required reviewers，promote 自动部署）；
    - `finalize` 在 Pages 部署成功后才把 Release 改为正式并设置 `make_latest`；
