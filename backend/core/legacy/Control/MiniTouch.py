@@ -509,7 +509,8 @@ class MiniTouch(Control):
                 # 连接已断属于停止/重连时的预期瞬态，用 INFO 留痕即可；
                 # 真正的残留会由释放后的裸 evdev 清理兜底（用户 2026-12-08 反馈噪音）。
                 self.logger.info(
-                    f"抬起触点时连接已断开（将走兜底清理），设备端可能残留按下中的触点: {e}")
+                    f"抬起触点时连接已断开（交由上层兜底清理或挂起处理），"
+                    f"设备端可能残留按下中的触点: {e}")
             else:
                 self.logger.warning(f"抬起触点失败，设备端可能残留按下中的触点: {e}")
             return False
@@ -519,9 +520,41 @@ class MiniTouch(Control):
         return touch_residue.clean_stale_contacts(
             self.serial, logger=self.logger, reason=reason)
 
+    def _current_online_serial(self) -> str:
+        """当前在线串口别名（复用既有 ``choose_online_serial``，不做重扫/等待）。
+
+        ``emulator-N`` 与 ``127.0.0.1:(N+1)`` 是同一设备的不同别名；释放时若
+        配置串口已离线、只有别名在线，核心绑定的旧串口不能继续用于下停止命令。
+        查询失败时沿用 ``self.serial``，由调用方现有的设备缺失兜底处理。
+        """
+        try:
+            from backend.core.legacy.Control.adb_bootstrap import choose_online_serial
+
+            active, _note = choose_online_serial(self.serial)
+            active = str(active or self.serial).strip().replace("：", ":")
+            return active or self.serial
+        except Exception as e:
+            self.logger.debug(
+                "解析当前在线串口失败（沿用 %s）: %s", self.serial, e)
+            return self.serial
+
     def _stop_core(self, core, context: str = "") -> None:
-        """关闭 socket 并终止设备端 minitouch 进程（失败只记日志，不阻断流程）。"""
+        """关闭 socket 并终止设备端 minitouch 进程（失败只记日志，不阻断流程）。
+
+        与残留清理统一使用当前在线别名：若释放时在线串口已切换到候选别名
+        （例如 ``emulator-5560 → 127.0.0.1:5561``），核心绑定的仍是旧串口，
+        不向旧串口发停止命令；设备端旧进程交给下次初始化既有 ``kill → start``
+        清理，避免用离线别名重复报错/误杀新核心。
+        """
         if core is None:
+            return
+        active_serial = self._current_online_serial()
+        if active_serial and active_serial != self.serial:
+            self.logger.info(
+                "停止 MiniTouch 服务跳过：当前在线串口为 %s，核心绑定旧串口 %s；"
+                "留待下次初始化 kill+start 清理%s",
+                active_serial, self.serial,
+                f"（{context}）" if context else "")
             return
         try:
             core.stop()
@@ -864,12 +897,13 @@ class MiniTouch(Control):
 
     def _wait_adb_device(self, timeout: float = 3.0,
                          allow_rescan: bool = False) -> bool:
-        """短等待 adb 重新发现本设备（释放/重建前的瞬态容错）。
+        """短等待 adb 重新发现本设备（仅重建/恢复路径使用）。
 
         2026-12-09 现场：一次重建失败后 cooldown 期间 gate 仍继续点击/重连，
         但设备偶发从 ``adb devices`` 消失；这里用既有 ``ensure_adb_device``
-        做短等待。控制失效恢复（10054/重建）允许重启 adb server / connect
-        候选端口；普通释放路径仍保持不主动重扫，避免影响其它配置。
+        做短等待。控制失效恢复（10054/重建）由全局 AdbSupervisor 协调，允许
+        重启 adb server / connect 候选端口；**普通释放路径不再调用本方法**，
+        避免设备已断时再次触发重扫把退出拖长或打断其它配置。
         """
         try:
             return bool(ensure_adb_device(
@@ -885,6 +919,11 @@ class MiniTouch(Control):
         整段在 ``_core_lock`` 内完成，避免与在途 ``multi_tap`` 争用同一 socket；
         抬起与 kill 之间留 ``_RELEASE_LIFT_SETTLE`` 让设备端把抬起命令执行完，
         否则 slot 会永久停在按下态。
+
+        **释放路径不做 ADB 等待/重扫/kill-server，也不执行裸 evdev 残留清理**：
+        抬起失败只复用 ``touch_residue.mark_pending_cleanup`` 挂起，交给任务边界
+        （调度器停止/启动自检、连点前后等）统一处理；避免 socket 已断后再次
+        触发 adb 重扫把退出拖长，也避免与 ``StopSequence`` 重复清理。
         """
         with self._core_lock:
             if self._released:
@@ -895,26 +934,19 @@ class MiniTouch(Control):
             core = self._mt_core
             self._mt_core = None
             lifted = self._lift_contacts_on(core)
-            if core is not None:
-                if lifted:
-                    time.sleep(_RELEASE_LIFT_SETTLE)
-                    self._stop_core(core, context="释放")
-                elif self._wait_adb_device():
-                    # socket 已断但 adb 设备恢复：仍要终止设备端进程
-                    self._stop_core(core, context="释放")
-                else:
-                    self.logger.info(
-                        "释放控制实例：设备暂不在 adb 列表，跳过设备端进程终止；"
-                        "下次启动 MiniTouch 时会重建")
+            if core is not None and lifted:
+                time.sleep(_RELEASE_LIFT_SETTLE)
+                self._stop_core(core, context="释放")
+            elif core is not None:
+                # 抬起失败/连接已断开：不等待 adb、不重扫、不尝试用旧串口发停止命令；
+                # 设备端残留进程交给下次初始化既有 kill→start，触点残留交给边界清理。
+                self.logger.info(
+                    "释放控制实例：抬起触点失败，跳过设备端进程终止与 ADB 等待；"
+                    "已挂起残留清理，交由下次任务边界处理")
         if not lifted:
-            # 抬起没成功：触点可能仍按在设备上（此后点击会同时触发多个坐标）
-            self._cleanup_stale_contacts("释放控制实例时抬起失败")
-        else:
-            # 任务结束边界：补执行重连时挂起（当时为不阻塞连点而未清理）的残留清理；
-            # 无挂起时零开销，不访问设备（v0.17.49）
-            touch_residue.flush_pending_cleanup(
+            touch_residue.mark_pending_cleanup(
                 self.serial, logger=self.logger,
-                reason="释放控制实例时补清理挂起的残留触点")
+                reason="释放控制实例时抬起失败")
         self._unregister_active()
         self.logger.info("MiniTouch 已完全释放")
         # 释放后"没人在用控制通道"：把健康状态清零，否则上一轮的失效状态

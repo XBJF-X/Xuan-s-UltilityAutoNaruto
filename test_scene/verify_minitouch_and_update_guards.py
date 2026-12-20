@@ -114,6 +114,7 @@ class MiniTouchRecoveryTest(unittest.TestCase):
         self.assertEqual(calls, [True], "主动恢复必须忽略冷却")
 
     def test_wait_adb_device_helper_exists(self):
+        # 仅重建/恢复路径仍使用；release() 已不再调用（见 verify_touch_residue_fix）
         self.assertTrue(callable(getattr(mt_module.MiniTouch, "_wait_adb_device", None)))
 
 

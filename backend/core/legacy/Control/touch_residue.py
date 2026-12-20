@@ -149,23 +149,59 @@ def parse_touch_state(dumpsys_input_output: str) -> dict:
     return state
 
 
+def _normalize_serial(serial) -> str:
+    """统一串口写法（去空白 + 全角冒号转半角），保证挂起/清理的键一致。"""
+    return str(serial or "").strip().replace("：", ":")
+
+
+def _is_device_missing_error(exc: Exception) -> bool:
+    """设备暂时不在 adb 列表/离线：清理暂缓到下次边界，不视为清理命令异常。"""
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "not found", "device offline", "offline", "no devices", "not online",
+        "device"))
+
+
+def _resolve_active_serial(serial: str) -> str:
+    """设备暂时以 ADB 候选别名在线时，复用既有 ``choose_online_serial`` 选别名。
+
+    例：原串口 ``emulator-5560`` 不在线，但重连后仅 ``127.0.0.1:5561`` 在线；
+    残留清理后续 ``getevent``/``sendevent`` 必须与在线别名一致，不能继续用旧串口。
+    不做等待、不重启 adb server；全部离线时保持原串口（由调用方挂起清理）。
+    """
+    text = _normalize_serial(serial)
+    if not text:
+        return text
+    try:
+        from backend.core.legacy.Control.adb_bootstrap import choose_online_serial
+
+        active, _note = choose_online_serial(text)
+        return _normalize_serial(active) or text
+    except Exception:
+        return text
+
+
 def detect_touch_state(serial: str, logger=None) -> dict:
     """读取设备当前触摸状态（用于残留自检；读不到时 ``available=False``）。"""
     log = logger or logging.getLogger(__name__)
     if not serial:
         return {"available": False, "active": False, "pointer_ids": [],
                 "raw_pointer_count": 0, "points": []}
+    active_serial = _normalize_serial(serial)
     try:
-        return parse_touch_state(_adb_shell(serial, "dumpsys input"))
+        return parse_touch_state(_adb_shell(active_serial, "dumpsys input"))
     except Exception as e:
+        if _is_device_missing_error(e):
+            candidate = _resolve_active_serial(active_serial)
+            if candidate and candidate != active_serial:
+                try:
+                    log.debug("触摸状态自检改用在线别名: %s → %s", active_serial, candidate)
+                    return parse_touch_state(_adb_shell(candidate, "dumpsys input"))
+                except Exception as retry_error:
+                    e = retry_error
         log.debug(f"读取触摸状态失败（忽略，继续后续流程）: {e}")
         return {"available": False, "active": False, "pointer_ids": [],
                 "raw_pointer_count": 0, "points": []}
-
-
-def _normalize_serial(serial) -> str:
-    """统一串口写法（去空白 + 全角冒号转半角），保证挂起/清理的键一致。"""
-    return str(serial or "").strip().replace("：", ":")
 
 
 def mark_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
@@ -229,7 +265,8 @@ def flush_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
 
     cleaned = clean_stale_contacts(
         serial, logger=log,
-        reason=reason or "任务边界补清理挂起的残留触点")
+        reason=reason or "任务边界补清理挂起的残留触点",
+        remark_pending=False)
     if not cleaned:
         log.warning(
             "挂起的残留触点清理未成功；若模拟器出现「一次点击触发多个坐标」的异常，"
@@ -237,46 +274,53 @@ def flush_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
     return cleaned
 
 
-def clean_stale_contacts(serial: str, logger=None, reason: str = "") -> bool:
+def clean_stale_contacts(serial: str, logger=None, reason: str = "",
+                         *, remark_pending: bool = True) -> bool:
     """抬起设备端所有 MT slot，清除残留触点（幂等）。
 
-    :param serial: 设备串口
+    边界清理只做一次被动尝试：设备不在线时直接挂起等待下次边界，**不等待、
+    不 connect 循环、不重启 adb server**（释放路径不再因 ADB 重扫被拉长）。
+    设备仅以候选别名在线（如 ``emulator-5560 → 127.0.0.1:5561``）时，复用
+    ``choose_online_serial`` 选在线别名后继续清理。
+
+    :param serial: 原配置串口（挂起标记键仍用它）
     :param logger: 可选 logger
     :param reason: 调用原因（写入日志，便于反馈定位）
+    :param remark_pending: 清理失败时是否重新挂起；``flush_pending_cleanup`` 传
+        False，避免每个任务边界反复阻塞（挂起标记已由 flush 消费，失败不重挂）。
     :return: True=至少成功清理了一个多点触摸设备
     """
     log = logger or logging.getLogger(__name__)
-    if not serial:
+    pending_serial = _normalize_serial(serial)
+    if not pending_serial:
         log.warning(f"残留触点清理跳过（串口为空）{f'：{reason}' if reason else ''}")
         return False
 
+    active_serial = pending_serial
     try:
-        output = _adb_shell(serial, "getevent -pl")
+        output = _adb_shell(active_serial, "getevent -pl")
     except Exception as e:
-        # 停止调度器时模拟器刚断连，adb 列表会短暂缺少 emulator-xxxx；
-        # 先给 adb 一个短窗口恢复再重试，仍不行则挂起清理等下一个任务边界，
-        # 不再直接向用户报 WARNING（2026-12-08 现场反馈的资源释放噪音）。
-        if "not found" in str(e) or "device" in str(e):
-            recovered = False
-            try:
-                from backend.core.legacy.Control.adb_bootstrap import ensure_adb_device
-                recovered = bool(ensure_adb_device(
-                    serial, logger=log, timeout=3.0,
-                    allow_rescan=False, allow_rescan_when_empty=True))
-            except Exception as wait_error:
-                log.debug("残留触点清理等待 adb 恢复失败: %s", wait_error)
-            if recovered:
+        if _is_device_missing_error(e):
+            candidate = _resolve_active_serial(active_serial)
+            if candidate and candidate != active_serial:
                 try:
-                    output = _adb_shell(serial, "getevent -pl")
+                    log.debug("残留触点清理改用在线别名: %s → %s",
+                              active_serial, candidate)
+                    output = _adb_shell(candidate, "getevent -pl")
+                    active_serial = candidate
                 except Exception as retry_error:
                     log.info("残留触点清理暂缓：设备重新上线但读取输入设备仍失败（%s），"
                              "将在下次任务边界重试", retry_error)
-                    mark_pending_cleanup(serial, logger=log, reason="清理时设备暂不可用")
+                    if remark_pending:
+                        mark_pending_cleanup(pending_serial, logger=log,
+                                             reason="清理时设备暂不可用")
                     return False
             else:
-                log.info("残留触点清理暂缓：adb 暂未发现设备 %s，"
-                         "将在下次任务边界重试", serial)
-                mark_pending_cleanup(serial, logger=log, reason="清理时 adb 未发现设备")
+                log.info("残留触点清理暂缓：adb 暂未发现设备 %s（含候选别名），"
+                         "将在下次任务边界重试", pending_serial)
+                if remark_pending:
+                    mark_pending_cleanup(pending_serial, logger=log,
+                                         reason="清理时 adb 未发现设备")
                 return False
         else:
             log.warning(f"残留触点清理失败：读取输入设备列表出错（{e}）")
@@ -290,7 +334,7 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "") -> bool:
     cleaned: list[str] = []
     for path, max_slot in devices:
         try:
-            _adb_shell(serial, build_clean_commands(path, max_slot))
+            _adb_shell(active_serial, build_clean_commands(path, max_slot))
             cleaned.append(path)
         except Exception as e:
             log.warning(f"残留触点清理失败：{path} 写入抬起事件出错（{e}）")
@@ -299,7 +343,7 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "") -> bool:
         return False
     # 清理成功即视为挂起诉求已满足（用户手动清理/启停自检同样覆盖）
     with _pending_lock:
-        _pending_serials.discard(_normalize_serial(serial))
+        _pending_serials.discard(pending_serial)
     log.info(
         f"已清理设备端残留触点（{reason or '无原因标记'}）: {', '.join(cleaned)}"
     )

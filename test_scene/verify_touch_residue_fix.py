@@ -28,6 +28,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,8 +92,11 @@ class TouchResidueTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self._saved_shell = touch_residue._adb_shell
+        self._saved_resolve = touch_residue._resolve_active_serial
         self._saved_pending = (set(touch_residue._pending_serials),
                                dict(touch_residue._last_pending_clean_at))
+        # 默认不访问真实 adb；别名场景用例单独覆盖 _resolve_active_serial
+        touch_residue._resolve_active_serial = lambda serial: serial
 
         def fake_shell(serial, command):
             self.calls.append((serial, command))
@@ -106,6 +110,7 @@ class TouchResidueTest(unittest.TestCase):
 
     def tearDown(self):
         touch_residue._adb_shell = self._saved_shell
+        touch_residue._resolve_active_serial = self._saved_resolve
         touch_residue._pending_serials, touch_residue._last_pending_clean_at = (
             self._saved_pending[0], self._saved_pending[1])
 
@@ -160,6 +165,62 @@ class TouchResidueTest(unittest.TestCase):
             raise RuntimeError("device not found")
         touch_residue._adb_shell = boom
         self.assertFalse(touch_residue.clean_stale_contacts("emulator-5560", logger=LOG))
+
+    def test_clean_stale_contacts_uses_online_alias_when_original_missing(self):
+        """原串口离线、候选别名在线时，后续 getevent/sendevent 必须统一用在线别名。"""
+        alias = "127.0.0.1:5561"
+
+        def fake_shell(serial, command):
+            self.calls.append((serial, command))
+            if serial != alias:
+                raise RuntimeError("device 'emulator-5560' not found")
+            if command.startswith("getevent"):
+                return GETEVENT_SAMPLE
+            return ""
+
+        touch_residue._adb_shell = fake_shell
+        touch_residue._resolve_active_serial = lambda serial: alias
+        touch_residue.mark_pending_cleanup("emulator-5560", logger=LOG)
+        self.assertTrue(touch_residue.clean_stale_contacts(
+            "emulator-5560", logger=LOG, reason="别名清理"))
+        self.assertEqual(self.calls[0][0], "emulator-5560",
+                         "应先用原串口尝试，失败后才解析在线别名")
+        self.assertIn((alias, "getevent -pl"), self.calls)
+        self.assertTrue(any(
+            serial == alias and command.startswith("sendevent")
+            for serial, command in self.calls),
+            "写 evdev 抬起事件必须使用在线别名，不能继续用旧串口")
+        self.assertFalse(touch_residue.has_pending_cleanup("emulator-5560"),
+                         "别名清理成功后应清除原串口的挂起标记")
+
+    def test_clean_stale_contacts_defers_without_online_alias(self):
+        """原串口 + 候选别名都离线：只做一次快速尝试，立即挂起，不等待/重扫。"""
+        def boom(serial, command):
+            self.calls.append((serial, command))
+            raise RuntimeError("device not found")
+
+        touch_residue._adb_shell = boom
+        touch_residue._resolve_active_serial = lambda serial: serial
+        self.assertFalse(touch_residue.clean_stale_contacts("emulator-5560", logger=LOG))
+        self.assertEqual(len(self.calls), 1,
+                         "清理边界不做 ADB 等待/重扫/循环，只尝试一次")
+        self.assertTrue(touch_residue.has_pending_cleanup("emulator-5560"),
+                        "离线时应挂起，留给下一个任务边界")
+
+    def test_detect_touch_state_uses_online_alias(self):
+        alias = "127.0.0.1:5561"
+
+        def fake_shell(serial, command):
+            self.calls.append((serial, command))
+            if serial != alias:
+                raise RuntimeError("device not found")
+            return DUMPSYS_CLEAN
+
+        touch_residue._adb_shell = fake_shell
+        touch_residue._resolve_active_serial = lambda serial: alias
+        state = touch_residue.detect_touch_state("emulator-5560", logger=LOG)
+        self.assertTrue(state["available"])
+        self.assertEqual([serial for serial, _ in self.calls], ["emulator-5560", alias])
 
     def test_ensure_no_stale_contacts_cleans_when_active(self):
         cleaned = touch_residue.ensure_no_stale_contacts("emulator-5560", logger=LOG, reason="单测")
@@ -261,12 +322,15 @@ def _make_minitouch(core=None, serial="emulator-5560", max_contacts=4):
     mt = bare_new(mt_module.MiniTouch)
     mt.logger = LOG
     mt.serial = serial
-    mt.max_contacts = max_contacts
+    # max_contacts 是只读属性（由核心初始化写入 _max_contacts），单测直接设底层字段
+    mt._max_contacts = max_contacts
     mt.max_pressure = 2
     mt._released = False
     mt._mt_core = core
     mt._core_lock = threading.RLock()
     mt._shutdown_requested = threading.Event()
+    mt._reconnect_streak = 0
+    mt._last_reconnect_at = 0.0
     return mt
 
 
@@ -280,6 +344,7 @@ class MiniTouchResidueTest(unittest.TestCase):
         mt_module._RELEASE_LIFT_SETTLE = 0.0
         self._saved_clean = touch_residue.clean_stale_contacts
         self._saved_core_cls = mt_module.MiniTouchCore
+        self._saved_online = mt_module.MiniTouch._current_online_serial
         self._saved_pending = (set(touch_residue._pending_serials),
                                dict(touch_residue._last_pending_clean_at))
         touch_residue._pending_serials.clear()
@@ -287,15 +352,18 @@ class MiniTouchResidueTest(unittest.TestCase):
         self.clean_calls = []
         self.log = []
         touch_residue.clean_stale_contacts = self._fake_clean
+        # 默认不访问真实 adb；需要验证别名切换的用例单独覆盖
+        mt_module.MiniTouch._current_online_serial = lambda self: self.serial
 
     def tearDown(self):
         mt_module._RELEASE_LIFT_SETTLE = self._saved_settle
         touch_residue.clean_stale_contacts = self._saved_clean
         mt_module.MiniTouchCore = self._saved_core_cls
+        mt_module.MiniTouch._current_online_serial = self._saved_online
         touch_residue._pending_serials, touch_residue._last_pending_clean_at = (
             self._saved_pending[0], self._saved_pending[1])
 
-    def _fake_clean(self, serial, logger=None, reason=""):
+    def _fake_clean(self, serial, logger=None, reason="", **_kwargs):
         self.clean_calls.append((serial, reason))
         return self._clean_result
 
@@ -321,12 +389,39 @@ class MiniTouchResidueTest(unittest.TestCase):
         self.assertEqual(self.clean_calls, [], "抬起成功时不应触发裸 evdev 兜底")
 
     def test_release_fallback_cleanup_when_lift_fails(self):
+        """抬起失败：不做 ADB 等待/重扫/停止，不立即清理，只挂起 pending 留给边界。"""
         core = _FakeCore(fail_lift=True, log=self.log)
         mt = _make_minitouch(core)
+        with mock.patch.object(
+                mt_module, "ensure_adb_device",
+                side_effect=AssertionError("release 不应等待/重扫 ADB")):
+            mt.release()
+        self.assertFalse(core.stopped,
+                         "抬起失败时不得继续用旧串口等待/停止，留待下次初始化处理")
+        self.assertEqual(self.clean_calls, [],
+                         "release 不再立即做裸 evdev 清理，避免与停止边界重复")
+        self.assertTrue(touch_residue.has_pending_cleanup("emulator-5560"),
+                        "抬起失败应复用既有 pending 机制挂起，交给任务边界")
+        self.assertTrue(mt._released)
+        self.assertIsNone(mt._mt_core)
+
+    def test_release_skips_stop_when_online_alias_differs(self):
+        """在线别名已切换（旧串口离线）：不向旧串口发 stop，留待下次初始化重建。"""
+        core = _FakeCore(log=self.log)
+        mt = _make_minitouch(core)
+        mt_module.MiniTouch._current_online_serial = lambda self: "127.0.0.1:5561"
         mt.release()
-        self.assertTrue(core.stopped, "即使抬起失败也必须终止设备端进程")
-        self.assertEqual(self.clean_calls,
-                         [("emulator-5560", "释放控制实例时抬起失败")])
+        self.assertFalse(core.stopped,
+                         "核心绑定旧串口时不能继续用旧别名发停止命令")
+        self.assertEqual(self.clean_calls, [])
+        self.assertTrue(mt._released)
+
+    def test_stop_core_skips_on_alias_mismatch(self):
+        core = _FakeCore(log=self.log)
+        mt = _make_minitouch(core)
+        mt_module.MiniTouch._current_online_serial = lambda self: "127.0.0.1:5561"
+        mt._stop_core(core, context="单测")
+        self.assertFalse(core.stopped)
 
     def test_release_is_idempotent(self):
         core = _FakeCore(log=self.log)
@@ -372,13 +467,11 @@ class MiniTouchResidueTest(unittest.TestCase):
         self.assertTrue(mt._reconnect())
         kinds = [(e[0], e[1]) for e in self.log]
         first_new = kinds.index(("new_core", "emulator-5560"))
-        first_stop = kinds.index(("stop", "old"))
-        self.assertTrue(all(k == "send" for k, _ in kinds[:first_stop]),
-                        "抬起旧连接（发 u/c）必须先于停旧核心")
-        self.assertLess(first_stop, first_new,
-                        "必须先停旧核心再建新核心：旧核心 stop() 会 pidof minitouch "
-                        "杀掉设备端进程，若在新核心之后调用会把新进程一起杀掉 → "
-                        "下一次点击 WinError 10053 → 每点一次重连一次")
+        self.assertTrue(all(k == "send" for k, _ in kinds[:first_new]),
+                        "抬起旧连接（发 u/c）必须先于建新核心")
+        self.assertNotIn(("stop", "old"), kinds,
+                         "旧核心只关闭 socket 不 stop：迟到 kill 会打死新核心；"
+                         "旧设备端进程交给新核心 __init__ 的 kill→start 接管")
         self.assertEqual(self.clean_calls, [])
         self.assertTrue(mt.ready, "重连后应可继续使用")
 
@@ -408,20 +501,19 @@ class MiniTouchResidueTest(unittest.TestCase):
             self.assertTrue(mt._reconnect())
         self.assertFalse(mt._mt_core.stopped,
                          "重连后当前核心必须是活的（旧实现会被旧核心的 stop() 杀掉）")
-        self.assertEqual([c.name for c in [old] + created if c.stopped],
-                         ["core0", "core1", "core2"],
-                         "只应停掉每一轮的旧核心")
+        self.assertFalse(any(c.stopped for c in [old] + created),
+                         "重连只 detach 旧核心，设备端旧进程由新核心 __init__ 的 kill→start 接管")
 
-    def test_release_flushes_pending_cleanup(self):
+    def test_release_keeps_pending_for_stop_boundary(self):
+        """释放成功也不在 release 内 flush；由 StopSequence 边界统一清理一次。"""
         core = _FakeCore(log=self.log)
         mt = _make_minitouch(core)
         touch_residue.mark_pending_cleanup("emulator-5560", logger=LOG)
         mt.release()
-        self.assertEqual(
-            self.clean_calls,
-            [("emulator-5560", "释放控制实例时补清理挂起的残留触点")],
-            "释放控制实例（任务结束边界）应补清理重连时挂起的残留")
-        self.assertFalse(touch_residue.has_pending_cleanup("emulator-5560"))
+        self.assertEqual(self.clean_calls, [],
+                         "release 不应再执行/重复清理，统一交给停止边界")
+        self.assertTrue(touch_residue.has_pending_cleanup("emulator-5560"),
+                        "挂起标记保留给 StopSequence._cleanup_stale_contacts 消费")
 
     def test_reconnect_skipped_after_release(self):
         mt = _make_minitouch(_FakeCore(log=self.log))
@@ -494,7 +586,7 @@ class ClickerResidueTest(unittest.TestCase):
                                dict(touch_residue._last_pending_clean_at))
         touch_residue._pending_serials.clear()
         touch_residue._last_pending_clean_at.clear()
-        touch_residue.clean_stale_contacts = lambda serial, logger=None, reason="": (
+        touch_residue.clean_stale_contacts = lambda serial, logger=None, reason="", **_kwargs: (
             self.clean_calls.append((serial, reason)), True)[1]
 
     def tearDown(self):
