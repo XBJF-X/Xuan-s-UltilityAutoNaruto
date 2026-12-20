@@ -10,8 +10,7 @@ from __future__ import annotations
 import json
 import os
 
-import requests
-
+from backend.runtime import http_trust
 from backend.services.update_v18.manifest import (
     ManifestError, load_manifest_from_text, public_keys_from_env,
 )
@@ -43,7 +42,7 @@ def manifest_urls() -> list[str]:
 def fetch_manifest(url: str, timeout: float = 15.0) -> str:
     if not str(url).lower().startswith("https://"):
         raise ManifestError("manifest URL 必须是 https")
-    resp = requests.get(url, timeout=timeout)
+    resp = http_trust.get(url, timeout=timeout)
     if resp.status_code != 200:
         raise ManifestError(f"manifest 请求失败 HTTP {resp.status_code}: {url}")
     try:

@@ -17,9 +17,7 @@ import stat
 import zipfile
 from pathlib import Path
 
-import requests
-
-from backend.runtime import app_paths
+from backend.runtime import app_paths, http_trust
 from backend.services.update_v18.manifest import ManifestError
 
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024
@@ -43,7 +41,7 @@ def download_file(url: str, dest: Path, expected_sha256: str = "",
     tmp = dest.with_name(dest.name + ".part")
     h = hashlib.sha256()
     total = 0
-    with requests.get(url, stream=True, timeout=timeout) as resp:
+    with http_trust.get(url, stream=True, timeout=timeout) as resp:
         if resp.status_code != 200:
             raise ManifestError(f"下载失败 HTTP {resp.status_code}: {url}")
         with open(tmp, "wb") as f:

@@ -139,6 +139,38 @@ class UpdateSecurityTest(unittest.TestCase):
         self.assertTrue(values <= allowed,
                         f"所有 requests 调用必须走 TLS 校验常量，实际: {values}")
 
+    def test_v18_update_uses_verified_http_helper(self):
+        """V18 更新下载/清单统一走 http_trust，绝不允许 verify=False。
+
+        2026-12-21 更新 SSL 失败修复：默认 certifi 校验失败时用系统信任库重试，
+        始终保持证书校验；sources/stager 不得再直接裸 requests.get。
+        """
+        import ast
+
+        from backend.runtime import http_trust
+
+        root = Path(_PROJECT_ROOT)
+        http_path = root / "backend" / "runtime" / "http_trust.py"
+        sources_path = root / "backend" / "services" / "update_v18" / "sources.py"
+        stager_path = root / "backend" / "services" / "update_v18" / "stager.py"
+        files = [http_path, sources_path, stager_path]
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if (kw.arg == "verify"
+                                and isinstance(kw.value, ast.Constant)
+                                and kw.value.value is False):
+                            self.fail(f"{path.name} 出现 verify=False，关闭 TLS 校验")
+        self.assertIs(http_trust.UPDATE_VERIFY_TLS, True)
+        for path in (sources_path, stager_path):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("requests.get", text,
+                             f"{path.name} 不得绕过 http_trust 直接用 requests.get")
+            self.assertIn("http_trust.get", text)
+
     def test_integrity_binds_to_commit(self):
         from backend.api import utils as utils_api
         # 阶段 3.4（后半）：完整性校验与「最新 SHA」查询都下沉到
