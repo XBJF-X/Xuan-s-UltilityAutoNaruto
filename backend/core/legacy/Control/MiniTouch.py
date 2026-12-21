@@ -1,3 +1,4 @@
+import select
 import socket
 import time
 import threading
@@ -944,11 +945,88 @@ class MiniTouch(Control):
             self._reconnect_streak = 0
             self._last_reconnect_at = 0.0
 
-    def probe_alive(self) -> bool:
-        """30s 健康巡检用：锁内发一条无副作用 commit，成功才视为连接存活。
+    def _report_probe_failure(self, reason: str) -> None:
+        """健康探针失败：写明确原因并上报健康总线（供 watchdog/恢复感知）。"""
+        self.logger.warning("MiniTouch 健康探测失败（串口 %s）: %s",
+                            self.serial or "未填写", reason)
+        control_health.report_fail(reason, "probe", serial=self.serial)
 
-        与重建后的 ``_verify_core_alive`` 不同，这里失败只记 DEBUG，不打印
-        “重建后存活校验失败”的误导日志；失败由 ClickEngine 统一触发重建。
+    @staticmethod
+    def _core_peer_closed(core) -> bool:
+        """检查 core 的 socket 是否已收到对端 EOF/重置（不消费待读数据）。
+
+        ``minidevice.MiniTouch.send`` 忽略 ``recv`` 返回值：对端关闭时 ``recv`` 可能
+        返回 ``b""`` 而不抛异常。这里用 select + MSG_PEEK 区分：
+        - 读就绪且 peek 为空 → 对端已关闭（EOF）；
+        - 读就绪且 peek 有数据 → 仍有数据/存活，保持原样不消费；
+        - 读不就绪 → 正常空闲连接；
+        - 无 ``client`` 属性（测试替身/异常对象）→ 无法判断，交给 send 校验。
+        """
+        client = getattr(core, "client", None)
+        if client is None:
+            return False
+        try:
+            readable, _, _ = select.select([client], [], [], 0)
+        except (OSError, ValueError):
+            return True
+        if not readable:
+            return False
+        try:
+            data = client.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+        return data == b""
+
+    def _query_minitouch_pids(self):
+        """查询设备端 minitouch PID 列表；返回 ``(pids, 原因)``，无法查询时 pids=None。"""
+        adb_obj = getattr(self, "adb", None)
+        if adb_obj is None:
+            return None, "无 adb 上下文（测试替身/离线对象）"
+        try:
+            out = adb_obj.shell("pidof minitouch") or ""
+        except Exception as e:
+            return None, f"pidof 查询失败: {e}"
+        text = str(out).strip()
+        if not text:
+            return [], ""
+        pids = [p for p in text.split() if p.isdigit()]
+        if not pids:
+            lower = text.lower()
+            if any(mark in lower for mark in (
+                    "not found", "inaccessible", "permission denied", "usage:")):
+                return None, f"pidof 命令不可用: {text[:120]}"
+            return None, f"pidof 输出无法解析: {text[:120]}"
+        return pids, ""
+
+    def _device_minitouch_probe(self, core):
+        """校验设备端 minitouch 进程存活，并与握手 PID 对齐；返回 ``(ok, 原因)``。"""
+        pids, query_error = self._query_minitouch_pids()
+        if pids is None:
+            # adb 查询失败/命令不可用属于“未知”，不能直接判死健康连接；
+            # 保留前面 socket send/EOF 的判定结果，避免 adb 瞬断误触发重建。
+            self.logger.debug("MiniTouch 健康探测跳过设备端进程校验: %s", query_error)
+            return True, ""
+        expected = str(getattr(core, "pid", "") or "").strip()
+        if not pids:
+            return False, "设备端无 minitouch 进程（pidof minitouch 为空）"
+        if len(pids) > 1:
+            return False, f"设备端存在多个 minitouch 进程: {' '.join(pids)}"
+        if expected and expected not in pids:
+            return False, (f"握手 PID {expected} 与设备端进程 {pids[0]} 不一致"
+                           "（minitouch 可能已被杀/替换）")
+        return True, ""
+
+    def probe_alive(self) -> bool:
+        """连点器会话启动/30s 巡检探针：socket + EOF + 设备端 minitouch 进程。
+
+        - ``core.send("c\\n")`` 发无副作用 commit（保持原行为，兼容测试替身）；
+        - ``_core_peer_closed`` 检测 recv 可能吞掉的 EOF/重置；
+        - ``_device_minitouch_probe`` 用 ``pidof minitouch`` 与握手 PID 校验进程存活
+          （adb 查询失败/命令不可用按未知处理，不误杀健康连接）；
+        - 失败写 WARNING（含串口与原因）并 ``control_health.report_fail``，使
+          watchdog 的 ``CONTROL_LOST`` 与既有恢复链路可见；成功清除健康失败状态。
         """
         with self._core_lock:
             if self._released or self._shutdown_requested.is_set():
@@ -956,12 +1034,26 @@ class MiniTouch(Control):
             core = self._mt_core
             if core is None:
                 return False
+            if self._core_peer_closed(core):
+                self._report_probe_failure("连接已断开（健康探测前检测到对端 EOF/重置）")
+                return False
             try:
                 core.send("c\n")
-                return True
             except Exception as e:
-                self.logger.debug("MiniTouch 健康探测失败: %s", e)
+                self._report_probe_failure(f"commit 发送失败: {e}")
                 return False
+            if self._core_peer_closed(core):
+                self._report_probe_failure("连接已断开（commit 后检测到对端 EOF/重置）")
+                return False
+            ok, reason = self._device_minitouch_probe(core)
+            if not ok:
+                self._report_probe_failure(reason)
+                return False
+            expected = str(getattr(core, "pid", "") or "").strip()
+            self.logger.debug("MiniTouch 健康探测通过（pid=%s%s）",
+                              expected or "?", f", serial={self.serial}" if self.serial else "")
+        control_health.report_ok("probe", serial=self.serial)
+        return True
 
     def _verify_core_alive(self) -> bool:
         """重建后的存活校验：发一条 commit（``c``，无副作用），能发出去才算活。"""
@@ -982,12 +1074,10 @@ class MiniTouch(Control):
         实例的同一个本地端口，旧客户端随即收到 WinError 10053 —— 现场"点两下断一次、
         重建后好两下又断"的另一种成因就是设备端残留了多份进程。
         """
-        try:
-            out = self.adb.shell("pidof minitouch") or ""
-        except Exception as e:
-            self.logger.debug("查询设备端 minitouch 进程失败: %s", e)
+        pids, query_error = self._query_minitouch_pids()
+        if pids is None:
+            self.logger.debug("查询设备端 minitouch 进程失败: %s", query_error)
             return -1
-        pids = [p for p in str(out).split() if p.strip().isdigit()]
         if len(pids) > 1:
             self.logger.warning(
                 "设备端同时存在 %d 个 minitouch 进程（%s）：旧实例会顶掉端口转发，"

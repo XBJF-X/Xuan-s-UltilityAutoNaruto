@@ -277,6 +277,10 @@ class ClickEngine:
                 self.logger.error("MiniTouch 重建后仍不可用，结束本次连点")
                 session.running = False
                 return
+            if not self._probe_control(control):
+                self.logger.error("MiniTouch 重建后健康探测仍失败，结束本次连点")
+                session.running = False
+                return
         self.logger.debug(f"MiniTouch 多点连点开始，坐标数量: {len(session.snapshot())}")
         try:
             self._click_loop(session, control)
@@ -340,6 +344,11 @@ class ClickEngine:
                     if control is None:
                         self.logger.error(
                             "MiniTouch 健康巡检重建后仍不可用，结束本次连点")
+                        session.running = False
+                        break
+                    if not self._probe_control(control):
+                        self.logger.error(
+                            "MiniTouch 健康巡检重建后健康探测仍失败，结束本次连点")
                         session.running = False
                         break
                     expected_control = control
