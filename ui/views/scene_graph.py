@@ -40,7 +40,7 @@ ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
 HINT_TEXT = ("单击选中 · 双击进入编辑器 · 右键节点菜单 · 拖拽移动/平移查看全图 · 滚轮缩放"
-             "（首屏已放大，悬停/选中点亮该节点连线；放大后显示节点名称）")
+             "（节点名称始终显示；首屏以主场景为中心；悬停/选中仅变色高亮连线）")
 
 
 def _demo_data() -> tuple[dict, list[dict]]:

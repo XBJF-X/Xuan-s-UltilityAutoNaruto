@@ -4,8 +4,9 @@
 本脚本钉住（2026-12-08 重构后）：
 * 力导向布局：参数可复现/坐标有限/按节点数缩放间距、200 节点性能上限；
 * 画布：节点/边渲染、fitView、hitTest、选中高亮、双击进编辑器、拖拽节点、
-  滚轮缩放 0.2~3、右键菜单信号、语义缩放时隐藏文字（悬停 tooltip 显示名称）、
-  抗锯齿箭头几何；
+  滚轮缩放 0.2~3、右键菜单信号、节点名称始终显示（任意缩放/拖拽均不隐藏、
+  不压缩宽度）、首屏名称可读且优先以“主场景”为视口中心、悬停/选中连线
+  仅变色不加粗、抗锯齿箭头几何；
 * 页面：单请求 GET /api/resource/graph（不探测底图）、hasBaseImage/hasSymbol 来自
   接口、未实现跳转边标红、布局缓存、新建/删除/连接/断开**本地增量更新**（不再全量
   刷新）、右键菜单、演示模式；
@@ -405,24 +406,63 @@ class SceneGraphCanvasTest(unittest.TestCase):
         canvas.set_data(nodes, edges)
         return canvas
 
-    def test_display_width_capped_when_labels_hidden(self):
+    def test_node_width_never_compressed_for_overview(self):
+        """节点名称始终显示：任何缩放都使用完整节点宽度，不再压缩长条。"""
         canvas = self._edges_for_focus()
         node = canvas.nodes()["a"]
         node["width"] = 240.0
-        canvas.view_scale = 0.3                       # 总览：文字不可见
-        self.assertLessEqual(canvas.node_display_width(node) * canvas.view_scale,
-                             35.0,
-                             "总览时节点条要有屏幕宽度上限，才能拉开视觉间距（用户反馈 3）")
-        canvas.view_scale = 1.0                       # 放大：文字可见，恢复完整宽度
-        self.assertEqual(canvas.node_display_width(node), 240.0)
+        for scale in (0.2, 0.3, 1.0):
+            canvas.view_scale = scale
+            self.assertEqual(canvas.node_display_width(node), 240.0,
+                             f"缩放 {scale} 时不应压缩节点宽度")
 
     def test_drag_fast_path_sets_and_clears_interacting(self):
         canvas = self._edges_for_focus()
         sx, sy = self._screen_of(canvas, "a")
         canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
-        self.assertTrue(canvas._interacting, "拖拽期间应走快速绘制（跳过文字/边/抗锯齿）")
+        self.assertTrue(canvas._interacting, "拖拽期间走快速绘制（边/抗锯齿精简，名称仍绘制）")
         canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
         self.assertFalse(canvas._interacting)
+
+    def test_focus_only_changes_edge_color_not_width(self):
+        """悬停/选中：关联边只变色，不加粗；非关联边线宽同样不变。"""
+        from ui.widgets.scene_graph_canvas import EDGE_COLORS, EDGE_WIDTH
+
+        canvas = self._edges_for_focus()
+        edge_ab, edge_bc = canvas.edges()
+        base_color, _base_alpha, base_width = canvas.edge_style(edge_ab)
+        self.assertEqual(base_width, EDGE_WIDTH)
+
+        canvas.set_selected("a")
+        color_ab, alpha_ab, width_ab = canvas.edge_style(edge_ab)
+        _color_bc, alpha_bc, width_bc = canvas.edge_style(edge_bc)
+        self.assertEqual(color_ab, EDGE_COLORS["selected"],
+                         "选中关联边应变为高亮色")
+        self.assertNotEqual(color_ab, base_color)
+        self.assertEqual(width_ab, EDGE_WIDTH, "选中关联边不得加粗")
+        self.assertEqual(width_bc, EDGE_WIDTH, "非关联边线宽也不得变化")
+        self.assertEqual((alpha_ab, alpha_bc), (230, 30))
+
+        # 选中目标节点时，入边同样变色、同宽
+        canvas.set_selected("b")
+        self.assertEqual(canvas.edge_style(edge_ab)[0], EDGE_COLORS["selected"])
+        self.assertEqual(canvas.edge_style(edge_bc)[0], EDGE_COLORS["selected"])
+        self.assertEqual(canvas.edge_style(edge_ab)[2], EDGE_WIDTH)
+        self.assertEqual(canvas.edge_style(edge_bc)[2], EDGE_WIDTH)
+
+        # 悬停 a：a-b 变色，b-c 保持原语义色；两者宽度都不变
+        canvas.set_selected("")
+        sx, sy = self._screen_of(canvas, "a")
+        canvas.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, sx, sy))
+        self.assertEqual(canvas.hovered_id(), "a")
+        hover_color_ab, hover_alpha_ab, hover_width_ab = canvas.edge_style(edge_ab)
+        hover_color_bc, hover_alpha_bc, hover_width_bc = canvas.edge_style(edge_bc)
+        self.assertEqual(hover_color_ab, EDGE_COLORS["selected"],
+                         "悬停关联边应变为高亮色")
+        self.assertNotEqual(hover_color_bc, EDGE_COLORS["selected"])
+        self.assertEqual(hover_width_ab, EDGE_WIDTH, "悬停关联边不得加粗")
+        self.assertEqual(hover_width_bc, EDGE_WIDTH)
+        self.assertEqual((hover_alpha_ab, hover_alpha_bc), (230, 30))
 
     def test_edge_alpha_fades_by_focus(self):
         canvas = self._edges_for_focus()
@@ -449,8 +489,10 @@ class SceneGraphCanvasTest(unittest.TestCase):
         self.assertEqual(canvas.hovered_id(), "")
 
     def test_initial_view_is_zoomed_in(self):
-        """用户确认不再要求一屏全图：首屏要比内容 fit 放大，超出部分靠平移看。"""
-        from ui.widgets.scene_graph_canvas import INITIAL_ZOOM_FACTOR, SceneGraphCanvas
+        """首屏比内容 fit 放大；大图至少达到名称可读的最小缩放。"""
+        from ui.widgets.scene_graph_canvas import (
+            INITIAL_MIN_LABEL_SCREEN_PX, INITIAL_MIN_SCALE,
+            INITIAL_ZOOM_FACTOR, LABEL_FONT_WORLD_PX, SceneGraphCanvas)
 
         canvas = SceneGraphCanvas()
         canvas.resize(900, 600)
@@ -465,20 +507,156 @@ class SceneGraphCanvasTest(unittest.TestCase):
         span_x = 1200 + 120 + 60
         span_y = 22 + 60
         base = min(900 / span_x, 600 / span_y, 1.2)
-        expected = min(1.2, base * INITIAL_ZOOM_FACTOR)
+        expected = min(1.2, max(base * INITIAL_ZOOM_FACTOR, INITIAL_MIN_SCALE))
         self.assertAlmostEqual(canvas.view_scale, expected, places=3)
         self.assertGreater(canvas.view_scale, base,
                            "首屏必须比 fit 放大，不再把整图硬塞进一屏")
+        self.assertGreaterEqual(canvas.view_scale * LABEL_FONT_WORLD_PX,
+                                INITIAL_MIN_LABEL_SCREEN_PX,
+                                "初始缩放必须让节点名称在屏幕上可读")
 
-    def test_labels_hidden_until_font_readable(self):
+    def test_initial_view_centers_on_main_scene(self):
+        """初始视口中心对准名为“主场景”的节点（而非整图包围盒中心）。"""
         from ui.widgets.scene_graph_canvas import SceneGraphCanvas
 
         canvas = SceneGraphCanvas()
-        canvas.view_scale = 0.4
-        self.assertFalse(canvas.labels_visible(),
-                         "0.4 倍时字体只有 ~5.6px，不能画糊字")
-        canvas.view_scale = 0.75
-        self.assertTrue(canvas.labels_visible())
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "other": {"id": "other", "name": "任务集会所",
+                      "x": -500.0, "y": 250.0, "width": 120.0,
+                      "height": 22.0, "edges": []},
+            "main": {"id": "main", "name": "主场景",
+                     "x": 350.0, "y": -180.0, "width": 100.0,
+                     "height": 22.0, "edges": []},
+            "third": {"id": "third", "name": "忍界指引",
+                      "x": 700.0, "y": 350.0, "width": 80.0,
+                      "height": 22.0, "edges": []},
+        }
+        canvas.set_data(nodes, [])
+        main = canvas.nodes()["main"]
+        sx = main["x"] * canvas.view_scale + canvas.view_tx
+        sy = main["y"] * canvas.view_scale + canvas.view_ty
+        self.assertAlmostEqual(sx, 450.0, places=3,
+                               msg="主场景应位于视口水平中心")
+        self.assertAlmostEqual(sy, 300.0, places=3,
+                               msg="主场景应位于视口垂直中心")
+
+    def test_initial_view_falls_back_to_content_center(self):
+        """没有“主场景”时，初始视口仍按可见内容包围盒中心定位。"""
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "任务集会所", "x": -200.0, "y": -100.0,
+                  "width": 80.0, "height": 22.0, "edges": []},
+            "b": {"id": "b", "name": "忍界指引", "x": 600.0, "y": 200.0,
+                  "width": 140.0, "height": 22.0, "edges": []},
+        }
+        canvas.set_data(nodes, [])
+        center_x = (((-200.0 - 40.0) + (600.0 + 70.0)) / 2.0)
+        center_y = (((-100.0 - 11.0) + (200.0 + 11.0)) / 2.0)
+        sx = center_x * canvas.view_scale + canvas.view_tx
+        sy = center_y * canvas.view_scale + canvas.view_ty
+        self.assertAlmostEqual(sx, 450.0, places=3)
+        self.assertAlmostEqual(sy, 300.0, places=3)
+
+    def test_initial_zoom_floor_keeps_names_readable_on_large_graph(self):
+        """大图按 fit×1.8 仍太小的时候，初始缩放由可读性下限托底。"""
+        from ui.widgets.scene_graph_canvas import (
+            INITIAL_MIN_LABEL_SCREEN_PX, INITIAL_MIN_SCALE,
+            LABEL_FONT_WORLD_PX, SceneGraphCanvas)
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(800, 480)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {"main": {"id": "main", "name": "主场景",
+                          "x": 0.0, "y": 0.0, "width": 120.0,
+                          "height": 22.0, "edges": []}}
+        for index in range(12):
+            nodes[f"n{index}"] = {
+                "id": f"n{index}", "name": f"场景节点{index}",
+                "x": -1000.0 + index * 180.0,
+                "y": -300.0 + (index % 3) * 300.0,
+                "width": 120.0, "height": 22.0, "edges": []}
+        canvas.set_data(nodes, [])
+        span_x = 1980.0 + 120.0 + 60.0
+        span_y = 600.0 + 22.0 + 60.0
+        base = min(800.0 / span_x, 480.0 / span_y, 1.2)
+        self.assertLess(base * 1.8, INITIAL_MIN_SCALE,
+                        "测试数据应触发可读性下限")
+        self.assertAlmostEqual(canvas.view_scale, INITIAL_MIN_SCALE, places=3)
+        self.assertGreaterEqual(canvas.view_scale * LABEL_FONT_WORLD_PX,
+                                INITIAL_MIN_LABEL_SCREEN_PX,
+                                "初始缩放应让名称字体达到可读像素")
+        main = canvas.nodes()["main"]
+        self.assertAlmostEqual(main["x"] * canvas.view_scale + canvas.view_tx,
+                               400.0, places=3)
+        self.assertAlmostEqual(main["y"] * canvas.view_scale + canvas.view_ty,
+                               240.0, places=3)
+
+    def test_names_are_always_drawn_at_low_zoom_and_drag(self):
+        """去除按缩放隐藏名称：低缩放/拖拽快速路径下仍调用文字绘制。"""
+        from PySide6.QtGui import QFontMetrics
+
+        class _RecordingPainter:
+            def __init__(self, font):
+                self._font = font
+                self.texts = []
+
+            def setBrush(self, _brush):
+                pass
+
+            def setPen(self, _pen):
+                pass
+
+            def drawRoundedRect(self, *_args):
+                pass
+
+            def setFont(self, font):
+                self._font = font
+
+            def fontMetrics(self):
+                return QFontMetrics(self._font)
+
+            def setClipRect(self, *_args):
+                pass
+
+            def drawText(self, _rect, _flags, text):
+                self.texts.append(text)
+
+            def setClipping(self, _flag):
+                pass
+
+        canvas = self._edges_for_focus()
+        self.assertFalse(hasattr(canvas, "labels_visible"),
+                         "旧的按缩放置灰/隐藏名称机制应已移除")
+        node = {"id": "x", "name": "主场景", "x": 0.0, "y": 0.0,
+                "width": 240.0, "height": 22.0, "hasBaseImage": True}
+        canvas.view_scale = 0.2
+        canvas._interacting = True
+        painter = _RecordingPainter(canvas._label_font)
+        canvas._draw_node(painter, node)
+        self.assertTrue(painter.texts,
+                        "低缩放/拖拽中节点名称仍必须绘制")
+        self.assertIn("主场景", painter.texts[0])
+
+        # 拖拽快速路径（_interacting=True）也必须逐节点绘制名称
+        canvas.view_scale = 0.2
+        canvas._interacting = True
+        drawn = []
+        original = canvas._draw_node
+
+        def _spy(p, node_dict):
+            drawn.append(node_dict["id"])
+            original(p, node_dict)
+
+        canvas._draw_node = _spy
+        canvas.grab()
+        self.assertEqual(set(drawn), set(canvas.nodes()),
+                         "快速绘制不能跳过任何节点的名称绘制入口")
 
     def test_hit_test(self):
         canvas = self._canvas()
@@ -890,16 +1068,6 @@ class SceneGraphSpacingTest(unittest.TestCase):
                         "节点越多斥力应越强（负值更小）")
         self.assertGreater(link_distance(200), link_distance(20))
         self.assertGreater(collide_padding(200), collide_padding(20))
-
-    def test_labels_semantic_zoom(self):
-        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
-
-        canvas = SceneGraphCanvas()
-        self.addCleanup(canvas.deleteLater)
-        canvas.view_scale = 0.2
-        self.assertFalse(canvas.labels_visible())
-        canvas.view_scale = 1.0
-        self.assertTrue(canvas.labels_visible())
 
     def test_arrow_polygon_geometry(self):
         from ui.widgets.scene_graph_canvas import SceneGraphCanvas

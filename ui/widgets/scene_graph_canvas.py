@@ -26,11 +26,15 @@ ZOOM_FACTOR = 1.15
 NODE_RADIUS = 2.0
 ARROW_SIZE = 12.0
 #: 节点名称字体在世界坐标下的像素大小（绘制时 font.setPixelSize(14)）
+#: 2026-12-21 起节点名称始终绘制（不再按缩放置灰/隐藏，也不在拖拽时跳过）
 LABEL_FONT_WORLD_PX = 14.0
-#: 名称屏幕高度小于该值时不画（原先 9 会让 ~0.4 倍时出现 6px 糊字）
-LABEL_MIN_SCREEN_PX = 10.0
-#: 初始视图放大倍数：不再要求一屏全图，首屏比 fit 放大 1.8 倍，可拖拽平移查看全图
+#: 首屏初始缩放至少让名称字体在屏幕上达到该像素大小（14×0.857≈12px）
+INITIAL_MIN_LABEL_SCREEN_PX = 12.0
+INITIAL_MIN_SCALE = INITIAL_MIN_LABEL_SCREEN_PX / LABEL_FONT_WORLD_PX
+#: 初始视图比内容 fit 放大的倍数；大图再受 INITIAL_MIN_SCALE 可读性下限托底
 INITIAL_ZOOM_FACTOR = 1.8
+#: 所有边的统一线宽：悬停/选中只变色，不加粗（太粗会加重密集感）
+EDGE_WIDTH = 1.4
 
 NODE_COLORS = {
     "normal": "#4682B4",
@@ -73,7 +77,7 @@ class SceneGraphCanvas(QWidget):
         self.view_scale = 1.0
         self.view_tx = 0.0
         self.view_ty = 0.0
-        #: 拖拽/平移期间走快速绘制（跳过文字/箭头），避免 200 节点 50ms/帧的卡顿
+        #: 拖拽/平移期间走快速绘制（精简边/箭头/抗锯齿，但节点名称始终绘制）
         self._interacting = False
         #: 筛选后可见节点（None = 全部）
         self._visible: set[str] | None = None
@@ -81,7 +85,7 @@ class SceneGraphCanvas(QWidget):
         self._adjacency: dict[str, set[str]] = {}
         #: 节点文字字体/裁剪结果缓存（缩放 1.0 时 201 个节点逐个 QFont 很贵）
         self._label_font = QFont()
-        self._label_font.setPixelSize(14)
+        self._label_font.setPixelSize(int(LABEL_FONT_WORLD_PX))
         self._label_cache: dict[tuple[str, int], str] = {}
 
     # ---------------------------------------------------------------- 数据
@@ -155,12 +159,8 @@ class SceneGraphCanvas(QWidget):
         return set(self._nodes) if self._visible is None else set(self._visible)
 
     def node_display_width(self, node: dict) -> float:
-        """节点绘制宽度：一屏总览（文字不可见）时压缩长条，让间隙更大更清晰。"""
-        width = float(node.get("width") or 60.0)
-        if self.labels_visible():
-            return width
-        cap = 30.0 / max(1e-6, self.view_scale)     # 屏幕约 30px 上限
-        return min(width, max(10.0, cap))
+        """节点绘制宽度：始终使用完整宽度，不再在总览/低缩放下压缩长条。"""
+        return float(node.get("width") or 60.0)
 
     def set_selected(self, scene_id: str) -> None:
         self._selected = (scene_id
@@ -177,10 +177,11 @@ class SceneGraphCanvas(QWidget):
                        (sy - self.view_ty) / self.view_scale)
 
     def fit_view(self, zoom_factor: float = INITIAL_ZOOM_FACTOR) -> None:
-        """初始视图：按内容 fit 后再放大 ``zoom_factor`` 倍（上限 1.2）。
+        """初始视图：内容 fit 后放大，并保证名称字体在首屏可读。
 
-        2026-12-08 用户确认不再要求"一屏全图"：首屏适当放大，节点/间距更大，
-        超出视口的节点通过拖拽平移查看；滚轮仍可继续缩放。
+        * 不再要求一屏全图，fit 后放大（上限 1.2）；
+        * 初始缩放至少达到 ``INITIAL_MIN_SCALE``（14px 字体→屏幕约 12px）；
+        * 视口中心优先对准名为「主场景」的可见节点，否则取可见内容包围盒中心。
         """
         visible = [node for scene_id, node in self._nodes.items()
                    if self.is_visible(scene_id)]
@@ -196,10 +197,18 @@ class SceneGraphCanvas(QWidget):
         scale = min(width / span_x, height / span_y, 1.2)
         if not math.isfinite(scale) or scale <= 0:
             scale = 1.0
-        # 初始放大：大图首屏不再强行塞满视口；小图仍受 1.2 上限约束
-        self.view_scale = min(1.2, scale * max(1.0, float(zoom_factor)))
-        self.view_tx = (width - (max_x + min_x) * scale) / 2.0
-        self.view_ty = (height - (max_y + min_y) * scale) / 2.0
+        zoomed = scale * max(1.0, float(zoom_factor))
+        self.view_scale = min(1.2, max(zoomed, INITIAL_MIN_SCALE))
+        main_node = next((node for node in visible
+                          if str(node.get("name") or "") == "主场景"), None)
+        if main_node is not None:
+            center_x = float(main_node["x"])
+            center_y = float(main_node["y"])
+        else:
+            center_x = (min_x + max_x) / 2.0
+            center_y = (min_y + max_y) / 2.0
+        self.view_tx = width / 2.0 - center_x * self.view_scale
+        self.view_ty = height / 2.0 - center_y * self.view_scale
         self.update()
 
     def zoom_at(self, sx: float, sy: float, factor: float) -> None:
@@ -210,11 +219,6 @@ class SceneGraphCanvas(QWidget):
         self.view_ty = sy - ((sy - self.view_ty) / self.view_scale) * new_scale
         self.view_scale = new_scale
         self.update()
-
-    def labels_visible(self, scale: float | None = None) -> bool:
-        """当前缩放下是否值得画节点名称（字体屏幕高度 <10px 时只画色块）。"""
-        value = self.view_scale if scale is None else float(scale)
-        return value * LABEL_FONT_WORLD_PX >= LABEL_MIN_SCREEN_PX
 
     def arrow_polygon(self, start: tuple[float, float],
                       end: tuple[float, float]) -> QPolygonF:
@@ -286,15 +290,13 @@ class SceneGraphCanvas(QWidget):
             for scene_id in self._order:
                 node = self._nodes.get(scene_id)
                 if node is not None and self.is_visible(scene_id):
-                    self._draw_node(painter, node, draw_text=not fast)
+                    self._draw_node(painter, node)
             painter.restore()
         finally:
             painter.end()
 
-    def _draw_node(self, painter: QPainter, node: dict,
-                   draw_text: bool = True) -> None:
+    def _draw_node(self, painter: QPainter, node: dict) -> None:
         scene_id = str(node.get("id", ""))
-        # 总览（文字不可见）压缩长条宽度，让节点之间的视觉间隙更大
         width = self.node_display_width(node)
         height = float(node.get("height") or 22.0)
         x = float(node.get("x") or 0.0) - width / 2
@@ -324,8 +326,7 @@ class SceneGraphCanvas(QWidget):
         else:
             text_color = NODE_COLORS["text"]
         painter.setPen(QPen(QColor(text_color)))
-        if not draw_text or not self.labels_visible():
-            return                          # 总览/拖拽中：只画色块，缩小渲染成本
+        # 节点名称始终绘制：不再按缩放隐藏，拖拽/平移期间也保留文字
         painter.setFont(self._label_font)
         key = (scene_id, int(width))
         text = self._label_cache.get(key)
@@ -339,6 +340,23 @@ class SceneGraphCanvas(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         painter.setClipping(False)
 
+    def edge_style(self, edge: dict) -> tuple[str, int, float]:
+        """边的显示样式：(颜色, alpha, 线宽)。
+
+        2026-12-21 用户反馈：悬停/选中时连接线只变色，不改变线宽
+        （加粗会让本来就密集的连线更拥挤）。关联边统一用高亮色，其余边保持
+        各自语义色；线宽始终为 ``EDGE_WIDTH``。
+        """
+        focus = self.focus_id()
+        incident = bool(focus) and (
+            str(edge.get("source_scene_id", "")) == focus
+            or str(edge.get("target_scene_id", "")) == focus)
+        kind = str(edge.get("kind") or "")
+        if kind not in EDGE_COLORS:
+            kind = "nav" if edge.get("implemented") else "jump"
+        color = EDGE_COLORS["selected"] if incident else EDGE_COLORS[kind]
+        return color, self.edge_alpha(edge), EDGE_WIDTH
+
     def _draw_edge(self, painter: QPainter, source: dict, target: dict,
                    edge: dict, fast: bool = False) -> None:
         start = _intersect_rect(source, source["x"], source["y"],
@@ -349,22 +367,11 @@ class SceneGraphCanvas(QWidget):
                               half_w=self.node_display_width(target) / 2)
         if start is None or end is None:
             return
-        selected = (bool(self._selected)
-                    and str(edge.get("source_scene_id", "")) == self._selected)
-        kind = str(edge.get("kind") or "")
-        if kind not in EDGE_COLORS:
-            kind = "nav" if edge.get("implemented") else "jump"
-        if selected:
-            color = EDGE_COLORS["selected"]
-        else:
-            color = EDGE_COLORS[kind]
+        color, alpha, width = self.edge_style(edge)
         edge_color = QColor(color)
-        # 分级淡显：无焦点总览≈55；悬停/选中时关联边 230、其余 30
-        alpha = self.edge_alpha(edge)
         edge_color.setAlpha(alpha)
-        focused = bool(self.focus_id()) and alpha >= 200
-        width = 2.4 if focused else (2.6 if selected else 1.4)
         pen = QPen(edge_color, width)
+        kind = str(edge.get("kind") or "")
         if kind == "learned":
             pen.setStyle(Qt.PenStyle.DashLine)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -373,6 +380,7 @@ class SceneGraphCanvas(QWidget):
         painter.drawLine(QPointF(*start), QPointF(*end))
         # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示；
         # 拖拽/平移期间跳过箭头，减少每帧绘制成本
+        focused = bool(self.focus_id()) and alpha >= 200
         if not fast and (self.view_scale >= 0.5 or focused):
             arrow_color = QColor(color)
             arrow_color.setAlpha(alpha)
@@ -503,4 +511,6 @@ def _intersect_rect(node: dict, cx1: float, cy1: float,
 
 __all__ = ["SceneGraphCanvas", "NODE_COLORS", "EDGE_COLORS",
            "MIN_SCALE", "MAX_SCALE", "ZOOM_FACTOR", "ARROW_SIZE",
-           "LABEL_FONT_WORLD_PX", "LABEL_MIN_SCREEN_PX", "INITIAL_ZOOM_FACTOR"]
+           "EDGE_WIDTH", "LABEL_FONT_WORLD_PX",
+           "INITIAL_MIN_LABEL_SCREEN_PX", "INITIAL_MIN_SCALE",
+           "INITIAL_ZOOM_FACTOR"]
