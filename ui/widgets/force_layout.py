@@ -7,13 +7,16 @@
 * 居中；约 **70 tick** 收敛（alpha 从 1 衰减到 0.02）。
 
 2026-12-21 用户反馈“节点再分散一些”后的调整（保持“每条边统一目标长度”语义）：
-* 弹簧强度 ``0.4 → 0.6``：位置松弛把节点推开后，较强弹簧把边拉回统一目标长度；
+* 弹簧强度 ``0.4 → 0.6 → 0.66``：位置松弛把节点推开后，较强弹簧把边拉回统一目标；
 * 每 tick 除碰撞斥力外再做 **2 次位置松弛**（``COLLISION_RELAX_PASSES``）：直接
   按碰撞圆拆开仍重叠的节点，使中心与 hub 邻域真正分散，而非只靠 alpha 衰减的力；
-* 软碰撞 padding 调为 ``8 + min(12, 节点数×0.08)``（200 节点约 20）；实际最小间距
-  由位置松弛按同一碰撞半径（含 hub 留白）保证。
+* 软碰撞 padding 两轮提高：``12+min(16,count×0.08) → 8+min(12,...) → 36+min(28,...)``
+  （200 节点约 52）；实际最小间距由位置松弛按同一碰撞半径（含 hub 留白）保证；
+* 连线目标距离两轮提高：``280 → 392``（200 节点约 550，仍**所有边统一**），斥力
+  基准 ``-800 → -1120``（200 节点约 -1400），迭代 ``70 → 85``：在首屏字号可读
+  （12px）不变的前提下进一步拉开节点，首屏可见节点/边更少、留白更大，可平移看全图。
 
-实现说明：Qt 侧不引入 d3；这里用 numpy 做向量化力导向（200 节点 70 tick 亚秒级），
+实现说明：Qt 侧不引入 d3；这里用 numpy 做向量化力导向（200 节点 85 tick 亚秒级），
 输出节点 ``x/y`` 后由 ``SceneGraphCanvas`` 负责渲染（fitView 在画布侧做）。
 """
 from __future__ import annotations
@@ -26,15 +29,15 @@ try:
 except Exception:                                   # pragma: no cover - 理论不进入
     np = None
 
-DEFAULT_ITERATIONS = 70
+DEFAULT_ITERATIONS = 85
 DEFAULT_SEED = 42
-CHARGE = -800.0
-LINK_DISTANCE = 280.0
-#: 旧前端基准 0.4；位置松弛会推开节点，稍强弹簧把边长拉回统一目标附近
-LINK_STRENGTH = 0.6
+CHARGE = -1120.0
+LINK_DISTANCE = 392.0
+#: 旧前端基准 0.4；位置松弛会推开节点，较强弹簧把边长拉回统一目标附近
+LINK_STRENGTH = 0.66
 CENTER_STRENGTH = 0.01
 VELOCITY_DECAY = 0.4
-COLLIDE_PADDING = 8.0
+COLLIDE_PADDING = 36.0
 #: 每 tick 的碰撞位置松弛次数（把仍重叠的碰撞圆直接拆开，保证节点真正分散）
 COLLISION_RELAX_PASSES = 2
 #: 高出入度节点：碰撞半径额外留白 = min(MAX, 度数 × FACTOR)
@@ -45,26 +48,26 @@ HUB_COLLIDE_MAX = 36.0
 
 
 def charge_strength(count: int) -> float:
-    """斥力：以旧前端 d3-force 的 -800 为基准，200 节点时温和放大到约 -1000。
+    """斥力强度：200 节点时约 -1400（旧前端 -800 基准上随节点数放大）。
 
-    之前按 ``count/80`` 放大到 -2400 会让弹簧被拉得很长、边长差异变大；
-    用户 2026-12-08 反馈"边应该差不多长"，这里回到接近原版的量级。
+    2026-12-21 第二轮“仍不够分散”后由 -1000 提高到约 -1400；弹簧目标仍统一，
+    不让单条边按度数变长（2026-12-08 用户反馈过“长射线”）。
     """
     return CHARGE * min(1.5, max(1.0, count / 160.0))
 
 
 def link_distance(count: int) -> float:
-    """节点越多连线越长（适度，不改变一屏全图的观感基准）。"""
+    """所有边统一目标长度（随节点数适度放大；2026-12-21 第二轮再分散到约 550）。"""
     return LINK_DISTANCE * (1.0 + min(0.6, count / 500.0))
 
 
 def collide_padding(count: int) -> float:
-    """软碰撞 padding：8 + min(12, count×0.08)（200 节点约 20）。
+    """软碰撞 padding：36 + min(28, count×0.08)（200 节点约 52）。
 
-    实际最小间距由每 tick 的位置松弛按同一半径（含 hub 留白）保证，不靠加大
-    软斥力硬撑；因此中心不再靠 alpha 衰减后的残余碰撞力维持，间距更稳定。
+    配合每 tick 的位置松弛按同一半径（含 hub 留白）保证最小间距；2026-12-21
+    第二轮“仍不够分散”后由 20 提高到约 52，节点间距相对名称宽度明显拉开。
     """
-    return COLLIDE_PADDING + min(12.0, count * 0.08)
+    return COLLIDE_PADDING + min(28.0, count * 0.08)
 
 
 def hub_collide_padding(degree: int) -> float:

@@ -35,6 +35,13 @@ INITIAL_MIN_SCALE = INITIAL_MIN_LABEL_SCREEN_PX / LABEL_FONT_WORLD_PX
 INITIAL_ZOOM_FACTOR = 1.8
 #: 所有边的统一线宽：悬停/选中只变色，不加粗（太粗会加重密集感）
 EDGE_WIDTH = 1.4
+#: 无焦点时的边透明度（2026-12-21 用户反馈“未选中状态线太浅”，由 55/85/120 提高）
+EDGE_ALPHA_LOW_ZOOM = 130
+EDGE_ALPHA_MID_ZOOM = 190
+EDGE_ALPHA_HIGH_ZOOM = 220
+#: 悬停/选中时：关联边高亮、其余边保留可见但压暗（原 30 提高到 100）
+EDGE_ALPHA_FOCUSED = 240
+EDGE_ALPHA_DIMMED = 100
 
 NODE_COLORS = {
     "normal": "#4682B4",
@@ -126,21 +133,22 @@ class SceneGraphCanvas(QWidget):
         return self._selected or self._hovered
 
     def edge_alpha(self, edge: dict, focus: str | None = None) -> int:
-        """边的透明度：无焦点总览淡显；有焦点时关联边醒目、其余进一步压暗。
+        """边的透明度：无焦点保持清晰可见；有焦点时关联边高亮、其余仍可见。
 
-        2026-12-08 用户反馈"中心线条密集没法看"：一屏 200 节点时不再平均用力，
-        悬停/选中哪个节点就只把它的连线点亮，其余降到接近背景色。
+        2026-12-08 用户反馈"中心线条密集没法看"：按焦点区分主次；
+        2026-12-21 用户反馈"未选中状态下的线颜色太浅，看得费劲"：提高默认
+        透明度（MID 档 85→190）与非关联边透明度（30→100），不再淡到难看清。
         """
         current = self.focus_id() if focus is None else str(focus or "")
         if not current:
             if self.view_scale < 0.5:
-                return 55
+                return EDGE_ALPHA_LOW_ZOOM
             if self.view_scale < 1.0:
-                return 85          # 首屏放大到 ~0.5 时边稍微可见，但不至于糊成一团
-            return 120
+                return EDGE_ALPHA_MID_ZOOM
+            return EDGE_ALPHA_HIGH_ZOOM
         incident = (str(edge.get("source_scene_id", "")) == current
                     or str(edge.get("target_scene_id", "")) == current)
-        return 230 if incident else 30
+        return EDGE_ALPHA_FOCUSED if incident else EDGE_ALPHA_DIMMED
 
     def set_filter(self, visible_ids: set[str] | None) -> None:
         """设置可见节点筛选（None=全部）；隐藏节点不画、不可点，fit 只适配可见。"""
@@ -511,6 +519,8 @@ def _intersect_rect(node: dict, cx1: float, cy1: float,
 
 __all__ = ["SceneGraphCanvas", "NODE_COLORS", "EDGE_COLORS",
            "MIN_SCALE", "MAX_SCALE", "ZOOM_FACTOR", "ARROW_SIZE",
-           "EDGE_WIDTH", "LABEL_FONT_WORLD_PX",
+           "EDGE_WIDTH", "EDGE_ALPHA_LOW_ZOOM", "EDGE_ALPHA_MID_ZOOM",
+           "EDGE_ALPHA_HIGH_ZOOM", "EDGE_ALPHA_FOCUSED", "EDGE_ALPHA_DIMMED",
+           "LABEL_FONT_WORLD_PX",
            "INITIAL_MIN_LABEL_SCREEN_PX", "INITIAL_MIN_SCALE",
            "INITIAL_ZOOM_FACTOR"]

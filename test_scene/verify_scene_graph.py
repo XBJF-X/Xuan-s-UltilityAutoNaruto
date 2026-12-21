@@ -312,8 +312,8 @@ class ForceLayoutTest(unittest.TestCase):
         median_nn = nearest[len(nearest) // 2]
         widths = sorted(float(node["width"]) for node in nodes.values())
         median_w = widths[len(widths) // 2]
-        self.assertGreater(median_nn, 1.05 * median_w,
-                           "节点间距应明显大于节点宽度，避免整体挤在一起")
+        self.assertGreater(median_nn, 1.35 * median_w,
+                           "节点间距应明显大于节点宽度（2026-12-21 第二轮再分散后约 1.5×），避免整体挤在一起")
 
     def test_pure_python_layout_keeps_dispersion_and_determinism(self):
         """numpy 不可用时的纯 Python 兜底也要走碰撞位置松弛，结果确定。"""
@@ -426,7 +426,8 @@ class SceneGraphCanvasTest(unittest.TestCase):
 
     def test_focus_only_changes_edge_color_not_width(self):
         """悬停/选中：关联边只变色，不加粗；非关联边线宽同样不变。"""
-        from ui.widgets.scene_graph_canvas import EDGE_COLORS, EDGE_WIDTH
+        from ui.widgets.scene_graph_canvas import (
+            EDGE_ALPHA_DIMMED, EDGE_ALPHA_FOCUSED, EDGE_COLORS, EDGE_WIDTH)
 
         canvas = self._edges_for_focus()
         edge_ab, edge_bc = canvas.edges()
@@ -441,7 +442,8 @@ class SceneGraphCanvasTest(unittest.TestCase):
         self.assertNotEqual(color_ab, base_color)
         self.assertEqual(width_ab, EDGE_WIDTH, "选中关联边不得加粗")
         self.assertEqual(width_bc, EDGE_WIDTH, "非关联边线宽也不得变化")
-        self.assertEqual((alpha_ab, alpha_bc), (230, 30))
+        self.assertEqual((alpha_ab, alpha_bc),
+                         (EDGE_ALPHA_FOCUSED, EDGE_ALPHA_DIMMED))
 
         # 选中目标节点时，入边同样变色、同宽
         canvas.set_selected("b")
@@ -462,20 +464,31 @@ class SceneGraphCanvasTest(unittest.TestCase):
         self.assertNotEqual(hover_color_bc, EDGE_COLORS["selected"])
         self.assertEqual(hover_width_ab, EDGE_WIDTH, "悬停关联边不得加粗")
         self.assertEqual(hover_width_bc, EDGE_WIDTH)
-        self.assertEqual((hover_alpha_ab, hover_alpha_bc), (230, 30))
+        self.assertEqual((hover_alpha_ab, hover_alpha_bc),
+                         (EDGE_ALPHA_FOCUSED, EDGE_ALPHA_DIMMED))
 
     def test_edge_alpha_fades_by_focus(self):
+        from ui.widgets.scene_graph_canvas import (
+            EDGE_ALPHA_DIMMED, EDGE_ALPHA_FOCUSED, EDGE_ALPHA_HIGH_ZOOM,
+            EDGE_ALPHA_LOW_ZOOM, EDGE_ALPHA_MID_ZOOM)
+
         canvas = self._edges_for_focus()
         edge_ab, edge_bc = canvas.edges()
         canvas.view_scale = 0.3
-        self.assertEqual(canvas.edge_alpha(edge_ab), 55,
-                         "总览（无焦点）普通边应淡显")
+        self.assertEqual(canvas.edge_alpha(edge_ab), EDGE_ALPHA_LOW_ZOOM,
+                         "总览（无焦点）普通边应按低缩放档可见")
+        canvas.view_scale = 0.857
+        self.assertEqual(canvas.edge_alpha(edge_ab), EDGE_ALPHA_MID_ZOOM,
+                         "首屏无选中状态应使用中缩放档")
+        self.assertGreaterEqual(canvas.edge_alpha(edge_ab), 180,
+                                "未选中状态连线不能太浅（用户反馈看得费劲）")
         canvas.view_scale = 1.0
-        self.assertEqual(canvas.edge_alpha(edge_ab), 120)
+        self.assertEqual(canvas.edge_alpha(edge_ab), EDGE_ALPHA_HIGH_ZOOM)
         canvas.set_selected("a")
-        self.assertEqual(canvas.edge_alpha(edge_ab), 230)
-        self.assertEqual(canvas.edge_alpha(edge_bc), 30,
-                         "非关联边应进一步压暗，减少中心毛线团")
+        self.assertEqual(canvas.edge_alpha(edge_ab), EDGE_ALPHA_FOCUSED)
+        self.assertEqual(canvas.edge_alpha(edge_bc), EDGE_ALPHA_DIMMED,
+                         "非关联边压暗但仍保持清晰可见，不再降到接近背景")
+        self.assertGreaterEqual(canvas.edge_alpha(edge_bc), 80)
 
     def test_hover_sets_focus_without_tooltip(self):
         canvas = self._edges_for_focus()
