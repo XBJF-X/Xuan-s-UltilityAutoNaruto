@@ -18,16 +18,20 @@ import time
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
-    QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QMessageBox, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
-from ui.resources.theme import px
-from ui.widgets.common import icon_button, set_prop, toolbar_button
+from ui.resources.theme import COLORS, px
+from ui.widgets.common import compact_button, icon_button, set_prop, toolbar_button
 from ui.widgets.controls import NoWheelComboBox, make_dense
 from ui.widgets.force_layout import node_height, node_width, run_force_layout
 from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+from ui.widgets.scene_graph_views import (
+    CLUSTER_GROUP_PREFIX, FOCUS_GROUP_PREFIX, build_cluster_view,
+    build_focus_view, find_scene_id, neighbor_stats, scene_category, shortest_path,
+)
 from ui.views.demo_data import demo_resource_edges, demo_resource_payload
 
 LOG = logging.getLogger("SceneGraph")
@@ -39,8 +43,10 @@ ROUTE_FULL = "/api/resource/full"
 ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
-HINT_TEXT = ("单击选中 · 双击进入编辑器 · 右键节点菜单 · 拖拽移动/平移查看全图 · 滚轮缩放"
-             "（节点名称始终显示；首屏以主场景为中心；悬停/选中仅变色高亮连线）")
+HINT_TEXT = ("焦点导航：单击邻居重定中心 · 点击分组节点展开/汇总 · 双击进编辑器 · 右键菜单 · "
+             "可切换「分组总览 / 全局总览」；搜索框定位、最短路高亮")
+
+VIEW_MODES = (("焦点导航", "focus"), ("分组总览", "clusters"), ("全局总览", "global"))
 
 
 def _demo_data() -> tuple[dict, list[dict]]:
@@ -103,6 +109,18 @@ class SceneGraphPage(QWidget):
         #: 节点筛选：combo 数据值 + 名称搜索（空=不过滤）
         self._filter_mode = "all"
         self._filter_text = ""
+        #: 视图：focus=主场景焦点导航（默认），clusters=业务分类聚合，global=原力导向全图
+        self._view_mode = "focus"
+        self._focus_id = ""
+        self._focus_history: list[str] = []
+        #: None=默认展开策略（出向/双向展开，入向折叠）；集合=显式展开的 sector:category
+        self._focus_expanded: set[str] | None = None
+        self._cluster_expanded: set[str] = set()
+        self._detail_scene_id = ""
+        self._path_node_ids: list[str] = []
+        self._path_edge_keys: set[tuple[str, str]] = set()
+        self._focus_view: dict | None = None
+        self._cluster_view: dict | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(10), px(16), px(8))
@@ -160,12 +178,66 @@ class SceneGraphPage(QWidget):
         top.addWidget(self.refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(top)
 
-        # ---- 画布 ----
+        # ---- 视图切换 + 焦点导航行 ----
+        nav = QHBoxLayout()
+        nav.setSpacing(px(6))
+        self.view_box = NoWheelComboBox()
+        for label, value in VIEW_MODES:
+            self.view_box.addItem(label, value)
+        self.view_box.setFixedWidth(px(104))
+        self.view_box.setToolTip("切换视图：焦点导航（默认）/ 分组总览 / 全局总览")
+        make_dense(self.view_box)
+        self.view_box.currentIndexChanged.connect(self._on_view_changed)
+        nav.addWidget(self.view_box, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.home_btn = compact_button("回到主场景")
+        self.home_btn.setToolTip("回到「主场景」焦点导航（清空面包屑路径）")
+        self.home_btn.clicked.connect(self._go_home)
+        nav.addWidget(self.home_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.fold_btn = compact_button("折叠分组")
+        self.fold_btn.setToolTip("折叠焦点视图的全部邻居分组（点击分组节点可再次展开）")
+        self.fold_btn.clicked.connect(self._fold_focus_groups)
+        nav.addWidget(self.fold_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.breadcrumb_label = QLabel("主场景")
+        self.breadcrumb_label.setProperty("role", "secondary")
+        self.breadcrumb_label.setMinimumWidth(0)
+        self.breadcrumb_label.setSizePolicy(
+            self.breadcrumb_label.sizePolicy().Policy.Ignored,
+            self.breadcrumb_label.sizePolicy().Policy.Preferred)
+        nav.addWidget(self.breadcrumb_label, 1)
+        self.locate_edit = QLineEdit()
+        self.locate_edit.setPlaceholderText("定位场景名…")
+        self.locate_edit.setClearButtonEnabled(True)
+        self.locate_edit.setFixedWidth(px(124))
+        self.locate_edit.setFixedHeight(px(26))
+        make_dense(self.locate_edit)
+        self.locate_edit.returnPressed.connect(self._on_locate_requested)
+        nav.addWidget(self.locate_edit, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.locate_btn = compact_button("定位")
+        self.locate_btn.setToolTip("按名称定位场景（忽略大小写；焦点视图会以它为中心）")
+        self.locate_btn.clicked.connect(self._on_locate_requested)
+        nav.addWidget(self.locate_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.path_btn = compact_button("最短路")
+        self.path_btn.setToolTip("从当前焦点（全局视图为选中节点，否则主场景）到定位框场景的最短有向路径")
+        self.path_btn.clicked.connect(self._on_path_requested)
+        nav.addWidget(self.path_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.clear_path_btn = compact_button("清除高亮")
+        self.clear_path_btn.setToolTip("清除最短路径橙色高亮")
+        self.clear_path_btn.clicked.connect(self._on_clear_path)
+        nav.addWidget(self.clear_path_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(nav)
+
+        # ---- 画布 + 右侧连接明细面板 ----
+        body = QHBoxLayout()
+        body.setSpacing(px(8))
         self.canvas = SceneGraphCanvas()
         self.canvas.node_selected.connect(self._on_node_selected)
+        self.canvas.node_clicked.connect(self._on_node_clicked)
         self.canvas.open_editor_requested.connect(self._on_open_editor)
         self.canvas.context_menu_requested.connect(self._on_context_menu)
-        root.addWidget(self.canvas, 1)
+        body.addWidget(self.canvas, 1)
+        self.detail_panel = self._build_detail_panel()
+        body.addWidget(self.detail_panel, 0)
+        root.addLayout(body, 1)
 
         # ---- 底部提示 ----
         footer = QHBoxLayout()
@@ -183,6 +255,8 @@ class SceneGraphPage(QWidget):
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
             self._http.failed.connect(self._on_failed)
+        self._sync_nav_controls()
+        self._update_detail_panel()
 
     # ---------------------------------------------------------------- HTTP
     def attach_http(self, http: HttpClient | None) -> None:
@@ -205,6 +279,7 @@ class SceneGraphPage(QWidget):
             self.learned_btn.setEnabled(False)
             self._transitions = set()       # 演示：边全部视为已实现
             self._layout_cache = None
+            self._reset_view_state_for_new_data()
             self._render(force_layout=True)
             self.status_label.setText(f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
             set_prop(self.status_label, "tag", "success")
@@ -300,6 +375,7 @@ class SceneGraphPage(QWidget):
         self.learned_btn.setEnabled(bool(self._learned_edges))
         self._loading = False
         self.refresh_btn.setEnabled(True)
+        self._reset_view_state_for_new_data()
         self._render(force_layout=False)
         self.hint.setText("场景图已加载（拖拽/缩放/右键菜单可用）")
 
@@ -356,25 +432,123 @@ class SceneGraphPage(QWidget):
         return (f"导航 {counts['nav']} / 跳转 {counts['jump']} / "
                 f"学习 {counts['learned']}")
 
-    def _render(self, force_layout: bool = False) -> None:
-        """重建节点边索引 → 布局（或缓存）→ 交给画布。"""
-        self._rebuild_node_edges()
-        self._ensure_layout(force=force_layout)
-        self.canvas.set_data(self._nodes, self._edges)
-        self.status_label.setText(
-            f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边"
-            f"（{self._edge_counts_text()}）")
-        set_prop(self.status_label, "tag", "success")
-        self._apply_filter()
+    # ---------------------------------------------------------------- 右侧连接明细
+    def _build_detail_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        panel.setFixedWidth(px(276))
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(px(12), px(10), px(12), px(10))
+        layout.setSpacing(px(6))
+        title = QLabel("连接明细")
+        title.setProperty("role", "panel_title")
+        layout.addWidget(title)
+        self.detail_name = QLabel("未选中节点")
+        self.detail_name.setProperty("role", "section")
+        self.detail_name.setWordWrap(True)
+        layout.addWidget(self.detail_name)
+        self.detail_stats = QLabel("点击场景节点查看直连、双向与两跳统计")
+        self.detail_stats.setProperty("role", "tertiary")
+        self.detail_stats.setWordWrap(True)
+        self.detail_stats.setToolTip(
+            "直连=直接相连的唯一场景（去+回）；双向=两边互相可达；"
+            "两跳可达=沿出边恰好两步到达（不含直达邻居与自身）")
+        layout.addWidget(self.detail_stats)
+        self.detail_out_title = QLabel("可从这里前往（0）")
+        self.detail_out_title.setProperty("role", "section")
+        layout.addWidget(self.detail_out_title)
+        self.detail_out_list = self._make_detail_list()
+        layout.addWidget(self.detail_out_list, 1)
+        self.detail_in_title = QLabel("可直接来到这里（0）")
+        self.detail_in_title.setProperty("role", "section")
+        layout.addWidget(self.detail_in_title)
+        self.detail_in_list = self._make_detail_list()
+        layout.addWidget(self.detail_in_list, 1)
+        return panel
 
-    # ---------------------------------------------------------------- 筛选
-    def _on_filter_changed(self, *_args) -> None:
-        self._filter_mode = str(self.filter_box.currentData() or "all")
-        self._filter_text = self.search_edit.text().strip().lower()
-        self._apply_filter()
+    def _make_detail_list(self) -> QListWidget:
+        widget = QListWidget()
+        widget.setFrameShape(QFrame.Shape.NoFrame)
+        widget.setStyleSheet(
+            "QListWidget { background: transparent; border: none; outline: 0; }"
+            "QListWidget::item { padding: 2px 4px; }"
+            f"QListWidget::item:selected {{ background: {COLORS['primary_bg']}; "
+            f"color: {COLORS['text']}; }}"
+            f"QListWidget::item:hover {{ background: {COLORS['surface_alt']}; }}")
+        widget.setMinimumHeight(px(68))
+        widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        widget.setWordWrap(True)
+        widget.setToolTip("点击邻居：焦点视图重定中心；全局/分组视图选中并定位")
+        widget.itemClicked.connect(self._on_detail_item_clicked)
+        return widget
 
-    def _apply_filter(self) -> None:
-        """按分类 + 名称搜索计算可见节点，交给画布过滤（不重排布局）。"""
+    @staticmethod
+    def _add_empty_detail_item(widget: QListWidget) -> None:
+        item = QListWidgetItem("（无）")
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        widget.addItem(item)
+
+    def _fill_detail_list(self, widget: QListWidget, ids: list[str],
+                          mutual: set[str]) -> None:
+        widget.clear()
+        for scene_id in ids:
+            name = self._scene_name(scene_id)
+            label = f"↔ {name}" if scene_id in mutual else name
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, scene_id)
+            item.setToolTip(f"点击定位场景「{name}」")
+            widget.addItem(item)
+        if not ids:
+            self._add_empty_detail_item(widget)
+
+    def _update_detail_panel(self, scene_id: str | None = None) -> None:
+        """刷新右侧连接明细：入/出邻居列表 + 直连/双向/两跳统计。"""
+        candidate = self._detail_scene_id if scene_id is None else str(scene_id or "")
+        if candidate not in self._nodes:
+            candidate = self._focus_id if (
+                self._view_mode == "focus" and self._focus_id in self._nodes) else ""
+        self._detail_scene_id = candidate
+        if not candidate:
+            self.detail_name.setText("未选中节点")
+            self.detail_stats.setText("点击场景节点查看直连、双向与两跳统计")
+            self.detail_out_title.setText("可从这里前往（0）")
+            self.detail_in_title.setText("可直接来到这里（0）")
+            for widget in (self.detail_out_list, self.detail_in_list):
+                widget.clear()
+                self._add_empty_detail_item(widget)
+            return
+        stats = neighbor_stats(self._nodes, self._edges, candidate)
+        name = self._scene_name(candidate)
+        self.detail_name.setText(name)
+        self.detail_name.setToolTip(name)
+        self.detail_stats.setText(
+            f"直连 {stats['direct_count']} · 双向 {stats['mutual_count']} · "
+            f"两跳可达 {stats['two_hop_count']}")
+        self.detail_out_title.setText(f"可从这里前往（{stats['out_count']}）")
+        self.detail_in_title.setText(f"可直接来到这里（{stats['in_count']}）")
+        mutual = set(stats["mutual_ids"])
+        self._fill_detail_list(self.detail_out_list, stats["out_ids"], mutual)
+        self._fill_detail_list(self.detail_in_list, stats["in_ids"], mutual)
+
+    def _on_detail_item_clicked(self, item: QListWidgetItem | None) -> None:
+        if item is None:
+            return
+        scene_id = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if scene_id in self._nodes:
+            self._navigate_to_scene(scene_id)
+
+    # ---------------------------------------------------------------- 视图/导航
+    def _default_focus_id(self) -> str:
+        for scene_id, node in self._nodes.items():
+            if str(node.get("name") or "") == "主场景":
+                return scene_id
+        return next(iter(self._nodes), "")
+
+    def _filter_active(self) -> bool:
+        return (self._filter_mode or "all") != "all" or bool(self._filter_text)
+
+    def _visible_scene_ids(self) -> set[str]:
+        """按分类下拉 + 名称搜索计算可见的规范场景 id。"""
         mode = self._filter_mode or "all"
         keyword = self._filter_text
         neighbors: set[str] = set()
@@ -397,22 +571,457 @@ class SceneGraphPage(QWidget):
             if mode == "isolated" and scene_id in neighbors:
                 continue
             visible.add(scene_id)
-        active = mode != "all" or bool(keyword)
-        self.canvas.set_filter(visible if active else None)
-        if active:
-            self.hint.setText(f"筛选：显示 {len(visible)}/{len(self._nodes)} 个场景")
+        return visible
+
+    def _reset_filters(self) -> None:
+        """定位/路径目标被筛选隐藏时恢复“全部场景”（不触发额外重绘）。"""
+        self._filter_mode = "all"
+        self._filter_text = ""
+        index = self.filter_box.findData("all")
+        self.filter_box.blockSignals(True)
+        if index >= 0:
+            self.filter_box.setCurrentIndex(index)
+        self.filter_box.blockSignals(False)
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+
+    def _ensure_focus_state(self) -> None:
+        if not self._nodes:
+            self._focus_id = ""
+            self._focus_history = []
+            return
+        if self._focus_id not in self._nodes:
+            self._focus_id = self._default_focus_id()
+            self._focus_history = [self._focus_id] if self._focus_id else []
+            self._focus_expanded = None
+        self._focus_history = [sid for sid in self._focus_history
+                               if sid in self._nodes]
+        if not self._focus_history or self._focus_history[-1] != self._focus_id:
+            if self._focus_id in self._focus_history:
+                latest = len(self._focus_history) - 1 - self._focus_history[::-1].index(self._focus_id)
+                self._focus_history = self._focus_history[:latest + 1]
+            else:
+                self._focus_history.append(self._focus_id)
+
+    def _clear_path(self) -> None:
+        self._path_node_ids = []
+        self._path_edge_keys = set()
+        if hasattr(self, "canvas"):
+            self.canvas.set_path_highlight((), ())
+
+    def _apply_path_highlight(self) -> None:
+        if not self._path_node_ids:
+            self.canvas.set_path_highlight((), ())
+            return
+        present = set(self.canvas.nodes().keys())
+        nodes = [sid for sid in self._path_node_ids if sid in present]
+        edges = {(src, dst) for src, dst in self._path_edge_keys
+                 if src in present and dst in present}
+        self.canvas.set_path_highlight(nodes, edges)
+
+    def _reset_view_state_for_new_data(self) -> None:
+        self._focus_id = ""
+        self._focus_history = []
+        self._focus_expanded = None
+        self._cluster_expanded = set()
+        self._detail_scene_id = ""
+        self._selected_id = ""
+        self._clear_path()
+
+    def _render_current_view(self, force_layout: bool = False) -> None:
+        """按当前视图模式生成画布数据（焦点/分组/全局），并应用筛选与路径高亮。"""
+        self._rebuild_node_edges()
+        self._ensure_focus_state()
+        allowed = self._visible_scene_ids() if self._filter_active() else None
+        if not self._nodes:
+            self._focus_view = None
+            self._cluster_view = None
+            self.canvas.set_data({}, [])
+            return
+        if self._view_mode == "focus":
+            view = build_focus_view(self._nodes, self._edges, self._focus_id,
+                                    expanded=self._focus_expanded, allowed=allowed)
+            self._focus_view = view
+            self._cluster_view = None
+            self.canvas.set_data(view["nodes"], view["edges"],
+                                 center_id=self._focus_id,
+                                 annotations=view["annotations"],
+                                 fit_zoom_factor=1.0, fit_anchor="content")
+        elif self._view_mode == "clusters":
+            view = build_cluster_view(self._nodes, self._edges,
+                                      expanded=self._cluster_expanded, allowed=allowed)
+            self._cluster_view = view
+            self._focus_view = None
+            self.canvas.set_data(view["nodes"], view["edges"], boxes=view["boxes"],
+                                 fit_zoom_factor=1.0, fit_anchor="content")
+        else:
+            self._focus_view = None
+            self._cluster_view = None
+            self._ensure_layout(force=force_layout)
+            self.canvas.set_data(self._nodes, self._edges)
+            self.canvas.set_filter(allowed)
+        self._apply_path_highlight()
+
+    def _render(self, force_layout: bool = False) -> None:
+        """重建节点边索引 → 当前视图（布局/缓存）→ 画布、明细与导航状态。"""
+        self._render_current_view(force_layout=force_layout)
+        self.status_label.setText(
+            f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边"
+            f"（{self._edge_counts_text()}）")
+        set_prop(self.status_label, "tag", "success")
+        if self._filter_active():
+            self.hint.setText(
+                f"筛选：显示 {len(self._visible_scene_ids())}/{len(self._nodes)} 个场景")
+        elif self.hint.text().startswith("筛选："):
+            self.hint.setText(f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
+        self._update_detail_panel()
+        self._sync_nav_controls()
+
+    def _sync_nav_controls(self) -> None:
+        if not hasattr(self, "view_box"):
+            return
+        index = self.view_box.findData(self._view_mode)
+        if index >= 0 and index != self.view_box.currentIndex():
+            self.view_box.blockSignals(True)
+            self.view_box.setCurrentIndex(index)
+            self.view_box.blockSignals(False)
+        focus_mode = self._view_mode == "focus"
+        has_nodes = bool(self._nodes)
+        for widget in (self.locate_edit, self.locate_btn, self.path_btn):
+            widget.setEnabled(has_nodes)
+        self.clear_path_btn.setEnabled(has_nodes and bool(self._path_node_ids))
+        self.home_btn.setEnabled(has_nodes)
+        self.fold_btn.setVisible(focus_mode)
+        self.fold_btn.setEnabled(focus_mode and has_nodes)
+        self.breadcrumb_label.setVisible(True)
+        if focus_mode and has_nodes:
+            names = [self._scene_name(sid) for sid in self._focus_history
+                     if sid in self._nodes]
+            full = " › ".join(names)
+            available = max(40, self.breadcrumb_label.width())
+            shown = self.breadcrumb_label.fontMetrics().elidedText(
+                full, Qt.TextElideMode.ElideMiddle, available)
+            self.breadcrumb_label.setText(shown)
+            self.breadcrumb_label.setToolTip(f"当前焦点路径：{full}")
+        elif self._view_mode == "clusters" and has_nodes:
+            count = len((self._cluster_view or {}).get("categories") or [])
+            text = f"分组总览 · {count} 个业务组 / {len(self._nodes)} 个场景"
+            self.breadcrumb_label.setText(text)
+            self.breadcrumb_label.setToolTip(text)
+        elif has_nodes:
+            text = f"全局总览 · {len(self._nodes)} 个场景 / {len(self._edges)} 条边"
+            self.breadcrumb_label.setText(text)
+            self.breadcrumb_label.setToolTip(text)
+        else:
+            self.breadcrumb_label.setText("")
+            self.breadcrumb_label.setToolTip("")
+
+    def _switch_view(self, mode: str) -> None:
+        if mode not in {value for _label, value in VIEW_MODES}:
+            return
+        self._view_mode = mode
+        self._selected_id = ""
+        self._clear_path()
+        if mode == "focus":
+            self._ensure_focus_state()
+            self._detail_scene_id = self._focus_id
+        else:
+            self._detail_scene_id = ""
+        self._render(force_layout=False)
+        if mode == "focus":
+            name = self._scene_name(self._focus_id) if self._focus_id else "（无场景）"
+            self.hint.setText(
+                f"焦点导航：{name}（点击邻居重定中心；点击分组节点展开；"
+                "可用“折叠分组”收回）")
+        elif mode == "clusters":
+            self.hint.setText(
+                "分组总览：点击业务组节点展开成员；展开后点头部节点可收起；"
+                "边标签为组间连接数")
+        else:
+            self.hint.setText(
+                "全局总览：力导向全图；单击节点查看连接明细，双击进编辑器，"
+                "可拖拽/缩放/平移")
+
+    def _on_view_changed(self, *_args) -> None:
+        self._switch_view(str(self.view_box.currentData() or "focus"))
+
+    def _set_focus_scene(self, scene_id: str) -> None:
+        if scene_id not in self._nodes:
+            return
+        self._view_mode = "focus"
+        if scene_id != self._focus_id:
+            if scene_id in self._focus_history:
+                latest = len(self._focus_history) - 1 - self._focus_history[::-1].index(scene_id)
+                self._focus_history = self._focus_history[:latest + 1]
+            else:
+                self._focus_history.append(scene_id)
+                self._focus_history = self._focus_history[-16:]
+            self._focus_id = scene_id
+            self._focus_expanded = None
+        self._clear_path()
+        self._selected_id = ""
+        self._detail_scene_id = scene_id
+        self._render(force_layout=False)
+        self.hint.setText(
+            f"焦点已切到「{self._scene_name(scene_id)}」"
+            "（点击邻居继续导航；可点“回到主场景”）")
+
+    def _go_home(self) -> None:
+        focus_id = self._default_focus_id()
+        if not focus_id:
+            return
+        self._view_mode = "focus"
+        self._focus_id = focus_id
+        self._focus_history = [focus_id]
+        self._focus_expanded = None
+        self._clear_path()
+        self._selected_id = ""
+        self._detail_scene_id = focus_id
+        self._render(force_layout=False)
+        self.hint.setText(f"已回到主场景「{self._scene_name(focus_id)}」焦点导航")
+
+    def _fold_focus_groups(self) -> None:
+        if self._view_mode != "focus":
+            return
+        self._focus_expanded = set()
+        self._clear_path()
+        self._selected_id = ""
+        self._detail_scene_id = self._focus_id
+        self._render_current_view(force_layout=False)
+        self._update_detail_panel(self._focus_id)
+        self._sync_nav_controls()
+        self.hint.setText("已折叠焦点视图全部分组（点击分组节点可再次展开）")
+
+    def _toggle_focus_group(self, group_id: str) -> None:
+        view = self._focus_view or {}
+        node = (view.get("nodes") or {}).get(group_id) or {}
+        key = str(node.get("group_key") or "")
+        if not key:
+            return
+        actual = set(view.get("expanded") or self._focus_expanded or set())
+        if key in actual:
+            actual.discard(key)
+        else:
+            actual.add(key)
+        self._focus_expanded = actual
+        self._clear_path()
+        self._selected_id = ""
+        self._detail_scene_id = self._focus_id
+        self._render_current_view(force_layout=False)
+        self._update_detail_panel(self._focus_id)
+        self._sync_nav_controls()
+        verb = "展开" if key in actual else "折叠"
+        self.hint.setText(
+            f"已{verb}分组「{node.get('category', '')}」"
+            f"（{node.get('count', 0)} 个场景）")
+
+    def _toggle_cluster_group(self, group_id: str) -> None:
+        view = self._cluster_view or {}
+        node = (view.get("nodes") or {}).get(group_id) or {}
+        category = str(node.get("category") or "")
+        if not category:
+            return
+        if category in self._cluster_expanded:
+            self._cluster_expanded.discard(category)
+            verb = "收起"
+        else:
+            # 一次只展开一个业务组，避免多个成员网格同时撑开/连线穿框
+            self._cluster_expanded = {category}
+            verb = "展开"
+        self._clear_path()
+        self._selected_id = ""
+        self._detail_scene_id = ""
+        self._render_current_view(force_layout=False)
+        self._update_detail_panel()
+        self._sync_nav_controls()
+        self.hint.setText(
+            f"已{verb}业务分组「{category}」（{node.get('count', 0)} 个场景）")
+
+    def _navigate_to_scene(self, scene_id: str) -> None:
+        """定位场景：焦点视图重定中心；全局选中居中；分组视图展开并选中。"""
+        if scene_id not in self._nodes:
+            return
+        name = self._scene_name(scene_id)
+        if self._view_mode == "focus":
+            if scene_id == self._focus_id:
+                self._detail_scene_id = scene_id
+                self._update_detail_panel(scene_id)
+                self.hint.setText(f"当前焦点：{name}")
+                return
+            self._set_focus_scene(scene_id)
+            return
+        if self._path_node_ids:
+            self._clear_path()
+        filters_reset = False
+        if self._filter_active() and scene_id not in self._visible_scene_ids():
+            self._reset_filters()
+            filters_reset = True
+        if self._view_mode == "clusters":
+            category = scene_category(name)
+            if category not in self._cluster_expanded or filters_reset:
+                self._cluster_expanded = {category}
+                self._clear_path()
+                self._selected_id = ""
+                self._detail_scene_id = ""
+                self._render_current_view(force_layout=False)
+            if scene_id in self.canvas.nodes():
+                self.canvas.set_selected(scene_id)
+                self.canvas.center_on_node(scene_id)
+                self._selected_id = scene_id
+                self._detail_scene_id = scene_id
+                self._update_detail_panel(scene_id)
+                self._sync_nav_controls()
+                self.hint.setText(f"已定位场景「{name}」（已展开业务组并选中）")
+            return
+        if scene_id not in self.canvas.nodes():
+            self._reset_filters()
+            self._render_current_view(force_layout=False)
+        if scene_id in self.canvas.nodes():
+            self.canvas.set_selected(scene_id)
+            self.canvas.center_on_node(scene_id)
+            self._selected_id = scene_id
+            self._detail_scene_id = scene_id
+            self._update_detail_panel(scene_id)
+            self._sync_nav_controls()
+            self.hint.setText(f"已定位场景「{name}」")
+
+    def _on_locate_requested(self) -> None:
+        if not self._nodes:
+            return
+        query = self.locate_edit.text().strip()
+        if not query:
+            self.hint.setText("请在定位框输入场景名")
+            return
+        scene_id = find_scene_id(self._nodes, query)
+        if not scene_id:
+            self.hint.setText(f"未找到名称匹配「{query}」的场景")
+            return
+        self._navigate_to_scene(scene_id)
+
+    def _on_path_requested(self) -> None:
+        if not self._nodes:
+            return
+        query = self.locate_edit.text().strip()
+        if not query:
+            self.hint.setText("先在定位框输入目标场景名，再点“最短路”")
+            return
+        target = find_scene_id(self._nodes, query)
+        if not target:
+            self.hint.setText(f"未找到路径目标「{query}」")
+            return
+        if self._view_mode == "focus" and self._focus_id in self._nodes:
+            source = self._focus_id
+        elif self._selected_id in self._nodes:
+            source = self._selected_id
+        else:
+            source = self._default_focus_id()
+        path = shortest_path(self._nodes, self._edges, source, target)
+        if path is None:
+            self._clear_path()
+            self._sync_nav_controls()
+            self.hint.setText(
+                f"未找到有向路径：{self._scene_name(source)} → {self._scene_name(target)}")
+            return
+        if self._filter_active() and any(
+                sid not in self._visible_scene_ids() for sid in path):
+            self._reset_filters()
+        self._path_node_ids = list(path)
+        self._path_edge_keys = {(path[i], path[i + 1]) for i in range(len(path) - 1)}
+        stay_focus = (
+            self._view_mode == "focus" and source == self._focus_id and len(path) <= 2)
+        if not stay_focus and self._view_mode != "global":
+            self._view_mode = "global"
+            self._selected_id = ""
+            self._detail_scene_id = target
+        self._selected_id = ""
+        self._render_current_view(force_layout=False)
+        if stay_focus and len(path) == 2:
+            # 目标所在分组被手动折叠时焦点视图里没有该节点/边 → 退回全局总览高亮
+            if (target not in self.canvas.nodes()
+                    or (path[0], path[1]) not in self.canvas._path_edges):
+                stay_focus = False
+                self._view_mode = "global"
+                self._selected_id = ""
+                self._detail_scene_id = target
+                self._render_current_view(force_layout=False)
+        if not stay_focus and len(path) > 1:
+            # 完整适配路径包围盒（必要时缩小到 0.55，名称仍绘制）；不只居中中段节点
+            self.canvas.fit_nodes(path, padding=60.0, min_scale=0.55,
+                                  max_scale=min(self.canvas.view_scale, 1.2))
+        self._update_detail_panel(target)
+        self._sync_nav_controls()
+        hops = len(path) - 1
+        if hops == 0:
+            self.hint.setText(
+                f"已在目标场景「{self._scene_name(source)}」（橙色高亮当前节点）")
+        else:
+            route = " → ".join(self._scene_name(sid) for sid in path)
+            self.hint.setText(
+                f"最短路径（{hops} 跳）：{route}；橙色高亮，可点“清除高亮”取消")
+
+    def _on_clear_path(self) -> None:
+        if not self._path_node_ids and not self._path_edge_keys:
+            self.hint.setText("当前没有最短路径高亮")
+            return
+        self._clear_path()
+        self._sync_nav_controls()
+        self.hint.setText("已清除最短路径高亮")
+
+    # ---------------------------------------------------------------- 筛选
+    def _on_filter_changed(self, *_args) -> None:
+        self._filter_mode = str(self.filter_box.currentData() or "all")
+        self._filter_text = self.search_edit.text().strip().lower()
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        """按分类 + 名称搜索计算可见节点；全局图走画布过滤，焦点/分组视图重建视图。"""
+        if self._view_mode == "global":
+            visible = self._visible_scene_ids()
+            self.canvas.set_filter(visible if self._filter_active() else None)
+        else:
+            self._render_current_view(force_layout=False)
+            self._update_detail_panel()
+            self._sync_nav_controls()
+        if self._filter_active():
+            self.hint.setText(
+                f"筛选：显示 {len(self._visible_scene_ids())}/{len(self._nodes)} 个场景")
         elif self.hint.text().startswith("筛选："):
             self.hint.setText(f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
 
     # ---------------------------------------------------------------- 交互
     def _on_node_selected(self, scene_id: str) -> None:
         self._selected_id = scene_id
-        if scene_id:
+        if not scene_id:
+            self._detail_scene_id = (self._focus_id
+                                     if self._view_mode == "focus" else "")
+            self._update_detail_panel()
+            return
+        if scene_id in self._nodes:
+            self._detail_scene_id = scene_id
+            self._update_detail_panel(scene_id)
             node = self._nodes.get(scene_id) or {}
             self.hint.setText(f"已选中场景「{node.get('name', scene_id)}」"
                               "（单击空白取消 · 双击进编辑器）")
+        elif scene_id:
+            # 分组超节点/头部节点：点击回执在 node_clicked 中展开/收起，不显示场景明细
+            self._detail_scene_id = ""
+            self._update_detail_panel("")
+
+    def _on_node_clicked(self, scene_id: str) -> None:
+        if self._view_mode == "focus":
+            if scene_id.startswith(FOCUS_GROUP_PREFIX):
+                self._toggle_focus_group(scene_id)
+                return
+            if scene_id in self._nodes and scene_id != self._focus_id:
+                self._set_focus_scene(scene_id)
+            return
+        if self._view_mode == "clusters" and scene_id.startswith(CLUSTER_GROUP_PREFIX):
+            self._toggle_cluster_group(scene_id)
 
     def _on_open_editor(self, scene_id: str) -> None:
+        if scene_id not in self._nodes:
+            return
         node = self._nodes.get(scene_id) or {}
         self.open_editor.emit(scene_id, str(node.get("name", "")))
 
@@ -421,11 +1030,15 @@ class SceneGraphPage(QWidget):
 
     # ---- 右键菜单 ----
     def _on_context_menu(self, scene_id: str, global_pos: QPoint) -> None:
+        if scene_id not in self._nodes:
+            return
         menu = self.build_context_menu(scene_id)
         menu.exec(global_pos)
 
     def build_context_menu(self, scene_id: str) -> QMenu:
         """构造节点右键菜单（旧前端 ctxMenuOptions 语义）。"""
+        if scene_id not in self._nodes:
+            return QMenu(self)
         node = self._nodes.get(scene_id) or {}
         name = str(node.get("name", scene_id))
         menu = QMenu(self)
@@ -461,6 +1074,8 @@ class SceneGraphPage(QWidget):
         return menu
 
     def _on_copy_name(self, scene_id: str) -> None:
+        if scene_id not in self._nodes:
+            return
         name = self._scene_name(scene_id)
         QGuiApplication.clipboard().setText(name)
         self.hint.setText(f"已复制场景名称「{name}」")
@@ -589,15 +1204,18 @@ class SceneGraphPage(QWidget):
                     and str(edge.get("target_scene_id")) != scene_id]
                 if self._selected_id == scene_id:
                     self._selected_id = ""
-                    self.canvas.set_selected("")
+                self._focus_history = [sid for sid in self._focus_history
+                                       if sid != scene_id]
+                if self._focus_id == scene_id:
+                    self._focus_id = ""
+                    self._focus_expanded = None
+                if self._detail_scene_id == scene_id:
+                    self._detail_scene_id = ""
+                self._clear_path()
                 # 其余节点位置不变：直接更新缓存 key，避免重排整图
                 self._rebuild_node_edges()
                 self._layout_cache = (self._layout_key(), self._current_positions())
-                self.canvas.set_data(self._nodes, self._edges)
-                self.status_label.setText(
-                    f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
-                set_prop(self.status_label, "tag", "success")
-                self._apply_filter()
+                self._render(force_layout=False)
             self.hint.setText("场景已删除")
             return
         # 跳转边写回执：本地增删（不再全量刷新/重排）
@@ -623,13 +1241,11 @@ class SceneGraphPage(QWidget):
                         if not (str(edge.get("source_scene_id")) == source
                                 and str(edge.get("target_scene_id")) == target)]
                     self.hint.setText("已断开连接")
+                self._clear_path()
                 self._rebuild_node_edges()
                 self._layout_cache = (self._layout_key(), self._current_positions())
-                self.canvas.set_data(self._nodes, self._edges)
-                self.status_label.setText(
-                    f"{len(self._nodes)} 个场景 / {len(self._edges)} 条边")
-                set_prop(self.status_label, "tag", "success")
-                self._apply_filter()
+                self._render(force_layout=False)
+                self.hint.setText("连接已创建" if action == "connect" else "已断开连接")
             else:
                 self._pending_edge = ("", "", "")
                 self.hint.setText(f"跳转边操作失败：{result.get('detail') or result}")

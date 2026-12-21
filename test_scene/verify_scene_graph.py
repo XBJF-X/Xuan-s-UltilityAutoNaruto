@@ -782,6 +782,7 @@ class SceneGraphPageTest(unittest.TestCase):
 
     def test_filter_by_base_image(self):
         page, _ = self._loaded()
+        page._switch_view("global")
         self._filter_index(page, "has_base")
         self.assertEqual(page.canvas.visible_ids(), {"scene-a", "scene-c"})
         self.assertIn("筛选", page.hint.text())
@@ -791,6 +792,7 @@ class SceneGraphPageTest(unittest.TestCase):
 
     def test_filter_by_search(self):
         page, _ = self._loaded()
+        page._switch_view("global")
         page.search_edit.setText("任务")
         self.app.processEvents()
         self.assertEqual(page.canvas.visible_ids(), {"scene-b"})
@@ -802,6 +804,7 @@ class SceneGraphPageTest(unittest.TestCase):
 
     def test_filter_by_symbol_and_isolated(self):
         page, _ = self._loaded()
+        page._switch_view("global")
         self._filter_index(page, "has_symbol")
         self.assertEqual(page.canvas.visible_ids(), {"scene-a"})
         self._filter_index(page, "isolated")
@@ -825,6 +828,11 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertEqual(len(page._nodes), 3)
         self.assertIn("3 个场景", page.status_label.text())
         self.assertIn("2 条边", page.status_label.text())
+        self.assertEqual(page._view_mode, "focus", "默认进入主场景焦点导航")
+        self.assertEqual(page._focus_id, "scene-a")
+        self.assertEqual(set(page.canvas.nodes()), {"scene-a", "scene-b"},
+                         "焦点视图默认只展开直接邻居")
+        page._switch_view("global")
         self.assertEqual(page.canvas.nodes().keys(), page._nodes.keys())
         self.assertTrue(page.refresh_btn.isEnabled())
 
@@ -864,6 +872,7 @@ class SceneGraphPageTest(unittest.TestCase):
     # ---- 布局缓存/性能 ----
     def test_layout_cache_reused_on_same_payload(self):
         page, http = self._loaded()
+        page._switch_view("global")
         calls = []
         from ui.views import scene_graph as module
 
@@ -900,8 +909,10 @@ class SceneGraphPageTest(unittest.TestCase):
         page.refresh()
         http.emit_json("/api/resource/graph",
                        {"scenes": scenes, "edges": edges, "transitions": []})
+        page._switch_view("global")
         elapsed = time.perf_counter() - started
         self.assertEqual(len(page._nodes), 200)
+        self.assertEqual(len(page.canvas.nodes()), 200)
         self.assertLess(elapsed, 2.5, f"200 节点布局过慢：{elapsed:.2f}s")
 
     # ---- 交互 ----
@@ -1123,6 +1134,677 @@ class SceneGraphSpacingTest(unittest.TestCase):
         self.assertEqual(canvas.toolTip(), "",
                          "节点名画在节点上，悬停不再弹 tooltip（用户反馈 4）")
 
+
+
+# ====================================================================== 2026-12-21 视图升级
+def _view_fixture_nodes() -> dict[str, dict]:
+    def node(scene_id: str, name: str, *, base: bool = True) -> dict:
+        return {
+            "id": scene_id, "name": name, "x": 0.0, "y": 0.0,
+            "width": max(60.0, min(240.0, len(name) * 14 + 12)),
+            "height": 22.0, "hasBaseImage": base, "hasSymbol": True, "edges": [],
+        }
+
+    return {
+        "m": node("m", "主场景"),
+        "d_home": node("d_home", "决斗场-首页"),
+        "d_duel": node("d_duel", "忍术对战"),
+        "r": node("r", "忍界指引"),
+        "r_end": node("r_end", "修行之路"),
+        "t": node("t", "任务集会所"),
+        "w": node("w", "福利站"),
+        "set": node("set", "设置"),
+        "orphan": node("orphan", "孤立场景", base=False),
+    }
+
+
+def _view_fixture_edges() -> list[dict]:
+    pairs = [
+        ("m", "d_home"), ("d_home", "m"), ("m", "w"), ("w", "m"),
+        ("m", "set"), ("t", "m"), ("d_duel", "m"), ("m", "r"),
+        ("r", "r_end"), ("d_home", "d_duel"), ("w", "t"),
+    ]
+    return [
+        {"id": f"ve-{index}", "source_scene_id": source,
+         "target_scene_id": target, "kind": "nav", "implemented": True}
+        for index, (source, target) in enumerate(pairs)
+    ]
+
+
+def _view_fixture_payload() -> dict:
+    nodes = _view_fixture_nodes()
+    return {
+        "scenes": [
+            {"id": node["id"], "name": node["name"],
+             "hasSymbol": node["hasSymbol"], "hasBaseImage": node["hasBaseImage"]}
+            for node in nodes.values()
+        ],
+        "edges": [
+            {"id": edge["id"], "source_scene_id": edge["source_scene_id"],
+             "target_scene_id": edge["target_scene_id"], "kind": "nav"}
+            for edge in _view_fixture_edges()
+        ],
+        "transitions": [
+            {"source": nodes[edge["source_scene_id"]]["name"],
+             "target": nodes[edge["target_scene_id"]]["name"]}
+            for edge in _view_fixture_edges()
+        ],
+    }
+
+
+class SceneGraphViewBuilderTest(unittest.TestCase):
+    """纯模型：业务分类、连接统计、最短路、焦点导航图、分类聚合总览。"""
+
+    def setUp(self):
+        self.nodes = _view_fixture_nodes()
+        self.edges = _view_fixture_edges()
+
+    def test_business_categories_cover_features_and_fallback(self):
+        from ui.widgets.scene_graph_views import scene_category
+
+        cases = {
+            "主场景-组织": "主场景与系统",
+            "决斗场-首页": "决斗与竞技",
+            "组织祈福": "组织与要塞",
+            "冒险-修罗副本": "冒险与副本",
+            "忍法帖-周活跃": "任务与赛季",
+            "福利站-每日签到": "福利与运营活动",
+            "高级招募": "招募与养成",
+            "情报站-首页": "情报与社交",
+            "忍界指引": "忍界指引与新手",
+            "出战名单-确认": "冒险与副本",
+            "完全未知的新场景": "其他场景",
+        }
+        for name, expected in cases.items():
+            self.assertEqual(scene_category(name), expected, name)
+
+    def test_neighbor_stats_direct_mutual_two_hop(self):
+        from ui.widgets.scene_graph_views import neighbor_stats
+
+        stats = neighbor_stats(self.nodes, self.edges, "m")
+        self.assertEqual(stats["out_ids"], ["d_home", "r", "w", "set"])
+        self.assertEqual(stats["in_ids"], ["t", "d_home", "d_duel", "w"])
+        self.assertEqual(set(stats["mutual_ids"]), {"d_home", "w"})
+        self.assertEqual(stats["direct_count"], 6, "直连=出向∪入向（去重）")
+        self.assertEqual(stats["mutual_count"], 2)
+        self.assertEqual(stats["two_hop_ids"], ["r_end"],
+                         "两跳只统计出向恰好两步且非直达/自身的场景")
+        empty = neighbor_stats(self.nodes, self.edges, "missing")
+        self.assertEqual(empty["direct_count"], 0)
+
+    def test_shortest_path_directed_and_unreachable(self):
+        from ui.widgets.scene_graph_views import find_scene_id, shortest_path
+
+        self.assertEqual(shortest_path(self.nodes, self.edges, "m", "r_end"),
+                         ["m", "r", "r_end"])
+        self.assertEqual(shortest_path(self.nodes, self.edges, "m", "d_duel"),
+                         ["m", "d_home", "d_duel"])
+        self.assertEqual(shortest_path(self.nodes, self.edges, "m", "m"), ["m"])
+        self.assertIsNone(shortest_path(self.nodes, self.edges, "m", "orphan"))
+        self.assertIsNone(shortest_path(self.nodes, self.edges, "r_end", "m"))
+        # 精确优先于前缀/包含
+        self.assertEqual(find_scene_id(self.nodes, "任务集会所"), "t")
+        self.assertEqual(find_scene_id(self.nodes, "不能匹配"), "")
+        self.nodes["t2"] = dict(self.nodes["t"], id="t2", name="任务集会所-接取")
+        self.assertEqual(find_scene_id(self.nodes, "任务集会所"), "t")
+        self.assertEqual(find_scene_id(self.nodes, "接取"), "t2")
+
+    def test_focus_view_partitions_groups_and_edges(self):
+        from ui.widgets.scene_graph_views import build_focus_view
+
+        view = build_focus_view(self.nodes, self.edges, "m")
+        nodes = view["nodes"]
+        self.assertIn("m", nodes)
+        self.assertEqual(nodes["m"]["x"], 0.0)
+        self.assertEqual(nodes["m"]["y"], 0.0)
+        for real in ("d_home", "w", "r", "set"):
+            self.assertIn(real, nodes, "默认展开出向/双向邻居")
+        self.assertNotIn("t", nodes, "默认折叠入向分组")
+        self.assertNotIn("d_duel", nodes)
+        group_t = "group:focus:in_only:任务与赛季"
+        group_d = "group:focus:in_only:决斗与竞技"
+        self.assertEqual(set(nodes), {"m", "d_home", "w", "r", "set", group_t, group_d})
+        self.assertTrue(nodes[group_t]["group"])
+        self.assertEqual(nodes[group_t]["count"], 1)
+        self.assertEqual(nodes[group_t]["group_key"], "in_only:任务与赛季")
+        edge_by_pair = {(e["source_scene_id"], e["target_scene_id"]): e
+                        for e in view["edges"]}
+        self.assertTrue(edge_by_pair[("m", "d_home")].get("bidirectional"))
+        self.assertTrue(edge_by_pair[("m", "w")].get("bidirectional"))
+        self.assertIn(("group:focus:in_only:任务与赛季", "m"), edge_by_pair)
+        self.assertNotIn(("m", "set"), [
+            (e["source_scene_id"], e["target_scene_id"])
+            for e in view["edges"] if e["source_scene_id"] == "set"])
+        texts = [item["text"] for item in view["annotations"]]
+        self.assertIn("可前往 · 2 个场景", texts)
+        self.assertIn("双向互达 · 2 个场景", texts)
+        self.assertIn("可回到这里 · 2 个场景（2 组）", texts)
+
+    def test_focus_view_collapsed_and_group_expansion(self):
+        from ui.widgets.scene_graph_views import build_focus_view
+
+        folded = build_focus_view(self.nodes, self.edges, "m", expanded=set())
+        groups = [sid for sid in folded["nodes"] if sid.startswith("group:focus:")]
+        self.assertEqual(len(groups), 6, "折叠后每个分区的业务组是一个分组节点")
+        self.assertEqual(set(folded["nodes"]) - set(groups), {"m"})
+        expanded = build_focus_view(self.nodes, self.edges, "m",
+                                    expanded={"in_only:任务与赛季"})
+        self.assertIn("t", expanded["nodes"])
+        self.assertNotIn("group:focus:in_only:任务与赛季", expanded["nodes"])
+        self.assertIn(("t", "m"),
+                      {(e["source_scene_id"], e["target_scene_id"])
+                       for e in expanded["edges"]})
+        # 过滤器只允许 r 时仍保留焦点，只展示匹配的邻居/分组
+        filtered = build_focus_view(self.nodes, self.edges, "m", allowed={"r"})
+        self.assertEqual(set(filtered["nodes"]), {"m", "r"})
+
+    def test_cluster_view_aggregates_counts_and_expands_members(self):
+        from ui.widgets.scene_graph_views import build_cluster_view
+
+        view = build_cluster_view(self.nodes, self.edges)
+        group_nodes = view["nodes"]
+        self.assertEqual(len(group_nodes), 7, "9 个场景归为 7 个业务组")
+        self.assertTrue(all(sid.startswith("group:cluster:") for sid in group_nodes))
+        self.assertEqual(view["boxes"], [])
+        self.assertEqual(len(view["edges"]), 8, "跨组有向边按目标组聚合")
+        self.assertTrue(all(e.get("label") for e in view["edges"]),
+                        "组间边必须带数量标签")
+        self.assertEqual(sum(e["count"] for e in view["edges"]), 9,
+                         "组内边不计，跨组 9 条全部计入")
+        by_pair = {(e["source_scene_id"], e["target_scene_id"]): e
+                   for e in view["edges"]}
+        self.assertEqual(by_pair[("group:cluster:决斗与竞技",
+                                  "group:cluster:主场景与系统")]["count"], 2)
+        forward = by_pair[("group:cluster:决斗与竞技",
+                           "group:cluster:主场景与系统")]
+        backward = by_pair[("group:cluster:主场景与系统",
+                            "group:cluster:决斗与竞技")]
+        self.assertNotEqual(forward.get("offset"), backward.get("offset"),
+                            "互反向的两条聚合边应错开")
+
+        expanded = build_cluster_view(self.nodes, self.edges,
+                                      expanded={"决斗与竞技"})
+        self.assertIn("group:cluster:决斗与竞技", expanded["nodes"])
+        self.assertIn("d_home", expanded["nodes"])
+        self.assertIn("d_duel", expanded["nodes"])
+        self.assertEqual(len(expanded["boxes"]), 1)
+        box = expanded["boxes"][0]
+        self.assertEqual(box["category"], "决斗与竞技")
+        self.assertGreaterEqual(box["width"], expanded["nodes"]["d_home"]["x"])
+        header = expanded["nodes"]["group:cluster:决斗与竞技"]
+        self.assertGreater(header["y"], expanded["nodes"]["d_home"]["y"],
+                           "展开组锚点在成员网格下方，连线朝外离开")
+        self.assertTrue(all(
+            str(e["source_scene_id"]).startswith("group:cluster:")
+            and str(e["target_scene_id"]).startswith("group:cluster:")
+            for e in expanded["edges"]),
+            "展开成员不把组内/组间细边重新倒进总览")
+        self.assertEqual({(e["source_scene_id"], e["target_scene_id"])
+                          for e in expanded["edges"]},
+                         {(e["source_scene_id"], e["target_scene_id"])
+                          for e in view["edges"]})
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class SceneGraphCanvasViewTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _canvas(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "主场景", "x": 0.0, "y": 0.0,
+                  "width": 100.0, "height": 22.0, "edges": []},
+            "b": {"id": "b", "name": "决斗场-首页", "x": 240.0, "y": 0.0,
+                  "width": 120.0, "height": 22.0, "edges": []},
+            "c": {"id": "c", "name": "修行之路", "x": 240.0, "y": 160.0,
+                  "width": 100.0, "height": 22.0, "edges": []},
+        }
+        edges = [
+            {"id": "ab", "source_scene_id": "a", "target_scene_id": "b",
+             "kind": "nav", "implemented": True},
+            {"id": "bc", "source_scene_id": "b", "target_scene_id": "c",
+             "kind": "nav", "implemented": True},
+        ]
+        canvas.set_data(nodes, edges)
+        return canvas
+
+    @staticmethod
+    def _screen_of(canvas, scene_id):
+        node = canvas.nodes()[scene_id]
+        return (node["x"] * canvas.view_scale + canvas.view_tx,
+                node["y"] * canvas.view_scale + canvas.view_ty)
+
+    def test_node_clicked_emits_only_without_drag(self):
+        canvas = self._canvas()
+        clicked = []
+        canvas.node_clicked.connect(clicked.append)
+        sx, sy = self._screen_of(canvas, "a")
+        canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
+        canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
+        self.assertEqual(clicked, ["a"])
+        # 拖拽移动不触发 node_clicked（避免把选择误当重定焦点）
+        sx, sy = self._screen_of(canvas, "b")
+        canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
+        canvas.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, sx + 40, sy + 20))
+        canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease,
+                                              sx + 40, sy + 20))
+        self.assertEqual(clicked, ["a"])
+        self.assertGreater(canvas.nodes()["b"]["x"], 240.0)
+
+    def test_double_click_after_relayout_uses_last_clicked_scene(self):
+        canvas = self._canvas()
+        opened = []
+        canvas.open_editor_requested.connect(opened.append)
+        sx, sy = self._screen_of(canvas, "b")
+        canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
+        canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
+        # 模拟点击后页面重定中心：b 被移回中心，原屏幕点已不再是 b
+        canvas.nodes()["a"]["x"], canvas.nodes()["a"]["y"] = -300.0, 0.0
+        canvas.nodes()["b"]["x"], canvas.nodes()["b"]["y"] = 0.0, 0.0
+        self.assertNotEqual(canvas.hit_test(sx, sy), "b")
+        canvas.mouseDoubleClickEvent(
+            _mouse_event(QEvent.Type.MouseButtonDblClick, sx, sy))
+        self.assertEqual(opened, ["b"],
+                         "双击应进入刚点击的邻居，而不是重排后该位置的其他节点")
+
+    def test_path_highlight_style_and_clear(self):
+        from ui.widgets.scene_graph_canvas import (
+            EDGE_ALPHA_HIGH_ZOOM, EDGE_COLORS, EDGE_WIDTH)
+
+        canvas = self._canvas()
+        edge_ab, edge_bc = canvas.edges()
+        original = canvas.edge_style(edge_bc)
+        self.assertEqual(original, (EDGE_COLORS["nav"], EDGE_ALPHA_HIGH_ZOOM, EDGE_WIDTH))
+        canvas.set_path_highlight(["a", "b"], [("a", "b")])
+        self.assertEqual(canvas.edge_style(edge_ab),
+                         (EDGE_COLORS["path"], 255, EDGE_WIDTH))
+        color_bc, alpha_bc, width_bc = canvas.edge_style(edge_bc)
+        self.assertEqual(color_bc, EDGE_COLORS["nav"])
+        self.assertLessEqual(alpha_bc, 55, "非路径边压暗以突出高亮路径")
+        self.assertEqual(width_bc, EDGE_WIDTH, "最短路径高亮也不加粗")
+        canvas.clear_path_highlight()
+        self.assertEqual(canvas.edge_style(edge_bc), original)
+
+    def test_bidirectional_offset_label_and_boxes_render(self):
+        from PySide6.QtGui import QPixmap
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(500, 360)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "g1": {"id": "g1", "name": "决斗与竞技 (36)", "x": 0.0, "y": 0.0,
+                   "width": 160.0, "height": 22.0, "edges": [], "color": "#9a4938"},
+            "g2": {"id": "g2", "name": "组织与要塞 (40)", "x": 300.0, "y": 0.0,
+                   "width": 160.0, "height": 22.0, "edges": [], "color": "#7a568f"},
+        }
+        edges = [
+            {"id": "e1", "source_scene_id": "g1", "target_scene_id": "g2",
+             "kind": "nav", "label": "7", "count": 7, "offset": 8.0,
+             "bidirectional": True},
+            {"id": "e2", "source_scene_id": "g2", "target_scene_id": "g1",
+             "kind": "nav", "label": "3", "count": 3, "offset": -8.0,
+             "bidirectional": True},
+        ]
+        boxes = [{"x": -80.0, "y": -40.0, "width": 160.0, "height": 80.0,
+                  "color": "#9a4938", "label": ""}]
+        annotations = [{"x": -80.0, "y": 60.0, "text": "可前往 · 2 个"}]
+        canvas.set_data(nodes, edges, boxes=boxes, annotations=annotations,
+                        fit_zoom_factor=1.0, fit_anchor="content",
+                        center_id="g1")
+        pixmap = QPixmap(canvas.size())
+        canvas.render(pixmap)
+        self.assertEqual(len(canvas._edges), 2)
+        self.assertEqual(len(canvas._boxes), 1)
+
+    def test_fit_content_anchor_centers_bbox_and_zoom_factor(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 600)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "任务集会所", "x": 0.0, "y": 0.0,
+                  "width": 80.0, "height": 22.0, "edges": []},
+            "b": {"id": "b", "name": "忍界指引", "x": 420.0, "y": 120.0,
+                  "width": 80.0, "height": 22.0, "edges": []},
+        }
+        canvas.set_data(nodes, [], fit_zoom_factor=1.0, fit_anchor="content")
+        min_x, max_x = -40.0, 460.0
+        min_y, max_y = -11.0, 131.0
+        center = canvas.screen_to_world(450.0, 300.0)
+        self.assertAlmostEqual(center.x(), (min_x + max_x) / 2.0, places=2)
+        self.assertAlmostEqual(center.y(), (min_y + max_y) / 2.0, places=2)
+        expected_scale = min(900.0 / (max_x - min_x + 60.0),
+                             600.0 / (max_y - min_y + 60.0), 1.2)
+        self.assertAlmostEqual(canvas.view_scale, expected_scale, places=3)
+        self.assertGreaterEqual(canvas.view_scale, 0.857,
+                                "首屏不得低于名称可读下限")
+
+    def test_fit_nodes_keeps_whole_path_inside_viewport(self):
+        from ui.widgets.scene_graph_canvas import SceneGraphCanvas
+
+        canvas = SceneGraphCanvas()
+        canvas.resize(900, 500)
+        self.addCleanup(canvas.deleteLater)
+        nodes = {
+            "a": {"id": "a", "name": "主场景", "x": 0.0, "y": 0.0,
+                  "width": 100.0, "height": 22.0, "edges": []},
+            "b": {"id": "b", "name": "忍界指引", "x": 100.0, "y": 300.0,
+                  "width": 100.0, "height": 22.0, "edges": []},
+            "c": {"id": "c", "name": "修行之路", "x": -200.0, "y": 700.0,
+                  "width": 100.0, "height": 22.0, "edges": []},
+        }
+        canvas.set_data(nodes, [])
+        canvas.fit_nodes(["a", "b", "c"], padding=40.0, min_scale=0.5, max_scale=0.8)
+        self.assertLess(canvas.view_scale, 0.857)
+        self.assertGreaterEqual(canvas.view_scale, 0.5)
+        for sid in ("a", "b", "c"):
+            node = canvas.nodes()[sid]
+            sx = node["x"] * canvas.view_scale + canvas.view_tx
+            sy = node["y"] * canvas.view_scale + canvas.view_ty
+            self.assertGreaterEqual(sx - node["width"] / 2 * canvas.view_scale, 0.0)
+            self.assertLessEqual(sx + node["width"] / 2 * canvas.view_scale, 900.0)
+            self.assertGreaterEqual(sy - 11 * canvas.view_scale, 0.0)
+            self.assertLessEqual(sy + 11 * canvas.view_scale, 500.0)
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt 测试")
+class SceneGraphViewModesPageTest(unittest.TestCase):
+    """页面集成：默认焦点导航、连接明细、最短路、分组聚合总览。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+
+        cls.app = build_app(["test"])
+
+    def _loaded(self):
+        from ui.views.scene_graph import SceneGraphPage
+
+        http = _FakeHttp()
+        page = SceneGraphPage(http)
+        page.resize(1100, 640)
+        page.show()
+        self.addCleanup(page.deleteLater)
+        self.addCleanup(page.close)
+        page.refresh()
+        http.emit_json("/api/resource/graph", _view_fixture_payload())
+        self.app.processEvents()
+        return page, http
+
+    def test_default_focus_view_details_and_nav_controls(self):
+        from PySide6.QtCore import Qt
+
+        page, _ = self._loaded()
+        self.assertEqual(page._view_mode, "focus")
+        self.assertEqual(page.view_box.currentData(), "focus")
+        self.assertEqual([page.view_box.itemData(i) for i in range(page.view_box.count())],
+                         ["focus", "clusters", "global"])
+        self.assertEqual(page._focus_id, "m")
+        self.assertEqual(set(page.canvas.nodes()), {
+            "m", "d_home", "w", "r", "set",
+            "group:focus:in_only:任务与赛季", "group:focus:in_only:决斗与竞技"})
+        texts = [item["text"] for item in page.canvas._annotations]
+        self.assertIn("可前往 · 2 个场景", texts)
+        self.assertIn("双向互达 · 2 个场景", texts)
+        self.assertIn("可回到这里 · 2 个场景（2 组）", texts)
+        self.assertFalse(page.fold_btn.isHidden())
+        self.assertFalse(page.breadcrumb_label.isHidden())
+        self.assertIn("主场景", page.breadcrumb_label.toolTip())
+        # 右侧连接明细默认展示当前焦点
+        self.assertEqual(page.detail_name.text(), "主场景")
+        self.assertEqual(page.detail_out_title.text(), "可从这里前往（4）")
+        self.assertEqual(page.detail_in_title.text(), "可直接来到这里（4）")
+        self.assertEqual(page.detail_stats.text(), "直连 6 · 双向 2 · 两跳可达 1")
+        out_labels = [page.detail_out_list.item(i).text()
+                      for i in range(page.detail_out_list.count())]
+        in_labels = [page.detail_in_list.item(i).text()
+                     for i in range(page.detail_in_list.count())]
+        self.assertIn("↔ 决斗场-首页", out_labels)
+        self.assertIn("↔ 福利站", out_labels)
+        self.assertIn("忍界指引", out_labels)
+        self.assertIn("任务集会所", in_labels)
+        self.assertIn("↔ 决斗场-首页", in_labels)
+        first_item = page.detail_out_list.item(0)
+        self.assertTrue(first_item.data(Qt.ItemDataRole.UserRole))
+
+    def test_focus_real_click_recenters_group_toggle_fold_and_home(self):
+        page, _ = self._loaded()
+        # 真实画布点击（按下+抬起、无拖动）→ 邻居重定中心并追加面包屑
+        node = page.canvas.nodes()["d_home"]
+        sx = node["x"] * page.canvas.view_scale + page.canvas.view_tx
+        sy = node["y"] * page.canvas.view_scale + page.canvas.view_ty
+        page.canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
+        page.canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
+        self.app.processEvents()
+        self.assertEqual(page._focus_id, "d_home")
+        self.assertEqual(page._focus_history, ["m", "d_home"])
+        self.assertIn("焦点已切到", page.hint.text())
+        self.assertIn("主场景", page.breadcrumb_label.toolTip())
+        self.assertIn("决斗场-首页", page.breadcrumb_label.toolTip())
+        self.assertEqual(page.detail_name.text(), "决斗场-首页")
+        # 回到主场景并折叠全部分组：只剩焦点 + 分组节点
+        page.home_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page._focus_id, "m")
+        self.assertEqual(page._focus_history, ["m"])
+        self.assertIn("回到主场景", page.hint.text())
+        page.fold_btn.click()
+        self.app.processEvents()
+        groups = [sid for sid in page.canvas.nodes()
+                  if sid.startswith("group:focus:")]
+        self.assertEqual(len(groups), 6)
+        self.assertEqual(set(page.canvas.nodes()) - set(groups), {"m"})
+        self.assertIn("折叠", page.hint.text())
+        # 真实点击分组节点展开
+        group_id = "group:focus:in_only:任务与赛季"
+        group = page.canvas.nodes()[group_id]
+        gx = group["x"] * page.canvas.view_scale + page.canvas.view_tx
+        gy = group["y"] * page.canvas.view_scale + page.canvas.view_ty
+        page.canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, gx, gy))
+        page.canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, gx, gy))
+        self.app.processEvents()
+        self.assertIn("t", page.canvas.nodes())
+        self.assertNotIn(group_id, page.canvas.nodes())
+        self.assertIn("展开分组", page.hint.text())
+        # 再点其他邻居：从折叠态也能导航
+        page._on_node_clicked("w")
+        self.assertEqual(page._focus_id, "w")
+        self.assertEqual(page._focus_history, ["m", "w"])
+        self.assertEqual(page.detail_name.text(), "福利站")
+
+    def test_detail_panel_list_click_navigates(self):
+        page, _ = self._loaded()
+        target_item = None
+        for index in range(page.detail_out_list.count()):
+            item = page.detail_out_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == "set":
+                target_item = item
+                break
+        self.assertIsNotNone(target_item)
+        page._on_detail_item_clicked(target_item)
+        self.assertEqual(page._focus_id, "set")
+        self.assertEqual(page.detail_name.text(), "设置")
+        # 全局总览下点击明细条目：选中并定位该场景
+        page._switch_view("global")
+        page._on_node_selected("w")
+        w_item = None
+        for index in range(page.detail_out_list.count()):
+            item = page.detail_out_list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == "m":
+                w_item = item
+                break
+        self.assertIsNotNone(w_item)
+        page._on_detail_item_clicked(w_item)
+        self.assertEqual(page.canvas.selected_id(), "m")
+        self.assertEqual(page._selected_id, "m")
+        self.assertEqual(page.detail_name.text(), "主场景")
+        page.canvas.set_selected("")
+        self.assertEqual(page.detail_name.text(), "未选中节点",
+                         "全局视图取消选中后明细应清空")
+
+    def test_shortest_path_direct_stays_focus_and_global_for_deep(self):
+        from ui.widgets.scene_graph_canvas import EDGE_COLORS
+
+        page, _ = self._loaded()
+        page.locate_edit.setText("忍界指引")
+        page.path_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page._view_mode, "focus")
+        self.assertEqual(page.view_box.currentData(), "focus")
+        self.assertEqual(page._path_node_ids, ["m", "r"])
+        self.assertEqual(page._path_edge_keys, {("m", "r")})
+        self.assertIn("最短路径（1 跳）", page.hint.text())
+        self.assertIn("主场景 → 忍界指引", page.hint.text())
+        self.assertTrue(page.clear_path_btn.isEnabled())
+        for edge in page.canvas.edges():
+            if (edge["source_scene_id"], edge["target_scene_id"]) == ("m", "r"):
+                self.assertEqual(page.canvas.edge_style(edge)[0], EDGE_COLORS["path"])
+        page.clear_path_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page._path_node_ids, [])
+        self.assertEqual(page.canvas._path_edges, set())
+        self.assertIn("清除", page.hint.text())
+        # 两跳目标：自动切全局总览并居中路径中段
+        page.locate_edit.setText("修行之路")
+        page._on_path_requested()
+        self.app.processEvents()
+        self.assertEqual(page._view_mode, "global")
+        self.assertEqual(page.view_box.currentData(), "global")
+        self.assertEqual(page._path_node_ids, ["m", "r", "r_end"])
+        self.assertEqual(page._path_edge_keys, {("m", "r"), ("r", "r_end")})
+        self.assertEqual(page.canvas._path_edges,
+                         {("m", "r"), ("r", "r_end")})
+        self.assertEqual(len(page.canvas.nodes()), 9, "全局总览包含全部场景")
+        self.assertEqual(page.detail_name.text(), "修行之路")
+        self.assertIn("最短路径（2 跳）", page.hint.text())
+        for sid in page._path_node_ids:
+            node = page.canvas.nodes()[sid]
+            sx = node["x"] * page.canvas.view_scale + page.canvas.view_tx
+            sy = node["y"] * page.canvas.view_scale + page.canvas.view_ty
+            self.assertGreaterEqual(sx, 0.0)
+            self.assertLessEqual(sx, page.canvas.width())
+            self.assertGreaterEqual(sy, 0.0)
+            self.assertLessEqual(sy, page.canvas.height())
+        page._on_clear_path()
+        self.assertEqual(page._path_node_ids, [])
+        self.assertEqual(page.canvas._path_nodes, set())
+
+    def test_direct_path_falls_back_to_global_when_target_group_collapsed(self):
+        page, _ = self._loaded()
+        page.fold_btn.click()
+        self.app.processEvents()
+        self.assertNotIn("d_home", page.canvas.nodes())
+        page.locate_edit.setText("决斗场-首页")
+        page._on_path_requested()
+        self.app.processEvents()
+        self.assertEqual(page._view_mode, "global",
+                         "直接邻居被折叠在分组里时，路径改在全局总览高亮")
+        self.assertEqual(page._path_node_ids, ["m", "d_home"])
+        self.assertEqual(page.canvas._path_edges, {("m", "d_home")})
+        self.assertIn("最短路径（1 跳）", page.hint.text())
+
+    def test_shortest_path_same_unreachable_and_filter_reset(self):
+        page, _ = self._loaded()
+        page.locate_edit.setText("主场景")
+        page._on_path_requested()
+        self.assertEqual(page._path_node_ids, ["m"])
+        self.assertEqual(page._view_mode, "focus")
+        self.assertIn("已在目标场景", page.hint.text())
+        self.assertEqual(page.canvas._path_nodes, {"m"})
+        page._on_clear_path()
+        page.locate_edit.setText("孤立场景")
+        page._on_path_requested()
+        self.assertEqual(page._path_node_ids, [])
+        self.assertIn("未找到有向路径", page.hint.text())
+        self.assertFalse(page.clear_path_btn.isEnabled())
+        # 路径目标被搜索筛选隐藏时自动恢复全部场景以保证高亮可见
+        page.search_edit.setText("决斗")
+        self.app.processEvents()
+        page.locate_edit.setText("福利站")
+        page._on_path_requested()
+        self.app.processEvents()
+        self.assertEqual(page._filter_mode, "all")
+        self.assertEqual(page._filter_text, "")
+        self.assertEqual(page.search_edit.text(), "")
+        self.assertEqual(page._path_node_ids, ["m", "w"])
+        self.assertEqual(page._view_mode, "focus")
+        self.assertIn("最短路径（1 跳）", page.hint.text())
+
+    def test_focus_filter_is_reversible(self):
+        page, _ = self._loaded()
+        self.assertEqual(len(page.canvas.nodes()), 7)
+        page.search_edit.setText("忍界")
+        self.app.processEvents()
+        self.assertEqual(set(page.canvas.nodes()), {"m", "r"})
+        self.assertIn("筛选：显示 1/9 个场景", page.hint.text())
+        page.search_edit.clear()
+        self.app.processEvents()
+        self.assertEqual(len(page.canvas.nodes()), 7)
+        self.assertEqual(page._focus_expanded, None,
+                         "无显式展开状态时，筛选清除后恢复默认展开")
+        self.assertNotIn("筛选：", page.hint.text())
+
+    def test_cluster_overview_expand_collapse_locate_and_member_details(self):
+        page, _ = self._loaded()
+        page.view_box.setCurrentIndex(page.view_box.findData("clusters"))
+        self.app.processEvents()
+        self.assertEqual(page._view_mode, "clusters")
+        self.assertTrue(page.fold_btn.isHidden())
+        groups = set(page.canvas.nodes())
+        self.assertEqual(len(groups), 7)
+        self.assertTrue(all(sid.startswith("group:cluster:") for sid in groups))
+        self.assertEqual(len(page.canvas.edges()), 8)
+        self.assertTrue(all(e.get("label") for e in page.canvas.edges()))
+        self.assertEqual(page.canvas._boxes, [])
+        self.assertEqual(page.detail_name.text(), "未选中节点")
+        self.assertIn("分组总览", page.hint.text())
+        # 展开一个业务组：成员网格 + 底色框，边仍停留在组级并保留计数
+        page._on_node_clicked("group:cluster:决斗与竞技")
+        self.assertEqual(page._cluster_expanded, {"决斗与竞技"})
+        self.assertIn("d_home", page.canvas.nodes())
+        self.assertIn("d_duel", page.canvas.nodes())
+        self.assertIn("group:cluster:决斗与竞技", page.canvas.nodes())
+        self.assertEqual(len(page.canvas.nodes()), 9)
+        self.assertEqual(len(page.canvas._boxes), 1)
+        self.assertEqual(page.canvas._boxes[0]["category"], "决斗与竞技")
+        self.assertEqual(len(page.canvas.edges()), 8)
+        self.assertTrue(all(str(e["source_scene_id"]).startswith("group:cluster:")
+                            and str(e["target_scene_id"]).startswith("group:cluster:")
+                            for e in page.canvas.edges()))
+        self.assertIn("展开业务分组", page.hint.text())
+        # 展开的成员可选中有真实连接明细
+        page.canvas.set_selected("d_home")
+        self.assertEqual(page.detail_name.text(), "决斗场-首页")
+        self.assertEqual(page.detail_stats.text(), "直连 2 · 双向 1 · 两跳可达 3")
+        # 一次只展开一个业务组；点击头部节点收起
+        page._on_node_clicked("group:cluster:忍界指引与新手")
+        self.assertEqual(page._cluster_expanded, {"忍界指引与新手"})
+        self.assertNotIn("d_home", page.canvas.nodes())
+        self.assertIn("r", page.canvas.nodes())
+        page._on_node_clicked("group:cluster:忍界指引与新手")
+        self.assertEqual(page._cluster_expanded, set())
+        self.assertEqual(len(page.canvas.nodes()), 7)
+        self.assertEqual(page.canvas._boxes, [])
+        self.assertIn("收起", page.hint.text())
+        # 定位隐藏成员：自动展开其业务组并选中
+        page.locate_edit.setText("修行之路")
+        page.locate_btn.click()
+        self.app.processEvents()
+        self.assertEqual(page._cluster_expanded, {"冒险与副本"})
+        self.assertIn("r_end", page.canvas.nodes())
+        self.assertEqual(page.canvas.selected_id(), "r_end")
+        self.assertEqual(page.detail_name.text(), "修行之路")
+        self.assertIn("已定位场景", page.hint.text())
 
 
 if __name__ == "__main__":
