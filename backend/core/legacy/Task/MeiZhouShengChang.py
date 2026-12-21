@@ -31,15 +31,44 @@ def _weekly_windows(base, ctx):
 class MeiZhouShengChang(MeiRiShengChang):
     source_scene = "忍术对战"
     task_max_duration = timedelta(hours=2)
+    # “开战”失联保护：累计点击 5 次仍停留“忍术对战” → 点 X 退出并声明回忍术对战重试
+    OPEN_WAR_MAX_CLICKS = 5
     # 每周任务：窗口 [所选星期几 5:01, 下周同日 5:01)，星期由任务参数"每周几"决定
     schedule = Custom(_weekly_windows,
                       cycle=lambda base: base + timedelta(weeks=1),
                       describe_text="每周所选星期几 5:01 起整周（默认周一）")
 
-        
+    def _reset_open_war_clicks(self) -> None:
+        """清零“开战”连续点击计数（新一次尝试/新执行周期时调用）。"""
+        self._open_war_clicks = 0
+
+    def _click_open_war_or_escape(self):
+        """点击“开战”并计数；5 次点击后仍在本场景则点 X 并声明回“忍术对战”。
+
+        返回 None 表示继续当前默认处理循环；返回 ``"忍术对战"`` 由 BaseTask 的字符串
+        落点约定声明下一轮目标（复用既有 pending jump 寻路与 JumpStalled 保护）。
+        保留正常每轮双点节奏，第 5 次只补一次（2+2+1）。
+        """
+        used = int(getattr(self, "_open_war_clicks", 0) or 0)
+        if used >= self.OPEN_WAR_MAX_CLICKS:
+            self.logger.warning(
+                "忍术对战累计点击[开战] %s 次仍未进入匹配/战斗，"
+                "点击 X 退出并重新进入忍术对战重试", used)
+            self.operationer.click_and_wait("X")
+            self._reset_open_war_clicks()
+            return "忍术对战"
+        self.operationer.click_and_wait("开战")
+        self._open_war_clicks = used + 1
+        if self._open_war_clicks < self.OPEN_WAR_MAX_CLICKS:
+            self.operationer.click_and_wait("开战")
+            self._open_war_clicks += 1
+        self.bool_click = True
+        return None
+
     def run(self):
         self.checked = False
         self.finished = False
+        self._reset_open_war_clicks()
         self.operationer.clicker.update_coordinates([
             self.config.get_config("键位")[KEY_INDEX.BasicAttack],
             self.config.get_config("键位")[KEY_INDEX.FirstSkill],
@@ -56,19 +85,22 @@ class MeiZhouShengChang(MeiRiShengChang):
         self.operationer.clicker.stop()
         self.bool_click = False
         if not self.checked:
+            self._reset_open_war_clicks()
             self.operationer.click_and_wait("决斗任务")
             return False
         if not self.finished:
-            self.operationer.click_and_wait("开战")
-            self.operationer.click_and_wait("开战")
-            self.bool_click = True
+            escaped = self._click_open_war_or_escape()
+            if escaped:
+                return escaped
             return False
+        self._reset_open_war_clicks()
         self.operationer.click_and_wait("X")
         self.logger.info("结束执行")
         raise TaskCompleted("任务执行完成")
 
     @TransitionOn("忍术对战-决斗任务")
     def _(self):
+        self._reset_open_war_clicks()
         self.bool_click = False
         self.operationer.clicker.stop()
         scs=self.operationer.ocr_recognize("本周胜场数")
@@ -96,4 +128,5 @@ class MeiZhouShengChang(MeiRiShengChang):
     def reset_task_exe_prog(self) -> bool:
         self.checked = False
         self.finished = False
+        self._reset_open_war_clicks()
         return True

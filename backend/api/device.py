@@ -596,21 +596,43 @@ def _emulator(config_id: str, target=None):
 
 @router.post("/{config_id}/emulator/start")
 def start_emulator(config_id: str):
+    started = time.perf_counter()
     cfg = config_service.get_config(config_id)
     if cfg is None:
+        _write_config_action_log(
+            None, config_id, tag="device-action", label="启动模拟器失败",
+            action="emulator.start", ok=False, step="preflight",
+            message="配置不存在", started_monotonic=started)
         raise HTTPException(status_code=404, detail="配置不存在")
     target = _resolved_target(cfg)
     if target.conflict:
+        _write_config_action_log(
+            cfg, config_id, tag="device-action", label="启动模拟器失败",
+            action="emulator.start", ok=False, step="preflight",
+            message=target.conflict, started_monotonic=started)
         raise HTTPException(status_code=409, detail=target.conflict)
     controller = _emulator(config_id, target)
     if target.running:
-        return {"ok": True, "action": "emulator.start",
-                "message": f"{target.family_label} 实例 {target.index} 已在运行"
-                           f"（串口 {target.actual_serial}）"}
+        message = (f"{target.family_label} 实例 {target.index} 已在运行"
+                   f"（串口 {target.actual_serial}）")
+        _write_config_action_log(
+            cfg, config_id, tag="device-action", label="启动模拟器完成",
+            action="emulator.start", ok=True, step="emulator",
+            message=message, started_monotonic=started)
+        return {"ok": True, "action": "emulator.start", "message": message}
     ok, message = controller.start()
     if not ok:
-        raise HTTPException(status_code=500, detail=f"启动模拟器失败：{message}")
+        detail = f"启动模拟器失败：{message}"
+        _write_config_action_log(
+            cfg, config_id, tag="device-action", label="启动模拟器失败",
+            action="emulator.start", ok=False, step="emulator",
+            message=detail, started_monotonic=started)
+        raise HTTPException(status_code=500, detail=detail)
     _invalidate_authority("API /emulator/start 启动模拟器")
+    _write_config_action_log(
+        cfg, config_id, tag="device-action", label="启动模拟器完成",
+        action="emulator.start", ok=True, step="emulator",
+        message=message, started_monotonic=started)
     return {"ok": True, "action": "emulator.start", "message": message,
             "expected_serial": target.expected_serial}
 
@@ -678,12 +700,25 @@ def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
 
 @router.post("/{config_id}/game/start")
 def start_game(config_id: str):
+    started = time.perf_counter()
     cfg = config_service.get_config(config_id)
     if cfg is None:
+        _write_config_action_log(
+            None, config_id, tag="device-action", label="启动火影失败",
+            action="game.start", ok=False, step="preflight",
+            message="配置不存在", started_monotonic=started)
         raise HTTPException(status_code=404, detail="配置不存在")
     ok, message = _launch_game(cfg)
     if not ok:
+        _write_config_action_log(
+            cfg, config_id, tag="device-action", label="启动火影失败",
+            action="game.start", ok=False, step="game",
+            message=message, started_monotonic=started)
         raise HTTPException(status_code=500, detail=message)
+    _write_config_action_log(
+        cfg, config_id, tag="device-action", label="启动火影完成",
+        action="game.start", ok=True, step="game",
+        message=message, started_monotonic=started)
     return {"ok": True, "action": "game.start", "message": message}
 
 
@@ -703,6 +738,46 @@ def _launch_snapshot(config_id: str) -> dict:
     return state
 
 
+def _write_config_action_log(cfg, config_id: str, *, tag: str, label: str,
+                             action: str, ok: bool, step: str, message: str,
+                             started_monotonic: float,
+                             exc_info: bool = False) -> None:
+    """写配置级操作日志（失败 ERROR / 成功 INFO），不写 Main.log。
+
+    复用 Config 对象自带的 logger（已在加载时挂好 Xuan.log 文件 handler、
+    配置日志 WS sink，propagate=False 且绑定 config_id）；只有配置不存在或
+    替身无 logger 时才回退程序级 logger。
+    """
+    elapsed = time.perf_counter() - started_monotonic
+    result = "ok" if ok else "fail"
+    text = (f"[{tag}] {label} | config={config_id} | action={action} | "
+            f"result={result} | step={step} | elapsed={elapsed:.1f}s | {message}")
+    cfg_logger = getattr(cfg, "logger", None)
+    sink = cfg_logger if isinstance(cfg_logger, logging.Logger) else logger
+    sink.log(logging.INFO if ok else logging.ERROR, text,
+             exc_info=exc_info)
+
+
+def _launch_fail(config_id: str, cfg, *, step: str, message: str,
+                 started_monotonic: float, exc_info: bool = False) -> None:
+    """记录启动链失败：内存状态供 UI 轮询；日志写配置级 Xuan.log。"""
+    _launch_update(config_id, phase="error", ok=False, step=step, message=message)
+    _write_config_action_log(
+        cfg, config_id, tag="launch-chain", label="启动链失败",
+        action="launch-chain", ok=False, step=step, message=message,
+        started_monotonic=started_monotonic, exc_info=exc_info)
+
+
+def _launch_done(config_id: str, cfg, *, message: str,
+                 started_monotonic: float) -> None:
+    """记录启动链成功：内存状态供 UI 轮询；日志写配置级 Xuan.log。"""
+    _launch_update(config_id, phase="done", ok=True, step="done", message=message)
+    _write_config_action_log(
+        cfg, config_id, tag="launch-chain", label="启动链完成",
+        action="launch-chain", ok=True, step="done", message=message,
+        started_monotonic=started_monotonic)
+
+
 def _run_launch_chain(config_id: str) -> None:
     """一键启动：模拟器（未连则拉起）→ 等 adb → 启动火影。调度器由前端再调。
 
@@ -710,9 +785,11 @@ def _run_launch_chain(config_id: str) -> None:
     早期版本为了发一条 ``ldconsole launch`` 会先构造整个 Device，模拟器没开时
     卡在那里直到超时（M3 真机验证踩过）。
     """
+    started = time.perf_counter()
     cfg = config_service.get_config(config_id)
     if cfg is None:
-        _launch_update(config_id, phase="error", ok=False, message="配置不存在")
+        _launch_fail(config_id, None, step="preflight", message="配置不存在",
+                     started_monotonic=started)
         return
     try:
         from backend.services.emulator_control import EmulatorController
@@ -720,8 +797,8 @@ def _run_launch_chain(config_id: str) -> None:
         emulator = EmulatorController.from_config(cfg)
         target = _resolved_target(cfg)
         if target.conflict:
-            _launch_update(config_id, phase="error", ok=False,
-                           message=target.conflict)
+            _launch_fail(config_id, cfg, step="preflight",
+                         message=target.conflict, started_monotonic=started)
             return
         # 启动边界同样以解析后的有效串口为准（手动别名/端口漂移/自动 expected）。
         serial = str(getattr(target, "actual_serial", "") or "")
@@ -738,8 +815,9 @@ def _run_launch_chain(config_id: str) -> None:
             _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
             ok, message = emulator.start()
             if not ok:
-                _launch_update(config_id, phase="error", ok=False,
-                               message=f"启动模拟器失败：{message}")
+                _launch_fail(config_id, cfg, step="emulator",
+                             message=f"启动模拟器失败：{message}",
+                             started_monotonic=started)
                 return
             _invalidate_authority("launch-chain 启动模拟器")
         else:
@@ -757,8 +835,9 @@ def _run_launch_chain(config_id: str) -> None:
             if time.time() >= next_resolve:
                 resolved = _resolved_target(cfg)
                 if resolved.conflict:
-                    _launch_update(config_id, phase="error", ok=False,
-                                   message=resolved.conflict)
+                    _launch_fail(config_id, cfg, step="adb",
+                                 message=resolved.conflict,
+                                 started_monotonic=started)
                     return
                 if resolved.actual_serial:
                     serial = resolved.actual_serial
@@ -777,36 +856,45 @@ def _run_launch_chain(config_id: str) -> None:
                           "模拟器已启动，或在配置页手动填写串口 / 从串口列表选择")
             else:
                 detail = f"串口 {serial or '未配置'} 未出现在 adb devices 里"
-            _launch_update(config_id, phase="error", ok=False,
-                           message=f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）："
-                                   f"{detail}")
+            _launch_fail(
+                config_id, cfg, step="adb",
+                message=(f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）："
+                         f"{detail}"),
+                started_monotonic=started)
             return
 
         # 启动后重新解析：MuMu 端口可能因占用自动 +1，必须用真实归属串口
         target = _resolved_target(cfg)
         if target.conflict:
-            _launch_update(config_id, phase="error", ok=False,
-                           message=target.conflict)
+            _launch_fail(config_id, cfg, step="adb", message=target.conflict,
+                         started_monotonic=started)
             return
         serial = target.actual_serial or serial
         _launch_update(config_id, phase="game",
                        message=f"启动火影…（串口 {serial or '未配置'}）")
         ok, message = _launch_game(cfg, serial=serial)
         if not ok:
-            _launch_update(config_id, phase="error", ok=False, message=message)
+            _launch_fail(config_id, cfg, step="game", message=message,
+                         started_monotonic=started)
             return
-        _launch_update(config_id, phase="done", ok=True,
-                       message="模拟器+火影已就绪，现在可以启动调度器")
-    except Exception as e:      # 后台线程顶层兜底：必须把失败原因写进状态
-        logger.exception("一键启动链异常")
-        _launch_update(config_id, phase="error", ok=False, message=f"异常: {e}")
+        _launch_done(config_id, cfg,
+                     message="模拟器+火影已就绪，现在可以启动调度器",
+                     started_monotonic=started)
+    except Exception as e:      # 后台线程顶层兜底：失败原因写配置级日志
+        _launch_fail(config_id, cfg, step="exception", message=f"异常: {e}",
+                     started_monotonic=started, exc_info=True)
 
 
 @router.post("/{config_id}/launch-chain")
 def launch_chain(config_id: str):
     """启动"模拟器 → 等 adb → 火影"（后台线程）；用 status 接口轮询进度。"""
+    started = time.perf_counter()
     cfg = config_service.get_config(config_id)
     if cfg is None:
+        _write_config_action_log(
+            None, config_id, tag="launch-chain", label="启动链失败",
+            action="launch-chain", ok=False, step="preflight",
+            message="配置不存在", started_monotonic=started)
         raise HTTPException(status_code=404, detail="配置不存在")
     state = _launch_snapshot(config_id)
     if state.get("phase") in ("emulator", "adb", "game"):
