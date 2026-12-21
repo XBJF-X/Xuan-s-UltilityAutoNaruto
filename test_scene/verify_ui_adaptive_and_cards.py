@@ -243,6 +243,195 @@ class CardModesTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 用例")
+class SliderSelectorTest(unittest.TestCase):
+    """卡片大小选择器：单容器滑动分段（2026-12-21 方案 A）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _window(self):
+        from ui.app import MainWindow
+
+        w = MainWindow(demo=True)
+        self.addCleanup(w.deleteLater)
+        w.resize(1280, 800)
+        w.show()
+        _wait(self.app, 200)
+        return w
+
+    def test_single_container_layout_and_programmatic_snap(self):
+        from PySide6.QtCore import QRectF
+        from ui.resources.theme import px
+        from ui.widgets.cards import CARD_MODES
+
+        w = self._window()
+        try:
+            sel = w.card_size_selector
+            pad, seg, height = px(3), px(38), px(27)
+            self.assertEqual(sel.objectName(), "CardSizeSelector")
+            self.assertEqual((sel.width(), sel.height()),
+                             (seg * 3 + pad * 2, height))
+            self.assertEqual(sel.sizeHint().width(), sel.width())
+            self.assertEqual(sel.sizeHint().height(), sel.height())
+            self.assertTrue(sel.isVisible())
+
+            for i, mode in enumerate(CARD_MODES):
+                btn = sel._buttons[mode]
+                self.assertEqual(btn.property("variant"), "segment")
+                self.assertTrue(btn.isCheckable())
+                self.assertEqual(
+                    (btn.x(), btn.y(), btn.width(), btn.height()),
+                    (pad + i * seg, pad, seg, height - pad * 2),
+                    f"{mode} 分段按钮应恰好覆盖滑块区域")
+            self.assertTrue(sel._buttons["large"].isChecked())
+            self.assertFalse(sel._buttons["medium"].isChecked())
+            self.assertFalse(sel._buttons["small"].isChecked())
+            self.assertEqual(sel.thumb_position(), 0.0)
+            self.assertEqual(sel.thumb_rect(),
+                             QRectF(pad, pad, seg, height - pad * 2))
+            self.assertIn("大：", sel._buttons["large"].toolTip())
+            self.assertIn("中：", sel._buttons["medium"].toolTip())
+            self.assertIn("小：", sel._buttons["small"].toolTip())
+            self.assertEqual(sel._buttons["medium"].accessibleName(),
+                             "卡片大小：中")
+
+            # set_mode 为程序化恢复：直接落位、不播动画、不发 changed 信号
+            changed = []
+            sel.changed.connect(changed.append)
+            for i, mode in enumerate(CARD_MODES):
+                sel.set_mode(mode)
+                self.assertFalse(sel.is_animating())
+                self.assertEqual(sel.mode(), mode)
+                self.assertEqual(sel.thumb_position(), float(i))
+                self.assertEqual(sel.thumb_rect().toRect(),
+                                 sel._buttons[mode].geometry())
+                self.assertTrue(sel._buttons[mode].isChecked())
+            self.assertEqual(changed, [])
+        finally:
+            w.close()
+
+    def test_click_slides_thumb_and_rapid_clicks_retarget(self):
+        w = self._window()
+        try:
+            sel = w.card_size_selector
+            changed = []
+            sel.changed.connect(changed.append)
+
+            sel._buttons["medium"].click()
+            self.assertEqual(sel.mode(), "medium")
+            self.assertEqual(w.home.size_mode(), "medium")
+            self.assertEqual(changed, ["medium"])
+            # MainWindow 的 set_mode 回声不得把滑动动画瞬间吸到终点
+            self.assertTrue(sel.is_animating())
+            self.assertLess(sel.thumb_position(), 0.5)
+            _wait(self.app, 240)
+            self.assertFalse(sel.is_animating())
+            self.assertAlmostEqual(sel.thumb_position(), 1.0, places=3)
+            self.assertEqual(sel.thumb_rect().toRect(),
+                             sel._buttons["medium"].geometry())
+
+            # 点击已选中的分段：不重复发信号、不启动动画
+            sel._buttons["medium"].click()
+            self.assertEqual(changed, ["medium"])
+            self.assertFalse(sel.is_animating())
+
+            # 动画中途再次点击：从当前位置继续滑向新的目标
+            sel._buttons["small"].click()
+            self.assertTrue(sel.is_animating())
+            self.assertEqual(sel.mode(), "small")
+            sel._buttons["large"].click()
+            self.assertEqual(sel.mode(), "large")
+            self.assertEqual(w.home.size_mode(), "large")
+            self.assertTrue(sel.is_animating())
+            _wait(self.app, 260)
+            self.assertFalse(sel.is_animating())
+            self.assertAlmostEqual(sel.thumb_position(), 0.0, places=3)
+            self.assertEqual(changed, ["medium", "small", "large"])
+        finally:
+            w.close()
+
+    def test_keyboard_arrows_home_end(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        w = self._window()
+        try:
+            sel = w.card_size_selector
+            QTest.keyClick(sel._buttons["large"], Qt.Key.Key_Right)
+            self.assertEqual(sel.mode(), "medium")
+            _wait(self.app, 220)
+            self.assertAlmostEqual(sel.thumb_position(), 1.0, places=3)
+
+            QTest.keyClick(sel._buttons["medium"], Qt.Key.Key_End)
+            self.assertEqual(sel.mode(), "small")
+            _wait(self.app, 220)
+            self.assertAlmostEqual(sel.thumb_position(), 2.0, places=3)
+
+            QTest.keyClick(sel._buttons["small"], Qt.Key.Key_Home)
+            self.assertEqual(sel.mode(), "large")
+            _wait(self.app, 220)
+            self.assertAlmostEqual(sel.thumb_position(), 0.0, places=3)
+
+            # 边界键不越界；反向键可用
+            QTest.keyClick(sel._buttons["large"], Qt.Key.Key_Left)
+            self.assertEqual(sel.mode(), "large")
+            QTest.keyClick(sel._buttons["large"], Qt.Key.Key_Up)
+            self.assertEqual(sel.mode(), "large")
+            QTest.keyClick(sel._buttons["large"], Qt.Key.Key_Down)
+            self.assertEqual(sel.mode(), "medium")
+            _wait(self.app, 220)
+            self.assertAlmostEqual(sel.thumb_position(), 1.0, places=3)
+        finally:
+            w.close()
+
+    def test_theme_tokens_repaint_container_and_thumb(self):
+        from PySide6.QtGui import QColor
+        from ui.resources import theme, theme_manager
+        from ui.resources.theme import px
+
+        w = self._window()
+        try:
+            sel = w.card_size_selector
+            pad, seg = px(3), px(38)
+            ratio = sel.devicePixelRatioF()
+
+            def sample(pixmap, lx: int, ly: int):
+                img = pixmap.toImage()
+                return img.pixelColor(int(round(lx * ratio)),
+                                      int(round(ly * ratio)))
+
+            theme_manager.set_mode("light", persist=False)
+            _wait(self.app, 120)
+            light = sel.grab()
+            mid_y = sel.height() // 2
+            self.assertEqual(sample(light, pad + 4, mid_y),
+                             QColor(theme.LIGHT_COLORS["primary_bg"]),
+                             "浅蓝滑块应使用 primary_bg")
+            self.assertEqual(sample(light, 2, mid_y),
+                             QColor(theme.LIGHT_COLORS["surface_alt"]),
+                             "单容器底色应使用 surface_alt")
+            # 未选中分段位置也属于同一个容器，不应再有独立白底 chip
+            self.assertEqual(sample(light, pad + 2 * seg + 4, pad + 4),
+                             QColor(theme.LIGHT_COLORS["surface_alt"]))
+
+            theme_manager.set_mode("dark", persist=False)
+            _wait(self.app, 120)
+            dark = sel.grab()
+            self.assertEqual(sample(dark, pad + 4, mid_y),
+                             QColor(theme.DARK_COLORS["primary_bg"]),
+                             "暗色主题下滑块应跟随主题 token")
+            self.assertEqual(sample(dark, 2, mid_y),
+                             QColor(theme.DARK_COLORS["surface_alt"]),
+                             "暗色主题下容器应跟随主题 token")
+        finally:
+            theme_manager.set_mode("light", persist=False)
+            w.close()
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过 Qt UI 用例")
 class LogCollapseTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

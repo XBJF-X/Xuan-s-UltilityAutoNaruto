@@ -319,6 +319,38 @@ QPushButton[variant="chip"]:checked {
     font-weight: 600;
 }
 
+/* ===== 卡片档位滑动分段（2026-12-21 方案 A）=====
+   容器与滑块由 CardSizeSelector.paintEvent 自绘；三枚按钮保持透明，
+   只负责文字/悬停/焦点/点击。注意覆盖通用 QPushButton 的 padding/min-height。 */
+QPushButton[variant="segment"] {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 13px;
+    padding: 0px;
+    min-height: 0px;
+    font-size: 13px;
+    color: %(text_secondary)s;
+}
+QPushButton[variant="segment"]:hover {
+    background: transparent;
+    border-color: transparent;
+    color: %(primary)s;
+}
+QPushButton[variant="segment"]:pressed {
+    background: transparent;
+    border-color: transparent;
+    color: %(primary_active)s;
+}
+QPushButton[variant="segment"]:checked {
+    background: transparent;
+    border-color: transparent;
+    color: %(primary)s;
+    font-weight: 600;
+}
+QPushButton[variant="segment"]:focus {
+    border-color: %(primary)s;
+}
+
 /* ===== 输入类 ===== */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
 QDateTimeEdit, QTimeEdit {
