@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
 
 from ui.resources.theme import px
 from ui.widgets.common import (
-    compact_button, content_form, fit_combo, fit_content, hint_label, icon_button,
+    compact_button, content_form, fit_combo, fit_content,
+    fit_editable_combo_placeholder, hint_label, icon_button,
 )
 from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.spin import NoWheelSpinBox
@@ -151,6 +152,7 @@ class ConfigSettingsPage(QWidget):
 
         self._apply_mode_visibility()
         dense_form(self)
+        self._fit_serial_width()
         self._keymap_pending = False
         self._keymap_dialog = None
         if self._http is not None:
@@ -161,6 +163,7 @@ class ConfigSettingsPage(QWidget):
         """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
         super().showEvent(event)
         dense_form(self)
+        self._fit_serial_width()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         """离开页面时收起明文，避免密码长期停留在界面上。"""
@@ -194,6 +197,7 @@ class ConfigSettingsPage(QWidget):
         fit_combo(self.serial)
         current = normalize_serial_value(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
+        self._fit_serial_width()
         serial_row = QWidget()
         serial_layout = QHBoxLayout(serial_row)
         serial_layout.setContentsMargins(0, 0, 0, 0)
@@ -213,6 +217,15 @@ class ConfigSettingsPage(QWidget):
         control = QLabel("MiniTouch（唯一可用）")
         form.addRow(QLabel("控制模式"), control)
         return panel
+
+    def _fit_serial_width(self) -> None:
+        """串口可编辑下拉框：保证占位提示/当前内容完整显示。
+
+        串口为空时选项列表为空，若只靠 ``fit_combo`` 的 AdjustToContents，
+        QComboBox 会把宽度按空选项压到 157px，placeholder 被截断。
+        """
+        if hasattr(self, "serial"):
+            fit_editable_combo_placeholder(self.serial, min_w=px(260))
 
     def _build_screenshot(self) -> QFrame:
         panel, form = _panel("截图")
@@ -517,6 +530,7 @@ class ConfigSettingsPage(QWidget):
                 line.setPlaceholderText(
                     "留空自动解析，可手动填写" if family in ("ld", "mumu")
                     else "必填：emulator-5560 或 127.0.0.1:16384")
+                self._fit_serial_width()
             target = getattr(self, "_target_payload", None) or {}
             conflict = str(target.get("conflict") or "")
             actual = str(target.get("actual_serial") or "")

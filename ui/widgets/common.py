@@ -71,6 +71,35 @@ def fit_combo(combo) -> object:
     return fit_content(combo)
 
 
+def fit_editable_combo_placeholder(combo, min_w: int | None = None) -> object:
+    """可编辑下拉框：把内部输入框的占位提示/文本宽度计入最小宽度。
+
+    QComboBox 的 ``AdjustToContents`` 只按选项文本定宽，可编辑且尚无选项时
+    不会把 lineEdit 的 placeholder 算进 sizeHint：串口框实测被压到 157px，
+    “留空自动解析，可手动填写”被截断。这里按当前字体量占位文本，并与
+    QLineEdit.sizeHint() 取较大值，再补下拉箭头/边框区域；需在字体/样式
+    生效后（``dense_form``）调用，且只增不减，避免切换模式时布局抖动。
+    """
+    from PySide6.QtWidgets import QComboBox
+
+    if not isinstance(combo, QComboBox) or not combo.isEditable():
+        return combo
+    line = combo.lineEdit()
+    if line is None:
+        return combo
+    # QLineEdit.sizeHint 对 placeholder 的完整宽度不可靠，显式按当前字体量一次；
+    # 再加输入框文字边距与下拉箭头/边框区域。
+    placeholder = line.placeholderText() if hasattr(line, "placeholderText") else ""
+    text_w = line.fontMetrics().horizontalAdvance(placeholder or "")
+    line_w = max(line.sizeHint().width(), text_w + px(12))
+    required = line_w + px(44)
+    if min_w:
+        required = max(required, int(min_w))
+    if required > combo.minimumWidth():
+        combo.setMinimumWidth(required)
+    return combo
+
+
 def icon_button(icon_name: str, tooltip: str, size: int | None = None,
                 color: str = COLORS["text_secondary"]) -> QPushButton:
     """顶栏的无边框图标按钮（悬停变主色，与现有 Vue 顶栏一致）。"""

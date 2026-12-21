@@ -218,6 +218,43 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_serial_placeholder_not_truncated(self):
+        """串口可编辑下拉框必须容纳完整占位提示（空选项时也不能被压短）。"""
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(
+            _PAYLOAD["setting_dics"],
+            **{"模拟器类型": 1, "截图模式": 4, "串口": ""})
+        page = self._make(payload)
+        try:
+            page.resize(1000, 900)
+            page.show()
+            self.app.processEvents()
+            line = page.serial.lineEdit()
+            placeholder = "留空自动解析，可手动填写"
+            self.assertEqual(line.placeholderText(), placeholder)
+            adv = line.fontMetrics().horizontalAdvance(placeholder)
+            self.assertGreaterEqual(
+                line.width(), adv + 4,
+                f"占位提示被截断：输入区 {line.width()}px < 文本 {adv}px")
+            self.assertGreaterEqual(
+                page.serial.width() - line.width(), 30,
+                "串口框还应保留下拉箭头/边框区域")
+
+            # 切到“其他（手动串口）”后 placeholder 更长：最小宽度需跟着增长
+            before = page.serial.minimumWidth()
+            page.emulator_type.setCurrentIndex(page.emulator_type.findData(3))
+            self.app.processEvents()
+            other = line.placeholderText()
+            self.assertIn("必填", other)
+            adv_other = line.fontMetrics().horizontalAdvance(other)
+            self.assertGreaterEqual(
+                line.width(), adv_other + 4,
+                f"切换模式后长占位提示被截断：{line.width()}px < {adv_other}px")
+            self.assertGreater(page.serial.minimumWidth(), before)
+        finally:
+            page.hide()
+            page.deleteLater()
+
     def test_ld_empty_serial_saves_as_auto(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
