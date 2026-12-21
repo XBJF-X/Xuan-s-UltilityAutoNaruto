@@ -46,6 +46,10 @@ class UpdatePresetQueueRequest(BaseModel):
     queue: list[str]
 
 
+class UpdateKeymapRequest(BaseModel):
+    keymap: Any
+
+
 @router.get("/", response_model=list[ConfigSummary])
 async def list_configs():
     return config_service.list_configs()
@@ -129,6 +133,28 @@ async def update_setting(config_id: str, req: UpdateConfigRequest):
     if not ok:
         raise HTTPException(status_code=400, detail="更新失败")
     return {"ok": True}
+
+
+@router.put("/{config_id}/keymap")
+async def update_keymap(config_id: str, req: UpdateKeymapRequest):
+    """保存键位（专用入口；通用 ``/setting`` 继续拒绝 ``键位``）。
+
+    校验 10 个 1600×900 整数坐标，原子写盘；写盘失败返回 500 并回滚内存值。
+    """
+    if config_service.get_config(config_id) is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    try:
+        saved = config_service.set_keymap(config_id, req.keymap)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if saved is None:
+        raise HTTPException(status_code=500, detail="保存键位失败")
+    return {
+        "ok": True,
+        "config_id": config_id,
+        "keymap": saved,
+        "count": len(saved),
+    }
 
 
 @router.put("/{config_id}/task/{task_name}")

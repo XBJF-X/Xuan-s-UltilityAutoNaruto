@@ -232,6 +232,8 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     # 只能通过专用 /preset-queue 接口写入，通用设置接口拒绝。
     ConfigField("任务预设队列", KIND_LIST, (), writable=False, label="任务预设队列"),
     ConfigField("二级密码", KIND_SECRET, "", allow_empty=True, sensitive=True),
+    # 键位：10 个 1600×900 参考系坐标，只能通过专用 /keymap 接口校验写入，
+    # 通用 /setting 接口拒绝（专用校验见 validate_keymap）。
     ConfigField("键位", KIND_LIST, (), writable=False),
     # 预约启动：每配置独立的预约列表，只能走预约服务/专用 API 写入。
     # 条目 schema 见 backend/services/start_schedule.py 与
@@ -313,10 +315,44 @@ def normalize_config_value(key: str, value: Any) -> Any:
     return text
 
 
+#: 键位坐标数量（KEY_INDEX 的 1~10 号键位）与参考系（与前端键位画布一致）
+KEYMAP_POINT_COUNT = 10
+KEYMAP_REF_WIDTH = 1600
+KEYMAP_REF_HEIGHT = 900
+
+
+def validate_keymap(value: Any) -> list[list[int]]:
+    """校验专用键位写入：10 个 [x, y] 整数坐标，范围 0~1600 × 0~900。
+
+    旧配置读取不受限制；只有经由 ``/api/configs/{id}/keymap`` 保存时必须满足
+    该结构，保证任务按 KEY_INDEX 取 10 个坐标时不会越界/点到画布外。
+    """
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("键位必须是坐标列表")
+    if len(value) != KEYMAP_POINT_COUNT:
+        raise ValueError(
+            f"键位必须包含 {KEYMAP_POINT_COUNT} 个坐标（1~{KEYMAP_POINT_COUNT} 号键位）")
+    points: list[list[int]] = []
+    for index, point in enumerate(value, 1):
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            raise ValueError(f"键位 {index} 必须是 [x, y] 整数坐标")
+        x, y = point[0], point[1]
+        if (isinstance(x, bool) or isinstance(y, bool)
+                or not isinstance(x, int) or not isinstance(y, int)):
+            raise ValueError(f"键位 {index} 必须是 [x, y] 整数坐标")
+        if not (0 <= x <= KEYMAP_REF_WIDTH and 0 <= y <= KEYMAP_REF_HEIGHT):
+            raise ValueError(
+                f"键位 {index} 坐标超出 {KEYMAP_REF_WIDTH}×{KEYMAP_REF_HEIGHT} 参考系")
+        points.append([int(x), int(y)])
+    return points
+
+
 def validate_config_setting(key: str, value: Any) -> Any:
-    """API 通用配置写入口的校验（任务预设队列走专用接口）。"""
+    """API 通用配置写入口的校验（任务预设队列/键位走专用接口）。"""
     if key == "任务预设队列":
         raise ValueError("任务预设队列只能通过专用预设队列接口写入")
+    if key == "键位":
+        raise ValueError("键位只能通过专用 /keymap 接口写入")
     return normalize_config_value(key, value)
 
 
@@ -327,5 +363,7 @@ __all__ = [
     "get_field", "normalize_value", "validate_setting", "schema_payload",
     "ConfigField", "CONFIG_FIELDS", "CONFIG_SCHEMA", "get_config_field",
     "normalize_config_value", "validate_config_setting",
+    "KEYMAP_POINT_COUNT", "KEYMAP_REF_WIDTH", "KEYMAP_REF_HEIGHT",
+    "validate_keymap",
     "SCHEDULE_ENTRY_SCHEMA", "SCHEDULE_ENTRY_FIELDS",
 ]

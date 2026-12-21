@@ -129,6 +129,11 @@ class KeymapDialog(DenseDialog):
         self._keymap = keymap if isinstance(keymap, list) else []
         self._board: _Board | None = None
         self._precheck_ok = False
+        #: 专用键位保存接口（通用 /setting 拒绝键位）
+        self._keymap_url = f"/api/configs/{self.config_id}/keymap"
+        #: 正在等待保存回执：期间禁用保存按钮，防止重复提交
+        self._saving = False
+        self._saved_keymap: list | None = None
         #: 调用方已经截好的图（配置页用截图做门禁，拿到图才打开本对话框）
         self._prefetched = prefetched if isinstance(prefetched, dict) else None
 
@@ -194,6 +199,9 @@ class KeymapDialog(DenseDialog):
 
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
+        if route == self._keymap_url:
+            self._on_save_response(data if isinstance(data, dict) else {})
+            return
         # 注意是 /precheck/{config_id}，不能用 endswith("/precheck") 判
         if "/precheck" in route:
             errors = [str(x) for x in (data or {}).get("errors") or []]
@@ -238,6 +246,10 @@ class KeymapDialog(DenseDialog):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
+        if route == self._keymap_url:
+            if self._saving:
+                self._fail_save(message)
+            return
         if "/precheck" in route or "/screenshot" in route:
             self._refuse(message)
 
@@ -250,13 +262,58 @@ class KeymapDialog(DenseDialog):
 
     # ---------------------------------------------------------------- 保存
     def _on_save(self) -> None:
-        if self._board is None or self._http is None:
+        if self._board is None or self._http is None or self._saving:
             return
         keymap = self._board.keymap()
-        self._http.put(f"/api/configs/{self.config_id}/setting",
-                       {"key": "键位", "value": keymap})
-        self.saved.emit(keymap)
+        self._saving = True
+        self._saved_keymap = None
+        self.save_btn.setEnabled(False)
+        self.save_btn.setText("保存中…")
+        self.retry_btn.setVisible(False)
+        self.hint.setText("正在保存键位…")
+        self._http.put(self._keymap_url, {"keymap": keymap})
+
+    def _on_save_response(self, data: dict) -> None:
+        """专用键位接口回执：成功才 emit + 关闭；失败/异常格式保留窗口。"""
+        if not self._saving:
+            return
+        saved = data.get("keymap") if isinstance(data, dict) else None
+        valid = (
+            isinstance(data, dict) and data.get("ok") is True
+            and isinstance(saved, list) and len(saved) == KEY_COUNT
+            and all(isinstance(point, (list, tuple)) and len(point) == 2
+                    for point in saved)
+        )
+        if not valid:
+            detail = ""
+            if isinstance(data, dict):
+                detail = str(data.get("detail") or "")
+            self._fail_save(detail or "后端未返回有效的键位保存结果")
+            return
+        try:
+            saved_keymap = [[int(point[0]), int(point[1])] for point in saved]
+        except (TypeError, ValueError):
+            self._fail_save("后端返回的键位格式异常")
+            return
+        self._saving = False
+        self._saved_keymap = saved_keymap
+        self._keymap = saved_keymap
+        self.save_btn.setText("保存键位")
+        self.saved.emit(saved_keymap)
         self.accept()
+
+    def _fail_save(self, message: str) -> None:
+        self._saving = False
+        self.save_btn.setText("保存键位")
+        if self._board is not None:
+            self.save_btn.setEnabled(True)
+        self.hint.setText(
+            f"保存键位失败：{message or '未知错误'}\n"
+            "当前拖动结果仍保留，可重试保存或关闭。")
+
+    def done(self, result: int) -> None:  # noqa: D102 - 关闭/取消后在途回执直接忽略
+        self._saving = False
+        super().done(result)
 
 
 __all__ = ["KeymapDialog", "REF_W", "REF_H", "KEY_COUNT", "COLORS"]

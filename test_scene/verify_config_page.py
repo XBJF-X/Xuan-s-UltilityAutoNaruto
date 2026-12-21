@@ -11,6 +11,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -499,6 +500,179 @@ class KeymapDialogTest(unittest.TestCase):
             self.assertEqual(len(board.keys), 10)
         finally:
             board.deleteLater()
+
+    def _ready_dialog(self):
+        """构造已完成截图、可保存的对话框 + 可控 fake HTTP（不连真实后端）。"""
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtGui import QPixmap
+
+        from ui.dialogs.keymap import REF_H, REF_W, KeymapDialog, _Board
+
+        class _FakeHttp(QObject):
+            json_ready = Signal(str, object)
+            failed = Signal(str, str)
+
+            def __init__(self):
+                super().__init__()
+                self.puts = []
+                self.gets = []
+                self.posts = []
+
+            def put(self, path, payload=None, **kwargs):
+                self.puts.append((path, payload))
+
+            def get(self, path, **kwargs):
+                self.gets.append((path, kwargs))
+
+            def post(self, path, payload=None, **kwargs):
+                self.posts.append((path, payload))
+
+        http = _FakeHttp()
+        keymap = [[200 + 90 * i, 150 + 60 * i] for i in range(10)]
+        dialog = KeymapDialog("Config_1", keymap, http)
+        board = _Board(QPixmap(REF_W, REF_H))
+        board.apply_keymap(keymap)
+        dialog._board = board
+        dialog.save_btn.setEnabled(True)
+        self.addCleanup(dialog.deleteLater)
+        self.addCleanup(board.deleteLater)
+        return dialog, http
+
+    def test_save_waits_for_result_and_uses_dedicated_endpoint(self):
+        dialog, http = self._ready_dialog()
+        saved = []
+        dialog.saved.connect(saved.append)
+
+        dialog._on_save()
+        self.assertEqual(saved, [], "保存回执前不得 emit saved/关闭对话框")
+        self.assertNotEqual(dialog.result(), 1)
+        self.assertFalse(dialog.save_btn.isEnabled(), "保存中禁止重复提交")
+        self.assertEqual(dialog.save_btn.text(), "保存中…")
+        self.assertIn("正在保存键位", dialog.hint.text())
+        self.assertEqual(len(http.puts), 1)
+        path, payload = http.puts[0]
+        self.assertEqual(path, "/api/configs/Config_1/keymap")
+        self.assertNotIn("key", payload or {})
+        self.assertEqual(len((payload or {}).get("keymap") or []), 10)
+
+        saved_keymap = payload["keymap"]
+        http.json_ready.emit(path, {
+            "ok": True, "config_id": "Config_1",
+            "keymap": saved_keymap, "count": 10})
+        self.assertEqual(saved, [saved_keymap])
+        self.assertEqual(dialog.result(), 1, "专用接口成功后才关闭")
+        self.assertEqual(dialog.save_btn.text(), "保存键位")
+
+    def test_save_failure_keeps_dialog_and_allows_retry(self):
+        dialog, http = self._ready_dialog()
+        saved = []
+        dialog.saved.connect(saved.append)
+
+        dialog._on_save()
+        path = http.puts[0][0]
+        http.failed.emit(path, "400 键位必须包含 10 个坐标（1~10 号键位）")
+        self.assertEqual(saved, [])
+        self.assertNotEqual(dialog.result(), 1, "失败不得关闭对话框")
+        self.assertTrue(dialog.save_btn.isEnabled())
+        self.assertEqual(dialog.save_btn.text(), "保存键位")
+        self.assertIn("保存键位失败", dialog.hint.text())
+        self.assertIn("10 个坐标", dialog.hint.text())
+        self.assertIn("重试", dialog.hint.text())
+        self.assertIsNotNone(dialog._board, "失败后拖拽结果必须保留")
+
+        dialog._on_save()
+        self.assertEqual(len(http.puts), 2, "失败后可再次提交")
+        path2, payload2 = http.puts[1]
+        self.assertEqual(path2, "/api/configs/Config_1/keymap")
+        http.json_ready.emit(path2, {
+            "ok": True, "keymap": payload2["keymap"], "count": 10})
+        self.assertEqual(saved, [payload2["keymap"]])
+        self.assertEqual(dialog.result(), 1)
+
+    def test_save_ok_false_response_is_failure(self):
+        dialog, http = self._ready_dialog()
+        saved = []
+        dialog.saved.connect(saved.append)
+        dialog._on_save()
+        path = http.puts[0][0]
+        http.json_ready.emit(path, {"ok": False, "detail": "后端校验失败"})
+        self.assertEqual(saved, [])
+        self.assertNotEqual(dialog.result(), 1)
+        self.assertTrue(dialog.save_btn.isEnabled())
+        self.assertIn("后端校验失败", dialog.hint.text())
+
+    def test_save_malformed_success_response_is_failure(self):
+        dialog, http = self._ready_dialog()
+        saved = []
+        dialog.saved.connect(saved.append)
+        dialog._on_save()
+        path = http.puts[0][0]
+        http.json_ready.emit(path, {"ok": True, "keymap": [[1, 2]], "count": 1})
+        self.assertEqual(saved, [])
+        self.assertNotEqual(dialog.result(), 1)
+        self.assertTrue(dialog.save_btn.isEnabled())
+        self.assertIn("有效", dialog.hint.text())
+
+    def test_late_save_response_after_close_is_ignored(self):
+        dialog, http = self._ready_dialog()
+        saved = []
+        dialog.saved.connect(saved.append)
+        dialog._on_save()
+        path = http.puts[0][0]
+        dialog.reject()
+        http.json_ready.emit(path, {
+            "ok": True, "keymap": http.puts[0][1]["keymap"], "count": 10})
+        self.assertEqual(saved, [], "关闭后的在途回执不得再 emit/accept")
+        self.assertEqual(dialog.result(), 0)
+
+
+@unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过配置页回归")
+class KeymapConfigPageSyncTest(unittest.TestCase):
+    """键位保存成功后，配置页字段/标签/提示同步并触发配置刷新。"""
+
+    @classmethod
+    def setUpClass(cls):
+        from ui.app import build_app
+        cls.app = build_app(["test"])
+
+    def test_saved_signal_updates_page_and_emits_config_changed(self):
+        from PySide6.QtCore import QObject, Signal
+
+        class _FakeDialog(QObject):
+            saved = Signal(list)
+            finished = Signal(int)
+
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.started = False
+
+            def show(self):
+                pass
+
+            def start(self):
+                self.started = True
+
+        from ui.views.config_page import ConfigSettingsPage
+
+        page = ConfigSettingsPage("Config_1", _PAYLOAD, None)
+        self.addCleanup(page.deleteLater)
+        captured = []
+        page.saved.connect(captured.append)
+        with mock.patch("ui.dialogs.keymap.KeymapDialog", _FakeDialog):
+            page._show_keymap_dialog()
+        dialog = page._keymap_dialog
+        self.assertIsInstance(dialog, _FakeDialog)
+        self.assertTrue(dialog.started)
+        new_keymap = [[100 + i * 10, 200 + i * 10] for i in range(10)]
+        dialog.saved.emit(new_keymap)
+        self.assertEqual(page.fields["键位"], new_keymap)
+        self.assertEqual(page._original["键位"], new_keymap)
+        self.assertIn("10 个键位", page.keymap_label.text())
+        self.assertIn("键位已保存", page.hint.text())
+        self.assertIn("重新启动", page.hint.text())
+        self.assertEqual(captured, ["Config_1"])
+        dialog.finished.emit(0)
+        self.assertIsNone(page._keymap_dialog)
 
 
 @unittest.skipUnless(_HAS_QT, "未安装 PySide6，跳过配置页回归")

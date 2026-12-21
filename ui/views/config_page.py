@@ -152,6 +152,7 @@ class ConfigSettingsPage(QWidget):
         self._apply_mode_visibility()
         dense_form(self)
         self._keymap_pending = False
+        self._keymap_dialog = None
         if self._http is not None:
             self._http.json_ready.connect(self._on_json)
             self._request_target()
@@ -669,8 +670,26 @@ class ConfigSettingsPage(QWidget):
 
         dialog = KeymapDialog(self.config_id, self.fields.get("键位") or [],
                               self._http, self, prefetched=prefetched)
+        # 只有专用接口保存成功（对话框收到 ok 回执）才会发出 saved；
+        # 失败时对话框保留并提示，页面字段/标签不变。
+        dialog.saved.connect(self._on_keymap_saved)
+        dialog.finished.connect(self._on_keymap_dialog_finished)
+        self._keymap_dialog = dialog
         dialog.show()
         dialog.start()
+
+    def _on_keymap_dialog_finished(self, *_args) -> None:
+        self._keymap_dialog = None
+
+    def _on_keymap_saved(self, keymap) -> None:
+        """键位专用接口保存成功：同步页面字段/标签并触发配置刷新。"""
+        saved = list(keymap) if isinstance(keymap, (list, tuple)) else []
+        self.fields["键位"] = saved
+        self._original["键位"] = list(saved)
+        self.keymap_label.setText(f"已保存 {len(saved)} 个键位")
+        self.hint.setText(
+            f"键位已保存（{len(saved)} 个键位）；运行中的任务需重新启动后生效")
+        self.saved.emit(self.config_id)
 
     def _clean_contacts(self) -> None:
         if self._http is None:

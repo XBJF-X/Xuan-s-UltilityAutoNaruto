@@ -345,6 +345,30 @@ class ConfigService:
         cfg.set_config(key, value)
         return True
 
+    def set_keymap(self, config_id: str, keymap: Any) -> Optional[List[List[int]]]:
+        """保存键位（专用写入口；通用 /setting 拒绝键位）。
+
+        校验失败抛 ValueError；配置不存在或写盘失败返回 None。写盘失败回滚
+        内存值，保证运行中的 Config 与磁盘内容一致（同 set_preset_queue 语义）。
+        """
+        cfg = self.get_config(config_id)
+        if not cfg:
+            return None
+        from backend.core.config_schema import validate_keymap
+        normalized = validate_keymap(keymap)
+        had_key = "键位" in cfg.setting_dics
+        old_value = cfg.setting_dics.get("键位")
+        cfg.setting_dics["键位"] = normalized
+        if not cfg.save_config_to_file():
+            if had_key:
+                cfg.setting_dics["键位"] = old_value
+            else:
+                cfg.setting_dics.pop("键位", None)
+            return None
+        cfg.logger.info("已更新配置 %s 的键位（%d 个坐标）: %s",
+                        config_id, len(normalized), normalized)
+        return normalized
+
     def set_task_base(self, config_id: str, task_name: str, key: str, value: Any) -> bool:
         cfg = self.get_config(config_id)
         if not cfg:
