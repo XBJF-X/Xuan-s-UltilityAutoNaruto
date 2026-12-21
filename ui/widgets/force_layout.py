@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-"""场景资源图力导向布局（M7 S2.2b，对齐旧前端 ResourceGraph.vue 的 d3-force 参数）。
+"""场景资源图力导向布局（M7 S2.2b，基准对齐旧前端 ResourceGraph.vue 的 d3-force）。
 
-旧前端参数（必须保持一致，见 ``docs/m7-resource-parity.md`` §2.2）：
-* 初始**环形分布**：半径 ``max(250, min(900, 节点数×80))``，随机种子 ``mulberry32(42)``；
-* 斥力 ``forceManyBody().strength(-800)``；连线 ``distance(280).strength(0.4)``；
-* 居中 ``forceCenter(0, 0)``；碰撞半径 ``max(width, height)/2 + 12``；
-* 约 **70 tick** 收敛（alpha 从 1 衰减到 0.02）。
+基准参数（见 ``docs/m7-resource-parity.md`` §2.2 / §11）：
+* 初始**环形分布**：半径 ``max(250, min(900, 节点数×80))``，随机种子 ``42``；
+* 斥力 ``-800``（按节点数温和放大）；连线目标 ``280``（随节点数放大）；
+* 居中；约 **70 tick** 收敛（alpha 从 1 衰减到 0.02）。
+
+2026-12-21 用户反馈“节点再分散一些”后的调整（保持“每条边统一目标长度”语义）：
+* 弹簧强度 ``0.4 → 0.6``：位置松弛把节点推开后，较强弹簧把边拉回统一目标长度；
+* 每 tick 除碰撞斥力外再做 **2 次位置松弛**（``COLLISION_RELAX_PASSES``）：直接
+  按碰撞圆拆开仍重叠的节点，使中心与 hub 邻域真正分散，而非只靠 alpha 衰减的力；
+* 软碰撞 padding 调为 ``8 + min(12, 节点数×0.08)``（200 节点约 20）；实际最小间距
+  由位置松弛按同一碰撞半径（含 hub 留白）保证。
 
 实现说明：Qt 侧不引入 d3；这里用 numpy 做向量化力导向（200 节点 70 tick 亚秒级），
 输出节点 ``x/y`` 后由 ``SceneGraphCanvas`` 负责渲染（fitView 在画布侧做）。
@@ -24,10 +30,13 @@ DEFAULT_ITERATIONS = 70
 DEFAULT_SEED = 42
 CHARGE = -800.0
 LINK_DISTANCE = 280.0
-LINK_STRENGTH = 0.4
+#: 旧前端基准 0.4；位置松弛会推开节点，稍强弹簧把边长拉回统一目标附近
+LINK_STRENGTH = 0.6
 CENTER_STRENGTH = 0.01
 VELOCITY_DECAY = 0.4
-COLLIDE_PADDING = 12.0
+COLLIDE_PADDING = 8.0
+#: 每 tick 的碰撞位置松弛次数（把仍重叠的碰撞圆直接拆开，保证节点真正分散）
+COLLISION_RELAX_PASSES = 2
 #: 高出入度节点：碰撞半径额外留白 = min(MAX, 度数 × FACTOR)
 #: 注意：**不能再按度数放大连线长度**——场景图的每条边都表示 1 个跳转，
 #: 长度差太大反而误导（2026-12-08 用户反馈长射线）。hub 的空间只靠碰撞泡泡。
@@ -50,8 +59,12 @@ def link_distance(count: int) -> float:
 
 
 def collide_padding(count: int) -> float:
-    """节点越多碰撞间距略增，但保持温和（不再是每边 44 的大留白）。"""
-    return COLLIDE_PADDING + min(16.0, count * 0.08)
+    """软碰撞 padding：8 + min(12, count×0.08)（200 节点约 20）。
+
+    实际最小间距由每 tick 的位置松弛按同一半径（含 hub 留白）保证，不靠加大
+    软斥力硬撑；因此中心不再靠 alpha 衰减后的残余碰撞力维持，间距更稳定。
+    """
+    return COLLIDE_PADDING + min(12.0, count * 0.08)
 
 
 def hub_collide_padding(degree: int) -> float:
@@ -160,6 +173,19 @@ def _layout_numpy(node_ids: list[str], nodes: dict[str, dict],
         # ---- 速度积分（速度衰减 0.4，等价 d3 velocityDecay）----
         velocities = (velocities + force * alpha) * (1.0 - VELOCITY_DECAY)
         positions = positions + velocities
+        # ---- 碰撞位置松弛：直接拆开仍重叠的碰撞圆，避免中心/hub 邻居挤在一起 ----
+        for _pass in range(max(0, COLLISION_RELAX_PASSES)):
+            pair_delta = positions[pair_j] - positions[pair_i]
+            pair_distance = np.linalg.norm(pair_delta, axis=1)
+            pair_distance[pair_distance == 0] = 1e-6
+            overlap = pair_distance < pair_radii
+            if not bool(overlap.any()):
+                break
+            push = ((pair_radii[overlap] - pair_distance[overlap])
+                    / pair_distance[overlap] * 0.5)[:, None]
+            correction = pair_delta[overlap] * push
+            np.add.at(positions, pair_i[overlap], -correction)
+            np.add.at(positions, pair_j[overlap], correction)
         if not np.all(np.isfinite(positions)):
             positions = np.nan_to_num(positions, nan=0.0, posinf=5000.0,
                                       neginf=-5000.0)
@@ -231,6 +257,25 @@ def _layout_pure(node_ids: list[str], nodes: dict[str, dict],
             velocities[i][1] = (velocities[i][1] + forces[i][1] * alpha) * (1.0 - VELOCITY_DECAY)
             positions[i][0] += velocities[i][0]
             positions[i][1] += velocities[i][1]
+        # 位置松弛与 numpy 主路径保持一致；放在边界裁剪之前统一处理
+        for _pass in range(max(0, COLLISION_RELAX_PASSES)):
+            moved = False
+            for i in range(count):
+                for j in range(i + 1, count):
+                    dx = positions[j][0] - positions[i][0]
+                    dy = positions[j][1] - positions[i][1]
+                    length = math.hypot(dx, dy) or 1e-6
+                    minimum = radii[i] + radii[j]
+                    if length < minimum:
+                        push = (minimum - length) / length * 0.5
+                        positions[i][0] -= dx * push
+                        positions[i][1] -= dy * push
+                        positions[j][0] += dx * push
+                        positions[j][1] += dy * push
+                        moved = True
+            if not moved:
+                break
+        for i in range(count):
             positions[i][0] = max(-15000.0, min(15000.0, positions[i][0]))
             positions[i][1] = max(-15000.0, min(15000.0, positions[i][1]))
     return positions
@@ -276,4 +321,5 @@ __all__ = ["run_force_layout", "node_width", "node_height",
            "hub_collide_padding",
            "DEFAULT_ITERATIONS", "DEFAULT_SEED", "CHARGE", "LINK_DISTANCE",
            "LINK_STRENGTH", "CENTER_STRENGTH", "VELOCITY_DECAY",
-           "COLLIDE_PADDING", "HUB_COLLIDE_FACTOR", "HUB_COLLIDE_MAX"]
+           "COLLIDE_PADDING", "COLLISION_RELAX_PASSES",
+           "HUB_COLLIDE_FACTOR", "HUB_COLLIDE_MAX"]

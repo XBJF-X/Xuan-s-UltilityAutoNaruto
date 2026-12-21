@@ -256,6 +256,81 @@ class ForceLayoutTest(unittest.TestCase):
         self.assertLess(concentration, 0.45,
                         "度归一化后中心集中度不应回到旧版 0.4+ 的拥堵水平")
 
+    def _long_name_graph(self, count: int = 60):
+        """长名称 + 稠密连边的合成图：旧参数下节点框会相互叠压。"""
+        from ui.widgets.force_layout import node_height, node_width
+
+        nodes = {}
+        for index in range(count):
+            name = f"长名称场景测试节点{index:02d}"
+            scene_id = f"n{index}"
+            nodes[scene_id] = {"id": scene_id, "name": name,
+                               "width": node_width(name),
+                               "height": node_height()}
+        edges = []
+        for index in range(1, min(count, 25)):
+            edges.append({"source_scene_id": "n0",
+                          "target_scene_id": f"n{index}"})
+        for index in range(1, count):
+            edges.append({"source_scene_id": f"n{index}",
+                          "target_scene_id": f"n{(index * 7 + 3) % count}"})
+        return nodes, edges
+
+    @staticmethod
+    def _box_overlaps(nodes: dict) -> list[tuple[str, str]]:
+        ids = list(nodes)
+        overlaps = []
+        for i in range(len(ids)):
+            a = nodes[ids[i]]
+            for j in range(i + 1, len(ids)):
+                b = nodes[ids[j]]
+                dx = abs(float(a["x"]) - float(b["x"]))
+                dy = abs(float(a["y"]) - float(b["y"]))
+                if (dx < (float(a["width"]) + float(b["width"])) / 2.0
+                        and dy < (float(a["height"]) + float(b["height"])) / 2.0):
+                    overlaps.append((ids[i], ids[j]))
+        return overlaps
+
+    def test_collision_relaxation_removes_box_overlaps(self):
+        """2026-12-21：每 tick 位置松弛后节点框不再叠压，且间距明显拉开。"""
+        from ui.widgets.force_layout import run_force_layout
+
+        nodes, edges = self._long_name_graph()
+        run_force_layout(nodes, edges)
+        self.assertEqual(self._box_overlaps(nodes), [],
+                         "位置松弛后节点框不应再相互叠压")
+        ids = list(nodes)
+        nearest = []
+        for i in range(len(ids)):
+            a = nodes[ids[i]]
+            nearest.append(min(
+                ((float(a["x"]) - float(nodes[ids[j]]["x"])) ** 2
+                 + (float(a["y"]) - float(nodes[ids[j]]["y"])) ** 2) ** 0.5
+                for j in range(len(ids)) if j != i))
+        nearest.sort()
+        median_nn = nearest[len(nearest) // 2]
+        widths = sorted(float(node["width"]) for node in nodes.values())
+        median_w = widths[len(widths) // 2]
+        self.assertGreater(median_nn, 1.05 * median_w,
+                           "节点间距应明显大于节点宽度，避免整体挤在一起")
+
+    def test_pure_python_layout_keeps_dispersion_and_determinism(self):
+        """numpy 不可用时的纯 Python 兜底也要走碰撞位置松弛，结果确定。"""
+        from ui.widgets import force_layout as module
+
+        nodes, edges = self._long_name_graph(30)
+        nodes2, edges2 = self._long_name_graph(30)
+        with patch.object(module, "np", None):
+            module.run_force_layout(nodes, edges)
+            module.run_force_layout(nodes2, edges2)
+        self.assertEqual(self._box_overlaps(nodes), [],
+                         "纯 Python 兜底同样不得留下节点框叠压")
+        for scene_id, node in nodes.items():
+            self.assertTrue(abs(node["x"]) < 15000
+                            and abs(node["y"]) < 15000)
+            self.assertAlmostEqual(node["x"], nodes2[scene_id]["x"], places=6)
+            self.assertAlmostEqual(node["y"], nodes2[scene_id]["y"], places=6)
+
     def test_empty_layout_is_noop(self):
         from ui.widgets.force_layout import run_force_layout
 
