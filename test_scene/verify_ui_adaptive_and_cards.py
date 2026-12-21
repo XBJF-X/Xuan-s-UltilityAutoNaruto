@@ -387,6 +387,50 @@ class SliderSelectorTest(unittest.TestCase):
         finally:
             w.close()
 
+    def test_mouse_focus_has_no_outline_and_keyboard_focus_ring(self):
+        from PySide6.QtCore import QCoreApplication, QEvent, Qt
+        from PySide6.QtGui import QFocusEvent
+        from ui.resources import theme
+
+        w = self._window()
+        try:
+            sel = w.card_size_selector
+            self.assertNotIn(
+                'QPushButton[variant="segment"]:focus', theme.qss(),
+                "QSS 不得再为分段按钮设置 :focus 边框（会画出方形蓝框）")
+            small = sel._buttons["small"]
+            large = sel._buttons["large"]
+
+            QCoreApplication.sendEvent(
+                small, QFocusEvent(QEvent.Type.FocusIn,
+                                   Qt.FocusReason.MouseFocusReason))
+            self.assertFalse(sel.focus_ring_visible(),
+                             "鼠标选中/聚焦不能出现额外蓝色线框")
+            QCoreApplication.sendEvent(
+                small, QFocusEvent(QEvent.Type.FocusOut,
+                                   Qt.FocusReason.MouseFocusReason))
+
+            QCoreApplication.sendEvent(
+                small, QFocusEvent(QEvent.Type.FocusIn,
+                                   Qt.FocusReason.TabFocusReason))
+            self.assertTrue(sel.focus_ring_visible(),
+                            "Tab 聚焦未选中段时才显示圆角键盘焦点环")
+            QCoreApplication.sendEvent(
+                small, QFocusEvent(QEvent.Type.FocusOut,
+                                   Qt.FocusReason.TabFocusReason))
+
+            QCoreApplication.sendEvent(
+                large, QFocusEvent(QEvent.Type.FocusIn,
+                                   Qt.FocusReason.TabFocusReason))
+            self.assertFalse(sel.focus_ring_visible(),
+                             "选中段已有滑块描边，不再叠第二层焦点环")
+            QCoreApplication.sendEvent(
+                large, QFocusEvent(QEvent.Type.FocusOut,
+                                   Qt.FocusReason.TabFocusReason))
+            self.assertFalse(sel.focus_ring_visible())
+        finally:
+            w.close()
+
     def test_theme_tokens_repaint_container_and_thumb(self):
         from PySide6.QtGui import QColor
         from ui.resources import theme, theme_manager

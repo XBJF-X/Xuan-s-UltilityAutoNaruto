@@ -321,7 +321,8 @@ QPushButton[variant="chip"]:checked {
 
 /* ===== 卡片档位滑动分段（2026-12-21 方案 A）=====
    容器与滑块由 CardSizeSelector.paintEvent 自绘；三枚按钮保持透明，
-   只负责文字/悬停/焦点/点击。注意覆盖通用 QPushButton 的 padding/min-height。 */
+   只负责文字/悬停/点击（键盘焦点环也由父控件绘制，避免 QSS 方框）。
+   注意覆盖通用 QPushButton 的 padding/min-height。 */
 QPushButton[variant="segment"] {
     background: transparent;
     border: 1px solid transparent;
@@ -347,9 +348,8 @@ QPushButton[variant="segment"]:checked {
     color: %(primary)s;
     font-weight: 600;
 }
-QPushButton[variant="segment"]:focus {
-    border-color: %(primary)s;
-}
+/* 注意：不要给 :focus 加 border——QSS 会画出方形蓝框且与滑块圆角描边重叠；
+   键盘焦点环由 CardSizeSelector.paintEvent 按焦点来源自绘圆角描边。 */
 
 /* ===== 输入类 ===== */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,

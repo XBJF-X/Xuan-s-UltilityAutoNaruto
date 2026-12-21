@@ -51,6 +51,10 @@ class CardSizeSelector(QWidget):
         self._thumb_pos = float(CARD_MODES.index(self._mode))
         self._anim: QVariantAnimation | None = None
         self._anim_target = -1
+        # 键盘焦点环只在“键盘方式聚焦到未选中段”时由父控件自绘圆角描边：
+        # 鼠标选中不出现额外蓝色线框（2026-12-21 用户反馈 QSS :focus 方框问题）。
+        self._keyboard_focus = False
+        self._focused_mode: str | None = None
 
         self.setFixedSize(WIDTH, HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -128,6 +132,11 @@ class CardSizeSelector(QWidget):
     def is_animating(self) -> bool:
         return self._anim is not None
 
+    def focus_ring_visible(self) -> bool:
+        """是否需要绘制键盘焦点圆角环（选中段本身的滑块描边已足够）。"""
+        return bool(self._keyboard_focus and self._focused_mode
+                    and self._focused_mode != self._mode)
+
     def sizeHint(self) -> QSize:  # noqa: N802
         return QSize(WIDTH, HEIGHT)
 
@@ -182,26 +191,48 @@ class CardSizeSelector(QWidget):
             anim.deleteLater()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        """分段按钮上的方向键 / Home / End 切换（Tab 与 Space/Enter 用原生）。"""
-        if event.type() == QEvent.Type.KeyPress and watched in self._buttons.values():
-            idx = CARD_MODES.index(self._mode)
-            key = event.key()
-            target = None
-            if key in (Qt.Key.Key_Left, Qt.Key.Key_Up):
-                target = max(0, idx - 1)
-            elif key in (Qt.Key.Key_Right, Qt.Key.Key_Down):
-                target = min(len(CARD_MODES) - 1, idx + 1)
-            elif key == Qt.Key.Key_Home:
-                target = 0
-            elif key == Qt.Key.Key_End:
-                target = len(CARD_MODES) - 1
-            if target is not None:
-                target_mode = CARD_MODES[target]
-                btn = self._buttons[target_mode]
-                btn.setFocus(Qt.FocusReason.ShortcutFocusReason)
-                self._select(target_mode)
-                event.accept()
-                return True
+        """分段按钮上的焦点/鼠标/方向键处理（Tab 与 Space/Enter 用原生）。
+
+        焦点环只对键盘聚焦生效；鼠标点击/选中不显示额外线框（用户反馈的
+        QSS ``:focus`` 方形蓝框已移除，改为父控件按需绘制圆角环）。
+        """
+        if watched in self._buttons.values():
+            etype = event.type()
+            if etype == QEvent.Type.FocusIn:
+                self._focused_mode = next(
+                    (m for m, b in self._buttons.items() if b is watched), None)
+                self._keyboard_focus = event.reason() in (
+                    Qt.FocusReason.TabFocusReason,
+                    Qt.FocusReason.BacktabFocusReason,
+                    Qt.FocusReason.ShortcutFocusReason,
+                )
+                self.update()
+            elif etype == QEvent.Type.FocusOut:
+                self._keyboard_focus = False
+                self._focused_mode = None
+                self.update()
+            elif etype == QEvent.Type.MouseButtonPress:
+                self._keyboard_focus = False
+                self.update()
+            elif etype == QEvent.Type.KeyPress:
+                idx = CARD_MODES.index(self._mode)
+                key = event.key()
+                target = None
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Up):
+                    target = max(0, idx - 1)
+                elif key in (Qt.Key.Key_Right, Qt.Key.Key_Down):
+                    target = min(len(CARD_MODES) - 1, idx + 1)
+                elif key == Qt.Key.Key_Home:
+                    target = 0
+                elif key == Qt.Key.Key_End:
+                    target = len(CARD_MODES) - 1
+                if target is not None:
+                    target_mode = CARD_MODES[target]
+                    btn = self._buttons[target_mode]
+                    btn.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                    self._select(target_mode)
+                    event.accept()
+                    return True
         return super().eventFilter(watched, event)
 
     # ---- 绘制 ----
@@ -221,6 +252,16 @@ class CardSizeSelector(QWidget):
         painter.setPen(QPen(QColor(colors["primary"]), 1))
         painter.setBrush(QColor(colors["primary_bg"]))
         painter.drawRoundedRect(thumb, thumb.height() / 2, thumb.height() / 2)
+
+        # 键盘焦点环：仅 Tab/方向键聚焦到未选中段时绘制圆角描边；
+        # 选中段已有滑块描边，不再叠第二层；鼠标选中完全不绘制额外线框。
+        if self.focus_ring_visible():
+            focused = self._buttons.get(self._focused_mode or "")
+            if focused is not None:
+                ring = QRectF(focused.geometry())
+                painter.setPen(QPen(QColor(colors["primary"]), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(ring, ring.height() / 2, ring.height() / 2)
         painter.end()
 
 
