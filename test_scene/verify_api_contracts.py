@@ -38,7 +38,8 @@ _REQUIRED_SCHEMA_PATHS = {
 }
 
 
-_SNAPSHOT_PATH = os.path.join(_PROJECT_ROOT, "docs", "openapi.snapshot.json")
+# 快照必须放在已跟踪目录（docs/ 按约定仅本地保留，干净检出/CI 中不存在）
+_SNAPSHOT_PATH = os.path.join(_PROJECT_ROOT, "backend", "api", "openapi.snapshot.json")
 
 
 class OpenApiSnapshotTest(unittest.TestCase):
@@ -46,7 +47,7 @@ class OpenApiSnapshotTest(unittest.TestCase):
 
     重新生成：
         .venv\\Scripts\\python.exe -X utf8 -c "import json, backend.main as m;
-        open('docs/openapi.snapshot.json','w',encoding='utf-8').write(
+        open('backend/api/openapi.snapshot.json','w',encoding='utf-8').write(
             json.dumps(m.app.openapi(), ensure_ascii=False, indent=2, sort_keys=True))"
     """
 
@@ -57,12 +58,12 @@ class OpenApiSnapshotTest(unittest.TestCase):
 
     def test_snapshot_exists_and_matches(self):
         self.assertTrue(os.path.isfile(_SNAPSHOT_PATH),
-                        "缺少 docs/openapi.snapshot.json；按测试注释重新生成")
+                        "缺少 backend/api/openapi.snapshot.json；按测试注释重新生成")
         with open(_SNAPSHOT_PATH, encoding="utf-8") as f:
             expected = json.load(f)
         actual = json.loads(json.dumps(self.spec, sort_keys=True))
         self.assertEqual(actual, expected,
-                         "OpenAPI 契约发生变化：确认变更后重新生成 docs/openapi.snapshot.json")
+                         "OpenAPI 契约发生变化：确认变更后重新生成 backend/api/openapi.snapshot.json")
 
 
 class OpenApiContractTest(unittest.TestCase):
