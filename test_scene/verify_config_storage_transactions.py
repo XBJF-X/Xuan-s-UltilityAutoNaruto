@@ -327,7 +327,8 @@ class StorageIdentityTest(_IsolatedCase):
     def test_paths_by_config_id_and_delete_archive_prevents_id_inheritance(self):
         from backend.services.config_service import ConfigService
         from backend.runtime import log_paths
-        date = "2026-12-22"
+        # 日志 handler 按真实当前日期翻转日期目录；贴近午夜运行不能写死昨日日期
+        date = datetime.now().strftime("%Y-%m-%d")
         svc = ConfigService(config_dir=str(self.config_dir))
         cid = svc.create_config("Alice")
         self.assertEqual(cid, "Config_1")
