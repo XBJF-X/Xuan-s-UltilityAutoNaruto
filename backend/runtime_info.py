@@ -12,7 +12,7 @@
 
 典型用途：
   - log/<日期>/Main.log / backend.log 的程序启动/退出横幅
-  - log/<日期>/<用户名>/Xuan.log 的调度器启动横幅
+  - log/<日期>/<config_id>/Xuan.log 的调度器启动横幅
 """
 import json
 import logging

@@ -129,8 +129,7 @@ class SettingsService:
     def set(self, section: str, key: str, value: Any) -> bool:
         """写入设置并落盘，返回是否成功（旧实现无返回值，调用方无法感知失败）"""
         setting = self._get_setting()
-        setting.set(section, key, value)
-        return True
+        return bool(setting.set(section, key, value))
 
     def get_all(self, reveal: bool = False) -> dict:
         """获取所有设置。

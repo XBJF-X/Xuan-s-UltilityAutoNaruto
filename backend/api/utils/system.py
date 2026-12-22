@@ -7,7 +7,7 @@ import os
 
 import logging
 
-from backend.api.utils.common import (
+from backend.api.utils.common import (  # noqa: F401 (兼容既有 monkeypatch/再导出)
     _browse_folder,
     _get_config_username,
 )
@@ -73,17 +73,17 @@ def _latest_log_date_dir(user_dir: Path) -> Optional[Path]:
     return None
 
 
-def _latest_user_log_dir(username: str) -> Optional[Path]:
-    """定位新结构 log/<日期>/<用户名>/ 中最近一个含日志的用户目录。"""
+def _latest_config_log_dir(config_id: str, root: Optional[Path] = None) -> Optional[Path]:
+    """定位新结构 log/<日期>/<config_id>/ 中最近一个含日志的目录；兼容唯一旧用户名目录。"""
     try:
-        from backend.runtime.log_paths import iter_day_dirs, log_root
-        from backend.runtime.paths import safe_component
-        safe_user = safe_component(username, fallback="unknown")
-        for day_dir in iter_day_dirs(log_root()):
-            user_dir = day_dir / safe_user
-            if user_dir.is_dir() and (any(user_dir.glob("*.log*"))
-                                      or (user_dir / "screenshot").is_dir()):
-                return user_dir
+        from backend.runtime.log_paths import (
+            iter_day_dirs, log_root as _log_root, readonly_config_dir,
+        )
+        base = root or _log_root()
+        for day_dir in iter_day_dirs(base):
+            config_dir = readonly_config_dir(config_id, day_dir.name, root=base)
+            if config_dir is not None and any(config_dir.glob("*.log*")):
+                return config_dir
     except Exception as e:
         logger.debug("定位最近日志目录失败: %s", e)
     return None
@@ -93,7 +93,7 @@ def open_log_dir(config_id: str = ""):
     """在系统文件管理器中打开本地日志目录（Windows os.startfile）
 
     - config_id 为空或 __global__：打开 log/ 根目录
-    - config_id = Config_N：打开 log/<日期>/<用户名>/ 中最近的用户目录；
+    - config_id = Config_N：打开 log/<日期>/<config_id>/ 中最近的目录；
       不存在则退回 log/
     """
     if os.name != "nt":
@@ -104,9 +104,7 @@ def open_log_dir(config_id: str = ""):
         log_root.mkdir(parents=True, exist_ok=True)
         target = log_root
         if config_id and config_id != "__global__":
-            username = _get_config_username(config_id)
-            if username:
-                target = _latest_user_log_dir(username) or log_root
+            target = _latest_config_log_dir(config_id, log_root) or log_root
         os.startfile(str(target))
         return {"ok": True, "path": str(target)}
     except Exception as e:

@@ -61,6 +61,16 @@
             "title": "Id",
             "type": "string"
           },
+          "load_error": {
+            "default": "",
+            "title": "Load Error",
+            "type": "string"
+          },
+          "load_state": {
+            "default": "ok",
+            "title": "Load State",
+            "type": "string"
+          },
           "preset_queue": {
             "default": [],
             "items": {
@@ -102,6 +112,16 @@
           },
           "id": {
             "title": "Id",
+            "type": "string"
+          },
+          "load_error": {
+            "default": "",
+            "title": "Load Error",
+            "type": "string"
+          },
+          "load_state": {
+            "default": "ok",
+            "title": "Load State",
             "type": "string"
           },
           "path": {
@@ -258,6 +278,17 @@
           "status"
         ],
         "title": "ReadyResponse",
+        "type": "object"
+      },
+      "ResetCorruptRequest": {
+        "properties": {
+          "confirm": {
+            "default": false,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "title": "ResetCorruptRequest",
         "type": "object"
       },
       "ScheduleStartRequest": {
@@ -1101,6 +1132,64 @@
         ]
       }
     },
+    "/api/configs/{config_id}/reset-corrupt": {
+      "post": {
+        "description": "显式重置损坏且无有效备份的配置（需 confirm=true；先备份原损坏文件）。",
+        "operationId": "reset_corrupt_config_api_configs__config_id__reset_corrupt_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "config_id",
+            "required": true,
+            "schema": {
+              "title": "Config Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ResetCorruptRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Req"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Corrupt Config",
+        "tags": [
+          "配置管理"
+        ]
+      }
+    },
     "/api/configs/{config_id}/setting": {
       "put": {
         "operationId": "update_setting_api_configs__config_id__setting_put",
@@ -1851,7 +1940,7 @@
     },
     "/api/device/{config_id}/save-screenshot": {
       "post": {
-        "description": "截图并保存到 log/<用户名>/<日期>/screenshot/用户截图/<时间戳>.png（同步路由：含截图与落盘）",
+        "description": "截图并保存到 data/screenshots/<日期>/<config_id>/用户截图/<时间戳>.png（同步路由）",
         "operationId": "save_screenshot_api_device__config_id__save_screenshot_post",
         "parameters": [
           {
@@ -4169,7 +4258,7 @@
     },
     "/api/utils/log-history": {
       "get": {
-        "description": "读取历史日志文件供前端刷新/重连后恢复展示\n\n- config_id 为空或 \"__global__\"：读取 Main.log*，仅返回无归属(config_id==\"\")的程序日志\n- config_id = Config_N：读取 log/<用户名>/<日期>/Xuan.log*(轮转) + Main.log 中该配置行",
+        "description": "读取历史日志文件供前端刷新/重连后恢复展示\n\n- config_id 为空或 \"__global__\"：读取 Main.log*，仅返回无归属(config_id==\"\")的程序日志\n- config_id = Config_N：读取 log/<日期>/<config_id>/Xuan.log*(轮转)；旧用户名目录仅唯一归属时只读兼容",
         "operationId": "get_log_history_api_utils_log_history_get",
         "parameters": [
           {
@@ -4299,7 +4388,7 @@
     },
     "/api/utils/open-log-dir": {
       "get": {
-        "description": "在系统文件管理器中打开本地日志目录（Windows os.startfile）\n\n- config_id 为空或 __global__：打开 log/ 根目录\n- config_id = Config_N：打开 log/<日期>/<用户名>/ 中最近的用户目录；\n  不存在则退回 log/",
+        "description": "在系统文件管理器中打开本地日志目录（Windows os.startfile）\n\n- config_id 为空或 __global__：打开 log/ 根目录\n- config_id = Config_N：打开 log/<日期>/<config_id>/ 中最近的目录；\n  不存在则退回 log/",
         "operationId": "open_log_dir_api_utils_open_log_dir_get",
         "parameters": [
           {

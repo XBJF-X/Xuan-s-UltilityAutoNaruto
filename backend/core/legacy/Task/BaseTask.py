@@ -1317,7 +1317,7 @@ class BaseTask(DefaultTransitionHandlers):
         self._cleanup("error")
 
     def _auto_screenshot(self, reason: str) -> bool:
-        """错误/超时/异常场景自动截图一次，保存到 log/<用户名>/<日期>/screenshot/<任务名>/，
+        """错误/超时/异常场景自动截图一次，保存到 data/screenshots/<日期>/<config_id>/<任务名>/，
         便于用户打包反馈后开发者排查。错误截图**始终保存**，用户不可关闭；任何异常不阻断任务流程。
 
         ``reason``（取 ``SCREENSHOT_REASON_*`` 常量）必须透传给配置的截图回调，
@@ -1341,8 +1341,8 @@ class BaseTask(DefaultTransitionHandlers):
             import cv2
             from datetime import datetime
             from backend.runtime.log_paths import task_screenshot_dir
-            username = self.config.get_config("用户名", "unknown") or "unknown"
-            save_dir = str(task_screenshot_dir(username, self.task_name or "unknown"))
+            config_id = str(self.config.config_path.stem)
+            save_dir = str(task_screenshot_dir(config_id, self.task_name or "unknown"))
             os.makedirs(save_dir, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
             filepath = os.path.join(save_dir, f"{ts}_{reason}.png")
@@ -1692,4 +1692,3 @@ class BaseTask(DefaultTransitionHandlers):
     # 公共弹窗 / 独立场景的默认处理函数不在本类体内：见
     # `Task/default_transitions.py::DefaultTransitionHandlers`（同样用 `@TransitionOn("场景名")`
     # + `def _(self)` 注册），本类继承它后即可按 MRO 合并到 `transition_func`。
-

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import tempfile
 import threading
@@ -592,13 +593,20 @@ class MigrationTest(unittest.TestCase):
             old_level = logger.level
             logger.setLevel(logging.INFO)
             try:
-                with mock.patch("backend.utils.get_real_path", side_effect=fake_real), \
+                with mock.patch.dict(os.environ, {"XUAN_STATE_DIR": str(root / "state")}), \
+                        mock.patch("backend.utils.get_real_path", side_effect=fake_real), \
                         mock.patch.object(cs, "get_real_path", side_effect=fake_real):
                     cs.ConfigService(config_dir=str(config_dir))
                     data = json.loads(target_file.read_text(encoding="utf-8"))
                     self.assertEqual(data.get("串口"), "")
-                    marker = log_dir / cs.ConfigService._MUMU_SERIAL_AUTO_MARKER
-                    self.assertTrue(marker.exists(), "一次性迁移应写标记文件")
+                    state_file = root / "state" / "migration.json"
+                    self.assertTrue(state_file.is_file(), "一次性迁移应写 state/migration.json")
+                    from backend.runtime.legacy_migration import load_config_migrations
+                    migration_records = load_config_migrations(config_dir)
+                    rec = migration_records[cs.ConfigService._MIGRATION_MUMU_KEY]["configs"]["Config_2"]
+                    self.assertEqual(rec["version"], 1)
+                    self.assertFalse((log_dir / cs.ConfigService._MUMU_SERIAL_AUTO_MARKER).exists(),
+                                     "新写入不再使用旧日志根 marker")
                     self.assertTrue(any("清空旧 MuMu" in m and "Config_2" in m
                                         for m in records), records)
 

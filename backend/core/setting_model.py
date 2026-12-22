@@ -14,7 +14,7 @@ from backend.utils import get_real_path
 # 写盘串行化：读路径绝不写盘（改前每次构造 Setting 都会整文件重写 setting.ini，
 # 而 SettingsService() 每次调用都新建实例 → 一次读 = 一次全量重写；多线程并发写
 # 会截断/交错文件，直接丢掉用户的全部助手设置）。
-_WRITE_LOCK = threading.Lock()
+_WRITE_LOCK = threading.RLock()
 
 
 class SettingLoadState(enum.Enum):
@@ -105,16 +105,32 @@ class Setting:
             self.logger.warning(f"布尔配置项 [{section}] {key} 不存在，返回默认值 {default}")
             return default
 
-    def set(self, section: str, key: str, value: Any):
-        """写入设置；未知键/非法值抛 ValueError（schema 见 core/config_schema.py）。"""
+    def set(self, section: str, key: str, value: Any) -> bool:
+        """写入设置；未知键/非法值抛 ValueError；写盘失败回滚内存并返回 False。"""
         from backend.core.config_schema import validate_setting
         normalized, field = validate_setting(section, key, value)
-        if not self.config.has_section(section):
-            self.config.add_section(section)
-            self.logger.debug(f"新增配置节: [{section}]")
-        self.config.set(section, key, normalized)
-        self.logger.debug(f"设置 [{section}] {field.key} 为 {normalized}")
-        self.save_to_file()
+        with _WRITE_LOCK:
+            if self.load_state is SettingLoadState.INVALID:
+                self.logger.error("设置处于 INVALID 状态，拒绝修改")
+                return False
+            snapshot = self._serialize()
+            try:
+                if not self.config.has_section(section):
+                    self.config.add_section(section)
+                    self.logger.debug(f"新增配置节: [{section}]")
+                self.config.set(section, key, normalized)
+                if not self.save_to_file():
+                    restored = self._new_parser()
+                    restored.read_string(snapshot)
+                    self.config = restored
+                    return False
+                self.logger.debug(f"设置 [{section}] {field.key} 为 {normalized}")
+                return True
+            except Exception:
+                restored = self._new_parser()
+                restored.read_string(snapshot)
+                self.config = restored
+                raise
 
     def _load_default_config(self) -> configparser.ConfigParser:
         default_config = self._new_parser()
@@ -238,33 +254,33 @@ class Setting:
         旧实现 `open(path, 'w')` 先截断再写，进程被杀/并发写会留下半截文件；
         这里改为写同目录临时文件后原子替换，并用模块级锁串行化。
         """
-        if self.load_state is SettingLoadState.INVALID:
-            self.logger.error("设置处于 INVALID 状态，拒绝写盘（避免覆盖损坏文件）")
-            return False
         tmp_path = self.setting_path.with_name(self.setting_path.name + ".tmp")
-        try:
-            config_dir = os.path.dirname(str(self.setting_path))
-            if config_dir and not os.path.exists(config_dir):
-                os.makedirs(config_dir)
-            payload = self._serialize()
-            self._backup_current_file()
-            with _WRITE_LOCK:
+        with _WRITE_LOCK:
+            if self.load_state is SettingLoadState.INVALID:
+                self.logger.error("设置处于 INVALID 状态，拒绝写盘（避免覆盖损坏文件）")
+                return False
+            try:
+                config_dir = os.path.dirname(str(self.setting_path))
+                if config_dir and not os.path.exists(config_dir):
+                    os.makedirs(config_dir)
+                payload = self._serialize()
+                self._backup_current_file()
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     f.write(payload)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_path, self.setting_path)
-            self.logger.debug(f"设置已保存到 {self.setting_path}")
-            return True
-        except Exception as e:
-            # 原子写失败时清理临时文件，避免残留 .tmp 干扰下次启动
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError as cleanup_error:
-                self.logger.warning(f"清理临时设置文件失败: {cleanup_error}")
-            self.logger.error(f"保存设置失败: {str(e)}")
-            return False
+                self.logger.debug(f"设置已保存到 {self.setting_path}")
+                return True
+            except Exception as e:
+                # 原子写失败时清理临时文件，避免残留 .tmp 干扰下次启动
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError as cleanup_error:
+                    self.logger.warning(f"清理临时设置文件失败: {cleanup_error}")
+                self.logger.error(f"保存设置失败: {str(e)}")
+                return False
 
     def sections(self):
         return self.config.sections()

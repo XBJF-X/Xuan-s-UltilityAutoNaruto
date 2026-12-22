@@ -226,10 +226,9 @@ class PresetRunner:
             prefix_names = [entry["name"] for entry in prefix]
             if list(new_names[:len(prefix_names)]) != prefix_names:
                 return "conflict", ""
-            old_queue = list(self.config.get_config("任务预设队列", []) or [])
-            self.config.setting_dics["任务预设队列"] = list(new_names)
-            if not self.config.save_config_to_file():
-                self.config.setting_dics["任务预设队列"] = old_queue
+            new_queue = list(new_names)
+            if not self.config.mutate(
+                    lambda data: data.__setitem__("任务预设队列", new_queue)):
                 self.logger.error("保存任务预设队列失败，已回滚内存队列")
                 return "save_failed", ""
             pending = [_new_entry(len(prefix) + offset, name)

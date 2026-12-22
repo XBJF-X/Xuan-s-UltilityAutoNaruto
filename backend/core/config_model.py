@@ -7,12 +7,56 @@ import os
 import shutil
 import threading
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Callable
 
 from backend.utils import get_real_path
 
 # 写盘串行化：任务线程 / 扫描线程 / 事件循环三处都会写同一个 Config_N.json
-_CONFIG_WRITE_LOCK = threading.Lock()
+_CONFIG_WRITE_LOCK = threading.RLock()
+
+
+def config_write_lock():
+    """配置写事务全局可重入锁（供 ConfigService 原子创建/重置复用）。"""
+    return _CONFIG_WRITE_LOCK
+
+
+def write_config_data_atomic(path, config_data: dict, *, logger_=None,
+                             backup_current: bool = False) -> bool:
+    """将完整配置字典原子写到指定路径（tmp+fsync+replace，全程持锁）。"""
+    path = Path(path)
+    log = logger_ or logging.getLogger(__name__)
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        content = json.dumps(copy.deepcopy(config_data), ensure_ascii=False, indent=4)
+    except Exception as e:
+        log.error("序列化配置失败: %s", e)
+        return False
+    with _CONFIG_WRITE_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        if f.read() == content:
+                            return True
+                except (OSError, UnicodeDecodeError):
+                    pass
+                if backup_current:
+                    shutil.copy2(path, path.with_name(path.name + ".bak"))
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+            return True
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError as ce:
+                log.warning("清理配置临时文件失败: %s", ce)
+            log.error("写入配置失败: %s", e)
+            return False
 
 
 class ConfigLoadState(enum.Enum):
@@ -28,7 +72,9 @@ class Config:
     def __init__(self, parent_logger, config_path):
         # logger 名必须包含 Config_N（如 ConfigService.Config_1），
         # 供 WebSocketLogHandler 按 config_id 归类到前端对应配置
+        config_path = Path(config_path)
         config_id = config_path.stem
+        self.config_id: str = config_id
         if isinstance(parent_logger, str):
             self.logger = logging.getLogger(f"{self.__class__.__name__}.{config_id}")
         else:
@@ -57,7 +103,7 @@ class Config:
         """为 Config 挂载 config 专属文件 handler + WebSocket handler，并切断向 root 的传播。
 
         配置对象的日志（加载/保存/设置参数等）应归入该配置专属日志
-        （log/<日期>/<用户名>/Xuan.log），而非写入 Main.log。
+        （log/<日期>/<config_id>/Xuan.log），而非写入 Main.log；用户名只展示。
         logger 名含 Config_N（parent_logger.getChild(config_id)），
         供 WebSocketLogHandler 按 config_id 归类。
         """
@@ -66,10 +112,10 @@ class Config:
 
         # 显式绑定 config_id（副本配置 id 形如 Config_1_副本，靠 logger 名正则会被错判成
         # 源配置；绑定后 WebSocket 推送直接读 record.config_id，正则仅作兜底）
-        bind_config_id(self.logger, self.config_path.stem)
-        username = self.setting_dics.get("用户名") or "unknown"
+        config_id = self.config_path.stem
+        bind_config_id(self.logger, config_id)
         # System.log 是程序级唯一文件，不再随配置创建。
-        file_handler, _program_system_handler = get_config_log_handlers(username)
+        file_handler, _program_system_handler = get_config_log_handlers(config_id)
         if file_handler not in self.logger.handlers:
             self.logger.addHandler(file_handler)
         # 旁路 handler（前端实时日志推送）由组合根 main.py 注册到 runtime.log_sinks；
@@ -106,19 +152,50 @@ class Config:
             return empty if isinstance(empty, str) else ""
         return self.setting_dics.get(key, empty)
 
-    def set_config(self, key: str, value: Any):
+    def mutate(self, mutator: Callable[[Dict[str, Any]], Any]) -> bool:
+        """事务化修改配置：读当前状态→修改→备份→原子写整体持锁。
+
+        mutator 原地修改传入 dict（也可以返回新的 dict 替换）。写盘失败/异常时
+        恢复修改前的内存快照；INVALID 配置直接拒绝，不触碰内存与磁盘。
+        """
+        with _CONFIG_WRITE_LOCK:
+            if self.load_state is ConfigLoadState.INVALID:
+                self.logger.error("配置处于 INVALID 状态，拒绝任何修改: %s", self.config_path)
+                return False
+            backup = copy.deepcopy(self.setting_dics)
+            try:
+                result = mutator(self.setting_dics)
+                new_data = result if isinstance(result, dict) else self.setting_dics
+                self.setting_dics = new_data
+                self.tasks = self.setting_dics.get("任务", {})
+                if not self.save_config_to_file():
+                    self.setting_dics = backup
+                    self.tasks = backup.get("任务", {})
+                    return False
+                return True
+            except Exception:
+                self.setting_dics = backup
+                self.tasks = backup.get("任务", {})
+                raise
+
+    def set_config(self, key: str, value: Any) -> bool:
         if key in self._PATH_KEYS:
             # 安装路径只写 setting.ini [助手设置]，不落 config JSON
             try:
                 from backend.core.settings_store import SettingsService
-                SettingsService().set("助手设置", key, value)
+                ok = bool(SettingsService().set("助手设置", key, value))
             except Exception as e:
                 self.logger.warning(f"写入 setting.ini 中 {key} 失败: {e}")
+                return False
+            if not ok:
+                self.logger.warning(f"写入 setting.ini 中 {key} 失败")
+                return False
             self.logger.debug(f"设置全局 {key} 为 {value}")
-            return
-        self.setting_dics[key] = value
-        self.logger.debug(f"设置 {key} 为 {value}")
-        self.save_config_to_file()
+            return True
+        ok = self.mutate(lambda data: data.__setitem__(key, value))
+        if ok:
+            self.logger.debug(f"设置 {key} 为 {value}")
+        return ok
 
     def get_task_config(self, task_name: str):
         """获取任务所有的属性"""
@@ -136,17 +213,22 @@ class Config:
         """获取任务的执行进度"""
         return self.tasks.get(task_name, {}).get("执行进度", {}).get(key, empty)
 
-    def set_task_base_config(self, task_name: str, key: str, value: Any):
+    def set_task_base_config(self, task_name: str, key: str, value: Any) -> bool:
         if task_name not in self.tasks:
             self.logger.warning(f"不存在[{task_name}]的配置信息")
-            return
+            return False
         task = self.tasks[task_name]
         if key not in task:
             self.logger.warning(f"[{task_name}]不存在配置 {key}")
-            return
-        task[key] = value
-        self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
-        self.save_config_to_file()
+            return False
+
+        def _mut(data: dict) -> None:
+            data["任务"][task_name][key] = value
+
+        ok = self.mutate(_mut)
+        if ok:
+            self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
+        return ok
 
     def set_task_exe_param(self, task_name: str, key: str, value: Any) -> bool:
         """写入任务执行参数，返回是否成功（旧实现失败时静默 return → API 假成功）。
@@ -160,7 +242,8 @@ class Config:
             self.logger.warning(f"不存在[{task_name}]的执行参数信息")
             return False
         task = self.tasks[task_name]
-        params = task.setdefault("执行参数", {})
+        params = task.get("执行参数") or {}
+        default_spec = None
         if key not in params:
             default_spec = (self._load_default_config()
                             .get("任务", {}).get(task_name, {})
@@ -168,24 +251,37 @@ class Config:
             if not isinstance(default_spec, dict):
                 self.logger.warning(f"[{task_name}]不存在执行参数 {key}")
                 return False
-            params[key] = copy.deepcopy(default_spec)
             self.logger.info(f"[{task_name}] 补齐配置中缺失的执行参数 {key}")
-        params[key]["当前值"] = value
-        self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
-        self.save_config_to_file()
-        return True
 
-    def set_task_exe_prog(self, task_name: str, key: str, value: Any):
+        def _mut(data: dict) -> None:
+            target = data["任务"][task_name].setdefault("执行参数", {})
+            if key not in target and default_spec is not None:
+                target[key] = copy.deepcopy(default_spec)
+            if key not in target:
+                raise KeyError(f"[{task_name}]不存在执行参数 {key}")
+            target[key]["当前值"] = value
+
+        ok = self.mutate(_mut)
+        if ok:
+            self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
+        return ok
+
+    def set_task_exe_prog(self, task_name: str, key: str, value: Any) -> bool:
         if task_name not in self.tasks:
             self.logger.warning(f"不存在[{task_name}]的执行进度信息")
-            return
+            return False
         task = self.tasks[task_name]
         if key not in task["执行进度"]:
             self.logger.warning(f"[{task_name}]不存在执行进度 {key}")
-            return
-        task["执行进度"][key] = value
-        self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
-        self.save_config_to_file()
+            return False
+
+        def _mut(data: dict) -> None:
+            data["任务"][task_name]["执行进度"][key] = value
+
+        ok = self.mutate(_mut)
+        if ok:
+            self.logger.debug(f"设置[{task_name}] {key} 为 {value}")
+        return ok
 
     def _load_default_config(self) -> Dict[str, Any]:
         """加载默认配置"""
@@ -420,31 +516,36 @@ class Config:
         "配置消失"）。这里改为同目录临时文件 + 原子替换，并用模块级锁串行化。
         """
         tmp_path = self.config_path.with_name(self.config_path.name + ".tmp")
-        try:
-            config_data = copy.deepcopy(self.setting_dics)
-            new_content = json.dumps(config_data, ensure_ascii=False, indent=4)
-            # 免写盘：内容与磁盘一致时不写文件，避免每次加载配置都触发磁盘 I/O
-            if self.config_path.exists():
-                try:
-                    with open(self.config_path, 'r', encoding='utf-8') as f:
-                        if f.read() == new_content:
-                            return True
-                except OSError as e:
-                    self.logger.debug(f"读取配置失败（将重写）: {e}")
-            self._backup_current_file()
-            with _CONFIG_WRITE_LOCK:
+        with _CONFIG_WRITE_LOCK:
+            if self.load_state is ConfigLoadState.INVALID:
+                self.logger.error(
+                    "配置处于 INVALID 状态，拒绝写盘（避免覆盖损坏文件）: %s",
+                    self.config_path)
+                return False
+            try:
+                config_data = copy.deepcopy(self.setting_dics)
+                new_content = json.dumps(config_data, ensure_ascii=False, indent=4)
+                # 免写盘：内容与磁盘一致时不写文件，避免每次加载配置都触发磁盘 I/O
+                if self.config_path.exists():
+                    try:
+                        with open(self.config_path, 'r', encoding='utf-8') as f:
+                            if f.read() == new_content:
+                                return True
+                    except OSError as e:
+                        self.logger.debug(f"读取配置失败（将重写）: {e}")
+                self._backup_current_file()
                 with open(tmp_path, 'w', encoding='utf-8') as f:
                     f.write(new_content)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_path, self.config_path)
-            return True
-        except Exception as e:
-            # 原子写失败时清理临时文件，避免残留 .tmp
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError as cleanup_error:
-                self.logger.warning(f"清理配置临时文件失败: {cleanup_error}")
-            self.logger.error(f"保存配置失败: {str(e)}")
-            return False
+                return True
+            except Exception as e:
+                # 原子写失败时清理临时文件，避免残留 .tmp
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError as cleanup_error:
+                    self.logger.warning(f"清理配置临时文件失败: {cleanup_error}")
+                self.logger.error(f"保存配置失败: {str(e)}")
+                return False

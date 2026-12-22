@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """配置卡片增量更新回归：重命名/删除不再触发全量 reload。"""
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ class ConfigApiContractTest(unittest.TestCase):
 
         fake = SimpleNamespace(
             rename_config=lambda config_id, username: True,
+            get_config=lambda config_id: SimpleNamespace(
+                load_state=SimpleNamespace(value="ok"), load_error=""),
             get_config_full=lambda config_id: {
                 "id": config_id,
                 "username": "新名字",

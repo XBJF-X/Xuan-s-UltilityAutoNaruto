@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 from datetime import datetime
 from typing import Any
@@ -144,6 +145,13 @@ def save_saved_alerts(config: Any, alerts: Any) -> bool:
         except Exception:
             pass
     try:
+        mutator = getattr(config, "mutate", None)
+        if callable(mutator):
+            payload = copy.deepcopy(normalized)
+            ok = bool(mutator(lambda data: data.__setitem__(CONFIG_KEY, payload)))
+            if not ok:
+                logger.warning("写入配置[%s]失败（事务写盘返回 False）", CONFIG_KEY)
+            return ok
         setting_dics = getattr(config, "setting_dics", None)
         saver = getattr(config, "save_config_to_file", None)
         if isinstance(setting_dics, dict) and callable(saver):

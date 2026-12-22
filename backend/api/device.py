@@ -220,7 +220,7 @@ def get_screenshot(config_id: str):
 
 @router.post("/{config_id}/save-screenshot")
 def save_screenshot(config_id: str):
-    """截图并保存到 log/<用户名>/<日期>/screenshot/用户截图/<时间戳>.png（同步路由：含截图与落盘）"""
+    """截图并保存到 data/screenshots/<日期>/<config_id>/用户截图/<时间戳>.png（同步路由）"""
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
@@ -237,9 +237,8 @@ def save_screenshot(config_id: str):
         import os
 
         from backend.runtime.log_paths import user_screenshot_dir
-        username = cfg.get_config("用户名", "unknown") or "unknown"
         ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        save_dir = str(user_screenshot_dir(username))
+        save_dir = str(user_screenshot_dir(config_id))
         os.makedirs(save_dir, exist_ok=True)
         filepath = os.path.join(save_dir, f"{ts}.png")
         import cv2

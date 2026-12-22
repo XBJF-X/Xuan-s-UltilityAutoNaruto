@@ -111,14 +111,14 @@ import backend.api.utils.system as utils_system
 
 _tmp = Path(tempfile.mkdtemp(prefix="xuan_verify_log_"))
 _log_root = _tmp / "log"
-(_log_root / "TestUser" / "2026-09-05").mkdir(parents=True)
-(_log_root / "TestUser" / "2026-09-07").mkdir(parents=True)
-(_log_root / "TestUser" / "2026-09-06").mkdir(parents=True)
+(_log_root / "2026-09-05" / "Config_1").mkdir(parents=True)
+(_log_root / "2026-09-07" / "Config_1").mkdir(parents=True)
+(_log_root / "2026-09-06" / "Config_1").mkdir(parents=True)
 # 09-05 无日志，09-06/09-07 有日志
-(_log_root / "TestUser" / "2026-09-06" / "Xuan.log").write_text("x", encoding="utf-8")
-(_log_root / "TestUser" / "2026-09-07" / "Xuan.log").write_text("x", encoding="utf-8")
+(_log_root / "2026-09-06" / "Config_1" / "Xuan.log").write_text("x", encoding="utf-8")
+(_log_root / "2026-09-07" / "Config_1" / "Xuan.log").write_text("x", encoding="utf-8")
 # 非日期目录/无日志目录不应被选中
-(_log_root / "TestUser" / "screenshot").mkdir(parents=True, exist_ok=True)
+(_log_root / "Config_1" / "screenshot").mkdir(parents=True, exist_ok=True)
 
 _opened: list = []
 _orig_get_real_path = utils_system.get_real_path
@@ -130,24 +130,23 @@ utils_mod.os.startfile = lambda p: _opened.append(Path(p))
 def _reset(username_map=None):
     _opened.clear()
     utils_system.get_real_path = lambda key: str(_log_root if key == "log" else _tmp)
-    utils_system._get_config_username = lambda cid: (username_map or {}).get(cid, "")
 
 
 try:
     # 2.1 最近含日志的日期目录
     _reset({"Config_1": "TestUser"})
     r = utils_mod.open_log_dir("Config_1")
-    check(r["ok"] is True and Path(r["path"]) == _log_root / "TestUser" / "2026-09-07",
-          "打开最近含日志的日期目录 log/TestUser/2026-09-07")
-    check(len(_opened) == 1 and _opened[0] == _log_root / "TestUser" / "2026-09-07",
-          "os.startfile 打开的是 2026-09-07 目录")
+    check(r["ok"] is True and Path(r["path"]) == _log_root / "2026-09-07" / "Config_1",
+          "打开最近含日志的配置目录 log/2026-09-07/Config_1")
+    check(len(_opened) == 1 and _opened[0] == _log_root / "2026-09-07" / "Config_1",
+          "os.startfile 打开的是 2026-09-07/Config_1 目录")
 
-    # 2.2 无日期目录 -> 退回用户目录（自动创建）
+    # 2.2 无日期目录 -> 退回 log 根目录（不凭展示用户名创建目录）
     _reset({"Config_2": "NewUser"})
     r = utils_mod.open_log_dir("Config_2")
-    check(r["ok"] is True and Path(r["path"]) == _log_root / "NewUser",
-          "无日期目录时退回 log/NewUser 并自动创建")
-    check((_log_root / "NewUser").is_dir(), "log/NewUser 目录已创建")
+    check(r["ok"] is True and Path(r["path"]) == _log_root,
+          "无日期目录时退回 log 根目录")
+    check(not (_log_root / "NewUser").exists(), "不应按用户名创建日志目录")
 
     # 2.3 用户名取不到 -> 退回 log 根目录
     _reset(None)
@@ -161,9 +160,13 @@ try:
         check(r["ok"] is True and Path(r["path"]) == _log_root, f"config_id='{cid}' 打开 log 根目录")
 
     # 2.5 纯解析辅助：只认含日志文件的日期目录
-    latest = utils_mod._latest_log_date_dir(_log_root / "TestUser")
-    check(latest == _log_root / "TestUser" / "2026-09-07", "_latest_log_date_dir 返回含日志的最近日期目录")
-    latest2 = utils_mod._latest_log_date_dir(_log_root / "NewUser")
+    legacy_user = _log_root / "LegacyUser"
+    for day in ("2026-09-05", "2026-09-06", "2026-09-07"):
+        (legacy_user / day).mkdir(parents=True, exist_ok=True)
+    (legacy_user / "2026-09-07" / "Xuan.log").write_text("x", encoding="utf-8")
+    latest = utils_mod._latest_log_date_dir(legacy_user)
+    check(latest == legacy_user / "2026-09-07", "_latest_log_date_dir 返回含日志的最近日期目录")
+    latest2 = utils_mod._latest_log_date_dir(_log_root / "NoUser")
     check(latest2 is None, "无日期目录时 _latest_log_date_dir 返回 None")
 finally:
     utils_system.get_real_path = _orig_get_real_path

@@ -54,5 +54,6 @@ async def set_setting(req: SetSettingRequest):
         validate_setting(req.section, req.key, req.value)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    settings_service.set(req.section, req.key, req.value)
+    if not settings_service.set(req.section, req.key, req.value):
+        raise HTTPException(status_code=500, detail="保存设置失败（磁盘写入未成功，已回滚）")
     return {"ok": True}

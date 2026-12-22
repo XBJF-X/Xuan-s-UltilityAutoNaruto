@@ -1,12 +1,16 @@
 """配置管理服务 - 封装 Config 类（模块级单例）"""
 import copy
+import datetime as _dt
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from backend.utils import get_real_path
-from backend.core.config_model import Config
+from backend.core.config_model import (
+    Config, ConfigLoadState, config_write_lock, write_config_data_atomic,
+)
 from backend.core.settings_store import MASK
 
 #: 配置级敏感字段（HTTP 接口必须掩码）：后端内部一律用 ``config.get_config`` 取明文，
@@ -60,8 +64,6 @@ def clear_legacy_mumu_serials(config_dir, *, skip_names=(), logger_=None) -> lis
     压过自动解析；因此升级时（一次性）统一清空为自动。之后用户在新版本里手动
     填写的 MuMu 串口不会再被迁移触碰（由调用方的一次性标记保证）。
     """
-    import os
-
     out: list[str] = []
     skip = set(skip_names or ())
     directory = Path(config_dir)
@@ -84,15 +86,11 @@ def clear_legacy_mumu_serials(config_dir, *, skip_names=(), logger_=None) -> lis
         if not serial:
             continue
         data["串口"] = ""
-        try:
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=4),
-                           encoding="utf-8")
-            os.replace(tmp, path)
-        except Exception as e:
+        if not write_config_data_atomic(path, data, logger_=logger_,
+                                        backup_current=True):
             if logger_ is not None:
                 logger_.warning("清空旧 MuMu 残留串口失败（保留原文件）%s: %s",
-                                path.name, e)
+                                path.name, "原子写失败")
             continue
         out.append(path.stem)
     return out
@@ -196,48 +194,124 @@ class ConfigService:
             self._register_system_monitor(self._instances[config_id])
         return self._instances[config_id]
 
-    # v18 日志优化：一次性把历史配置的「调试模式」关掉（DEBUG 只落文件）
+    # 旧日志根 marker 仅作为一次性兼容输入；新状态写入 state/migration.json。
     _DEBUG_OFF_MARKER = ".v18_debug_default_off"
-    # MuMu 手动兜底上线：旧 MuMu 配置残留串口一次性清空为自动
     _MUMU_SERIAL_AUTO_MARKER = ".v18_mumu_serial_auto"
+    _MIGRATION_DEBUG_KEY = "debug_default_off"
+    _MIGRATION_MUMU_KEY = "mumu_serial_auto"
+    _MIGRATION_VERSION = 1
+    _ALL_CONFIG_MIGRATION_KEYS = (_MIGRATION_DEBUG_KEY, _MIGRATION_MUMU_KEY)
+
+    def _legacy_marker_exists(self, marker_name: str) -> bool:
+        try:
+            from backend.utils import get_real_path as _real
+            return (Path(_real("log")) / marker_name).is_file()
+        except Exception:
+            return False
+
+    def _migration_records(self) -> dict:
+        from backend.runtime.legacy_migration import load_config_migrations
+        return load_config_migrations(self.config_dir)
+
+    def _migration_done(self, records: dict, key: str, config_id: str) -> bool:
+        rec = records.get(key) if isinstance(records, dict) else None
+        cfgs = rec.get("configs") if isinstance(rec, dict) else None
+        entry = cfgs.get(config_id) if isinstance(cfgs, dict) else None
+        try:
+            return int((entry or {}).get("version") or 0) >= self._MIGRATION_VERSION
+        except (TypeError, ValueError):
+            return False
+
+    def _record_migrations(self, key: str, config_ids, *, version: int | None = None) -> bool:
+        ids = sorted({str(cid) for cid in (config_ids or []) if str(cid)})
+        if not ids:
+            return True
+        from backend.runtime.legacy_migration import update_config_migrations
+        ver = int(version or self._MIGRATION_VERSION)
+        now = _dt.datetime.now().isoformat(timespec="seconds")
+
+        def _mut(bucket: dict) -> None:
+            rec = bucket.get(key)
+            if not isinstance(rec, dict):
+                rec = {"version": ver, "configs": {}}
+            cfgs = rec.get("configs")
+            if not isinstance(cfgs, dict):
+                cfgs = {}
+            for cid in ids:
+                prev = cfgs.get(cid)
+                try:
+                    prev_ver = int((prev or {}).get("version") or 0)
+                except (TypeError, ValueError, AttributeError):
+                    prev_ver = 0
+                if prev_ver < ver:
+                    cfgs[cid] = {"version": ver, "done_at": now}
+            rec["version"] = max(int(rec.get("version") or 0), ver)
+            rec["configs"] = cfgs
+            rec["updated_at"] = now
+            bucket[key] = rec
+
+        return bool(update_config_migrations(self.config_dir, _mut))
+
+    def _register_new_config_migrations(self, config_id: str) -> None:
+        """新建/复制配置不是旧版本遗留数据，不打历史迁移补丁。"""
+        for key in self._ALL_CONFIG_MIGRATION_KEYS:
+            if not self._record_migrations(key, [config_id]):
+                self.logger.warning("记录新配置 %s 迁移基线失败（不影响创建）", config_id)
+
+    def _migration_files(self) -> list[Path]:
+        return [
+            path for path in sorted(self.config_dir.glob("*.json"))
+            if path.is_file() and not self._is_legacy_default_name(path.stem)
+            and path.stem != "DefaultConfig"
+        ]
 
     def _migrate_debug_default_once(self) -> None:
-        """历史配置的 调试模式=1 → 0（**只做一次**，写标记文件）。
+        """历史配置的 调试模式=1 → 0（按配置/版本记入 state/migration.json）。
 
         背景：0.18.1 及以前默认 调试模式=1，DEBUG 全量推给面板并在渲染进程累积
         （实测要塞争夺战 30 分钟产生 2.1 万行日志、renderer 157→450MB）。
         v18 起默认关闭，DEBUG 只写 Xuan.log；需要看调试输出时可在配置页重新开启
         （会弹出风险确认）。
 
-        实现：**直接读改 JSON 文件**（此时还没有 Config 实例，避免递归加载），
-        全部配置处理完才写标记，保证"要么全迁、要么下次再来"。
+        每个配置读成功并完成（有需要时原子写回）后才记为已迁移；读取/写入失败
+        的配置保持未迁移，下次再尝试。旧日志根 marker 只作为升级桥接输入。
         """
         try:
-            from backend.utils import get_real_path
-            marker = Path(get_real_path("log")) / self._DEBUG_OFF_MARKER
-            if marker.exists():
+            files = self._migration_files()
+            records = self._migration_records()
+            key = self._MIGRATION_DEBUG_KEY
+            if self._legacy_marker_exists(self._DEBUG_OFF_MARKER):
+                if files:
+                    self._record_migrations(key, [p.stem for p in files])
+                    self.logger.info("已把旧调试模式迁移标记桥接到 state/migration.json")
+                return
+            pending = [p for p in files if not self._migration_done(records, key, p.stem)]
+            if not pending:
                 return
             migrated = []
-            for path in sorted(self.config_dir.glob("*.json")):
-                if self._is_legacy_default_name(path.stem):
-                    continue
+            succeeded = []
+            for path in pending:
                 try:
                     data = json.loads(path.read_text(encoding="utf-8-sig"))
                 except Exception as e:
                     self.logger.debug("读取配置失败（跳过迁移）%s: %s", path.name, e)
                     continue
+                if not isinstance(data, dict):
+                    continue
                 try:
                     enabled = int(data.get("调试模式", 0) or 0)
                 except (TypeError, ValueError):
                     enabled = 0
-                if not enabled:
-                    continue
-                data["调试模式"] = 0
-                path.write_text(json.dumps(data, ensure_ascii=False, indent=4),
-                                encoding="utf-8")
-                migrated.append(path.stem)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text("v18 debug default off\n", encoding="utf-8")
+                if enabled:
+                    data["调试模式"] = 0
+                    if not write_config_data_atomic(path, data, logger_=self.logger,
+                                                    backup_current=True):
+                        self.logger.warning("调试模式默认值迁移写盘失败（下次重试）: %s",
+                                            path.name)
+                        continue
+                    migrated.append(path.stem)
+                succeeded.append(path.stem)
+            self._record_migrations(key, succeeded)
             if migrated:
                 self.logger.info(
                     "调试模式已按 v18 新默认关闭（%s）：调试日志只写 Xuan.log；"
@@ -247,24 +321,47 @@ class ConfigService:
 
     # MuMu 手动兜底上线：旧 MuMu 配置残留非空串口一次性清空为自动
     def _migrate_mumu_serial_auto_once(self) -> None:
-        """旧 MuMu 配置残留串口 → 空（自动），**只做一次**并写标记文件。
+        """旧 MuMu 配置残留串口 → 空（自动），按配置/版本记入 state/migration.json。
 
         MuMu 现支持“串口非空=手动兜底优先”；旧版本 MuMu 串口框只读，残留值
         并非用户在当前语义下手动配置。升级首个进程启动时清空，避免残留值被
         当成手动兜底值压过自动解析。之后用户手动填写的 MuMu 串口不会再被清。
         """
         try:
-            from backend.utils import get_real_path
-
-            marker = Path(get_real_path("log")) / self._MUMU_SERIAL_AUTO_MARKER
-            if marker.exists():
+            files = self._migration_files()
+            records = self._migration_records()
+            key = self._MIGRATION_MUMU_KEY
+            if self._legacy_marker_exists(self._MUMU_SERIAL_AUTO_MARKER):
+                if files:
+                    self._record_migrations(key, [p.stem for p in files])
+                    self.logger.info("已把旧 MuMu 串口迁移标记桥接到 state/migration.json")
                 return
-            migrated = clear_legacy_mumu_serials(
-                self.config_dir, skip_names=self._LEGACY_DEFAULT_CONFIG_NAMES,
-                logger_=self.logger)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text("v18 mumu legacy serial cleared to auto\n",
-                              encoding="utf-8")
+            pending = [p for p in files if not self._migration_done(records, key, p.stem)]
+            if not pending:
+                return
+            migrated = []
+            succeeded = []
+            for path in pending:
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except Exception as e:
+                    self.logger.debug("读取配置失败（跳过旧 MuMu 串口迁移）%s: %s",
+                                      path.name, e)
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                # 仅历史 MuMu 配置；非 MuMu/空串口同样记成功，后续类型/值变化不补跑。
+                if (_family_from_config_dict(data) == "mumu"
+                        and str(data.get("串口", "") or "").strip()):
+                    data["串口"] = ""
+                    if not write_config_data_atomic(path, data, logger_=self.logger,
+                                                    backup_current=True):
+                        self.logger.warning("旧 MuMu 残留串口清理写盘失败（下次重试）: %s",
+                                            path.name)
+                        continue
+                    migrated.append(path.stem)
+                succeeded.append(path.stem)
+            self._record_migrations(key, succeeded)
             if migrated:
                 self.logger.warning(
                     "已按新版本规则清空旧 MuMu 配置的残留串口为自动解析（%s）："
@@ -320,6 +417,8 @@ class ConfigService:
             "tasks": cfg.tasks,
             "username": cfg.get_config("用户名", config_id),
             "preset_queue": self.get_preset_queue(config_id) or [],
+            "load_state": getattr(cfg.load_state, "value", str(cfg.load_state)),
+            "load_error": str(getattr(cfg, "load_error", "") or ""),
         }
 
     def get_task_schema(self) -> dict:
@@ -342,8 +441,7 @@ class ConfigService:
             value = validate_config_setting(key, value)
         except ValueError:
             return False
-        cfg.set_config(key, value)
-        return True
+        return bool(cfg.set_config(key, value))
 
     def set_keymap(self, config_id: str, keymap: Any) -> Optional[List[List[int]]]:
         """保存键位（专用写入口；通用 /setting 拒绝键位）。
@@ -356,14 +454,7 @@ class ConfigService:
             return None
         from backend.core.config_schema import validate_keymap
         normalized = validate_keymap(keymap)
-        had_key = "键位" in cfg.setting_dics
-        old_value = cfg.setting_dics.get("键位")
-        cfg.setting_dics["键位"] = normalized
-        if not cfg.save_config_to_file():
-            if had_key:
-                cfg.setting_dics["键位"] = old_value
-            else:
-                cfg.setting_dics.pop("键位", None)
+        if not cfg.mutate(lambda data: data.__setitem__("键位", normalized)):
             return None
         cfg.logger.info("已更新配置 %s 的键位（%d 个坐标）: %s",
                         config_id, len(normalized), normalized)
@@ -373,8 +464,7 @@ class ConfigService:
         cfg = self.get_config(config_id)
         if not cfg:
             return False
-        cfg.set_task_base_config(task_name, key, value)
-        return True
+        return bool(cfg.set_task_base_config(task_name, key, value))
 
     def set_task_exe_param(self, config_id: str, task_name: str, key: str, value: Any) -> bool:
         cfg = self.get_config(config_id)
@@ -412,10 +502,11 @@ class ConfigService:
             config_data.pop("任务执行顺序", None)
             for task in config_data.get("任务", {}).values():
                 task["是否启用"] = False
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(config_data, f, ensure_ascii=False, indent=2)
+        if not write_config_data_atomic(cfg_path, config_data, logger_=self.logger):
+            return None
         self._instances[config_id] = Config(parent_logger=self.logger, config_path=cfg_path)
         self._register_system_monitor(self._instances[config_id])
+        self._register_new_config_migrations(config_id)
         return config_id
 
     def duplicate_config(self, config_id: str) -> Optional[str]:
@@ -424,15 +515,13 @@ class ConfigService:
         预约条目带全局唯一的任务计划任务名；若照抄会凭空多出重复唤醒。
         副本的「预约启动」一律清空，由用户在副本里重新预约。
         """
-        cfg_path = self._config_path(config_id)
-        if not cfg_path.exists():
+        cfg = self.get_config(config_id)
+        if cfg is None:
             return None
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
-            self.logger.error(f"读取源配置 {config_id} 失败: {e}")
+        if cfg.load_state is ConfigLoadState.INVALID:
+            self.logger.error("源配置 %s 处于 INVALID 状态，拒绝复制", config_id)
             return None
+        data = copy.deepcopy(cfg.setting_dics)
 
         # 生成不重名的副本配置 id（Config_N_副本 / Config_N_副本2 / ...）
         existing = set()
@@ -452,14 +541,11 @@ class ConfigService:
         # 历史错误条幅属于原配置的运行记录，副本从干净状态开始
         data["任务错误记录"] = []
         new_path = self._config_path(new_id)
-        try:
-            with open(new_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            self.logger.error(f"写入副本配置失败: {e}")
+        if not write_config_data_atomic(new_path, data, logger_=self.logger):
             return None
         self._instances[new_id] = Config(parent_logger=self.logger, config_path=new_path)
         self._register_system_monitor(self._instances[new_id])
+        self._register_new_config_migrations(new_id)
         self._instances[new_id].logger.info(f"已复制配置 {config_id} → {new_id}")
         return new_id
 
@@ -511,14 +597,7 @@ class ConfigService:
         if cfg.config_type != "临时":
             raise ValueError("只有任务预设配置可以写入任务预设队列")
         normalized = self.validate_preset_queue(cfg, queue)
-        had_key = "任务预设队列" in cfg.setting_dics
-        old_value = cfg.setting_dics.get("任务预设队列", [])
-        cfg.setting_dics["任务预设队列"] = normalized
-        if not cfg.save_config_to_file():
-            if had_key:
-                cfg.setting_dics["任务预设队列"] = old_value
-            else:
-                cfg.setting_dics.pop("任务预设队列", None)
+        if not cfg.mutate(lambda data: data.__setitem__("任务预设队列", normalized)):
             return False
         cfg.logger.debug(f"已更新配置 {config_id} 的任务预设队列: {normalized}")
         return True
@@ -535,14 +614,92 @@ class ConfigService:
         cfg = self.get_config(config_id)
         if not cfg:
             return False
-        cfg.set_config("用户名", new_username)
-        return True
+        return bool(cfg.set_config("用户名", new_username))
+
+    def reset_invalid_config(self, config_id: str) -> bool:
+        """显式重置 INVALID 配置：先备份损坏原文件，再原子创建默认配置。
+
+        普通 set/写盘入口对 INVALID 永远拒绝；本方法只在 API 明确确认后调用。
+        """
+        with config_write_lock():
+            cfg = self.get_config(config_id)
+            if cfg is None or cfg.load_state is not ConfigLoadState.INVALID:
+                return False
+            path = self._config_path(config_id)
+            try:
+                raw = path.read_bytes()
+            except OSError as e:
+                self.logger.error("读取损坏配置失败（无法备份）: %s", e)
+                return False
+            backup = path.with_name(path.name + ".corrupt.bak")
+            if backup.exists():
+                stamp = _dt.datetime.now().strftime("%Y%m%d%H%M%S%f")
+                backup = path.with_name(f"{path.name}.corrupt-{stamp}.bak")
+            try:
+                tmp = backup.with_name(backup.name + ".tmp")
+                with open(tmp, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, backup)
+            except Exception as e:
+                self.logger.error("备份损坏配置失败，保持 INVALID: %s", e)
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except Exception:
+                    pass
+                return False
+            default_data = cfg._load_default_config()
+            if not isinstance(default_data, dict) or not default_data:
+                self.logger.error("默认配置不可用，无法重置损坏配置")
+                return False
+            default_data = copy.deepcopy(default_data)
+            default_data["用户名"] = str(cfg.get_config("用户名", "") or config_id)
+            default_data["配置类型"] = str(cfg.get_config("配置类型", "持久") or "持久")
+            if not write_config_data_atomic(path, default_data, logger_=self.logger,
+                                            backup_current=False):
+                self.logger.error("写入重置后的默认配置失败（原损坏文件仍在）")
+                return False
+            new_cfg = Config(parent_logger=self.logger, config_path=path)
+            if new_cfg.load_state is ConfigLoadState.INVALID:
+                self.logger.error("重置后的配置仍无法加载: %s", new_cfg.load_error)
+                return False
+            self._instances[config_id] = new_cfg
+            self._register_system_monitor(new_cfg)
+            self._register_new_config_migrations(config_id)
+            self.logger.warning("配置 %s 已显式重置；损坏原文件备份在 %s",
+                                config_id, backup)
+            return True
 
     def delete_config(self, config_id: str) -> bool:
         cfg_path = self._config_path(config_id)
-        if cfg_path.exists():
+        if not cfg_path.exists():
+            self._instances.pop(config_id, None)
+            return True
+        from backend.log_setup import close_config_log_handler
+        from backend.runtime.log_paths import archive_config_storage
+        close_config_log_handler(config_id)
+        archived = archive_config_storage(config_id)
+        if not archived.get("ok"):
+            self.logger.error("删除配置 %s 前归档日志/截图失败（配置保留）: %s",
+                              config_id, archived.get("errors"))
+            cfg = self._instances.get(config_id)
+            if cfg is not None:
+                try:
+                    cfg._attach_config_log_handler()
+                except Exception as e:
+                    self.logger.warning("归档失败后恢复日志处理器失败: %s", e)
+            return False
+        try:
             cfg_path.unlink()
+        except OSError as e:
+            self.logger.error("删除配置文件失败（配置保留）: %s", e)
+            return False
         self._instances.pop(config_id, None)
+        if archived.get("moved"):
+            self.logger.info("配置 %s 已删除，历史日志/截图归档到 %s",
+                             config_id, "；".join(archived["moved"]))
         return True
 
 

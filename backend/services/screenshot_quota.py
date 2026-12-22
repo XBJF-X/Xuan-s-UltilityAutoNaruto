@@ -2,7 +2,7 @@
 """每日截图配额（每个配置当天的 screenshot 目录最多保留 X 张自动截图）。
 
 需求（2026-09-17，用户确认方案 A + C）：
-- R1/R2：每个配置**当天**日志文件夹 ``log/<用户名>/<日期>/screenshot`` 内最多保留 X 张
+- R1/R2：每个配置**当天**截图目录 ``data/screenshots/<日期>/<config_id>`` 内最多保留 X 张
   自动截图，超出则删除**最早**的截图（保留最新的 X 张）；
 - 计数范围：**只统计自动截图**（``screenshot/<任务名>/*.png``）。顶栏「截图」按钮保存的
   用户手动截图位于 ``screenshot/用户截图/``，**不统计、不删除**；
@@ -15,7 +15,7 @@
   汇总日志（不逐文件刷日志）；
 - **容错**：任何删除/stat 失败只记 warning 并继续，绝不向调用方抛异常（截图主流程优先）。
 
-线程安全：同一 ``(用户名, 日期)`` 目录只应有一个索引实例，实例内用 ``threading.Lock``
+线程安全：同一 ``(config_id, 日期)`` 目录只应有一个索引实例，实例内用 ``threading.Lock``
 串行化（同一配置的多个任务线程可能并发保存）。
 """
 from __future__ import annotations
@@ -84,7 +84,7 @@ class QuotaResult:
 
 
 class ScreenshotQuota:
-    """某个 ``(用户名, 日期)`` 的 screenshot 目录配额管理器（内存索引 + 批量删最早）"""
+    """某个 ``(config_id, 日期)`` 的 screenshot 目录配额管理器（内存索引 + 批量删最早）"""
 
     def __init__(self, root, logger: Optional[logging.Logger] = None, *,
                  user_subdir: str = USER_SCREENSHOT_DIR,

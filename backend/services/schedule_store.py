@@ -68,15 +68,12 @@ class ConfigScheduleStore:
             raise ScheduleStoreError(f"配置不存在：{config_id}")
         if not isinstance(entries, list):
             raise ScheduleStoreError("预约列表必须是列表")
-        old = cfg.setting_dics.get("预约启动", [])
-        cfg.setting_dics["预约启动"] = [dict(item) for item in entries]
+        payload = [dict(item) for item in entries]
         try:
-            ok = cfg.save_config_to_file()
+            ok = cfg.mutate(lambda data: data.__setitem__("预约启动", payload))
         except Exception as e:
-            cfg.setting_dics["预约启动"] = old
             raise ScheduleStoreError(f"保存配置失败：{e}") from e
         if not ok:
-            cfg.setting_dics["预约启动"] = old
             raise ScheduleStoreError(f"保存配置失败：{config_id}")
         self.logger.debug("已保存配置 %s 的预约启动（%d 条）",
                           config_id, len(entries))

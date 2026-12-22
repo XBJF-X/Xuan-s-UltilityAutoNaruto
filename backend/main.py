@@ -458,8 +458,24 @@ def _clean_old_logs():
         except ValueError:
             continue
         if dir_date < cutoff:
-            shutil.rmtree(path, ignore_errors=True)
-            removed += 1
+            archive = path / "_deleted"
+            if archive.is_dir():
+                # 删除配置产生的 _deleted 归档必须保留；仅清理该日期下普通文件/配置目录。
+                for child in list(path.iterdir()):
+                    if child == archive:
+                        continue
+                    try:
+                        if child.is_dir():
+                            shutil.rmtree(child, ignore_errors=False)
+                        else:
+                            child.unlink()
+                        removed += 1
+                    except OSError as e:
+                        logging.getLogger("WebSocket").warning(
+                            "清理过期日志项失败 %s: %s", child, e)
+            else:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
 
     # 2) 旧结构：非日期目录视为旧的用户名目录，直接删除
     legacy_files = ("Main.log", "System.log", "launcher.log", "backend.log",

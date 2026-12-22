@@ -68,8 +68,8 @@ def _config_username(config_id: str) -> str:
 def collect_options(config_id: str = "", date: str = "") -> dict:
     """根据 V18 新结构生成反馈选择项。
 
-    - Xuan.log：data/log/<日期>/<用户名>/
-    - 截图：data/screenshots/<日期>/<用户名>/
+    - Xuan.log：data/log/<日期>/<config_id>/（旧用户名目录仅唯一归属只读兼容）
+    - 截图：data/screenshots/<日期>/<config_id>/
     - 程序日志：data/log/<日期>/Main.log 等
     """
     _flush_logs()
@@ -83,7 +83,9 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
     log_root = Path(app_paths.log_root())
     screens_root = Path(app_paths.screenshots_root())
     username = safe_component(username, fallback="unknown")
-    from backend.runtime.log_paths import is_day_name
+    from backend.runtime.log_paths import (
+        is_day_name, readonly_config_dir, USER_SCREENSHOT_DIR,
+    )
 
     dates: list[dict] = []
     screenshots: dict[str, list[str]] = {}
@@ -97,17 +99,18 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
         except OSError:
             pass
     for date_name in sorted(date_names, reverse=True):
-        log_user = log_root / date_name / username
-        shot_user = screens_root / date_name / username
-        if not log_user.is_dir() and not shot_user.is_dir():
+        log_user = readonly_config_dir(config_id, date_name, root=log_root)
+        shot_user = readonly_config_dir(config_id, date_name, root=screens_root)
+        if log_user is None and shot_user is None:
             continue
-        selected_dir = log_user if log_user.is_dir() else shot_user
+        selected_dir = log_user if log_user is not None else shot_user
         latest_user_dir = str(selected_dir.resolve())
         task_names: list[str] = []
-        if shot_user.is_dir():
+        if shot_user is not None and shot_user.is_dir():
             task_names = sorted(
                 (d.name for d in shot_user.iterdir()
-                 if d.is_dir() and not d.name.startswith(".")),
+                 if d.is_dir() and not d.name.startswith(".")
+                 and d.name not in ("_deleted", USER_SCREENSHOT_DIR)),
                 key=str,
             )
         screenshots[date_name] = task_names
@@ -132,7 +135,7 @@ def start_package(config_id: str, date: str, task_names: list[str], save_path: s
     """启动后台打包（原 `POST /feedback/package` 的逻辑）
 
     打包内容：log/<日期>/Main.log* + launcher.log* + backend.log* +
-    log/<日期>/<用户名>/Xuan.log* + screenshot/<任务名>/*；
+    log/<日期>/<config_id>/Xuan.log* + screenshots/<日期>/<config_id>/<任务名>/*；
     ``include_system_log=True`` 时额外包含日期根层的 System.log*
     （含进程名与内存占用，需用户显式勾选并二次确认）。
     输出：XuanFeedBook_{用户名}_{YYYYMMDD}.zip
@@ -169,17 +172,19 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
         log_root = Path(app_paths.log_root())
         screens_root = Path(app_paths.screenshots_root())
         username = safe_component(username, fallback="unknown")
+        safe_config_id = safe_component(config_id, fallback="unknown")
         date = safe_component(date, fallback="")
         if not _DATE_DIR_RE.match(date):
             set_status(phase="error", percent=0, running=False,
                        message=f"日期格式非法: {date}", error="bad_date")
             return
         day_dir = log_root / date
-        log_user_dir = day_dir / username
-        shot_root = screens_root / date / username
-        if not log_user_dir.is_dir() and not shot_root.is_dir():
+        from backend.runtime.log_paths import readonly_config_dir
+        log_user_dir = readonly_config_dir(config_id, date, root=log_root)
+        shot_root = readonly_config_dir(config_id, date, root=screens_root)
+        if log_user_dir is None and shot_root is None:
             set_status(phase="error", percent=0, running=False,
-                       message=f"该日期没有该用户的日志/截图目录: {date}/{username}",
+                       message=f"该日期没有该配置的日志/截图目录: {date}/{safe_config_id}",
                        error="no_user_dir")
             return
 
@@ -196,17 +201,18 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                     files.append((fp, fp.name))
 
         # 2. 用户 Xuan.log*
-        if log_user_dir.is_dir():
+        if log_user_dir is not None and log_user_dir.is_dir():
             for fp in sorted(log_user_dir.glob("Xuan.log*"), key=lambda p: p.name):
                 if fp.is_file():
-                    files.append((fp, f"{username}/{fp.name}"))
+                    files.append((fp, f"{safe_config_id}/{fp.name}"))
 
         # 3. data/screenshots/<date>/<user>/<任务名>/*
-        if shot_root.is_dir():
+        if shot_root is not None and shot_root.is_dir():
             existing_tasks = {d.name for d in shot_root.iterdir() if d.is_dir()}
             for raw_name in task_names:
                 task_name = safe_component(raw_name, fallback="")
-                if not task_name or task_name not in existing_tasks:
+                if (not task_name or task_name in ("_deleted", "用户截图")
+                        or task_name not in existing_tasks):
                     continue
                 task_dir = shot_root / task_name
                 if not is_within(shot_root, task_dir):
@@ -214,7 +220,7 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                 for fp in sorted(task_dir.rglob("*")):
                     if fp.is_file() and is_within(shot_root, fp):
                         rel = fp.relative_to(shot_root).as_posix()
-                        files.append((fp, f"{username}/screenshot/{rel}"))
+                        files.append((fp, f"{safe_config_id}/screenshot/{rel}"))
 
         # 3-1. 兜底断言：日志文件必须位于 log/，截图必须位于 screenshots/
         files = [(fp, arc) for fp, arc in files

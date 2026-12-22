@@ -161,11 +161,11 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.log_root = self.root / "log"
         date_root = self.log_root / DATE
-        user = date_root / "验证用户"
+        user = date_root / "Config_1"
         user.mkdir(parents=True)
         (user / "Xuan.log").write_text("xuan\n", encoding="utf-8")
         self.screens_root = self.root / "data" / "screenshots"
-        shot_user = self.screens_root / DATE / "验证用户"
+        shot_user = self.screens_root / DATE / "Config_1"
         (shot_user / "任务A").mkdir(parents=True)
         (shot_user / "任务A" / "a.png").write_bytes(b"png")
         (shot_user / "用户截图").mkdir()
@@ -194,7 +194,7 @@ class FeedbackNewLayoutTest(unittest.TestCase):
                       "每个日期必须带 tasks，否则前端没有可勾选项")
         self.assertIn("任务A", data["screenshots"][DATE])
         self.assertEqual(data["tasks"] if "tasks" in data else item["tasks"],
-                          ["任务A", "用户截图"])
+                          ["任务A"], "用户截图不是任务，不应列为反馈任务选项")
 
     def test_package_uses_new_paths(self):
         save_dir = self.root / "out"
@@ -214,8 +214,8 @@ class FeedbackNewLayoutTest(unittest.TestCase):
             names = zf.namelist()
         self.assertIn("Main.log", names)
         self.assertIn("System.log", names)
-        self.assertIn("验证用户/Xuan.log", names)
-        self.assertIn("验证用户/screenshot/任务A/a.png", names)
+        self.assertIn("Config_1/Xuan.log", names)
+        self.assertIn("Config_1/screenshot/任务A/a.png", names)
 
 
 if __name__ == "__main__":

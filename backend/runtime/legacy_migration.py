@@ -12,10 +12,12 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import logging
 import os
 import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,12 +29,17 @@ logger = logging.getLogger("LegacyMigration")
 MIGRATION_DIR_NAME = "migration"
 MIGRATION_FROM = "v17"
 CONFIG_GLOB = "Config_*.json"
+CONFIG_MIGRATIONS_FIELD = "config_migrations"
+_CONFIG_MIGRATIONS_LOCK = threading.RLock()
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -116,11 +123,34 @@ def _merge_setting(old_path: Path, default_path: Path, target: Path) -> dict:
                     # 旧文件已有 V18 规范键时，不让小写别名覆盖
                     continue
                 merged.set(section, target_key, value)
+    # V18 目标已有值优先：只补目标不存在的键，绝不覆盖升级后用户修改。
+    if target.is_file():
+        current = configparser.ConfigParser()
+        current.optionxform = str  # type: ignore[assignment]
+        current.read(target, encoding="utf-8-sig")
+        for section in current.sections():
+            if not merged.has_section(section):
+                merged.add_section(section)
+            canonical = {key.casefold(): key for key in merged.options(section)}
+            for key, value in current.items(section):
+                merged_key = canonical.get(key.casefold(), key)
+                merged.set(section, merged_key, value)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        shutil.copy2(target, target.with_name(target.name + ".bak"))
     tmp = target.with_name(target.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        merged.write(f)
-    os.replace(tmp, target)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            merged.write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return {section: list(merged[section].keys()) for section in merged.sections()}
 
 
@@ -262,7 +292,67 @@ def mark_cleaned(install_root: Path | None = None) -> None:
     _atomic_write_json(root / "state" / "migration.json", state)
 
 
+def config_migration_scope(config_dir: str | Path) -> str:
+    """按配置根命名空间隔离；生产 data/config 用 default，临时目录不共享标记。"""
+    norm = os.path.normcase(os.path.abspath(str(config_dir)))
+    try:
+        canonical = os.path.normcase(os.path.abspath(str(app_paths.config_dir())))
+    except Exception:
+        canonical = ""
+    if canonical and norm == canonical:
+        return "default"
+    return "custom-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _config_migration_state_path() -> Path:
+    return app_paths.state_root() / "migration.json"
+
+
+def load_config_migrations(config_dir: str | Path) -> dict:
+    """读取某配置根下按迁移键/配置 ID 记录的一次性迁移状态。"""
+    path = _config_migration_state_path()
+    with _CONFIG_MIGRATIONS_LOCK:
+        try:
+            data = _read_json(path) if path.is_file() else {}
+        except Exception:
+            data = {}
+        scope = config_migration_scope(config_dir)
+        bucket = ((data or {}).get(CONFIG_MIGRATIONS_FIELD) or {}).get(scope) or {}
+        return json.loads(json.dumps(bucket, ensure_ascii=False))
+
+
+def update_config_migrations(config_dir: str | Path, mutator) -> bool:
+    """原子更新 config_migrations 命名空间；失败不推进任何状态。"""
+    path = _config_migration_state_path()
+    with _CONFIG_MIGRATIONS_LOCK:
+        try:
+            if path.is_file():
+                data = _read_json(path)
+                if not isinstance(data, dict):
+                    data = {}
+            else:
+                data = {}
+            all_scopes = data.get(CONFIG_MIGRATIONS_FIELD)
+            if not isinstance(all_scopes, dict):
+                all_scopes = {}
+            scope = config_migration_scope(config_dir)
+            bucket = all_scopes.get(scope)
+            if not isinstance(bucket, dict):
+                bucket = {}
+            mutator(bucket)
+            all_scopes[scope] = bucket
+            data[CONFIG_MIGRATIONS_FIELD] = all_scopes
+            data.setdefault("schema", 1)
+            _atomic_write_json(path, data)
+            return True
+        except Exception as e:
+            logger.warning("写入配置迁移状态失败（保留重试机会）: %s", e)
+            return False
+
+
 __all__ = [
     "MIGRATION_FROM", "find_legacy_root", "migrate_legacy_data",
-    "load_migration_state", "mark_cleaned",
+    "load_migration_state", "mark_cleaned", "CONFIG_MIGRATIONS_FIELD",
+    "config_migration_scope", "load_config_migrations",
+    "update_config_migrations",
 ]

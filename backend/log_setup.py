@@ -3,7 +3,7 @@
 
 日志层级:
   1. log/<日期>/Main.log   — 程序全局日志，含启动/崩溃/退出，最大 10MB
-  2. log/<日期>/<用户名>/Xuan.log — 每个配置的日志，最大 100MB
+  2. log/<日期>/<config_id>/Xuan.log — 每个配置的日志，最大 100MB
   3. log/<日期>/System.log — 程序级资源/内存采样（唯一一份）
 
 传播规则:
@@ -92,7 +92,7 @@ def bind_config_id(logger: logging.Logger, config_id: str) -> None:
             return
     logger.addFilter(_ConfigIdFilter(config_id))
 
-# 配置 Xuan.log / 程序级日志 handler 缓存（按用户名/文件名复用，日期由 handler 切换）
+# 配置 Xuan.log / 程序级日志 handler 缓存（按 config_id/文件名复用，日期由 handler 切换）
 _config_file_handler_cache: dict[str, logging.Handler] = {}
 _program_handler_cache: dict[str, logging.Handler] = {}
 _path_handler_cache: dict[str, logging.Handler] = {}
@@ -229,12 +229,12 @@ def flush_all_handlers():
                 pass
 
 
-def get_config_file_handler(username: str) -> RotatingFileHandler:
-    """获取/创建配置专属 Xuan.log 处理器（按用户名复用，日期自动切换）。
+def get_config_file_handler(config_id: str) -> RotatingFileHandler:
+    """获取/创建配置专属 Xuan.log 处理器（按 config_id 复用，日期自动切换）。
 
-    路径: log/<日期>/<用户名>/Xuan.log，100MB 轮转。
+    路径: log/<日期>/<config_id>/Xuan.log，100MB 轮转。
     """
-    return get_config_log_handlers(username)[0]
+    return get_config_log_handlers(config_id)[0]
 
 
 # ===== 「调试模式」配置集合（WS 出口判定用，2s 缓存）=====
@@ -302,13 +302,13 @@ def get_config_system_handler(username: str) -> logging.Handler:  # noqa: ARG001
     return get_program_file_handler("System.log")
 
 
-def get_config_log_handlers(username: str):
+def get_config_log_handlers(config_id: str):
     """兼容旧 API：返回 (Xuan.log handler, 程序级 System.log handler)。
 
     新结构下 System.log 不再是配置级；第二个返回值仅供旧调用点过渡，
-    不再按用户名创建文件。
+    不再按配置创建文件。日志路径按 config_id 而非展示用户名。
     """
-    safe_name = safe_component(username, fallback="unknown")
+    safe_name = safe_component(config_id, fallback="unknown")
     with _CONFIG_HANDLER_LOCK:
         handler = _config_file_handler_cache.get(safe_name)
         if handler is None:
@@ -319,6 +319,26 @@ def get_config_log_handlers(username: str):
             handler.setLevel(logging.DEBUG)
             _config_file_handler_cache[safe_name] = handler
     return handler, get_program_file_handler("System.log")
+
+
+def close_config_log_handler(config_id: str) -> None:
+    """配置删除归档前释放其 Xuan.log 句柄并从相关 logger 摘除（Windows 重命名需要）。"""
+    safe_name = safe_component(config_id, fallback="unknown")
+    with _CONFIG_HANDLER_LOCK:
+        handler = _config_file_handler_cache.pop(safe_name, None)
+    if handler is None:
+        return
+    try:
+        handler.flush()
+    except Exception:
+        pass
+    for obj in list(logging.root.manager.loggerDict.values()):
+        if isinstance(obj, logging.Logger) and handler in obj.handlers:
+            obj.removeHandler(handler)
+    try:
+        handler.close()
+    except Exception:
+        pass
 
 
 def _get_rotating_handler(path: Path) -> logging.Handler:

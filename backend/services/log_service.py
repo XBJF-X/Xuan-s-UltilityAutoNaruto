@@ -4,7 +4,7 @@
 **业务逻辑**下沉到服务层，路由只做参数映射：
 
 - `read_tail` / `parse_log_lines`：日志尾部读取与行解析（原先在 api/utils/common.py）
-- `get_config_username`：按 config_id 查用户名以定位日志目录（原先在 api/utils/common.py）
+- `get_config_username`：按 config_id 查展示用户名（不再用于拼日志目录）
 - `read_log_history`：`GET /api/utils/log-history` 的完整逻辑（原先写在路由函数里）
 
 分层：`api` 依赖本模块（`api → services` 允许），本模块**不依赖 api**；
@@ -115,7 +115,8 @@ def read_log_history(config_id: str = "", limit: int = 500,
     """读取历史日志文件供前端刷新/重连后恢复展示
 
     - config_id 为空或 "__global__"：读取 Main.log*，仅返回无归属(config_id=="")的程序日志
-    - config_id = Config_N：读取 log/<日期>/<用户名>/Xuan.log*(轮转)；
+    - config_id = Config_N：读取 log/<日期>/<config_id>/Xuan.log*(轮转)；
+      无 config_id 目录时仅在用户名唯一归属该配置时只读兼容旧用户名目录；
       只有配置日志目录不存在时才用 Main.log 兜底（单源读取，不做跨文件补写）
     """
     try:
@@ -124,8 +125,7 @@ def read_log_history(config_id: str = "", limit: int = 500,
         limit = 500
     log_root = Path(get_real_path("log"))
 
-    from backend.runtime.log_paths import iter_day_dirs
-    from backend.runtime.paths import safe_component
+    from backend.runtime.log_paths import iter_day_dirs, readonly_config_dir
 
     if not config_id or config_id == "__global__":
         entries: list[dict] = []
@@ -144,20 +144,17 @@ def read_log_history(config_id: str = "", limit: int = 500,
         entries.sort(key=lambda e: e["ts"])
         return {"ok": True, "config_id": "__global__", "entries": entries[-limit:]}
 
-    # 指定配置：只读新结构 log/<日期>/<用户名>/Xuan.log*；旧结构不读取。
-    username = get_config_username(config_id)
-    username = safe_component(username, fallback="unknown") if username else ""
+    # 指定配置：按 config_id 读目录；旧用户名目录只在唯一归属时只读兼容。
     candidate_files: list[Path] = []
-    if username:
-        for day_dir in iter_day_dirs(log_root):
-            user_dir = day_dir / username
-            if not user_dir.is_dir():
-                continue
-            for fp in sorted(user_dir.glob("Xuan.log*"),
-                             key=lambda p: p.name, reverse=True):
-                candidate_files.append(fp)
-            if len(candidate_files) >= 10:
-                break
+    for day_dir in iter_day_dirs(log_root):
+        config_dir = readonly_config_dir(config_id, day_dir.name, root=log_root)
+        if config_dir is None:
+            continue
+        for fp in sorted(config_dir.glob("Xuan.log*"),
+                         key=lambda p: p.name, reverse=True):
+            candidate_files.append(fp)
+        if len(candidate_files) >= 10:
+            break
     entries = []
     for fp in candidate_files[:10]:
         text = read_tail(str(fp), limit)

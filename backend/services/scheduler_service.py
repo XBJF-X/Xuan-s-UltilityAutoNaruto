@@ -275,10 +275,11 @@ class SchedulerService:
         # 去抖标记 _idle_notified 自阶段 4.3 起由 IdleNotifier 持有（同名 property）
         # 已执行完任务数与预设任务总数：阶段 4.2 起由 PresetRunner 持有（同名 property）
 
-        # 为当前 config 添加专属文件处理器（log/<用户名>/<日期>/Xuan.log）
+        # 为当前 config 添加专属文件处理器（log/<日期>/<config_id>/Xuan.log）
         username = config.get_config("用户名", "unknown")
+        config_id = str(getattr(config, "config_path", "").stem or "unknown")
         from backend.log_setup import get_config_file_handler
-        self._config_file_handler = get_config_file_handler(username)
+        self._config_file_handler = get_config_file_handler(config_id)
         if self._config_file_handler not in self.logger.handlers:
             self.logger.addHandler(self._config_file_handler)
         # v0.18：也把本配置注册为 System.log 写入目标（与 Config 侧注册幂等）
@@ -393,7 +394,7 @@ class SchedulerService:
         抽成方法以便单测直接构造并调用真实实现（回归脚本无需拉起真实设备）。
         """
         def _save_screenshot(task_name: str, reason: str = ""):
-            """保存当前设备截图到 log/<用户名>/<日期>/screenshot/<任务名>/ 目录。
+            """保存当前设备截图到 data/screenshots/<日期>/<config_id>/<任务名>/ 目录。
             reason 非空表示错误/超时/卡死自动截图，**始终保存**（用户不可关闭）；
             与"保存截图"开关独立。
 
@@ -422,10 +423,10 @@ class SchedulerService:
                 from backend.runtime.log_paths import (
                     screenshot_root as _shot_root, task_screenshot_dir,
                 )
-                username = self.config.get_config("用户名", "unknown")
+                config_id = str(self.config.config_path.stem)
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-                save_dir = str(task_screenshot_dir(username, task_name or "unknown"))
-                screenshot_root = str(_shot_root(username))
+                save_dir = str(task_screenshot_dir(config_id, task_name or "unknown"))
+                screenshot_root = str(_shot_root(config_id))
                 filepath = os.path.join(
                     save_dir, f"{ts}{('_' + reason) if reason else ''}.png")
                 filepath = self._unique_screenshot_path(filepath)
@@ -521,7 +522,7 @@ class SchedulerService:
     def _quota_for(self, screenshot_root: str) -> ScreenshotQuota:
         """取（并按需新建）某个 screenshot 根目录的配额实例。
 
-        按 ``(用户名, 日期)`` 复用实例，使内存索引得以跨保存复用；跨天/改名时自动新建，
+        按 ``(config_id, 日期)`` 复用实例，使内存索引得以跨保存复用；跨天自动新建；
         旧实例按插入序淘汰（正常配置最多 2 个：今天与昨天）。
         """
         key = (str(screenshot_root), )
@@ -589,7 +590,7 @@ class SchedulerService:
 
     def _log_start_banner(self) -> None:
         """记录调度器启动横幅（启动时间 / 控制模式 / 截图模式 / 串口 / 版本等基本信息），
-        写入 config 专属日志 log/<用户名>/<日期>/Xuan.log，便于反馈时定位筛选。"""
+        写入 config 专属日志 log/<日期>/<config_id>/Xuan.log，便于反馈时定位筛选。"""
         from backend.runtime_info import get_client_version, get_runtime_commit
         cfg = self.config
 
@@ -1668,14 +1669,8 @@ class SchedulerService:
         config = getattr(self, "config", None)
         if config is None:
             return False, "save_failed"
-        old_value = config.get_config("任务预设队列", [])
-        had_key = "任务预设队列" in config.setting_dics
-        config.setting_dics["任务预设队列"] = list(queue)
-        if not config.save_config_to_file():
-            if had_key:
-                config.setting_dics["任务预设队列"] = old_value
-            else:
-                config.setting_dics.pop("任务预设队列", None)
+        new_queue = list(queue)
+        if not config.mutate(lambda data: data.__setitem__("任务预设队列", new_queue)):
             return False, "save_failed"
         return True, ""
 
