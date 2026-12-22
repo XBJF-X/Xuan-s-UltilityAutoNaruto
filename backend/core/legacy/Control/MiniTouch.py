@@ -583,6 +583,13 @@ class MiniTouch(Control):
             self._log_start_process_status(step)
         except Exception as e:
             self.logger.warning(f"MiniTouch 诊断[{step}] 启动进程信息记录失败: {e}")
+        # 与断开现场采集共用 opt-in 开关：真实实例在 __init__ 中开启；bare_new
+        # 替身没有 adb 上下文，禁止为诊断去触碰真实/隔离端口的 ADB server
+        # （server 冷启动时会在失败诊断路径卡住多分钟）。
+        if not bool(getattr(self, "_capture_evidence_enabled", False)):
+            self.logger.debug(
+                f"MiniTouch 诊断[{step}] 跳过 ADB 现场采集（未启用真实实例诊断）")
+            return
         try:
             forwards = self._collect_host_forward_diagnostics(step)
             self._probe_raw_handshake(step, forwards)

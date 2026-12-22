@@ -130,6 +130,8 @@ def _make_mt(serial="emulator-5554"):
     mt.logger = LOG
     mt.serial = serial
     mt._last_minitouch_start = ""
+    # 本文件注入 fake adb，显式开启真实实例的 ADB 现场诊断开关。
+    mt._capture_evidence_enabled = True
     return mt
 
 

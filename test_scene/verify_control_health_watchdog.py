@@ -472,6 +472,23 @@ class MiniTouchBackoffTest(unittest.TestCase):
         self.assertEqual(mt._reconnect_streak, 0)
         self.assertTrue(control_health.snapshot().ok)
 
+    def test_bare_stub_diagnose_does_not_touch_adb(self):
+        mt = self._minitouch()
+        from unittest import mock
+        import backend.core.legacy.Control.MiniTouch as mt_mod
+
+        class _Adb:
+            def forward_list(self):
+                raise AssertionError("替身诊断不应访问真实 adb forward")
+
+            def device(self, serial):
+                raise AssertionError("替身诊断不应访问真实 adb device")
+
+        with mock.patch.object(mt_mod, "adb", _Adb()):
+            mt._diagnose_minitouch_failure("单测替身")
+        self.assertTrue(any("跳过 ADB 现场采集" in t for t in mt.logger.texts()),
+                        mt.logger.texts())
+
 
 class StormSuppressionTest(unittest.TestCase):
     """现场事故（19:40）：控制实例失效后重试循环 45 次/秒刷 1.2 万行 WARNING。
