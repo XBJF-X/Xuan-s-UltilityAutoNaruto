@@ -117,6 +117,31 @@ def _wire_raise(server, window) -> None:
     server.newConnection.connect(_on_new_connection)
 
 
+def _present_startup_window(window, app, args) -> bool:
+    """按启动类型显示主窗口并配置托盘，返回是否隐藏到托盘启动。
+
+    * 截图/批量渲染：只显示窗口，不创建托盘，保持离屏确定性；
+    * ``--tray``（任务计划唤醒）：隐藏到托盘启动，关闭窗口仍收起到托盘；
+    * 普通启动：默认创建托盘图标以便**最小化收起到托盘**，但关闭按钮仍按原行为
+      退出程序（不悄悄改变普通启动的关闭语义）。
+    """
+    if args.screenshot:
+        window.show()
+        return False
+    if args.tray:
+        # 任务计划唤醒：只显示托盘图标，不弹主窗口；托盘不可用时回退显示窗口
+        if window.setup_tray(start_hidden=True):
+            # 主窗口隐藏时不能因"最后一个窗口关闭"触发退出；退出由托盘/运行结束显式 quit
+            app.setQuitOnLastWindowClosed(False)
+            return True
+        window.show()
+        return False
+    # 普通启动：托盘只负责最小化收起/恢复，关闭仍走正常退出
+    window.setup_tray(start_hidden=False, close_to_tray=False)
+    window.show()
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv if argv is not None else sys.argv[1:])
     if args.offscreen:
@@ -232,15 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             QTimer.singleShot(1200, lambda: window._open_config_page(window._detail_cid))
 
         QTimer.singleShot(0 if args.demo else 5000, _open_config)
-    if args.tray and not args.screenshot:
-        # 任务计划唤醒：只显示托盘图标，不弹主窗口；托盘不可用时回退显示窗口
-        if window.setup_tray(start_hidden=True):
-            # 主窗口隐藏时不能因"最后一个窗口关闭"触发退出；退出由托盘/运行结束显式 quit
-            app.setQuitOnLastWindowClosed(False)
-        else:
-            window.show()
-    else:
-        window.show()
+    _present_startup_window(window, app, args)
 
     if args.screenshot:
         out = Path(args.screenshot)

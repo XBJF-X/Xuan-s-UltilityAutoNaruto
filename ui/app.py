@@ -323,11 +323,19 @@ class MainWindow(QMainWindow):
         self._auto_update_checked = False
         self._auto_update_pending = False
         self._startup_shown = False
-        #: 托盘模式（任务计划唤醒时只显示托盘，不弹主窗口）
+        #: 托盘：普通启动也创建托盘图标（最小化默认收起到托盘）；
+        #: --tray 唤醒启动时初始隐藏，且关闭窗口收起到托盘
         self._tray_enabled = False
         self._tray_icon = None
         self._tray_menu = None
         self._allow_close = False
+        #: 最小化时收起到托盘（默认开启；托盘不可用/普通关闭不走这条）
+        self._minimize_to_tray = True
+        #: 最小化收起标记（避免重复排队隐藏，恢复时清除）
+        self._minimized_to_tray = False
+        #: 关闭按钮是否收起到托盘：仅 --tray 唤醒启动为 True；
+        #: 普通启动保持原行为（关闭窗口即退出）
+        self._tray_close_on_close = True
         #: 运行结束自动退出程序：只处理一次（reason 缓存，防重复弹窗/重复退出）
         self._exit_requested_reason = ""
         #: 上一次展示的全局结束状态文案：相同快照重复推送时不刷屏
@@ -2731,15 +2739,42 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:  # noqa: N802
         if event.type() == QEvent.Type.WindowStateChange:
+            minimized = self.isMinimized()
+            if minimized and self._should_minimize_to_tray():
+                # 不在状态切换事件里同步 hide（避免嵌套状态变化），下一拍收起；
+                # hide 后窗口不可见，缩略图/视频订阅仍由下面按 minimized 停掉
+                if not self._minimized_to_tray:
+                    self._minimized_to_tray = True
+                    QTimer.singleShot(0, self._hide_to_tray)
+            elif not minimized:
+                self._minimized_to_tray = False
             if getattr(self, "_thumbs", None) is not None:
-                self._thumbs.set_enabled(not self.isMinimized())
+                self._thumbs.set_enabled(not minimized)
             # 最小化时没人看画面 → 退订，省掉抓帧/编码
             self._sync_video_subs()
         super().changeEvent(event)
 
-    # ---- 系统托盘（任务计划唤醒时最小化到托盘）----
-    def setup_tray(self, start_hidden: bool = True) -> bool:
-        """启用系统托盘；返回是否成功。托盘不可用时由调用方回退显示主窗口。"""
+    # ---- 系统托盘（默认最小化到托盘；--tray 唤醒启动时隐藏）----
+    def _should_minimize_to_tray(self) -> bool:
+        """当前是否应把最小化转为隐藏到托盘（托盘已启用且图标存在）。"""
+        return bool(getattr(self, "_minimize_to_tray", True)
+                    and self._tray_enabled
+                    and self._tray_icon is not None)
+
+    def _hide_to_tray(self) -> None:
+        """最小化事件后的下一拍真正隐藏主窗口；已恢复则放弃。"""
+        if (self._minimized_to_tray and self.isMinimized()
+                and self._should_minimize_to_tray()):
+            self.hide()
+
+    def setup_tray(self, start_hidden: bool = True, *,
+                   close_to_tray: bool = True) -> bool:
+        """启用系统托盘；返回是否成功。托盘不可用时由调用方回退显示主窗口。
+
+        ``close_to_tray`` 控制点击窗口关闭按钮是否只收起到托盘：
+        任务计划唤醒（--tray）保持 True；普通启动传 False（关闭仍退出）。
+        最小化收起由 ``_minimize_to_tray`` 控制，默认开启。
+        """
         from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -2747,6 +2782,7 @@ class MainWindow(QMainWindow):
             return False
         if self._tray_icon is not None:
             self._tray_enabled = True
+            self._tray_close_on_close = bool(close_to_tray)
             if start_hidden:
                 self.hide()
             return True
@@ -2767,16 +2803,21 @@ class MainWindow(QMainWindow):
         self._tray_menu = menu
         self._tray_enabled = True
         self._allow_close = False
+        self._tray_close_on_close = bool(close_to_tray)
         if start_hidden:
             self.hide()
         return True
 
     def show_from_tray(self) -> None:
         """从托盘/单实例通知恢复主窗口（含被最小化的情况）。"""
+        self._minimized_to_tray = False
         if self.isMinimized():
             self.showNormal()
         else:
             self.show()
+        if getattr(self, "_thumbs", None) is not None:
+            self._thumbs.set_enabled(True)
+        self._sync_video_subs()
         self.raise_()
         self.activateWindow()
 
@@ -2836,7 +2877,7 @@ class MainWindow(QMainWindow):
                               animate=False, persist=persist)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._tray_enabled and not self._allow_close:
+        if self._tray_enabled and self._tray_close_on_close and not self._allow_close:
             # 托盘模式：点窗口关闭按钮只收起到托盘，软件继续运行处理预约/调度
             event.ignore()
             self.hide()
