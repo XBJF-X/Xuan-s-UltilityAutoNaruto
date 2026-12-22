@@ -838,6 +838,8 @@ class MainWindow(QMainWindow):
             self._status(f"{card_id}：未知操作 {action}")
             return
         self._status(f"{card_id}：{ACTION_LABEL.get(action, action)}…")
+        if action == "launch_chain":
+            self._prepare_launch_attempt(card_id)
         if action in ("emu_start", "emu_stop", "game_start", "launch_chain"):
             self._http.post(path, timeout=60.0)
         else:
@@ -846,7 +848,6 @@ class MainWindow(QMainWindow):
         if action in ("start", "pause", "run_once"):
             QTimer.singleShot(600, lambda cid=card_id: self._request_state(cid))
         if action == "launch_chain":
-            self._ui_set(card_id, "launch_phase", "")   # 新一轮：清掉上一轮的终态
             self._launch_poll(card_id, 0)
 
     def _delete_configs(self, card_ids: list[str]) -> None:
@@ -962,7 +963,7 @@ class MainWindow(QMainWindow):
             return
         if self._http is None:
             return
-        self._ui_set(config_id, "launch_phase", "")
+        self._prepare_launch_attempt(config_id)
         self._status(f"{config_id}：正在一键启动并在就绪后执行预设…")
         self._http.post(f"/api/device/{config_id}/launch-chain", timeout=60.0)
         self._launch_poll(config_id, 0)
@@ -1258,6 +1259,14 @@ class MainWindow(QMainWindow):
             self._auto_update_pending = False
         if self._on_setting_failed(route, err):
             return
+        if route.startswith("/api/device/") and route.endswith("/launch-chain"):
+            cid = self._config_id_from(route)
+            if any(c.id == cid for c in self._all_cards):
+                self._ui_set(cid, "launch_await_new", False)
+                self._ui_set(cid, "launch_phase", "error")
+                self._status(f"{cid}：一键启动失败 —— {err}")
+                self.toast(f"一键启动失败：{err}", "error", 6000)
+            return
         if route.endswith("/execute") and "/scheduler/tasks/" in route:
             parts = route.split("/")
             if len(parts) >= 7:
@@ -1372,6 +1381,11 @@ class MainWindow(QMainWindow):
                 self._finish_execute_task(
                     data=data,
                     fallback_key=(unquote(parts[4]), unquote(parts[5])))
+            return
+        if (route_early.startswith("/api/device/")
+                and route_early.endswith("/launch-chain")
+                and isinstance(data, dict)):
+            self._on_launch_submit(self._config_id_from(route_early), data)
             return
         if path.startswith("/api/settings/"):
             if isinstance(data, dict) and data and all(isinstance(v, dict)
@@ -2514,7 +2528,61 @@ class MainWindow(QMainWindow):
         self._http.get(f"/api/device/{config_id}/launch-chain/status")
         QTimer.singleShot(800, lambda: self._launch_poll(config_id, attempt + 1))
 
+    @staticmethod
+    def _launch_run_id(state: dict) -> float | None:
+        """后端 launch-chain 的 started_at 作为本轮请求代次（旧回执防串）。"""
+        if not isinstance(state, dict) or "started_at" not in state:
+            return None
+        try:
+            value = float(state.get("started_at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0.0 else None
+
+    def _prepare_launch_attempt(self, config_id: str) -> None:
+        """开始新一轮 launch-chain：保留上一轮代次，先忽略旧终态直到新代次出现。"""
+        cid = str(config_id or "")
+        self._ui_set(cid, "launch_phase", "")
+        self._ui_set(cid, "launch_await_new", True)
+
+    def _on_launch_submit(self, config_id: str, data: dict) -> None:
+        """处理 POST /api/device/{cid}/launch-chain 的受理/拒绝响应。"""
+        cid = str(config_id or "")
+        if not any(c.id == cid for c in self._all_cards):
+            return
+        if data.get("rejected") or data.get("ok") is False:
+            self._ui_set(cid, "launch_await_new", False)
+            self._ui_set(cid, "launch_phase", "error")
+            message = str(data.get("message") or "后端未受理一键启动")
+            self._status(f"{cid}：一键启动失败 —— {message}")
+            self.toast(f"一键启动失败：{message}", "error", 6000)
+            return
+        state = data.get("state")
+        if data.get("already_running") and isinstance(state, dict) and state:
+            # 后端明确该配置已有活动启动链（例如 UI 状态丢失后重试）：直接接续其状态
+            self._ui_set(cid, "launch_await_new", False)
+            self._on_launch_status(cid, state)
+            return
+        if data.get("accepted") and isinstance(state, dict) and state:
+            self._on_launch_status(cid, state)
+
     def _on_launch_status(self, config_id: str, state: dict) -> None:
+        cid = str(config_id or "")
+        if not any(c.id == cid for c in self._all_cards):
+            return
+        run_id = self._launch_run_id(state)
+        await_new = bool(self._ui_get(cid, "launch_await_new", False))
+        baseline = float(self._ui_get(cid, "launch_started_at", 0.0) or 0.0)
+        if (run_id is not None and baseline > 0.0
+                and (run_id < baseline
+                     or (await_new and run_id <= baseline))):
+            # POST 尚未被后端处理时 GET 可能先读到上一轮 done/error；
+            # 已受理新代次后，在途的旧代次响应也按 started_at 丢弃。
+            return
+        if await_new:
+            self._ui_set(cid, "launch_await_new", False)
+        if run_id is not None:
+            self._ui_set(cid, "launch_started_at", run_id)
         phase = str(state.get("phase") or "idle")
         message = str(state.get("message") or "")
         previous = self._ui_get(config_id, "launch_phase", "")

@@ -107,6 +107,9 @@ class _FakeHttp:
     def emit_bytes(self, path, data):
         self._signals.bytes_ready.emit(path, data)
 
+    def emit_failed(self, path, message):
+        self._signals.failed.emit(path, message)
+
 
 def _png_bytes() -> bytes:
     from PySide6.QtCore import QBuffer, QByteArray
@@ -701,6 +704,79 @@ class MainWindowTicketsP7Test(unittest.TestCase):
         chain = [c for c in fake.calls if c["method"] == "post"
                  and "/launch-chain" in c["path"]]
         self.assertEqual(len(chain), 1)
+
+    def test_launch_chain_ignores_stale_done_until_new_started_at(self):
+        win = self._window()
+        fake = win._http
+        card = next(c for c in win._all_cards if c.kind == "account")
+        cid = card.id
+        win._begin_lifecycle = lambda *a, **k: None
+        # 上一轮已完成，后台终态仍为 done(started_at=100)
+        win._on_launch_status(cid, {
+            "phase": "done", "ok": True, "started_at": 100.0, "message": "ok"})
+        starts = [c for c in fake.calls
+                  if c["method"] == "post" and "/scheduler/start/" in c["path"]]
+        self.assertEqual(len(starts), 1)
+        fake.calls.clear()
+        with patch.object(win, "_launch_poll") as poll:
+            win._perform_card_action(cid, "launch_chain")
+        self.assertTrue(poll.called)
+        self.assertTrue(fake.last("post", f"/api/device/{cid}/launch-chain"))
+        self.assertTrue(win._ui_get(cid, "launch_await_new", False))
+        # POST 尚未被后端处理时，GET 先读到上一轮 done：绝不能再次触发调度器
+        fake.emit_json(f"/api/device/{cid}/launch-chain/status", {
+            "phase": "done", "ok": True, "started_at": 100.0, "message": "old"})
+        self.assertFalse([c for c in fake.calls if c["method"] == "post"
+                          and "/scheduler/start/" in c["path"]])
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "")
+        # POST 受理响应带回新代次 starting(started_at=200)
+        fake.emit_json(f"/api/device/{cid}/launch-chain", {
+            "ok": True, "accepted": True,
+            "state": {"phase": "starting", "started_at": 200.0,
+                      "message": "已开始启动链"}})
+        self.assertFalse(win._ui_get(cid, "launch_await_new", True))
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "starting")
+        self.assertFalse([c for c in fake.calls if c["method"] == "post"
+                          and "/scheduler/start/" in c["path"]])
+        # 在途的旧代次响应仍按 started_at 丢弃
+        fake.emit_json(f"/api/device/{cid}/launch-chain/status", {
+            "phase": "done", "ok": True, "started_at": 100.0, "message": "old"})
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "starting")
+        self.assertFalse([c for c in fake.calls if c["method"] == "post"
+                          and "/scheduler/start/" in c["path"]])
+        # 新代次 done 才触发调度器启动，且仅一次
+        fake.emit_json(f"/api/device/{cid}/launch-chain/status", {
+            "phase": "done", "ok": True, "started_at": 200.0, "message": "new"})
+        starts = [c for c in fake.calls
+                  if c["method"] == "post" and "/scheduler/start/" in c["path"]]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "done")
+
+    def test_launch_chain_rejected_or_http_error_stops_poll_and_toasts(self):
+        win = self._window()
+        fake = win._http
+        card = next(c for c in win._all_cards if c.kind == "account")
+        cid = card.id
+        win._on_launch_status(cid, {
+            "phase": "done", "ok": True, "started_at": 100.0})
+        fake.calls.clear()
+        with patch.object(win, "_launch_poll"):
+            win._perform_card_action(cid, "launch_chain")
+        fake.emit_json(f"/api/device/{cid}/launch-chain", {
+            "ok": False, "rejected": True, "message": "该配置的调度器已在运行"})
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "error")
+        self.assertFalse(win._ui_get(cid, "launch_await_new", True))
+        self.assertTrue(any("该配置的调度器已在运行" in t
+                            for t in self._toast_texts(win)))
+        fake.calls.clear()
+        with patch.object(win, "_launch_poll"):
+            win._perform_card_action(cid, "launch_chain")
+        fake.emit_failed(f"/api/device/{cid}/launch-chain", "Read timed out")
+        self.assertEqual(win._ui_get(cid, "launch_phase", ""), "error")
+        self.assertTrue(any("Read timed out" in t
+                            for t in self._toast_texts(win)))
+        self.assertFalse([c for c in fake.calls if c["method"] == "post"
+                          and "/scheduler/start/" in c["path"]])
 
     def test_prune_ui_state_on_external_removal_and_same_id_recreate(self):
         win = self._window()

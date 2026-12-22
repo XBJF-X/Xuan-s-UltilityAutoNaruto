@@ -14,6 +14,9 @@ from typing import Optional
 @dataclass
 class ConfigUiState:
     launch_phase: str = ""
+    #: 最近一次接受的 launch-chain started_at 及“等待后端受理新请求”门闩
+    launch_started_at: float = 0.0
+    launch_await_new: bool = False
     was_running: bool = False
     notified_error: str = ""
     lifecycle_polls: Optional[int] = None
