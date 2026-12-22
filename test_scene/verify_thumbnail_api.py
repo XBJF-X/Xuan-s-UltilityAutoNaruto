@@ -528,6 +528,8 @@ class RuntimeStateAliasTest(unittest.TestCase):
                                return_value=cfg), \
                 mock.patch.object(device_api, "_resolved_target",
                                   return_value=target), \
+                mock.patch.object(device_api, "_try_connect_offline_target",
+                                  return_value=None), \
                 mock.patch.object(device_api.subprocess, "run") as run_mock:
             data = device_api.get_runtime_state("Config_mumu_offline")
         self.assertFalse(data["emulator"])

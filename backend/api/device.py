@@ -377,6 +377,13 @@ def get_runtime_state(config_id: str):
         raise HTTPException(status_code=404, detail="配置不存在")
     try:
         target = _resolved_target(cfg)
+        if (target is not None and not getattr(target, "conflict", "")
+                and getattr(target, "running", False)
+                and not getattr(target, "adb_online", False)):
+            reconnected = _try_connect_offline_target(
+                cfg, target, context=f"runtime-state/{config_id}")
+            if reconnected is not None:
+                target = reconnected
     except Exception as e:
         logger.debug("运行状态快照解析失败（按未就绪返回）: %s", e)
         target = None
@@ -664,6 +671,106 @@ def _resolved_target(cfg):
     from backend.core.emulator_ports import resolve_target
 
     return resolve_target(cfg)
+
+
+def _target_adb_connect_candidates(target) -> list[str]:
+    """M-03/M-04：只为有强运行证据的目标推导安全的本地 ADB TCP 连接候选。
+
+    归属校验优先：属于其它实例/族已登记的监听端口或串口别名不连接；MuMu 12
+    实例进程已在监听 ``127.0.0.1:5559`` 但 adb server 尚未登记该设备时，
+    仅由本函数生成的候选做幂等 connect，之后仍由 SerialAuthority 快照判定。
+    """
+    if (target is None or getattr(target, "conflict", "")
+            or getattr(target, "adb_online", False)
+            or not getattr(target, "running", False)):
+        return []
+    from backend.core.legacy.Control.adb_bootstrap import (
+        adb_local_connect_candidates, serial_aliases,
+    )
+
+    binding = getattr(target, "binding", None)
+    try:
+        bound_port = int(getattr(binding, "port", 0) or 0) if binding is not None else 0
+    except (TypeError, ValueError):
+        bound_port = 0
+    serial = str(
+        getattr(target, "actual_serial", "")
+        or getattr(target, "expected_serial", "")
+        or getattr(target, "configured_serial", "") or "")
+    raw = adb_local_connect_candidates(serial, port=bound_port)
+    if not raw:
+        return []
+    family = str(getattr(target, "family", "") or "")
+    try:
+        index = int(getattr(target, "index", 0) or 0)
+    except (TypeError, ValueError):
+        index = 0
+    safe: list[str] = []
+    for candidate in raw:
+        try:
+            cand_port = int(candidate.rsplit(":", 1)[1])
+        except (ValueError, IndexError):
+            continue
+        cand_aliases = serial_aliases(candidate)
+        foreign = None
+        for owner in getattr(target, "all_bindings", ()) or ():
+            try:
+                owner_family = str(getattr(owner, "family", "") or "")
+                owner_index = int(getattr(owner, "index", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if owner_family == family and owner_index == index:
+                continue
+            try:
+                owner_port = int(getattr(owner, "port", 0) or 0)
+            except (TypeError, ValueError):
+                owner_port = 0
+            owner_serial = str(getattr(owner, "serial", "") or "")
+            if ((owner_port > 0 and owner_port == cand_port)
+                    or (owner_serial and owner_family
+                        and cand_aliases & serial_aliases(owner_serial))):
+                foreign = owner
+                break
+        if foreign is not None:
+            logger.debug(
+                "跳过可能属于其他实例的 ADB connect 候选 %s（owner=%s/%s）",
+                candidate, getattr(foreign, "family", ""),
+                getattr(foreign, "index", ""))
+            continue
+        if candidate not in safe:
+            safe.append(candidate)
+    return safe
+
+
+def _try_connect_offline_target(cfg, target, *, context: str = ""):
+    """对强运行但 ADB 未登记的目标做一次有界 connect；成功返回重解析快照。
+
+    不重启/不重扫 ADB server、不改变运行中其它配置；失败返回 None。
+    """
+    if (target is None or getattr(target, "conflict", "")
+            or getattr(target, "adb_online", False)
+            or not getattr(target, "running", False)):
+        return None
+    candidates = _target_adb_connect_candidates(target)
+    if not candidates:
+        return None
+    try:
+        from backend.core.legacy.Control.adb_bootstrap import connect_adb_candidates
+        connected = connect_adb_candidates(
+            candidates, logger=logger, timeout=1.5)
+    except Exception as e:
+        logger.debug("%s 自动 adb connect 候选 %s 异常: %s",
+                     context, candidates, e)
+        return None
+    if not connected:
+        return None
+    logger.info("%s 自动 adb connect 成功: %s", context, "、".join(connected))
+    _invalidate_authority(f"{context} adb connect {','.join(connected)}")
+    try:
+        return _resolved_target(cfg)
+    except Exception as e:
+        logger.debug("%s 自动 connect 后重解析失败: %s", context, e)
+        return None
 
 
 def _serial_has_game(serial: str) -> bool:
@@ -959,6 +1066,7 @@ def _run_launch_chain(config_id: str) -> None:
         _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
+        last_connect_at = 0.0
         while time.time() < deadline:
             if _global_action_pending():
                 _launch_fail(config_id, cfg, step="adb",
@@ -979,6 +1087,27 @@ def _run_launch_chain(config_id: str) -> None:
                 break
             if getattr(resolved, "actual_serial", ""):
                 serial = str(resolved.actual_serial)
+            # MuMu 12 等实例进程/端口已就绪但 adb server 尚未登记时，主动做一次
+            # 有界 adb connect（只连归属本实例的安全本地候选，不重扫 server）。
+            now = time.monotonic()
+            if now - last_connect_at >= 1.0:
+                last_connect_at = now
+                reconnected = _try_connect_offline_target(
+                    cfg, resolved, context=f"launch-chain/{config_id}")
+                if reconnected is not None:
+                    if getattr(reconnected, "conflict", ""):
+                        _launch_fail(
+                            config_id, cfg, step="adb",
+                            message=str(reconnected.conflict),
+                            started_monotonic=started)
+                        return
+                    online = _online_serial(reconnected)
+                    if online:
+                        serial = online
+                        ready = True
+                        break
+                    if getattr(reconnected, "actual_serial", ""):
+                        serial = str(reconnected.actual_serial)
             time.sleep(1.0)
         if not ready:
             if not serial:

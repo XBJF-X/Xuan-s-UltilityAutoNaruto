@@ -289,6 +289,88 @@ def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
             log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
 
 
+def adb_local_connect_candidates(serial="", *, port: int = 0) -> list[str]:
+    """生成主动 ``adb connect`` 的本地 TCP 候选（绝不把 console 端口 N 当候选）。
+
+    - 已从实例进程/监听端口确认归属的 ``port`` 优先且只连该端口；
+    - 否则由 ``serial`` 推导：``emulator-N`` 只取 ``127.0.0.1:(N+1)``（ADB TCP），
+      显式本机 ``ip:port`` 保留原值（兼容旧 ``serial_candidates`` 的偶数 +1 规则）。
+    """
+    try:
+        bound_port = int(port or 0)
+    except (TypeError, ValueError):
+        bound_port = 0
+    if 0 < bound_port <= 65535:
+        return [f"127.0.0.1:{bound_port}"]
+    text = normalize_serial(serial)
+    if not text:
+        return []
+    out: list[str] = []
+    for candidate in serial_candidates(text):
+        value = normalize_serial(candidate)
+        if value.startswith("localhost:"):
+            value = "127.0.0.1:" + value.split(":", 1)[1]
+        if not _IP_PORT_RE.match(value):
+            continue
+        host, port_text = value.rsplit(":", 1)
+        if host != "127.0.0.1":
+            continue
+        try:
+            port_num = int(port_text)
+        except ValueError:
+            continue
+        if not (0 < port_num <= 65535):
+            continue
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def connect_adb_candidates(candidates, logger=None, timeout: float = CONNECT_TIMEOUT) -> list[str]:
+    """对明确的 ``ip:port`` 候选做一次有界主动 ``adb connect``。
+
+    只做幂等连接（不重启/不重扫 ADB server、不读 adb devices），成功后由调用方
+    失效串口权威缓存并重新解析；失败只记 debug 并返回空列表。
+    """
+    log = logger or logging.getLogger(__name__)
+    values: list[str] = []
+    for raw in candidates or ():
+        candidate = normalize_serial(raw)
+        if not _IP_PORT_RE.match(candidate) or candidate in values:
+            continue
+        try:
+            port_num = int(candidate.rsplit(":", 1)[1])
+        except (ValueError, IndexError):
+            continue
+        if not (0 < port_num <= 65535):
+            continue
+        values.append(candidate)
+    if not values:
+        return []
+    from backend.runtime.adb_env import ensure_bundled_adb
+    ensure_bundled_adb()
+    from adbutils import adb
+
+    connected: list[str] = []
+    try:
+        wait_timeout = max(0.1, float(timeout))
+    except (TypeError, ValueError):
+        wait_timeout = CONNECT_TIMEOUT
+    for candidate in values:
+        try:
+            result = adb.connect(candidate, timeout=wait_timeout)
+            text = str(result or "").strip()
+            if "connected to" in text.lower():
+                log.info("adb connect 已连接候选串口: %s", candidate)
+                connected.append(candidate)
+            else:
+                log.debug("adb connect 候选串口 %s 未连接: %s", candidate,
+                          text or "无返回")
+        except Exception as e:
+            log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
+    return connected
+
+
 def _try_rescan_adb_server(adb, serial: str, log, states: dict | None = None) -> bool:
     """通过全局协调器重扫 ADB server（失败/被拒绝只记日志）。
 
