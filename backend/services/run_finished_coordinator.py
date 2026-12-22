@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import logging
 import queue
-import subprocess
 import threading
 from typing import Any, Callable, Optional
 
@@ -58,9 +57,10 @@ def _default_global_action() -> str:
 
 def _default_shutdown() -> bool:
     try:
-        subprocess.run(["shutdown", "/s", "/t", "0"], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
+        import xuan_process as xp
+        done = xp.run_hidden(["shutdown", "/s", "/t", "0"],
+                             capture_output=True, timeout=10)
+        return int(getattr(done, "returncode", 1) or 0) == 0
     except Exception as e:
         logger.error("执行关机命令失败: %s", e)
         return False
@@ -285,15 +285,38 @@ class RunFinishedCoordinator:
             if config_id in self._pending_local:
                 return
             self._pending_local.add(config_id)
+        prepared = False
+        sched = self.manager.peek(config_id)
+        prepare = getattr(sched, "prepare_close_emulator_on_stop", None)
+        if action == LOCAL_CLOSE_EMULATOR and callable(prepare):
+            try:
+                prepare("本配置运行结束")
+                prepared = True
+            except Exception as e:
+                logger.warning("配置 %s 预登记关闭模拟器失败: %s", config_id, e)
         try:
             if not self.manager.request_stop(config_id, "运行结束：关闭本配置调度器"):
                 logger.error("配置 %s 请求停止失败，取消本地结束动作", config_id)
+                cancel = getattr(sched, "cancel_prepared_close_emulator_on_stop", None)
+                if prepared and callable(cancel):
+                    cancel()
                 return
             if not self.manager.wait_stop_done(config_id):
                 logger.error("配置 %s 停止收尾失败，取消本地结束动作", config_id)
                 return
             if action == LOCAL_CLOSE_EMULATOR:
-                self._close_emulator(config_id)
+                # M-08：服务在 _mark_stop_done 前已完成关闭（租约仍归本配置）；
+                # 若服务未真正进入停止流程（已空闲/旧替身），再走协调器兜底关闭。
+                if prepared and getattr(sched, "emulator_close_attempted_for_stop", False):
+                    if getattr(sched, "emulator_close_succeeded_for_stop", False):
+                        self._closed_emulators.add(config_id)
+                    else:
+                        logger.error("配置 %s 停止收尾关闭模拟器失败", config_id)
+                else:
+                    cancel = getattr(sched, "cancel_prepared_close_emulator_on_stop", None)
+                    if prepared and callable(cancel):
+                        cancel()
+                    self._close_emulator(config_id)
         finally:
             with self._lock:
                 self._pending_local.discard(config_id)
@@ -305,6 +328,13 @@ class RunFinishedCoordinator:
         sched = self.manager.peek(config_id)
         if sched is None:
             return True
+        if getattr(sched, "emulator_close_attempted_for_stop", False):
+            ok = bool(getattr(sched, "emulator_close_succeeded_for_stop", False))
+            if ok:
+                self._closed_emulators.add(config_id)
+            else:
+                logger.error("配置 %s 模拟器已在停止收尾中尝试关闭但失败", config_id)
+            return ok
         cfg = getattr(sched, "config", None)
         if cfg is None:
             logger.warning("配置 %s 没有 config，无法关闭模拟器", config_id)
@@ -352,8 +382,18 @@ class RunFinishedCoordinator:
             except Exception:
                 pass
         try:
+            prepared: list[Any] = []
             # 1) 停全部（含本配置级 none 的实例）
             for snap in snapshots:
+                sched = self.manager.peek(snap.config_id)
+                prepare = getattr(sched, "prepare_close_emulator_on_stop", None)
+                if callable(prepare):
+                    try:
+                        prepare("全局运行结束动作")
+                        prepared.append(sched)
+                    except Exception as e:
+                        logger.warning("配置 %s 预登记关闭模拟器失败: %s",
+                                       snap.config_id, e)
                 if not self.manager.request_stop(snap.config_id, "全局运行结束动作"):
                     raise RuntimeError(f"配置 {snap.config_id} 请求停止失败")
             for snap in snapshots:
@@ -371,6 +411,11 @@ class RunFinishedCoordinator:
             if action == GLOBAL_CLOSE_PROGRAM:
                 # 全局关闭程序：无论各配置的独立结束后行为是什么，都关闭模拟器。
                 self._close_emulators(snapshots)
+                for sched in prepared:
+                    if not getattr(sched, "emulator_close_attempted_for_stop", False):
+                        cancel = getattr(sched, "cancel_prepared_close_emulator_on_stop", None)
+                        if callable(cancel):
+                            cancel()
                 self._flush_logs_fn()
                 if self._cancel_requested:
                     logger.info("退出前检测到新启动，取消关闭程序")
@@ -383,6 +428,11 @@ class RunFinishedCoordinator:
             elif action == GLOBAL_SHUTDOWN:
                 # 关机语义：所有模拟器都关闭；失败也继续关机（OS 兜底）。
                 self._close_emulators(snapshots)
+                for sched in prepared:
+                    if not getattr(sched, "emulator_close_attempted_for_stop", False):
+                        cancel = getattr(sched, "cancel_prepared_close_emulator_on_stop", None)
+                        if callable(cancel):
+                            cancel()
                 self._flush_logs_fn()
                 if self._cancel_requested:
                     logger.info("关机前检测到新启动，取消关机")
@@ -406,6 +456,14 @@ class RunFinishedCoordinator:
             logger.error("全局结束动作失败: %s", e, exc_info=True)
             self._set_state(STATE_FAILED, str(e))
         finally:
+            for sched in locals().get("prepared", []):
+                if not getattr(sched, "emulator_close_attempted_for_stop", False):
+                    cancel = getattr(sched, "cancel_prepared_close_emulator_on_stop", None)
+                    if callable(cancel):
+                        try:
+                            cancel()
+                        except Exception:
+                            pass
             try:
                 self.manager.set_global_action_pending(False)
             except Exception:

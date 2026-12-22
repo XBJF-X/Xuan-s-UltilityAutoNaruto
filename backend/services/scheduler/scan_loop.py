@@ -121,6 +121,9 @@ class ScanLoop:
             else:
                 # object.__new__ 构造的测试桩：保留旧行为
                 service.running = False
+            cleanup = getattr(service, "_cleanup_after_runtime_death", None)
+            if callable(cleanup):
+                cleanup(error)
             store = getattr(service, "task_state_store", None)
             reset = getattr(store, "reset_tasks", None)
             if callable(reset):

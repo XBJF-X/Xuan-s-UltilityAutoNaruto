@@ -449,6 +449,7 @@ class SchedulerService:
         """延迟导入重型依赖（与原版 Scheduler.start 中的初始化一致）"""
         from backend.runtime.memory_probe import memory_probe
         memory_probe.mark("scheduler:lazy_init:begin", logger_=self.logger)
+        self._cleanup_stale_before_init()
         # 未显式注入 SceneGraph 时使用全局共享单例（避免每个配置重复解码元素图）
         if self.scene_graph is None:
             self.scene_graph = get_shared_scene_graph()
@@ -514,6 +515,41 @@ class SchedulerService:
         memory_probe.mark("scheduler:lazy_init:done", logger_=self.logger)
         self.executor.set_watchdog(self.watchdog)
         return TASK_TYPE_MAP, BaseTask, TaskType
+
+    def _cleanup_stale_before_init(self) -> None:
+        """M-09：下一次 _lazy_init 前确保上次残留资源已释放（幂等）。"""
+        names = [name for name in (
+            "device", "operationer", "watchdog", "transition_manager")
+            if getattr(self, name, None) is not None]
+        if not names:
+            return
+        self.logger.warning("启动前发现上次残留资源，先执行幂等释放：%s",
+                            "、".join(names))
+        try:
+            self._release_device()
+        except Exception as e:
+            self.logger.error("启动前释放残留设备失败: %s", e, exc_info=True)
+        op = getattr(self, "operationer", None)
+        if op is not None:
+            try:
+                op.stop()
+            except Exception as e:
+                self.logger.error("启动前停止残留操作器失败: %s", e, exc_info=True)
+        self.operationer = None
+        self.transition_manager = None
+        try:
+            self.executor.set_watchdog(None)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "watchdog", None) is not None:
+                self.watchdog.stop()
+        except Exception:
+            pass
+        self.watchdog = None
+        readiness = self.__dict__.get("_device_readiness_instance")
+        if readiness is not None:
+            readiness.reset()
 
     # ================================================================
     # 每日截图配额与运行计数（R6：尽量少读写，且不影响截图主流程）
@@ -1110,6 +1146,26 @@ class SchedulerService:
                     self._stop_thread.start()
                     return StartOutcome(ok=True, code="accepted",
                                         detail="已请求取消启动")
+                # M-09：ERROR/残留资源必须走幂等清理，不能把“running=False”
+                # 当作已清理完成。
+                try:
+                    status = self._lifecycle_status()
+                except Exception:
+                    status = None
+                has_resources = any(
+                    getattr(self, name, None) is not None
+                    for name in ("device", "operationer", "watchdog",
+                                 "transition_manager"))
+                if status is SchedulerStatus.ERROR or has_resources:
+                    self._set_phase("stop", "stop:begin",
+                                    "正在清理异常退出后的资源…")
+                    self._stop_thread = threading.Thread(
+                        target=self._run_stop,
+                        args=(reason or "清理异常退出资源",),
+                        name=f"stop-{id(self)}", daemon=True)
+                    self._stop_thread.start()
+                    return StartOutcome(ok=True, code="accepted",
+                                        detail="已开始清理异常退出资源")
                 return StartOutcome(ok=False, code="not_running",
                                     detail="调度器未在运行")
             self._set_phase("stop", "stop:begin", "正在停止调度器…")
@@ -1606,6 +1662,9 @@ class SchedulerService:
         close_after_recovery = self._consume_recovery_close_before_stop(reason)
         if reason != TASK_FINISH_STOP_REASON:
             self._cancel_task_finish_action(reason or "调度器停止")
+        if not getattr(self, "_close_emulator_on_stop_pending", False):
+            self._emulator_close_attempted_for_stop = False
+            self._emulator_close_succeeded_for_stop = False
         if close_after_recovery:
             # 恢复失败、调度器已无自救机会：按任务配置关闭模拟器
             self._close_emulator_after_task_finish = True
@@ -1614,6 +1673,8 @@ class SchedulerService:
             self._clear_recovery_close_intent(reason or "调度器停止")
         ok = self.stop_sequence.run(reason)
         if ok:
+            # 兼容不执行 _finish 钩子的旧 StopSequence/测试替身；真实收尾已在
+            # _mark_stop_done 前由钩子关闭并清空标记，此处为幂等 no-op。
             self._close_emulator_after_task_finish_if_needed()
         try:
             from backend.runtime.memory_probe import memory_probe
@@ -2174,24 +2235,75 @@ class SchedulerService:
         self._task_finish_action = None
         if action is not None:
             action.mark_done()
-        config = getattr(self, "config", None)
-        if config is None:
-            self.logger.error("任务结束动作：配置不存在，无法关闭模拟器")
-            return
+        self._emulator_close_attempted_for_stop = True
+        ok = False
         try:
-            from backend.services.emulator_control import EmulatorController
-            emulator = EmulatorController.from_config(config)
-            if not emulator.supported:
-                self.logger.warning("任务结束动作：模拟器不支持实例关闭：%s",
-                                    emulator.describe())
-                return
-            ok, message = emulator.stop()
-            if ok:
-                self.logger.info("任务结束动作：已关闭模拟器（%s）", message)
+            config = getattr(self, "config", None)
+            if config is None:
+                self.logger.error("任务结束动作：配置不存在，无法关闭模拟器")
             else:
-                self.logger.error("任务结束动作：关闭模拟器失败（%s）", message)
+                from backend.services.emulator_control import EmulatorController
+                emulator = EmulatorController.from_config(config)
+                if not emulator.supported:
+                    self.logger.warning("任务结束动作：模拟器不支持实例关闭：%s",
+                                        emulator.describe())
+                else:
+                    ok, message = emulator.stop()
+                    if ok:
+                        self.logger.info("任务结束动作：已关闭模拟器（%s）", message)
+                    else:
+                        self.logger.error("任务结束动作：关闭模拟器失败（%s）", message)
         except Exception as e:
             self.logger.error("任务结束动作：关闭模拟器异常: %s", e, exc_info=True)
+        self._emulator_close_succeeded_for_stop = bool(ok)
+
+    def prepare_close_emulator_on_stop(self, source: str = "运行结束") -> None:
+        """M-08：由结束动作协调器在请求停止前登记，停止收尾持有租约时关闭。"""
+        self._close_emulator_on_stop_pending = True
+        self._pending_close_emulator_source = str(source or "运行结束")
+        self._emulator_close_attempted_for_stop = False
+        self._emulator_close_succeeded_for_stop = False
+
+    def cancel_prepared_close_emulator_on_stop(self) -> None:
+        """协调器未真正进入停止流程时撤销预登记的关闭动作。"""
+        self._close_emulator_on_stop_pending = False
+        self._pending_close_emulator_source = ""
+
+    def _close_emulator_before_stop_done(self) -> None:
+        """StopSequence 在 _finish/_mark_stop_done 之前调用（租约仍归本配置）。"""
+        attempted = False
+        if getattr(self, "_close_emulator_after_task_finish", False):
+            attempted = True
+            self._close_emulator_after_task_finish_if_needed()
+        if getattr(self, "_close_emulator_on_stop_pending", False):
+            self._close_emulator_on_stop_pending = False
+            self._pending_close_emulator_source = ""
+            attempted = True
+            if getattr(self, "_emulator_close_attempted_for_stop", False):
+                return
+            self._emulator_close_attempted_for_stop = True
+            ok = False
+            try:
+                config = getattr(self, "config", None)
+                if config is None:
+                    self.logger.error("结束动作：配置不存在，无法关闭模拟器")
+                else:
+                    from backend.services.emulator_control import EmulatorController
+                    emulator = EmulatorController.from_config(config)
+                    if not emulator.supported:
+                        self.logger.warning("结束动作：模拟器不支持实例关闭：%s",
+                                            emulator.describe())
+                    else:
+                        ok, message = emulator.stop()
+                        if ok:
+                            self.logger.info("结束动作：已关闭模拟器（%s）", message)
+                        else:
+                            self.logger.error("结束动作：关闭模拟器失败（%s）", message)
+            except Exception as e:
+                self.logger.error("结束动作：关闭模拟器异常: %s", e, exc_info=True)
+            self._emulator_close_succeeded_for_stop = bool(ok)
+        if attempted:
+            self._emulator_close_attempted_for_stop = True
 
     def _execute_done_callback(self, task):
         """任务完成回调（完成 / 停止 / 失败统一出口）。
@@ -2349,6 +2461,35 @@ class SchedulerService:
     # ----------------------------------------------------------------
     # 停止完成事件（正式 API）
     # ----------------------------------------------------------------
+
+    def _cleanup_after_runtime_death(self, error: str = "") -> str:
+        """M-09：扫描循环/后台线程致命退出后的统一幂等清理入口。"""
+        seq = None
+        try:
+            seq = self.stop_sequence
+        except Exception:
+            seq = None
+        cleanup = getattr(seq, "cleanup_after_error", None)
+        if callable(cleanup):
+            try:
+                result = cleanup(error or "运行循环异常退出")
+                return "" if result is None else str(result)
+            except Exception as e:
+                self.logger.error("异常退出统一清理失败: %s", e, exc_info=True)
+                try:
+                    self._mark_stop_done(f"异常清理失败: {e}")
+                except Exception:
+                    pass
+                return str(e)
+        try:
+            self._release_device()
+        except Exception as e:
+            self.logger.error("异常退出释放设备失败: %s", e, exc_info=True)
+        try:
+            self._mark_stop_done(error if not callable(cleanup) else "")
+        except Exception:
+            pass
+        return ""
 
     def _reset_stop_done(self) -> None:
         """开始新一轮停止周期：清空完成事件与错误。"""

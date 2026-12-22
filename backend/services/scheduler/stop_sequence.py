@@ -46,7 +46,7 @@ class StopSequence:
             status = service.state.status
             already_stopped = status not in (
                 SchedulerStatus.STARTING, SchedulerStatus.RUNNING,
-                SchedulerStatus.STOPPING)
+                SchedulerStatus.STOPPING, SchedulerStatus.ERROR)
             if not already_stopped:
                 service.state.begin_stop("stop:begin", reason or "正在停止调度器…")
                 service.notify_run_state("stopping")
@@ -132,6 +132,14 @@ class StopSequence:
 
     def _release_device_components(self) -> None:
         service = self.service
+        release_device = getattr(service, "_release_device", None)
+        if callable(release_device):
+            try:
+                release_device()
+                return
+            except Exception as e:
+                self.logger.error("统一释放设备失败（继续兜底释放各管理器）: %s", e,
+                                  exc_info=True)
         device = service.device
         if device is not None:
             for name in ("control_manager", "screen_manager"):
@@ -167,6 +175,13 @@ class StopSequence:
     def _finish(self) -> None:
         service = self.service
         self.logger.info("调度器已完全停止")
+        close_hook = getattr(service, "_close_emulator_before_stop_done", None)
+        if callable(close_hook):
+            try:
+                close_hook()
+            except Exception as e:
+                self.logger.error("停止收尾关闭模拟器异常（继续完成收尾）: %s", e,
+                                  exc_info=True)
         if service.on_status_change:
             service.on_status_change({"running": False})
         service.state.mark_not_running()
@@ -181,6 +196,61 @@ class StopSequence:
         service.executor.set_watchdog(None)
         service._note_ocr_running(False)
         service._maybe_release_ocr("sched:stop")
+
+    def cleanup_after_error(self, reason: str = "") -> str:
+        """ERROR/循环死亡后的幂等资源清理：不改写 ERROR 生命周期状态。"""
+        service = self.service
+        errors: list[str] = []
+        running_tasks: list = []
+
+        def step(name: str, fn, *args) -> Any:
+            try:
+                return fn(*args)
+            except Exception as e:
+                self.logger.error("异常清理步骤 %s 失败: %s", name, e, exc_info=True)
+                errors.append(f"{name}: {e}")
+                return None
+
+        step("清除待激活/恢复临时配置", self._clear_pending_and_restore, reason)
+        running_tasks = step("停止任务", self._stop_tasks) or []
+        step("等待连点线程", self._wait_clickers, running_tasks)
+        step("等待任务线程", self._join_task_threads, running_tasks)
+        step("关闭连点引擎", self._shutdown_clicker_engine)
+        step("停止看门狗", self._stop_watchdog)
+        step("释放设备", self._release_device_components)
+        step("清理残留触点", self._cleanup_stale_contacts)
+        step("停止操作器", self._stop_operationer)
+        step("重置任务队列", self._reset_runtime)
+        error_text = "；".join(errors)
+        try:
+            service.task_state_store.reset_tasks()
+        except Exception as e:
+            errors.append(f"重置任务状态: {e}")
+            error_text = "；".join(errors)
+        for attr in ("transition_manager", "operationer", "device"):
+            try:
+                setattr(service, attr, None)
+            except Exception:
+                pass
+        try:
+            service.executor.set_watchdog(None)
+        except Exception:
+            pass
+        try:
+            service._note_ocr_running(False)
+            service._maybe_release_ocr("sched:loop-death")
+        except Exception as e:
+            errors.append(f"释放 OCR: {e}")
+            error_text = "；".join(errors)
+        try:
+            service._mark_stop_done(error_text)
+        except Exception as e:
+            self.logger.error("标记异常清理完成失败: %s", e)
+        try:
+            service._push_snapshot()
+        except Exception:
+            pass
+        return error_text
 
 
 __all__ = ["StopSequence"]

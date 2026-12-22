@@ -208,7 +208,10 @@ class DestroyTest(unittest.TestCase):
 
         manager = SchedulerManager()
         manager.put("Config_1", _Boom())
-        self.assertTrue(manager.destroy("Config_1"))
+        self.assertFalse(manager.destroy("Config_1"),
+                         "停止失败不能伪报销毁成功")
+        self.assertIsInstance(manager.peek("Config_1"), _Boom,
+                              "失败时必须保留原实例供重试/诊断")
 
 
 class ShutdownAllTest(unittest.TestCase):

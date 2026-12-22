@@ -518,6 +518,8 @@ def clean_stale_contacts(config_id: str):
 LAUNCH_WAIT_DEVICE_SECONDS = 45.0
 _LAUNCH_LOCK = threading.Lock()
 _LAUNCH_STATE: dict[str, dict] = {}
+_LAUNCH_THREADS: dict[str, threading.Thread] = {}
+_ACTIVE_LAUNCH_PHASES = ("starting", "emulator", "adb", "game")
 
 
 class _SingleFlight:
@@ -736,6 +738,123 @@ def _launch_snapshot(config_id: str) -> dict:
     return state
 
 
+def _global_action_pending() -> bool:
+    try:
+        from backend.api.scheduler import scheduler_manager
+        return bool(scheduler_manager.global_action_pending)
+    except Exception:
+        return False
+
+
+def _launch_block_reason(config_id: str, *, check_scheduler: bool = True) -> str:
+    if _global_action_pending():
+        return "程序正在执行全局结束动作，已拒绝/取消启动链"
+    if not check_scheduler:
+        return ""
+    try:
+        from backend.api.scheduler import scheduler_manager
+        sched = scheduler_manager.peek(config_id)
+        if sched is not None:
+            status = ""
+            try:
+                status = str(sched.get_status().get("status", "") or "")
+            except Exception:
+                try:
+                    status = str(sched._lifecycle_status().value or "")
+                except Exception:
+                    status = ""
+            if bool(getattr(sched, "running", False)) or status in (
+                    "starting", "running", "stopping"):
+                return "该配置的调度器已在运行/启动/停止中，拒绝重复拉起启动链"
+    except Exception:
+        pass
+    return ""
+
+
+def request_launch_chain(config_id: str, source: str = "manual") -> dict:
+    """M-10 一键启动链唯一协调入口（POST/预约启动共用）。
+
+    在锁内原子检查并占用 phase=starting/working/Thread；活动相（含 starting）、
+    global_action_pending、配置调度器已在运行/启动/停止均拒绝。线程 finally
+    统一释放占用。
+    """
+    key = str(config_id or "")
+    if not key:
+        return {"ok": False, "accepted": False, "already_running": False,
+                "rejected": True, "message": "缺少 config_id", "state": {}}
+    with _LAUNCH_LOCK:
+        state = _LAUNCH_STATE.get(key) or {}
+        phase = str(state.get("phase") or "idle")
+        thread = _LAUNCH_THREADS.get(key)
+        if (phase in _ACTIVE_LAUNCH_PHASES
+                or bool(state.get("working"))
+                or (thread is not None and thread.is_alive())):
+            return {"ok": True, "accepted": False, "already_running": True,
+                    "message": "启动链已在执行中", "state": dict(state)}
+        reason = _launch_block_reason(key)
+        if reason:
+            return {"ok": False, "accepted": False, "already_running": False,
+                    "rejected": True, "message": reason, "state": dict(state)}
+        state = _LAUNCH_STATE.setdefault(key, {})
+        state.update({
+            "phase": "starting", "ok": None, "working": True,
+            "message": "已开始启动链", "started_at": time.time(),
+            "updated_at": time.time(), "source": str(source or "manual"),
+        })
+        thread = threading.Thread(
+            target=_launch_worker, args=(key,),
+            name=f"launch-chain-{key}", daemon=True)
+        _LAUNCH_THREADS[key] = thread
+    try:
+        thread.start()
+    except Exception as e:
+        with _LAUNCH_LOCK:
+            _LAUNCH_THREADS.pop(key, None)
+            st = _LAUNCH_STATE.setdefault(key, {})
+            st.update({"phase": "error", "ok": False, "working": False,
+                       "step": "preflight", "message": f"启动链线程创建失败: {e}",
+                       "updated_at": time.time()})
+        return {"ok": False, "accepted": False, "already_running": False,
+                "rejected": True, "message": f"启动链线程创建失败: {e}",
+                "state": _launch_snapshot(key)}
+    return {"ok": True, "accepted": True, "already_running": False,
+            "state": _launch_snapshot(key)}
+
+
+def _launch_worker(config_id: str) -> None:
+    try:
+        _run_launch_chain(config_id)
+    except Exception as e:  # _run_launch_chain 自身已兜底；防御性收尾
+        try:
+            cfg = config_service.get_config(config_id)
+            _launch_fail(config_id, cfg, step="exception",
+                         message=f"启动链线程异常: {e}",
+                         started_monotonic=time.perf_counter(), exc_info=True)
+        except Exception:
+            pass
+    finally:
+        with _LAUNCH_LOCK:
+            _LAUNCH_THREADS.pop(config_id, None)
+            st = _LAUNCH_STATE.get(config_id)
+            if st is not None:
+                st["working"] = False
+                st["updated_at"] = time.time()
+                if st.get("phase") in ("starting", "emulator", "adb", "game", "idle"):
+                    # 正常返回但实现未写终态（测试替身/未来分支）：视为已完成，
+                    # 避免把正常返回误报为异常；异常路径在 except 已写 error。
+                    st.update({"phase": "done", "ok": True,
+                               "message": "启动链已结束",
+                               "step": "done"})
+
+
+def _wait_launch_complete(config_id: str, timeout: float | None = None) -> dict:
+    with _LAUNCH_LOCK:
+        thread = _LAUNCH_THREADS.get(str(config_id or ""))
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+    return _launch_snapshot(config_id)
+
+
 def _write_config_action_log(cfg, config_id: str, *, tag: str, label: str,
                              action: str, ok: bool, step: str, message: str,
                              started_monotonic: float,
@@ -789,6 +908,11 @@ def _run_launch_chain(config_id: str) -> None:
         _launch_fail(config_id, None, step="preflight", message="配置不存在",
                      started_monotonic=started)
         return
+    if _global_action_pending():
+        _launch_fail(config_id, cfg, step="preflight",
+                     message="程序正在执行全局结束动作，已取消启动链",
+                     started_monotonic=started)
+        return
     try:
         from backend.services.emulator_control import EmulatorController
 
@@ -815,6 +939,11 @@ def _run_launch_chain(config_id: str) -> None:
                        message=f"检查模拟器连接…（{emulator.describe()}；"
                                f"串口 {serial or target.expected_serial or '待解析'}）")
         if not target.running:
+            if _global_action_pending():
+                _launch_fail(config_id, cfg, step="preflight",
+                             message="程序正在执行全局结束动作，已取消启动链",
+                             started_monotonic=started)
+                return
             _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
             ok, message = emulator.start()
             if not ok:
@@ -831,6 +960,11 @@ def _run_launch_chain(config_id: str) -> None:
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
         while time.time() < deadline:
+            if _global_action_pending():
+                _launch_fail(config_id, cfg, step="adb",
+                             message="程序正在执行全局结束动作，已取消启动链",
+                             started_monotonic=started)
+                return
             # 每秒重解析实例归属/ADB 在线别名（含端口被占 +1 与别名等价）。
             resolved = _resolved_target(cfg)
             if resolved.conflict:
@@ -869,6 +1003,11 @@ def _run_launch_chain(config_id: str) -> None:
         serial = (_online_serial(target)
                   or str(getattr(target, "actual_serial", "") or "")
                   or serial)
+        if _global_action_pending():
+            _launch_fail(config_id, cfg, step="game",
+                         message="程序正在执行全局结束动作，已取消进入火影",
+                         started_monotonic=started)
+            return
         _launch_update(config_id, phase="game",
                        message=f"启动火影…（串口 {serial or '未配置'}）")
         ok, message = _launch_game(cfg, serial=serial)
@@ -895,14 +1034,14 @@ def launch_chain(config_id: str):
             action="launch-chain", ok=False, step="preflight",
             message="配置不存在", started_monotonic=started)
         raise HTTPException(status_code=404, detail="配置不存在")
-    state = _launch_snapshot(config_id)
-    if state.get("phase") in ("emulator", "adb", "game"):
-        return {"ok": True, "already_running": True, "state": state}
-    _launch_update(config_id, phase="starting", ok=None, message="已开始",
-                   started_at=time.time())
-    threading.Thread(target=_run_launch_chain, args=(config_id,),
-                     name=f"launch-chain-{config_id}", daemon=True).start()
-    return {"ok": True, "already_running": False, "state": _launch_snapshot(config_id)}
+    result = request_launch_chain(config_id, source="manual")
+    if result.get("rejected"):
+        return {"ok": False, "already_running": False,
+                "rejected": True, "message": result.get("message", ""),
+                "state": result.get("state", {})}
+    return {"ok": True,
+            "already_running": bool(result.get("already_running", False)),
+            "state": result.get("state", {})}
 
 
 @router.get("/{config_id}/launch-chain/status")
@@ -924,10 +1063,12 @@ class ScheduleStartRequest(BaseModel):
 def _scheduled_fire(entry: dict) -> None:
     """预约到点：走与「一键启动」**完全相同**的链路（开模拟器 → 等 adb → 开火影）。"""
     config_id = str(entry.get("config_id") or "")
-    _launch_update(config_id, phase="starting", ok=None,
-                   message=f"预约启动触发（{entry.get('at', '')}）", started_at=time.time())
-    _run_launch_chain(config_id)          # 线程内阻塞执行，结束写最终状态
-    state = _launch_snapshot(config_id)
+    result = request_launch_chain(config_id, source="scheduled")
+    if not result.get("ok") or result.get("rejected"):
+        logger.warning("预约启动被拒绝（%s）：%s", config_id,
+                       result.get("message", ""))
+        return
+    state = _wait_launch_complete(config_id)
     if not state.get("ok") or not entry.get("start_scheduler"):
         return
     # 勾选了"同时启动调度器"：复用正式启动端点（它自带环境预检与异步受理）

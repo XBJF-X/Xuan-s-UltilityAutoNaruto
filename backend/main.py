@@ -9,7 +9,6 @@ import hmac
 import logging
 import os
 import signal
-import subprocess
 import sys
 import threading
 import traceback
@@ -364,8 +363,13 @@ def _shutdown_adb_server():
             "已按 XUAN_SKIP_ADB_CLEANUP 跳过 adb server 清理")
         return
     try:
-        result = subprocess.run(
-            build_adb_command("kill-server"), capture_output=True, text=True, timeout=15,
+        import xuan_process as xp
+        argv = build_adb_command("kill-server")
+        if not argv:
+            logging.getLogger("Shutdown").info("adb 不可用，跳过 adb server 清理")
+            return
+        result = xp.run_hidden(
+            argv, capture_output=True, text=True, timeout=15,
             encoding="utf-8", errors="ignore",
         )
         if result.returncode == 0:
@@ -373,7 +377,7 @@ def _shutdown_adb_server():
         else:
             logging.getLogger("Shutdown").warning(
                 "adb kill-server 返回非零（%s）：%s", result.returncode,
-                (result.stdout + result.stderr).strip()[:300],
+                ((result.stdout or "") + (result.stderr or "")).strip()[:300],
             )
     except FileNotFoundError:
         logging.getLogger("Shutdown").info("未找到 adb，跳过 adb server 清理")

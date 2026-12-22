@@ -78,6 +78,8 @@ class SchedulerManager:
         self._exit_lock = threading.Lock()
         self._run_finished_snapshot: dict = {}
         self._global_action_pending = False
+        #: 正在停止/销毁/删除的配置：禁止新的 start/租约竞争（H-04）。
+        self._closing: set[str] = set()
         # 串口租约：config_id -> SerialLease。检查/预占/释放全部在 _lock 内。
         self._serial_leases: dict[str, SerialLease] = {}
         self._lease_watcher: Optional[threading.Thread] = None
@@ -181,6 +183,12 @@ class SchedulerManager:
                 status = ""
             if status not in ("starting", "running", "stopping") \
                     and not bool(getattr(sched, "running", False)):
+                if status == "error":
+                    stop_async = getattr(sched, "stop_async", None)
+                    if callable(stop_async):
+                        outcome = stop_async(reason)
+                        return bool(getattr(outcome, "ok", False)) or \
+                            getattr(outcome, "code", "") == "already_stopping"
                 return True
             request_stop = getattr(sched, "request_stop", None)
             if callable(request_stop):
@@ -205,10 +213,14 @@ class SchedulerManager:
                 status = ""
             if status not in ("starting", "running", "stopping") \
                     and not bool(getattr(sched, "running", False)):
-                return True
+                if status != "error":
+                    return True
             wait = getattr(sched, "wait_stop_done", None)
             if callable(wait):
                 return bool(wait())
+            if status not in ("starting", "running", "stopping", "error") \
+                    and not bool(getattr(sched, "running", False)):
+                return True
             return not bool(getattr(sched, "running", False))
         except Exception as e:
             logger.warning("等待配置 %s 停止失败: %s", config_id, e)
@@ -309,13 +321,13 @@ class SchedulerManager:
         return ""
 
     def _instance_active(self, instance: Any) -> bool:
-        """实例是否仍可能持有设备（starting/running/stopping 都算）。"""
+        """实例是否仍可能持有设备（STARTING/RUNNING/STOPPING/ERROR 都算）。"""
         status = self._instance_status(instance)
         if status in ("starting", "running", "stopping"):
             return True
         if bool(getattr(instance, "running", False)):
             return True
-        for attr in ("_start_thread", "_stop_thread"):
+        for attr in ("_start_thread", "_stop_thread", "_scan_thread"):
             thread = getattr(instance, attr, None)
             try:
                 if thread is not None and thread.is_alive():
@@ -323,7 +335,9 @@ class SchedulerManager:
             except Exception:
                 pass
         # device 还在 = 停止收尾未完成，仍然占用串口
-        return getattr(instance, "device", None) is not None
+        return (getattr(instance, "device", None) is not None
+                or getattr(instance, "operationer", None) is not None
+                or getattr(instance, "watchdog", None) is not None)
 
     def _instance_serial_text(self, instance: Any) -> str:
         """实例当前用于冲突比较的串口（优先配置串口）。"""
@@ -430,6 +444,11 @@ class SchedulerManager:
             return None
         aliases = serial_aliases(text)
         with self._lock:
+            owner_key = str(config_id or "")
+            if owner_key in self._closing:
+                return SerialConflict(
+                    serial=text, owner_config_id=owner_key,
+                    owner_serial=text, owner_state="closing")
             self._prune_leases_locked()
             return self._conflict_locked(str(config_id or ""), text, aliases)
 
@@ -442,6 +461,10 @@ class SchedulerManager:
             return None
         aliases = serial_aliases(text)
         with self._lock:
+            if key in self._closing:
+                return SerialConflict(
+                    serial=text, owner_config_id=key,
+                    owner_serial=text, owner_state="closing")
             self._prune_leases_locked()
             existing = self._serial_leases.get(key)
             if existing is not None:
@@ -502,14 +525,20 @@ class SchedulerManager:
         instance = self.peek(key)
 
         def _wait() -> None:
+            ok = False
             try:
                 wait = getattr(instance, "wait_stop_done", None)
                 if callable(wait):
-                    wait()
+                    ok = bool(wait())
+                else:
+                    ok = not bool(getattr(instance, "running", False))
             except Exception as e:
                 logger.debug("等待配置 %s 停止完成失败: %s", key, e)
             finally:
-                self.release_serial(key, "停止收尾完成")
+                if ok:
+                    self.release_serial(key, "停止收尾完成")
+                else:
+                    logger.warning("配置 %s 停止收尾失败/超时，保留串口租约", key)
 
         threading.Thread(target=_wait, name=f"serial-release-{key}",
                          daemon=True).start()
@@ -522,7 +551,27 @@ class SchedulerManager:
         )
 
         key = str(config_id or "")
+        # 快速拒绝：destroy/shutdown 持有 config_lock 等待慢收尾期间，新 start
+        # 不能排队等待（会在数组/租约上产生竞争窗口），直接明确拒绝。
+        with self._lock:
+            if key in self._closing:
+                return StartOutcome(
+                    ok=False, code=START_CODE_ALREADY_RUNNING,
+                    detail="该配置的调度器正在停止/销毁中，请稍后再启动")
+            if self._global_action_pending:
+                return StartOutcome(
+                    ok=False, code="global_action_pending",
+                    detail="程序正在执行全局结束动作，已拒绝启动调度器")
         with self.config_lock(key):
+            with self._lock:
+                if key in self._closing:
+                    return StartOutcome(
+                        ok=False, code=START_CODE_ALREADY_RUNNING,
+                        detail="该配置的调度器正在停止/销毁中，请稍后再启动")
+                if self._global_action_pending:
+                    return StartOutcome(
+                        ok=False, code="global_action_pending",
+                        detail="程序正在执行全局结束动作，已拒绝启动调度器")
             sched = self.ensure(key)
             serial = self._instance_serial_text(sched)
             resolution_note = ""
@@ -642,30 +691,137 @@ class SchedulerManager:
             self._publish_event("destroyed", key)
         return instance
 
+    def stop_instance_and_finalize(self, config_id: str, reason: str = "",
+                                   deadline: Optional[float] = None, *,
+                                   timeout: float = SHUTDOWN_TIMEOUT,
+                                   discard: bool = True,
+                                   preserve_closing: bool = False
+                                   ) -> tuple[bool, str]:
+        """统一同步停机原语（H-04/H-05）。
+
+        先标记 closing 阻止新 start/租约竞争，再取消启动或等待停止收尾；只有
+        启动/停止线程退出且设备/模拟器收尾完成，才摘除实例、发布 destroyed
+        并释放租约。超时/失败保留实例与租约并返回明确失败原因。
+        """
+        key = str(config_id or "")
+        if deadline is None:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            sched = self._instances.get(key)
+            if sched is None:
+                if not preserve_closing:
+                    self._closing.discard(key)
+                return True, ""
+            self._closing.add(key)
+        error = ""
+        try:
+            active = self._instance_active(sched)
+            stop_async = getattr(sched, "stop_async", None)
+            if callable(stop_async):
+                try:
+                    outcome = stop_async(reason)
+                except Exception as e:
+                    return False, f"停止受理异常: {type(e).__name__}: {e}"
+                ok = bool(getattr(outcome, "ok", False))
+                code = str(getattr(outcome, "code", "") or "")
+                detail = str(getattr(outcome, "detail", "") or "")
+                if not ok and code != "not_running":
+                    return False, f"停止未受理: {detail or code}"
+                if not ok and code == "not_running" and active:
+                    return False, f"停止未受理: {detail or code}"
+            else:
+                stop = getattr(sched, "stop", None)
+                status = self._instance_status(sched)
+                stop_thread = getattr(sched, "_stop_thread", None)
+                need_stop = (
+                    bool(getattr(sched, "running", False))
+                    or status in ("starting", "running", "error")
+                    or (stop_thread is None and active)
+                )
+                if callable(stop) and need_stop:
+                    holder: dict[str, Any] = {"error": None}
+
+                    def _sync_stop() -> None:
+                        try:
+                            stop(reason)
+                        except BaseException as exc:  # noqa: BLE001 - 报告给调用线程
+                            holder["error"] = exc
+
+                    worker = threading.Thread(
+                        target=_sync_stop, name=f"manager-stop-{key}", daemon=True)
+                    worker.start()
+                    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if worker.is_alive():
+                        return False, "停止操作超时未返回"
+                    if holder["error"] is not None:
+                        return False, f"停止异常: {type(holder['error']).__name__}: {holder['error']}"
+                elif not callable(stop) and active:
+                    return False, "实例不支持停止"
+
+            while True:
+                threads_alive = []
+                for attr in ("_start_thread", "_stop_thread", "_scan_thread"):
+                    thread = getattr(sched, attr, None)
+                    try:
+                        if thread is not None and thread.is_alive():
+                            threads_alive.append(attr)
+                    except Exception:
+                        pass
+                stop_error = str(getattr(sched, "_stop_done_error", "") or "")
+                active_now = self._instance_active(sched)
+                stop_thread = getattr(sched, "_stop_thread", None)
+                stop_thread_alive = False
+                try:
+                    stop_thread_alive = bool(
+                        stop_thread is not None and stop_thread.is_alive())
+                except Exception:
+                    stop_thread_alive = True
+                if stop_error and not stop_thread_alive:
+                    error = f"停止收尾失败: {stop_error}"
+                    break
+                if not threads_alive and not active_now:
+                    if stop_error:
+                        error = f"停止收尾失败: {stop_error}"
+                    break
+                if time.monotonic() >= deadline:
+                    remain = ",".join(threads_alive) or "资源未释放"
+                    error = f"停止超时（未完成：{remain}）"
+                    break
+                time.sleep(0.01)
+            if error:
+                logger.error("配置 %s 调度器停止失败（保留实例与串口租约）：%s",
+                             key, error)
+                return False, error
+            if discard:
+                removed = False
+                with self._lock:
+                    if self._instances.get(key) is sched:
+                        self._instances.pop(key, None)
+                        removed = True
+                if removed:
+                    self._publish_event("destroyed", key)
+            self.release_serial(key, reason or "停止收尾完成")
+            return True, ""
+        finally:
+            if not preserve_closing:
+                with self._lock:
+                    self._closing.discard(key)
+
     def destroy(self, config_id: str, *, stop_reason: str = "配置删除",
                 stop_thread_wait: float = 5.0) -> bool:
-        """摘除并同步停止实例（删除配置/换串口前必须收干净）。"""
+        """停止收尾后才摘除实例并释放租约；失败保留原实例与原租约。"""
         key = str(config_id or "")
-        sched = self.discard(key)
-        if sched is None:
-            return False
-        try:
-            stop_thread = getattr(sched, "_stop_thread", None)
-            if stop_thread is not None and stop_thread.is_alive():
-                stop_thread.join(timeout=stop_thread_wait)
-                if stop_thread.is_alive():
-                    logger.warning("配置 %s 的停止线程未在 %.0fs 内结束，继续销毁",
-                                   key, stop_thread_wait)
-            if getattr(sched, "running", False):
-                sched.stop(stop_reason)
+        with self.config_lock(key):
+            if self.peek(key) is None:
+                return False
+            ok, error = self.stop_instance_and_finalize(
+                key, stop_reason, timeout=stop_thread_wait)
+            if not ok:
+                logger.error("销毁配置 %s 的调度器实例失败（实例保留）：%s",
+                             key, error)
+                return False
             logger.info("已销毁配置 %s 的调度器实例", key)
-        except Exception as e:
-            logger.error("销毁配置 %s 的调度器实例失败: %s", key, e, exc_info=e)
-        finally:
-            # 停完（或实例已摘除导致 watcher 会清理）后再释放，避免停止过程中
-            # 另一个配置抢到同一串口。
-            self.release_serial(key, "配置已销毁")
-        return True
+            return True
 
     # ---------------------------------------------------------------- 停机
     def shutdown_all(self, reason: str = "程序退出",
@@ -674,27 +830,29 @@ class SchedulerManager:
         items = self.items()
         if not items:
             return []
+        keys = [str(cid or "") for cid, _sched in items]
         deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            self._closing.update(keys)
         failed: list[str] = []
-        for config_id, sched in items:
-            try:
-                if getattr(sched, "running", False):
-                    sched.stop(reason)
-                scan_thread = getattr(sched, "_scan_thread", None)
-                while (scan_thread is not None and scan_thread.is_alive()
-                       and time.monotonic() < deadline):
-                    time.sleep(0.1)
-                if scan_thread is not None and scan_thread.is_alive():
-                    failed.append(config_id)
-            except Exception as e:
-                logger.error("停止配置 %s 的调度器失败: %s", config_id, e, exc_info=e)
-                failed.append(config_id)
+        try:
+            for config_id, _sched in items:
+                key = str(config_id or "")
+                ok, error = self.stop_instance_and_finalize(
+                    key, reason, deadline=deadline, discard=True,
+                    preserve_closing=True)
+                if not ok:
+                    logger.error("停止配置 %s 的调度器失败（保留实例与租约）：%s",
+                                 key, error)
+                    failed.append(key)
+        finally:
+            with self._lock:
+                for key in keys:
+                    self._closing.discard(key)
         if failed:
             logger.warning("以下调度器未在 %.1fs 内完成收尾: %s", timeout, failed)
         else:
             logger.info("已停止 %d 个调度器实例", len(items))
-        with self._lock:
-            self._serial_leases.clear()
         return failed
 
 
