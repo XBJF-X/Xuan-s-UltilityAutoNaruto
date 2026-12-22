@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QListView, QMenu, QStyle, QStyledItemDelegate, QWidget,
 )
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, DynamicThemeMap, px
 
 NAME_ROLE = Qt.ItemDataRole.UserRole + 1
 STATUS_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -43,17 +43,19 @@ ROW_H = px(64)
 BAR_W = px(3)
 PILL_H = px(20)
 #: 右键菜单项高度：比全局 QMenu 的 6px padding 更低，避免菜单"太胖"
-MENU_ITEM_STYLE = ("QMenu { padding: 2px; } "
-                   "QMenu::item { padding: 2px 24px 2px 10px; border-radius: 4px; }")
+MENU_ITEM_STYLE = (
+    f"QMenu {{ padding: {px(2)}px; }} "
+    f"QMenu::item {{ padding: {px(2)}px {px(24)}px {px(2)}px {px(10)}px; "
+    f"border-radius: {px(4)}px; }}")
 
-#: 状态 → (pill 文案, 主色, 整行底色)
-STATUS_STYLE = {
-    "running": ("执行中", "#52c41a", "#f6ffee"),
-    "ready": ("就绪", "#faad14", "#fffbe6"),
-    "waiting": ("等待", "#bbbbbb", ""),
-    "failed": ("失败", COLORS["danger"], COLORS["danger_bg"]),
-    "disabled": ("已禁用", "#d9d9d9", ""),
-}
+#: 状态 → (pill 文案, 主色 token, 整行底色 token)；访问时按当前主题解析（H-09/L-03）
+STATUS_STYLE = DynamicThemeMap({
+    "running": ("执行中", "@success", "@success_bg"),
+    "ready": ("就绪", "@warning", "@warning_bg"),
+    "waiting": ("等待", "@text_tertiary", ""),
+    "failed": ("失败", "@danger", "@danger_bg"),
+    "disabled": ("已禁用", "@disabled", ""),
+})
 
 #: 任务队列排序的状态优先级：执行 → 就绪 → 等待 → 失败 → 禁用
 STATUS_ORDER = {

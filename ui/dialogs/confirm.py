@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtWidgets import QInputDialog, QLineEdit, QMessageBox, QWidget
 
 #: 风险确认文案（两处入口共用，改文案只改这里）
 DEBUG_MODE_TITLE = "调试模式仅建议开发者使用"
@@ -47,5 +47,67 @@ def confirm_debug_mode(parent: QWidget | None = None) -> bool:
     return box.clickedButton() is ok
 
 
+def confirm(parent: QWidget | None = None, title: str = "请确认",
+            text: str = "", *, confirm_text: str = "确定",
+            cancel_text: str = "取消", destructive: bool = True,
+            default_cancel: bool = True, default_confirm: bool = False) -> bool:
+    """项目确认框（L-05，主题化、默认按钮安全、业务文案可配置）。
+
+    破坏性操作默认焦点/ESC 均落在「取消」；调用方也可显式设置默认确认。
+    模块级函数便于测试 patch ``ui.dialogs.confirm.confirm``，不弹真实窗口。
+    """
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning if destructive else QMessageBox.Icon.Question)
+    box.setWindowTitle(str(title or "请确认"))
+    box.setText(str(title or "请确认"))
+    if text:
+        box.setInformativeText(str(text))
+    cancel = box.addButton(str(cancel_text or "取消"),
+                           QMessageBox.ButtonRole.RejectRole)
+    ok = box.addButton(str(confirm_text or "确定"),
+                       QMessageBox.ButtonRole.AcceptRole)
+    if default_cancel:
+        box.setDefaultButton(cancel)
+    elif default_confirm:
+        box.setDefaultButton(ok)
+    else:
+        box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    return box.clickedButton() is ok
+
+
+def ask_text(parent: QWidget | None = None, title: str = "",
+             label: str = "", text: str = "", *,
+             placeholder: str = "", ok_text: str = "确定",
+             cancel_text: str = "取消") -> tuple[str, bool]:
+    """项目输入框（L-05，主题化、按钮文案可配置）；返回 ``(文本, 是否确认)``。"""
+    dialog = QInputDialog(parent)
+    dialog.setInputMode(QInputDialog.InputMode.TextInput)
+    dialog.setWindowTitle(str(title or "请输入"))
+    dialog.setLabelText(str(label or ""))
+    dialog.setTextValue(str(text or ""))
+    try:
+        line = dialog.findChild(QLineEdit)
+        if line is not None and placeholder:
+            line.setPlaceholderText(str(placeholder))
+    except Exception:
+        pass
+    dialog.setOkButtonText(str(ok_text or "确定"))
+    dialog.setCancelButtonText(str(cancel_text or "取消"))
+    accepted = dialog.exec() == QInputDialog.DialogCode.Accepted
+    value = str(dialog.textValue()) if accepted else ""
+    dialog.deleteLater()
+    return value, bool(accepted)
+
+
+# 语义别名（调用方/测试可用更直白的命名）
+confirm_action = confirm
+question = confirm
+input_text = ask_text
+get_text = ask_text
+
+
 __all__ = ["DEBUG_MODE_TITLE", "DEBUG_MODE_TEXT", "DEBUG_MODE_OK",
-           "DEBUG_MODE_CANCEL", "confirm_debug_mode"]
+           "DEBUG_MODE_CANCEL", "confirm_debug_mode", "confirm",
+           "confirm_action", "question", "ask_text", "input_text", "get_text"]

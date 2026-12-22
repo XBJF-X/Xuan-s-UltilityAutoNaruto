@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
+from ui.dialogs import confirm as confirm_dialog
 from ui.resources.theme import COLORS, px
 from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import compact_button, content_form, fit_combo, fit_content
@@ -184,13 +185,19 @@ class SettingsPage(QWidget):
         self.container = QWidget()
         self.container_layout = QVBoxLayout(self.container)
         self.container_layout.setContentsMargins(0, 0, 0, 0)
-        self.container_layout.setSpacing(12)
+        self.container_layout.setSpacing(px(12))
         self.scroll.setWidget(self.container)
         root.addWidget(self.scroll, 1)
 
         self.status = QLabel("加载中…")
         self.status.setProperty("role", "tertiary")
         root.addWidget(self.status)
+
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后重染返回图标（其余自绘控件随 apply 更新）。"""
+        if hasattr(self, "back_btn"):
+            self.back_btn.setIcon(
+                icons.icon("ArrowBackOutlined", COLORS["text_secondary"], px(16)))
 
     # ---------------------------------------------------------------- 数据
     def showEvent(self, event) -> None:  # noqa: N802
@@ -402,12 +409,9 @@ class SettingsPage(QWidget):
         )
         if value == "shutdown":
             detail += "\n\n⚠ 关机将关闭 Windows，请先保存其它工作。"
-        answer = QMessageBox.question(
-            self, "确认结束后执行", detail,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm_dialog.confirm(
+                self, "确认结束后执行", detail,
+                confirm_text="确定", cancel_text="取消", destructive=True):
             combo.blockSignals(True)
             idx = combo.findData(self._behavior_prev)
             combo.setCurrentIndex(idx if idx >= 0 else 0)

@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS, px
+from ui.resources import theme as _theme
+from ui.resources.theme import px
 
 
 def set_prop(widget: QWidget, name: str, value: str) -> None:
@@ -101,8 +102,10 @@ def fit_editable_combo_placeholder(combo, min_w: int | None = None) -> object:
 
 
 def icon_button(icon_name: str, tooltip: str, size: int | None = None,
-                color: str = COLORS["text_secondary"]) -> QPushButton:
+                color: str | None = None) -> QPushButton:
     """顶栏的无边框图标按钮（悬停变主色，与现有 Vue 顶栏一致）。"""
+    dynamic_color = color is None
+    color = color or _theme.COLORS["text_secondary"]
     box = size or px(34)
     btn = QPushButton()
     btn.setProperty("variant", "text")
@@ -111,6 +114,16 @@ def icon_button(icon_name: str, tooltip: str, size: int | None = None,
     btn.setIcon(icons.icon(icon_name, color, px(20)))
     btn.setToolTip(tooltip)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn._theme_dynamic_icon = (
+        icon_name, px(20),
+        lambda dynamic=dynamic_color, fixed=color: (
+            _theme.COLORS["text_secondary"] if dynamic else fixed))
+
+    def _refresh_theme_icon(_btn=btn) -> None:
+        name, px_size, color_fn = _btn._theme_dynamic_icon
+        _btn.setIcon(icons.icon(name, color_fn(), px_size))
+
+    btn.refresh_theme = _refresh_theme_icon
     return btn
 
 
@@ -120,7 +133,9 @@ def toolbar_button(text: str, icon_name: str = "", accent: bool = False) -> QPus
     ``variant="toolbar"`` 的 QSS 去掉大 padding / 大 min-height；这里再固定 28px 高，
     保证场景资源图 / 场景编辑器工具栏高度一致。``accent=True`` 为主色主按钮。
     """
-    btn = text_button(text, icon_name, "", "#ffffff" if accent else COLORS["text_secondary"])
+    btn = text_button(
+        text, icon_name, "",
+        _theme.COLORS["on_primary"] if accent else _theme.COLORS["text_secondary"])
     btn.setProperty("variant", "toolbar")
     if accent:
         btn.setProperty("accent", "true")
@@ -128,13 +143,21 @@ def toolbar_button(text: str, icon_name: str = "", accent: bool = False) -> QPus
     btn.setIconSize(QSize(px(16), px(16)))
     btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if icon_name:
+        def _refresh_toolbar(_btn=btn, _name=icon_name, _accent=accent) -> None:
+            color = (_theme.COLORS["on_primary"] if _accent
+                     else _theme.COLORS["text_secondary"])
+            _btn.setIcon(icons.icon(_name, color, px(16)))
+        btn.refresh_theme = _refresh_toolbar
     return btn
 
 
 def compact_button(text: str, icon_name: str = "",
                    accent: bool = False) -> QPushButton:
     """属性面板紧凑按钮（26px 高、13px 字号，避免又大又胖占满右栏）。"""
-    btn = text_button(text, icon_name, "", "#ffffff" if accent else COLORS["text_secondary"])
+    btn = text_button(
+        text, icon_name, "",
+        _theme.COLORS["on_primary"] if accent else _theme.COLORS["text_secondary"])
     btn.setProperty("variant", "compact")
     if accent:
         btn.setProperty("accent", "true")
@@ -142,15 +165,30 @@ def compact_button(text: str, icon_name: str = "",
     btn.setIconSize(QSize(px(14), px(14)))
     btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if icon_name:
+        def _refresh_compact(_btn=btn, _name=icon_name, _accent=accent) -> None:
+            color = (_theme.COLORS["on_primary"] if _accent
+                     else _theme.COLORS["text_secondary"])
+            _btn.setIcon(icons.icon(_name, color, px(16)))
+        btn.refresh_theme = _refresh_compact
     return btn
 
 
 def text_button(text: str, icon_name: str = "", variant: str = "",
-                primary_color: str = "#ffffff") -> QPushButton:
+                primary_color: str | None = None) -> QPushButton:
     btn = QPushButton(text)
     if icon_name:
+        primary_color = primary_color or _theme.COLORS["on_primary"]
         btn.setIcon(icons.icon(icon_name, primary_color, px(16)))
         btn.setIconSize(QSize(px(16), px(16)))
+        dynamic_color = str(variant or "") == "primary"
+
+        def _refresh_text(_btn=btn, _name=icon_name, _dynamic=dynamic_color,
+                          _fixed=primary_color) -> None:
+            color = _theme.COLORS["on_primary"] if _dynamic else _fixed
+            _btn.setIcon(icons.icon(_name, color, px(16)))
+
+        btn.refresh_theme = _refresh_text
     if variant:
         btn.setProperty("variant", variant)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)

@@ -48,7 +48,8 @@ class ScreenshotLimitDialog(DenseDialog):
             f"本次运行已自动保存 <b>{run_count}</b> 张截图，"
             f"已达到「每日截图上限」（<b>{limit}</b> 张）。")
         warning.setWordWrap(True)
-        warning.setStyleSheet(f"color: {COLORS['warning']};")
+        self._warning_label = warning
+        self.refresh_theme()
         root.addWidget(warning)
 
         info = QLabel(
@@ -82,6 +83,9 @@ class ScreenshotLimitDialog(DenseDialog):
         self.ok_btn.clicked.connect(self.accept)
         footer.addWidget(self.ok_btn)
         root.addLayout(footer)
+
+    def refresh_theme(self) -> None:
+        self._warning_label.setStyleSheet(f"color: {COLORS['warning']};")
 
     def _on_disable(self) -> None:
         if not self.config_id or self._disabled:

@@ -371,12 +371,9 @@ class SceneEditorLoadTest(unittest.TestCase):
     def test_delete_element_confirm(self):
         from unittest.mock import patch
 
-        from PySide6.QtWidgets import QMessageBox
-
         page, http = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
-        with patch("ui.views.scene_editor.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.Yes):
+        with patch("ui.dialogs.confirm.confirm", return_value=True):
             page._on_delete_element()
         deletes = _writes(http, "DELETE")
         self.assertEqual(deletes[0][1], "/api/resource/elements/el-1")
@@ -384,12 +381,9 @@ class SceneEditorLoadTest(unittest.TestCase):
     def test_delete_element_cancel(self):
         from unittest.mock import patch
 
-        from PySide6.QtWidgets import QMessageBox
-
         page, http = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))
-        with patch("ui.views.scene_editor.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.No):
+        with patch("ui.dialogs.confirm.confirm", return_value=False):
             page._on_delete_element()
         self.assertEqual(_writes(http, "DELETE"), [])
 
@@ -459,7 +453,7 @@ class SceneEditorLoadTest(unittest.TestCase):
         self.assertTrue(any(call[0] == "POST"
                             and call[1].endswith("/elements/el-1/match")
                             for call in http.calls))
-        with patch("ui.views.scene_editor.QMessageBox.information",
+        with patch("PySide6.QtWidgets.QMessageBox.information",
                    side_effect=AssertionError("结果不能再用 modal 弹窗（会卡事件循环）")):
             http.emit_json("/api/resource/elements/el-1/match",
                            {"ok": True, "matched": True, "count": 1,
@@ -826,7 +820,7 @@ class SceneEditorPolishTest(unittest.TestCase):
         page, _http = self._page()
         page._on_scene_match()
         self.assertFalse(page.scene_match_btn.isEnabled())
-        with patch("ui.views.scene_editor.QMessageBox.information",
+        with patch("PySide6.QtWidgets.QMessageBox.information",
                    side_effect=AssertionError("识别结果不能 modal")):
             _http.emit_json("/api/resource/scenes/scene-a/match",
                             {"ok": True, "scene_id": "scene-a",

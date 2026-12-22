@@ -270,18 +270,14 @@ class HandwrittenSettingsTest(unittest.TestCase):
     def test_behavior_change_requires_confirmation(self):
         from unittest.mock import patch
 
-        from PySide6.QtWidgets import QMessageBox
-
         page = self._page()
         page.set_values({"助手设置": {}})
         combo = page.behavior_combo
         self.assertIsNotNone(combo)
-        with patch("ui.views.settings.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.No):
+        with patch("ui.dialogs.confirm.confirm", return_value=False):
             combo.setCurrentIndex(combo.findData("close_program"))
         self.assertEqual(combo.currentData(), "none", "取消确认要恢复原值")
-        with patch("ui.views.settings.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.Yes):
+        with patch("ui.dialogs.confirm.confirm", return_value=True):
             combo.setCurrentIndex(combo.findData("close_program"))
         self.assertEqual(combo.currentData(), "close_program")
 

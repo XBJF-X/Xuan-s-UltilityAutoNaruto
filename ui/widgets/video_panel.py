@@ -14,7 +14,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, SEMANTIC_COLORS, px
 
 #: 16:9
 ASPECT_H = 9
@@ -66,7 +66,7 @@ class VideoPanel(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, px(6), px(6))
         painter.setClipPath(path)
-        painter.fillPath(path, QColor("#101418"))      # 深色底：画面边缘留黑边更自然
+        painter.fillPath(path, QColor(SEMANTIC_COLORS["video_letterbox"]))
 
         if self._pixmap is None:
             font = QFont(painter.font())

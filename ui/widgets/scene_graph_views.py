@@ -17,6 +17,7 @@ from collections import Counter, defaultdict, deque
 from typing import Iterable
 
 from ui.widgets.force_layout import node_height, node_width
+from ui.resources.theme import SEMANTIC_COLORS
 
 #: 业务分类顺序（也是聚合总览里的稳定排列顺序）
 CATEGORY_ORDER = (
@@ -71,16 +72,16 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 #: 业务组代表色（深色底 + 白字，浅/暗主题都可读）
 CATEGORY_COLORS = {
-    "主场景与系统": "#50688a",
-    "决斗与竞技": "#9a4938",
-    "组织与要塞": "#7a568f",
-    "冒险与副本": "#3c7a5a",
-    "任务与赛季": "#47729a",
-    "福利与运营活动": "#9a6b2f",
-    "招募与养成": "#5e6f9e",
-    "情报与社交": "#3f7f8a",
-    "忍界指引与新手": "#7a5a3c",
-    "其他场景": "#6a6a72",
+    "主场景与系统": SEMANTIC_COLORS["category_main"],
+    "决斗与竞技": SEMANTIC_COLORS["category_duel"],
+    "组织与要塞": SEMANTIC_COLORS["category_org"],
+    "冒险与副本": SEMANTIC_COLORS["category_adv"],
+    "任务与赛季": SEMANTIC_COLORS["category_task"],
+    "福利与运营活动": SEMANTIC_COLORS["category_welfare"],
+    "招募与养成": SEMANTIC_COLORS["category_recruit"],
+    "情报与社交": SEMANTIC_COLORS["category_intel"],
+    "忍界指引与新手": SEMANTIC_COLORS["category_guide"],
+    "其他场景": SEMANTIC_COLORS["category_other"],
 }
 
 FOCUS_GROUP_PREFIX = "group:focus:"
@@ -494,7 +495,8 @@ def _layout_focus_view(view_nodes: dict[str, dict],
             "text": f"{labels[sector]} · {total_scenes} 个场景{suffix}",
             "x": min_x,
             "y": min_y - 32.0,
-            "color": "#5b6abf" if sector == "mutual" else "#60708a",
+            "color": (SEMANTIC_COLORS["cluster_mutual"] if sector == "mutual"
+                      else SEMANTIC_COLORS["cluster_default"]),
         })
     return annotations
 

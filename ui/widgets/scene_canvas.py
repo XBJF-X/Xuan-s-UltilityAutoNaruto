@@ -20,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, SEMANTIC_RGBA, px
 
 #: 元素类型（与后端 ElementType 对齐）
 ELEMENT_TYPE_IMG = 0
@@ -228,7 +228,7 @@ class SceneCanvas(QWidget):
         pen = QPen(QColor(COLORS["danger"]), px(2))
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
-        painter.fillRect(rect, QColor(255, 77, 79, 20))
+        painter.fillRect(rect, QColor(*SEMANTIC_RGBA["roi_overlay"]))
         painter.drawRect(rect)
 
     def _draw_element(self, painter: QPainter) -> None:
@@ -247,7 +247,7 @@ class SceneCanvas(QWidget):
             p1 = self.world_to_canvas(roi_x, roi_y)
             p2 = self.world_to_canvas(roi_x + roi_w, roi_y + roi_h)
             rect = QRectF(p1, p2)
-            painter.fillRect(rect, QColor(255, 77, 79, 20))
+            painter.fillRect(rect, QColor(*SEMANTIC_RGBA["roi_overlay"]))
             painter.drawRect(rect)
             label = ("IMG" if element_type == ELEMENT_TYPE_IMG else "OCR")
             if element.get("symbol"):

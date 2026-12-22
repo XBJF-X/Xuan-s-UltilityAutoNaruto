@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ui.resources.theme import COLORS, px
+from ui.state.config_ui_state import is_active_failure
 
 
 def alert_key(alert: dict) -> str:
@@ -50,11 +51,7 @@ class TaskAlertBanner(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("TaskAlertBanner")
-        self.setStyleSheet(
-            f"QFrame#TaskAlertBanner {{ background: {COLORS['danger_bg']}; "
-            f"border: 1px solid {COLORS['danger']}; border-radius: 6px; }}"
-            f"QLabel#AlertText {{ color: {COLORS['danger']}; background: transparent; }}"
-        )
+        self.refresh_theme()
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(px(10), px(6), px(8), px(6))
         self._layout.setSpacing(px(2))
@@ -114,10 +111,7 @@ class TaskAlertBanner(QFrame):
             close.setFlat(True)
             close.setCursor(Qt.CursorShape.PointingHandCursor)
             close.setStyleSheet(
-                f"QPushButton {{ color: {COLORS['danger']}; background: transparent; "
-                f"border: none; padding: 0 {px(4)}; }}"
-                f"QPushButton:hover {{ text-decoration: underline; }}"
-            )
+                self._close_style())
             key = alert_key(alert)
             close.clicked.connect(lambda _=False, k=key: self.dismiss_requested.emit(k))
             row_layout.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
@@ -125,5 +119,25 @@ class TaskAlertBanner(QFrame):
             self._rows.append((row, key))
         self.show()
 
+    @staticmethod
+    def _close_style() -> str:
+        return (
+            f"QPushButton {{ color: {COLORS['danger']}; background: transparent; "
+            f"border: none; padding: 0 {px(4)}; }}"
+            f"QPushButton:hover {{ text-decoration: underline; }}")
 
-__all__ = ["TaskAlertBanner", "alert_key", "alert_map", "task_alerts", "task_failure_text"]
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后重建条幅/关闭按钮 QSS（不保留导入期/构造期色值）。"""
+        self.setStyleSheet(
+            f"QFrame#TaskAlertBanner {{ background: {COLORS['danger_bg']}; "
+            f"border: 1px solid {COLORS['danger']}; border-radius: {px(6)}px; }}"
+            f"QLabel#AlertText {{ color: {COLORS['danger']}; background: transparent; }}")
+        style = self._close_style()
+        for row, _key in getattr(self, "_rows", []):
+            for button in row.findChildren(QPushButton):
+                button.setStyleSheet(style)
+        self.update()
+
+
+__all__ = ["TaskAlertBanner", "alert_key", "alert_map", "task_alerts",
+           "task_failure_text", "is_active_failure"]

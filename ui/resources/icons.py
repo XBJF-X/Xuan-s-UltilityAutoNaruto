@@ -19,8 +19,8 @@ from PySide6.QtSvg import QSvgRenderer
 
 ICON_DIR = Path(__file__).resolve().parent / "icons"
 
-#: 与 theme.COLORS 对齐的默认图标色
-DEFAULT_COLOR = "#333639"
+#: 默认色素占位（运行期按当前主题 COLORS["text_secondary"] 解析，不冻结浅色值）
+DEFAULT_COLOR = ""
 
 _cache: dict[tuple[str, str, int], QIcon] = {}
 
@@ -36,6 +36,9 @@ def available(name: str) -> bool:
 def tinted_pixmap(name: str, color: str = DEFAULT_COLOR, size: int = 24,
                   scale: float = 1.0) -> QPixmap:
     """渲染指定颜色/尺寸的图标位图；图标缺失时返回空 QPixmap（调用方自行降级）。"""
+    if not color:
+        from ui.resources import theme
+        color = theme.COLORS["text_secondary"]
     path = icon_path(name)
     px = int(round(size * scale))
     if not path.exists():
@@ -61,6 +64,9 @@ def icon(name: str, color: str = DEFAULT_COLOR, size: int = 24) -> QIcon:
 
     高分屏：``tinted_pixmap`` 会按 devicePixelRatio 渲染多档位，这里按 1x/2x 各塞一份。
     """
+    if not color:
+        from ui.resources import theme
+        color = theme.COLORS["text_secondary"]
     key = (name, color, size)
     cached = _cache.get(key)
     if cached is not None:

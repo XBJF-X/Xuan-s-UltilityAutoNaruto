@@ -36,11 +36,17 @@ class _KeyButton(QPushButton):
         self.index = index
         self.setFixedSize(KEY_SIZE, KEY_SIZE)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.refresh_theme()
+        self._drag_offset = QPoint()
+
+    def refresh_theme(self) -> None:
+        from PySide6.QtGui import QColor
+        primary = QColor(COLORS["primary"])
         self.setStyleSheet(
             f"QPushButton {{ border-radius: {KEY_SIZE // 2}px;"
-            f" background: rgba(22,119,255,0.85); color: #ffffff;"
-            f" border: 2px solid #ffffff; font-weight: 700; }}")
-        self._drag_offset = QPoint()
+            f" background: rgba({primary.red()},{primary.green()},{primary.blue()},217);"
+            f" color: {COLORS['on_primary']};"
+            f" border: {px(2)}px solid {COLORS['on_primary']}; font-weight: 700; }}")
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -156,7 +162,7 @@ class KeymapDialog(DenseDialog):
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setMinimumSize(px(320), px(200))
-        self.scroll.setStyleSheet("QScrollArea { background: #f4f5f7; }")
+        self.refresh_theme()
         root.addWidget(self.scroll, 1)
 
         footer = QHBoxLayout()
@@ -180,6 +186,14 @@ class KeymapDialog(DenseDialog):
             return
         self._http.json_ready.connect(self._on_json)
         self._http.failed.connect(self._on_failed)
+
+    def refresh_theme(self) -> None:
+        if not hasattr(self, "scroll"):
+            return
+        self.scroll.setStyleSheet(
+            f"QScrollArea {{ background: {COLORS['surface_alt']}; }}")
+        for button in self.findChildren(_KeyButton):
+            button.refresh_theme()
 
     # ---------------------------------------------------------------- 流程
     def start(self) -> None:

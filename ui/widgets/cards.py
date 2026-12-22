@@ -21,7 +21,7 @@ from PySide6.QtGui import (
     QPen, QPixmap,
 )
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, DynamicThemeMap, SEMANTIC_RGBA, px
 
 CARD_W = px(240)
 COVER_H = px(135)      # 16:9
@@ -120,13 +120,13 @@ def badge_for(state: str, current_task: str = "") -> tuple[str, str, str]:
     return text, fg, bg
 
 
-_TAG_COLORS = {
-    "success": (COLORS["success"], COLORS["success_bg"]),
-    "info": (COLORS["primary"], COLORS["primary_bg"]),
-    "warning": (COLORS["warning"], COLORS["warning_bg"]),
-    "error": (COLORS["danger"], COLORS["danger_bg"]),
-    "idle": (COLORS["text_tertiary"], COLORS["surface_alt"]),
-}
+_TAG_COLORS = DynamicThemeMap({
+    "success": ("@success", "@success_bg"),
+    "info": ("@primary", "@primary_bg"),
+    "warning": ("@warning", "@warning_bg"),
+    "error": ("@danger", "@danger_bg"),
+    "idle": ("@text_tertiary", "@surface_alt"),
+})
 
 #: 右键菜单（账号配置模式）
 # 用户第十二轮：删掉「打开详情」——单击卡片本身就进二级页，菜单里再放一份是冗余。
@@ -181,6 +181,13 @@ class CardData:
     task_count: int = 0
     failed_count: int = 0
     failed_label: str = ""
+    #: H-06：配置损坏（只读）状态与原因（来自 configs 列表 load_state/load_error）
+    load_state: str = "ok"
+    load_error: str = ""
+
+    @property
+    def is_invalid(self) -> bool:
+        return str(self.load_state or "").lower() == "invalid"
 
 
 def _cover_path(rect: QRectF, radius: float = 0.0) -> QPainterPath:
@@ -218,6 +225,8 @@ def _default_cover_gradient(rect: QRectF, state: str) -> tuple[QLinearGradient, 
 
 def _failure_text(data: CardData) -> str:
     """失败标签文案（大/中/小档共用同一规则）。"""
+    if getattr(data, "is_invalid", False):
+        return "损坏·只读"
     if not (data.failed_count > 0 or data.failed_label):
         return ""
     if data.failed_count > 1:
@@ -254,7 +263,9 @@ def draw_cover(painter: QPainter, rect: QRect, data: CardData,
                                    Qt.TransformationMode.SmoothTransformation)
         painter.drawPixmap(rect.topLeft(), scaled)
         if data.state == "error":
-            painter.fillRect(rect, QColor(229, 57, 53, 90))
+            overlay = QColor(COLORS["danger"])
+            overlay.setAlpha(90)
+            painter.fillRect(rect, overlay)
     else:
         # 没画面：首字 + 渐变（原来只在 idle 画字，其它状态是一片灰，用户不认可）
         grad, fg = _default_cover_gradient(cover_rect, data.state)
@@ -284,7 +295,7 @@ def _draw_badge(painter: QPainter, rect: QRect, text: str, fg: str,
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(0, 0, 0, 96))        # 半透明底：画面上也看得清
+    painter.setBrush(QColor(*SEMANTIC_RGBA["scrim_cover"]))
     painter.drawRoundedRect(badge, height / 2, height / 2)
     painter.setBrush(QColor(fg))
     painter.drawEllipse(QRectF(badge.left() + pad_x,
@@ -499,7 +510,7 @@ def draw_card(painter: QPainter, rect: QRect, data: CardData,
                        text_w + _fpx(16, f), strip_h)
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 120))
+        painter.setBrush(QColor(*SEMANTIC_RGBA["scrim_heavy"]))
         painter.drawRoundedRect(strip, strip_h / 2, strip_h / 2)
         painter.setPen(QPen(QColor(COLORS["on_primary"])))
         painter.drawText(strip, int(Qt.AlignmentFlag.AlignCenter), text)

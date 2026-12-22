@@ -22,7 +22,7 @@ from ui.resources import icons
 from ui.resources.theme import COLORS, px
 from ui.widgets.alerts import TaskAlertBanner, alert_map
 from ui.widgets.cards import STATE_BADGE, CardData, badge_for
-from ui.widgets.common import icon_button, set_prop
+from ui.widgets.common import compact_button, icon_button, set_prop
 from ui.widgets.log_view import LogRow, LogView
 from ui.widgets.preset_queue import PresetQueueList, PresetTaskTree
 from ui.widgets.task_list import TaskRow
@@ -45,6 +45,7 @@ class PresetDetailPage(QWidget):
     task_params_saved = Signal(str, str, list)
     keymap_failed = Signal(str)
     alert_dismissed = Signal(str, str)
+    reset_config_requested = Signal(str)
     #: 预设队列编辑结果：(config_id, 完整队列名列表)
     preset_queue_changed = Signal(str, list)
 
@@ -112,6 +113,21 @@ class PresetDetailPage(QWidget):
         self.alert_banner = TaskAlertBanner(self)
         self.alert_banner.dismiss_requested.connect(self._on_alert_dismiss)
         root.addWidget(self.alert_banner)
+        self.invalid_banner = QFrame()
+        self.invalid_banner.setObjectName("InvalidConfigBanner")
+        invalid_layout = QHBoxLayout(self.invalid_banner)
+        invalid_layout.setContentsMargins(px(10), px(6), px(8), px(6))
+        invalid_layout.setSpacing(px(8))
+        self.invalid_label = QLabel("")
+        self.invalid_label.setWordWrap(True)
+        self.invalid_label.setProperty("role", "error_text")
+        invalid_layout.addWidget(self.invalid_label, 1)
+        self.reset_invalid_btn = compact_button("重置损坏配置", accent=False)
+        self.reset_invalid_btn.clicked.connect(self._emit_reset_config)
+        invalid_layout.addWidget(self.reset_invalid_btn)
+        self.invalid_banner.setVisible(False)
+        self._config_invalid = False
+        root.addWidget(self.invalid_banner)
 
         self.log_hint = QLabel("")
         self.log_hint.setVisible(False)
@@ -176,9 +192,9 @@ class PresetDetailPage(QWidget):
         self.queue_progress.setVisible(False)
         self.queue_progress.setStyleSheet(
             f"QProgressBar {{ background: {COLORS['surface_alt']}; "
-            f"border: none; border-radius: 2px; }}"
+            f"border: none; border-radius: {px(2)}px; }}"
             f"QProgressBar::chunk {{ background: {COLORS['primary']}; "
-            f"border-radius: 2px; }}"
+            f"border-radius: {px(2)}px; }}"
         )
         center_layout.addWidget(self.queue_progress)
 
@@ -229,6 +245,9 @@ class PresetDetailPage(QWidget):
 
     def set_card(self, data: CardData) -> None:
         self.card = data
+        self.set_config_invalid(
+            bool(getattr(data, "is_invalid", False)),
+            str(getattr(data, "load_error", "") or ""))
         self.title.setText(data.name)
         text, _fg, _bg = badge_for(data.state, data.current_task)
         key = "idle_run" if (data.state == "running" and not data.current_task) else data.state
@@ -242,9 +261,27 @@ class PresetDetailPage(QWidget):
             self.btn_toggle.setToolTip("取消启动调度器")
         elif data.state == "stopping":
             self.btn_toggle.setToolTip("正在停止调度器…")
+        if getattr(self, "_config_invalid", False):
+            self.btn_toggle.setEnabled(False)
         # 自动滚动只在进入二级页（MainWindow.open_detail）恢复默认；
         # 快照/状态刷新调用 set_card 时不得重置用户手动关闭的开关。
         self.set_preview_state(data.state)
+
+    def set_config_invalid(self, invalid: bool, reason: str = "") -> None:
+        """H-06：INVALID 配置只读提示 + 原因，仅此时显示重置损坏配置按钮。"""
+        self._config_invalid = bool(invalid)
+        self.invalid_label.setText(
+            f"配置损坏（只读）：{reason or '配置文件损坏'}；普通保存已禁用")
+        self.invalid_banner.setVisible(self._config_invalid)
+        self.reset_invalid_btn.setVisible(self._config_invalid)
+        self.reset_invalid_btn.setEnabled(self._config_invalid)
+        self.btn_toggle.setEnabled(
+            (not self._config_invalid)
+            and getattr(self.card, "state", "") != "stopping")
+
+    def _emit_reset_config(self) -> None:
+        if self._config_invalid and self.card is not None:
+            self.reset_config_requested.emit(self.card.id)
 
     def set_preview(self, pixmap: QPixmap) -> None:
         self.preview.set_frame(pixmap)
@@ -259,12 +296,26 @@ class PresetDetailPage(QWidget):
             self.preview.clear_frame()
 
     def _apply_toggle(self, running: bool) -> None:
+        self._toggle_running = bool(running)
         if running:
             self.btn_toggle.setIcon(icons.icon("PauseOutlined", COLORS["danger"], px(20)))
             self.btn_toggle.setToolTip("暂停预设执行")
         else:
             self.btn_toggle.setIcon(icons.icon("PlayArrowOutlined", COLORS["success"], px(20)))
             self.btn_toggle.setToolTip("执行一次（按任务预设队列顺序）")
+
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后刷新图标/任务树颜色与进度条 QSS。"""
+        self.back_btn.setIcon(
+            icons.icon("ArrowBackBold", COLORS["text"], px(20)))
+        if hasattr(self, "_toggle_running"):
+            self._apply_toggle(self._toggle_running)
+        self.queue_progress.setStyleSheet(
+            f"QProgressBar {{ background: {COLORS['surface_alt']}; "
+            f"border: none; border-radius: {px(2)}px; }}"
+            f"QProgressBar::chunk {{ background: {COLORS['primary']}; "
+            f"border-radius: {px(2)}px; }}")
+        self._rebuild_tree()
 
     def is_running(self) -> bool:
         return self.card is not None and self.card.state in ("running", "starting")
@@ -529,6 +580,7 @@ class PresetDetailPage(QWidget):
         page = ConfigSettingsPage(self.card.id, data, http, self)
         page.back.connect(self.show_work_page)
         page.saved.connect(self.config_changed)
+        page.reset_corrupt_requested.connect(self.reset_config_requested.emit)
         self._config_page = page
         page.hide()
         self.right_stack.addWidget(page)

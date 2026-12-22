@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
+from ui.dialogs import confirm as confirm_dialog
 from ui.widgets.common import (
     compact_button, content_form, fit_combo, fit_content,
     fit_editable_combo_placeholder, hint_label, icon_button,
@@ -87,6 +88,8 @@ class ConfigSettingsPage(QWidget):
     saved = Signal(str)              # config_id
     #: 键位配置预检失败（reason）→ 由 app 弹 toast（本页只负责文案）
     keymap_open_failed = Signal(str)
+    reset_corrupt_requested = Signal(str)
+    reload_failed = Signal(str)
 
     def __init__(self, config_id: str, data: dict, http=None,
                  parent: QWidget | None = None) -> None:
@@ -94,6 +97,13 @@ class ConfigSettingsPage(QWidget):
         self.config_id = config_id
         self._http = http
         raw = data or {}
+        self.load_state = str(raw.get("load_state") or "ok")
+        self.load_error = str(raw.get("load_error") or "")
+        self._reload_seq = 0
+        self._reloading_tag: tuple | None = None
+        self._reload_failed = False
+        self._reload_pending = False
+        self._http_tagged = False
         fields = raw.get("setting_dics") if isinstance(raw.get("setting_dics"), dict) else raw
         self.fields = dict(fields or {})
         self.username = str(raw.get("username") or self.fields.get("用户名") or config_id)
@@ -116,6 +126,7 @@ class ConfigSettingsPage(QWidget):
         head.addWidget(self.back_btn)
         title = QLabel(f"{self.username} · 配置设置")
         title.setProperty("role", "title")
+        self.title_label = title
         head.addWidget(title)
         head.addStretch(1)
         self.reload_btn = compact_button("重新载入")
@@ -125,6 +136,22 @@ class ConfigSettingsPage(QWidget):
         self.save_btn.clicked.connect(self._on_save)
         head.addWidget(self.save_btn)
         root.addLayout(head)
+
+        self.invalid_banner = QFrame()
+        self.invalid_banner.setObjectName("InvalidConfigBanner")
+        invalid_layout = QHBoxLayout(self.invalid_banner)
+        invalid_layout.setContentsMargins(px(10), px(6), px(8), px(6))
+        invalid_layout.setSpacing(px(8))
+        self.invalid_label = QLabel("")
+        self.invalid_label.setProperty("role", "error_text")
+        self.invalid_label.setWordWrap(True)
+        invalid_layout.addWidget(self.invalid_label, 1)
+        self.reset_invalid_btn = compact_button("重置损坏配置")
+        self.reset_invalid_btn.clicked.connect(
+            lambda: self.reset_corrupt_requested.emit(self.config_id))
+        invalid_layout.addWidget(self.reset_invalid_btn)
+        self.invalid_banner.setVisible(False)
+        root.addWidget(self.invalid_banner)
 
         # ---- 滚动区：各分区 ----
         scroll = QScrollArea()
@@ -143,6 +170,7 @@ class ConfigSettingsPage(QWidget):
         holder_layout.addWidget(self._build_diagnostics())
         holder_layout.addStretch(1)
         scroll.setWidget(holder)
+        self._scroll = scroll
         root.addWidget(scroll, 1)
 
         self.hint = QLabel("")
@@ -156,8 +184,9 @@ class ConfigSettingsPage(QWidget):
         self._keymap_pending = False
         self._keymap_dialog = None
         if self._http is not None:
-            self._http.json_ready.connect(self._on_json)
+            self._wire_http_signals(self._http)
             self._request_target()
+        self._apply_invalid_state()
 
     def showEvent(self, event) -> None:  # noqa: N802
         """显示后统一 dense：QSS 首次 polish 会按 min-height 重置控件高度。"""
@@ -714,11 +743,191 @@ class ConfigSettingsPage(QWidget):
     def _on_reload(self) -> None:
         if self._http is None:
             return
+        if self.changes():
+            if not confirm_dialog.confirm(
+                    self, "重新载入配置",
+                    "当前有未保存的修改，重新载入将丢弃这些编辑，是否继续？",
+                    confirm_text="重新载入", cancel_text="取消", destructive=True):
+                self.hint.setText("已取消重新载入（保留未保存修改）")
+                return
+        self._reload_seq += 1
+        seq = self._reload_seq
+        tag = ("config.reload", self.config_id, seq)
+        self._reloading_tag = tag
+        self._reload_failed = False
+        self._reload_pending = True
         self.hint.setText("正在重新载入配置…")
-        self._http.get(f"/api/configs/{self.config_id}")
+        self._call_http("get", f"/api/configs/{self.config_id}", tag=tag)
+
+    def _wire_http_signals(self, http) -> None:
+        self._http_tagged = hasattr(http, "json_tagged")
+        if self._http_tagged:
+            http.json_tagged.connect(self._on_json_tagged)
+            if hasattr(http, "failed_tagged"):
+                http.failed_tagged.connect(self._on_failed_tagged)
+            elif hasattr(http, "failed"):
+                http.failed.connect(
+                    lambda path, msg: self._on_failed_tagged(path, "", msg))
+        else:
+            if hasattr(http, "json_ready"):
+                http.json_ready.connect(self._on_json)
+
+    def _call_http(self, method: str, path: str, *args, tag=None, **kwargs) -> None:
+        if self._http is None:
+            return
+        fn = getattr(self._http, method)
+        if self._http_tagged:
+            fn(path, *args, tag=tag, **kwargs)
+        else:
+            fn(path, *args, **kwargs)
+
+    def _on_json_tagged(self, path: str, tag, data) -> None:
+        if (isinstance(tag, tuple) and tag and tag[0] == "config.reload"):
+            if (len(tag) > 1 and str(tag[1]) != self.config_id) or (
+                    len(tag) > 2 and tag[2] != self._reload_seq):
+                return                       # 乱序/旧配置重载回执
+            self._reloading_tag = None
+            self._reload_pending = False
+            if isinstance(data, dict):
+                self.apply_loaded(data)
+            else:
+                self._mark_reload_failed("重新载入返回格式异常")
+            return
+        self._on_json(path, data)
+
+    def _on_failed_tagged(self, path: str, tag, message: str) -> None:
+        if (isinstance(tag, tuple) and tag and tag[0] == "config.reload"):
+            if (len(tag) > 1 and str(tag[1]) != self.config_id) or (
+                    len(tag) > 2 and tag[2] != self._reload_seq):
+                return
+            self._mark_reload_failed(str(message))
+            return
+        if path.split("?")[0].endswith(f"/configs/{self.config_id}"):
+            self._mark_reload_failed(str(message))
+
+    def _mark_reload_failed(self, message: str) -> None:
+        self._reloading_tag = None
+        self._reload_pending = False
+        self._reload_failed = True
+        self.hint.setText(f"重新载入失败：{message}（请先成功重新载入再保存）")
+        self.reload_failed.emit(str(message))
+
+    def _on_failed(self, path: str, message: str) -> None:
+        """兼容镜像信号/直接调用：配置重载失败必须留在页面并阻止旧基线保存。"""
+        route = path.split("?")[0]
+        if (route == f"/api/configs/{self.config_id}"
+                or self._reloading_tag is not None):
+            self._mark_reload_failed(str(message))
+
+    def apply_loaded(self, data: dict) -> None:
+        """M-28：消费重载响应后刷新全部字段/控件/原值/脏状态（丢弃未保存编辑）。"""
+        raw = data if isinstance(data, dict) else {}
+        fields = raw.get("setting_dics") if isinstance(raw.get("setting_dics"), dict) else raw
+        self.fields = dict(fields or {})
+        self.username = str(raw.get("username") or self.fields.get("用户名")
+                            or self.config_id)
+        self.config_type = str(raw.get("config_type")
+                               or self.fields.get("配置类型") or self.config_type)
+        self.tasks = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
+        if "load_state" in raw:
+            self.load_state = str(raw.get("load_state") or "ok")
+        if "load_error" in raw:
+            self.load_error = str(raw.get("load_error") or "")
+        self._original = dict(self.fields)
+        self._target_payload = {}
+        self._serials = []
+        if hasattr(self, "title_label"):
+            self.title_label.setText(f"{self.username} · 配置设置")
+        self._password_revealed = False
+        self._reload_failed = False
+        self._reloading_tag = None
+        self._reload_pending = False
+
+        # 逐控件回填（屏蔽信号，避免触发联动写回/误标脏）
+        widgets = [self.emulator_type, self.screen_mode, self.ld_index,
+                   self.mumu_index, self.serial, self.finish_action]
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            try:
+                type_value = int(self.fields.get("模拟器类型") or 0)
+            except (TypeError, ValueError):
+                type_value = 0
+            idx = self.emulator_type.findData(type_value)
+            self.emulator_type.setCurrentIndex(idx if idx >= 0 else 0)
+            mode = int(self.fields.get("截图模式") or 0)
+            idx = self.screen_mode.findData(mode)
+            if idx >= 0:
+                self.screen_mode.setCurrentIndex(idx)
+            for spin, key, low in ((self.ld_index, "雷电实例索引", 0),
+                                   (self.mumu_index, "MuMu实例索引", 0)):
+                try:
+                    spin.setValue(max(low, int(self.fields.get(key) or 0)))
+                except (TypeError, ValueError):
+                    spin.setValue(low)
+            serial = normalize_serial_value(self.fields.get("串口") or "")
+            self.serial.clear()
+            if serial:
+                self.serial.addItem(serial)
+                self.serial.setCurrentText(serial)
+            finish = str(self.fields.get("结束后执行") or "none").strip().lower()
+            idx = self.finish_action.findData(finish)
+            self.finish_action.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+
+        raw_password = str(self.fields.get("二级密码") or "")
+        self._password_masked = raw_password == SENSITIVE_MASK
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setText("" if self._password_masked else raw_password)
+        self.password.setPlaceholderText(
+            "已配置（留空不修改）" if self._password_masked
+            else "六位数字，留空表示没有")
+        self.password_reveal_btn.setText("显示")
+        self.password_reveal_btn.setEnabled(True)
+        self.password_reveal_btn.setVisible(self._password_masked)
+
+        keymap = self.fields.get("键位")
+        count = len(keymap) if isinstance(keymap, list) else 0
+        self.keymap_label.setText(f"已保存 {count} 个键位")
+        self._last_emulator_family = self._emulator_family()
+        self._apply_mode_visibility()
+        self._apply_invalid_state()
+        self.hint.setText("已重新载入最新配置")
+
+    def _apply_invalid_state(self) -> None:
+        invalid = str(self.load_state or "").lower() == "invalid"
+        if invalid:
+            reason = self.load_error or "配置文件损坏"
+            self.invalid_label.setText(f"配置损坏（只读）：{reason}；普通保存已禁用")
+            self.invalid_banner.show()
+            self.reset_invalid_btn.show()
+            self.reset_invalid_btn.setEnabled(True)
+            self._scroll.setEnabled(False)
+            self.save_btn.setEnabled(False)
+            self.hint.setText(f"配置损坏（只读）：{reason}")
+        else:
+            self.invalid_banner.hide()
+            self.reset_invalid_btn.hide()
+            self.reset_invalid_btn.setEnabled(False)
+            self._scroll.setEnabled(True)
+            self.save_btn.setEnabled(True)
+
+    def set_load_state(self, load_state: str, load_error: str = "") -> None:
+        """H-06：刷新 INVALID 只读态（重置成功后清除提示/启用控件）。"""
+        self.load_state = str(load_state or "ok")
+        self.load_error = str(load_error or "")
+        self._apply_invalid_state()
 
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
+        if (route == f"/api/configs/{self.config_id}"
+                and self._reload_pending and isinstance(data, dict)):
+            self._reload_pending = False
+            self._reloading_tag = None
+            self.apply_loaded(data)
+            return
         if route.endswith("/setting/二级密码") and isinstance(data, dict) \
                 and "value" in data:
             # 「显示」按钮的单键响应（含 ?reveal=true 的明文）
@@ -765,6 +974,15 @@ class ConfigSettingsPage(QWidget):
 
     def _on_save(self) -> None:
         if self._http is None:
+            return
+        if str(self.load_state or "").lower() == "invalid":
+            self.hint.setText("配置损坏（只读），请先重置损坏配置")
+            return
+        if self._reloading_tag is not None:
+            self.hint.setText("正在重新载入配置，请稍候再保存")
+            return
+        if self._reload_failed:
+            self.hint.setText("重新载入失败，请先成功重新载入后再保存")
             return
         if self._serial_required() and not normalize_serial_value(self.serial.currentText()):
             self.hint.setText("当前为其他/手动模式：必须填写串口")

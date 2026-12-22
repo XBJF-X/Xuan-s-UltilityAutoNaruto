@@ -55,5 +55,16 @@ class ConfigStore:
         if config_id:
             self.config_detail[config_id] = detail or {}
 
+    def prune(self, valid_ids: set[str]) -> set[str]:
+        """L-12：剔除已不存在配置的卡片/快照/详情/瞬态 UI 状态，返回移除的 id。"""
+        keep = {str(cid) for cid in valid_ids}
+        removed = (set(self.snapshots) | set(self.config_tasks)
+                   | set(self.config_detail) | set(self.ui_states)) - keep
+        for mapping in (self.snapshots, self.config_tasks, self.config_detail,
+                        self.ui_states):
+            for cid in removed:
+                mapping.pop(cid, None)
+        return removed
+
 
 __all__ = ["ConfigStore"]

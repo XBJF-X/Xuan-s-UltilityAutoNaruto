@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QWidget,
 )
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, DynamicThemeMap, SEMANTIC_RGBA, px
 
 PRESET_REORDER_MIME = "application/x-xuan-preset-reorder"
 PRESET_TASK_MIME = "application/x-xuan-preset-task"
@@ -42,13 +42,13 @@ STATUS_TEXT = {
     "skipped": "跳过",
 }
 
-STATUS_COLORS = {
-    "waiting": (COLORS["text_tertiary"], COLORS["surface_alt"]),
-    "running": (COLORS["warning"], COLORS["warning_bg"]),
-    "done": (COLORS["success"], COLORS["success_bg"]),
-    "failed": (COLORS["danger"], COLORS["danger_bg"]),
-    "skipped": (COLORS["text_tertiary"], COLORS["surface_alt"]),
-}
+STATUS_COLORS = DynamicThemeMap({
+    "waiting": ("@text_tertiary", "@surface_alt"),
+    "running": ("@warning", "@warning_bg"),
+    "done": ("@success", "@success_bg"),
+    "failed": ("@danger", "@danger_bg"),
+    "skipped": ("@text_tertiary", "@surface_alt"),
+})
 
 
 class QueueDragHandle(QWidget):
@@ -156,7 +156,7 @@ class QueueDragHandle(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             # 轻量投影：让被拖动的项像浮起来一样，和原位置明显区分
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 34))
+            painter.setBrush(QColor(*SEMANTIC_RGBA["scrim_handle"]))
             painter.drawRoundedRect(
                 QRectF(margin + px(1), margin + px(2),
                        base.width(), base.height()), px(8), px(8))
@@ -342,8 +342,9 @@ class PresetQueueRow(QWidget):
             return None
         menu = QMenu(self)
         menu.setStyleSheet(
-            "QMenu { padding: 2px; } "
-            "QMenu::item { padding: 2px 24px 2px 10px; border-radius: 4px; }")
+            f"QMenu {{ padding: {px(2)}px; }} "
+            f"QMenu::item {{ padding: {px(2)}px {px(24)}px {px(2)}px {px(10)}px; "
+            f"border-radius: {px(4)}px; }}")
         action = menu.addAction("从预设队列移除")
         action.triggered.connect(
             lambda _=False, idx=self.index: self.remove_requested.emit(idx))
@@ -721,7 +722,8 @@ class PresetTaskTree(QTreeWidget):
         # 用 SingleSelection + 透明高亮保持"不显示选中底色"的视觉，同时支持拖入队列。
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         palette = self.palette()
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(0, 0, 0, 0))
+        palette.setColor(QPalette.ColorRole.Highlight,
+                         QColor(*SEMANTIC_RGBA["transparent"]))
         palette.setColor(QPalette.ColorRole.HighlightedText, QColor(COLORS["text"]))
         self.setPalette(palette)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)

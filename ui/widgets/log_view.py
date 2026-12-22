@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources import icons
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import COLORS, DynamicThemeMap, px
 
 TIME_ROLE = Qt.ItemDataRole.UserRole + 1
 LEVEL_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -47,13 +47,13 @@ CLOCK_FORMAT = "%m-%d %H:%M:%S"
 CLOCK_WIDTH_SAMPLE = "00-00 00:00:00"
 TIME_W = px(54)
 
-LEVEL_STYLE = {
-    "DEBUG": (COLORS["text_tertiary"], COLORS["surface_alt"]),
-    "INFO": (COLORS["success"], COLORS["success_bg"]),
-    "WARNING": (COLORS["warning"], COLORS["warning_bg"]),
-    "ERROR": (COLORS["danger"], COLORS["danger_bg"]),
-    "CRITICAL": (COLORS["danger"], COLORS["danger_bg"]),
-}
+LEVEL_STYLE = DynamicThemeMap({
+    "DEBUG": ("@text_tertiary", "@surface_alt"),
+    "INFO": ("@success", "@success_bg"),
+    "WARNING": ("@warning", "@warning_bg"),
+    "ERROR": ("@danger", "@danger_bg"),
+    "CRITICAL": ("@danger", "@danger_bg"),
+})
 LEVEL_ORDER = ["DEBUG", "INFO", "WARNING", "ERROR"]
 
 
@@ -747,3 +747,13 @@ class LogView(QWidget):
             QApplication.clipboard().setText(self.model.plain_text())
         elif chosen is act_clear:
             self.clear()
+
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后按当前颜色重染工具栏图标并重绘列表。"""
+        color = COLORS["text_secondary"]
+        self.clear_btn.setIcon(icons.icon("DeleteOutlined", color, px(15)))
+        if self.collapse_btn is not None:
+            self.collapse_btn.setIcon(
+                icons.icon(self.collapse_icon_name(), color, px(15)))
+        self.view.viewport().update()
+        self.update()

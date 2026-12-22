@@ -18,11 +18,12 @@ import time
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMenu, QMessageBox, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QMenu, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
+from ui.dialogs import confirm as confirm_dialog
 from ui.resources.theme import COLORS, px
 from ui.widgets.common import compact_button, icon_button, set_prop, toolbar_button
 from ui.widgets.controls import NoWheelComboBox, make_dense
@@ -101,6 +102,12 @@ class SceneGraphPage(QWidget):
         self._selected_id = ""
         #: 正在删除的场景 id（删除回执时定位用；选中态可能已被清空）
         self._deleting_scene = ""
+        self._deleting_tag: tuple | None = None
+        self._generation = 0
+        self._graph_seq = 0
+        self._create_seq = 0
+        self._edge_seq = 0
+        self._http_tagged = False
         #: 正在进行的边写操作 (action, source, target)；回执后本地增删
         self._pending_edge: tuple[str, str, str] = ("", "", "")
         self._loading = False
@@ -253,8 +260,7 @@ class SceneGraphPage(QWidget):
         root.addWidget(self.hint)
 
         if self._http is not None:
-            self._http.json_ready.connect(self._on_json)
-            self._http.failed.connect(self._on_failed)
+            self._wire_http_signals(self._http)
         self._sync_nav_controls()
         self._update_detail_panel()
 
@@ -264,8 +270,32 @@ class SceneGraphPage(QWidget):
             return
         self._http = http
         if http is not None:
-            http.json_ready.connect(self._on_json)
-            http.failed.connect(self._on_failed)
+            self._wire_http_signals(http)
+
+    def _wire_http_signals(self, http) -> None:
+        """真实 HttpClient 走带票据通道；旧测试桩只有旧信号时兼容回落。"""
+        self._http_tagged = hasattr(http, "json_tagged")
+        if self._http_tagged:
+            http.json_tagged.connect(self._on_json_tagged)
+            if hasattr(http, "failed_tagged"):
+                http.failed_tagged.connect(self._on_failed_tagged)
+            elif hasattr(http, "failed"):
+                http.failed.connect(
+                    lambda path, msg: self._on_failed_tagged(path, "", msg))
+        else:
+            if hasattr(http, "json_ready"):
+                http.json_ready.connect(self._on_json)
+            if hasattr(http, "failed"):
+                http.failed.connect(self._on_failed)
+
+    def _call_http(self, method: str, path: str, *args, tag=None, **kwargs) -> None:
+        if self._http is None:
+            return
+        fn = getattr(self._http, method)
+        if self._http_tagged:
+            fn(path, *args, tag=tag, **kwargs)
+        else:
+            fn(path, *args, **kwargs)
 
     def refresh(self) -> None:
         """刷新场景图：一个轻量请求拿到场景/边/跳转/底图标记（布局走缓存）。"""
@@ -290,7 +320,9 @@ class SceneGraphPage(QWidget):
         self.hint.setText("正在加载场景数据…")
         self.status_label.setText("加载中…")
         set_prop(self.status_label, "tag", "warning")
-        self._http.get(ROUTE_GRAPH, timeout=15.0)
+        self._graph_seq += 1
+        self._call_http("get", ROUTE_GRAPH, timeout=15.0,
+                        tag=("scene.graph.refresh", self._graph_seq))
 
     # ---------------------------------------------------------------- 数据
     def _apply_graph(self, data: dict) -> None:
@@ -469,18 +501,32 @@ class SceneGraphPage(QWidget):
     def _make_detail_list(self) -> QListWidget:
         widget = QListWidget()
         widget.setFrameShape(QFrame.Shape.NoFrame)
-        widget.setStyleSheet(
-            "QListWidget { background: transparent; border: none; outline: 0; }"
-            "QListWidget::item { padding: 2px 4px; }"
-            f"QListWidget::item:selected {{ background: {COLORS['primary_bg']}; "
-            f"color: {COLORS['text']}; }}"
-            f"QListWidget::item:hover {{ background: {COLORS['surface_alt']}; }}")
+        widget.setStyleSheet(self._detail_list_qss())
         widget.setMinimumHeight(px(68))
         widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         widget.setWordWrap(True)
         widget.setToolTip("点击邻居：焦点视图重定中心；全局/分组视图选中并定位")
         widget.itemClicked.connect(self._on_detail_item_clicked)
         return widget
+
+    @staticmethod
+    def _detail_list_qss() -> str:
+        return (
+            "QListWidget { background: transparent; border: none; outline: 0; }"
+            f"QListWidget::item {{ padding: {px(2)}px {px(4)}px; }}"
+            f"QListWidget::item:selected {{ background: {COLORS['primary_bg']}; "
+            f"color: {COLORS['text']}; }}"
+            f"QListWidget::item:hover {{ background: {COLORS['surface_alt']}; }}")
+
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后重刷详情列表 QSS 并重绘自绘节点/边。"""
+        style = self._detail_list_qss()
+        for widget in (getattr(self, "detail_out_list", None),
+                       getattr(self, "detail_in_list", None)):
+            if widget is not None:
+                widget.setStyleSheet(style)
+        self.canvas.update()
+        self.update()
 
     @staticmethod
     def _add_empty_detail_item(widget: QListWidget) -> None:
@@ -1088,18 +1134,24 @@ class SceneGraphPage(QWidget):
             return
         self.hint.setText("正在创建连接…")
         self._pending_edge = ("connect", source_id, target_id)
-        self._http.post(ROUTE_EDGES, {"source_scene_id": source_id,
-                                      "target_scene_id": target_id})
+        self._edge_seq += 1
+        self._call_http("post", ROUTE_EDGES,
+                        {"source_scene_id": source_id,
+                         "target_scene_id": target_id},
+                        tag=("scene.edge", "connect", source_id, target_id,
+                             self._edge_seq))
 
     def _on_disconnect(self, source_id: str, target_id: str) -> None:
         if not self._require_http():
             return
         self.hint.setText("正在断开连接…")
         self._pending_edge = ("disconnect", source_id, target_id)
-        self._http.delete_body(ROUTE_EDGES, {
+        self._edge_seq += 1
+        self._call_http("delete_body", ROUTE_EDGES, {
             "source_scene_id": source_id,
             "target_scene_id": target_id,
-        })
+        }, tag=("scene.edge", "disconnect", source_id, target_id,
+                self._edge_seq))
 
     def _on_apply_learned_edges(self) -> None:
         """把当前内存学习边写入资源库（人工确认，不自动写）。"""
@@ -1108,46 +1160,134 @@ class SceneGraphPage(QWidget):
         if not self._learned_edges:
             self.hint.setText("当前没有学习边")
             return
-        answer = QMessageBox.question(
-            self, "应用学习边",
-            f"将 {len(self._learned_edges)} 条学习边写入资源库？\n"
-            "学习边来自识别兜底，可能包含误判，请确认后再写入。",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm_dialog.confirm(
+                self, "应用学习边",
+                f"将 {len(self._learned_edges)} 条学习边写入资源库？\n"
+                "学习边来自识别兜底，可能包含误判，请确认后再写入。",
+                confirm_text="写入", destructive=True):
             return
         edges = [{"source": item.get("source"), "target": item.get("target")}
                  for item in self._learned_edges if isinstance(item, dict)]
         self.hint.setText(f"正在写入 {len(edges)} 条学习边…")
-        self._http.post(ROUTE_PENDING_APPLY, {"edges": edges})
+        self._edge_seq += 1
+        self._call_http("post", ROUTE_PENDING_APPLY, {"edges": edges},
+                        tag=("scene.edges.apply", self._edge_seq))
 
     def _on_delete_scene(self, scene_id: str) -> None:
         if not self._require_http():
             return
         name = self._scene_name(scene_id)
-        answer = QMessageBox.question(
-            self, "删除场景",
-            f"确定删除场景「{name}」及其所有元素、连接边吗？\n此操作不可恢复！",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm_dialog.confirm(
+                self, "删除场景",
+                f"确定删除场景「{name}」及其所有元素、连接边吗？\n此操作不可恢复！",
+                confirm_text="删除", destructive=True):
             return
         self.hint.setText(f"正在删除场景「{name}」…")
+        self._generation += 1
         self._deleting_scene = scene_id
-        self._http.delete(f"/api/resource/scenes/{scene_id}")
+        self._deleting_tag = ("scene.delete", scene_id, self._generation)
+        self._call_http("delete", f"/api/resource/scenes/{scene_id}",
+                        tag=self._deleting_tag)
 
     # ---- 新建场景 ----
     def _on_create_scene(self) -> None:
         if not self._require_http():
             return
-        name, ok = QInputDialog.getText(self, "新建场景", "场景名称：")
+        name, ok = confirm_dialog.ask_text(self, "新建场景", "场景名称：")
         name = (name or "").strip()
         if not ok or not name:
             return
         self.hint.setText(f"正在新建场景「{name}」…")
-        self._http.post("/api/resource/scenes", {"name": name})
+        self._create_seq += 1
+        self._call_http("post", "/api/resource/scenes", {"name": name},
+                        tag=("scene.create", self._create_seq))
 
     # ---------------------------------------------------------------- 响应
+    def _remove_deleted_scene(self, scene_id: str) -> None:
+        if scene_id and scene_id in self._nodes:
+            del self._nodes[scene_id]
+            self._edges = [
+                edge for edge in self._edges
+                if str(edge.get("source_scene_id")) != scene_id
+                and str(edge.get("target_scene_id")) != scene_id]
+            if self._selected_id == scene_id:
+                self._selected_id = ""
+            self._focus_history = [sid for sid in self._focus_history
+                                   if sid != scene_id]
+            if self._focus_id == scene_id:
+                self._focus_id = ""
+                self._focus_expanded = None
+            if self._detail_scene_id == scene_id:
+                self._detail_scene_id = ""
+            self._clear_path()
+            self._rebuild_node_edges()
+            self._layout_cache = (self._layout_key(), self._current_positions())
+            self._render(force_layout=False)
+
+    def _on_json_tagged(self, path: str, tag, data) -> None:
+        """M-29：按请求 tag 校验回执，无关成功/失败绝不触碰进行中的删除。"""
+        kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        result = data if isinstance(data, dict) else {}
+        if kind == "scene.delete":
+            if self._deleting_tag != tag or self._deleting_scene != tag[1]:
+                return                       # 过期/非当前删除回执
+            scene_id = str(tag[1])
+            if result.get("ok"):
+                self._deleting_scene = ""
+                self._deleting_tag = None
+                self._remove_deleted_scene(scene_id)
+                self.hint.setText("场景已删除")
+            else:
+                self._deleting_scene = ""
+                self._deleting_tag = None
+                self.hint.setText(
+                    f"删除场景失败：{result.get('detail') or result.get('message') or '未知原因'}")
+            return
+        if kind == "scene.graph.refresh":
+            if len(tag) > 1 and tag[1] != self._graph_seq:
+                return
+            self._loading = False
+            self.refresh_btn.setEnabled(True)
+            self._on_json(path, result)
+            return
+        if kind == "scene.edge":
+            expected = (tag[1], tag[2], tag[3]) if len(tag) >= 4 else None
+            if len(tag) > 4 and tag[4] != self._edge_seq:
+                return
+            if expected is not None and self._pending_edge != expected:
+                return
+            self._on_json(path, result)
+            return
+        if kind in ("scene.create", "scene.edges.apply"):
+            self._on_json(path, result)
+            return
+
+    def _on_failed_tagged(self, path: str, tag, message: str) -> None:
+        kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        if kind == "scene.delete":
+            if self._deleting_tag != tag:
+                return                       # 旧删除失败不得干扰当前
+            self._deleting_scene = ""
+            self._deleting_tag = None
+            self.hint.setText(f"删除场景失败：{message}")
+            return
+        if kind == "scene.graph.refresh":
+            if len(tag) > 1 and tag[1] != self._graph_seq:
+                return
+            self._loading = False
+            self.refresh_btn.setEnabled(True)
+            self.status_label.setText("加载失败")
+            set_prop(self.status_label, "tag", "error")
+            self.hint.setText(f"场景资源图请求失败：{message}")
+            return
+        if kind == "scene.edge":
+            if len(tag) > 4 and tag[4] != self._edge_seq:
+                return
+            self._pending_edge = ("", "", "")
+            self.hint.setText(f"跳转边操作失败：{message}")
+            return
+        self.hint.setText(f"场景资源图请求失败：{message}")
+
     def _require_http(self) -> bool:
         if self._http is None:
             self.hint.setText("演示模式：写操作需要连接后端")
@@ -1193,29 +1333,13 @@ class SceneGraphPage(QWidget):
         # 删除场景回执：本地移除节点与关联边（不再全量刷新）。
         # 必须由 _deleting_scene 明确标记；旧实现用 _selected_id 兜底，会把
         # PUT 改名 / POST 换底图的 {"ok": True} 回执误当删除，导致节点消失。
-        if self._deleting_scene and "/resource/scenes" in route and result.get("ok"):
+        if (self._deleting_scene
+                and route == f"/api/resource/scenes/{self._deleting_scene}"
+                and result.get("ok")):
             scene_id = self._deleting_scene
             self._deleting_scene = ""
-            if scene_id and scene_id in self._nodes:
-                del self._nodes[scene_id]
-                self._edges = [
-                    edge for edge in self._edges
-                    if str(edge.get("source_scene_id")) != scene_id
-                    and str(edge.get("target_scene_id")) != scene_id]
-                if self._selected_id == scene_id:
-                    self._selected_id = ""
-                self._focus_history = [sid for sid in self._focus_history
-                                       if sid != scene_id]
-                if self._focus_id == scene_id:
-                    self._focus_id = ""
-                    self._focus_expanded = None
-                if self._detail_scene_id == scene_id:
-                    self._detail_scene_id = ""
-                self._clear_path()
-                # 其余节点位置不变：直接更新缓存 key，避免重排整图
-                self._rebuild_node_edges()
-                self._layout_cache = (self._layout_key(), self._current_positions())
-                self._render(force_layout=False)
+            self._deleting_tag = None
+            self._remove_deleted_scene(scene_id)
             self.hint.setText("场景已删除")
             return
         # 跳转边写回执：本地增删（不再全量刷新/重排）
@@ -1253,9 +1377,13 @@ class SceneGraphPage(QWidget):
 
     def _on_failed(self, path: str, message: str) -> None:
         route = path.split("?")[0]
-        # 删除失败后必须清掉标记，否则下一次无关的 {"ok": True} 回执
-        # 仍会被误判成删除回执。
-        self._deleting_scene = ""
+        # M-29：只有当前删除请求自身的失败才清掉删除标记；无关失败不得影响在途删除。
+        if (self._deleting_scene
+                and route == f"/api/resource/scenes/{self._deleting_scene}"):
+            self._deleting_scene = ""
+            self._deleting_tag = None
+            self.hint.setText(f"删除场景失败：{message}")
+            return
         if route.endswith("/resource/graph"):
             self._loading = False
             self.refresh_btn.setEnabled(True)

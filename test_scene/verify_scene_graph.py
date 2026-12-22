@@ -994,14 +994,11 @@ class SceneGraphPageTest(unittest.TestCase):
         self.assertIn("已创建", page.hint.text())
 
     def test_delete_scene_removes_node_and_edges_locally(self):
-        from PySide6.QtWidgets import QMessageBox
-
         page, http = self._loaded()
         edge_count = len(page._edges)
         self.assertGreater(edge_count, 0)
         before = len(self._gets(http))
-        with patch("ui.views.scene_graph.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.Yes):
+        with patch("ui.dialogs.confirm.confirm", return_value=True):
             page._on_delete_scene("scene-a")
         http.emit_json("/api/resource/scenes/scene-a", {"ok": True})
         self.assertNotIn("scene-a", page._nodes)

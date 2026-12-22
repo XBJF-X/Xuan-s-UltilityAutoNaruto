@@ -145,9 +145,12 @@ class HttpClient(QObject):
     json_ready = Signal(str, object)   # path, data（兼容旧调用点）
     #: path, tag, data。tag 为调用方自定义的关联键（如 "scene.delete"），
     #: 让页面不必再靠 path 子串猜"这条回执是不是我的"（2026-12 架构审阅 A3）。
-    json_tagged = Signal(str, str, object)
+    json_tagged = Signal(str, object, object)
     bytes_ready = Signal(str, bytes)   # path, 原始字节（缩略图用）
     failed = Signal(str, str)          # path, message
+    #: 带请求票据的原始字节/失败回执（H-11/M-29/L-11：页面按自己的 tag 过滤）
+    bytes_tagged = Signal(str, object, object)
+    failed_tagged = Signal(str, object, str)
 
     def __init__(self, port: int = DEFAULT_PORT, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -158,27 +161,27 @@ class HttpClient(QObject):
     def set_port(self, port: int) -> None:
         self._port = port
 
-    def get(self, path: str, timeout: float = 5.0, tag: str = "") -> None:
+    def get(self, path: str, timeout: float = 5.0, tag: object = "") -> None:
         self._request("GET", path, None, timeout, tag=tag)
 
     def post(self, path: str, payload: dict | None = None, timeout: float = 15.0,
-             tag: str = "") -> None:
+             tag: object = "") -> None:
         self._request("POST", path, payload, timeout, tag=tag)
 
     def put(self, path: str, payload: dict | None = None, timeout: float = 15.0,
-            tag: str = "") -> None:
+             tag: object = "") -> None:
         self._request("PUT", path, payload, timeout, tag=tag)
 
-    def delete(self, path: str, timeout: float = 15.0, tag: str = "") -> None:
+    def delete(self, path: str, timeout: float = 15.0, tag: object = "") -> None:
         self._request("DELETE", path, None, timeout, tag=tag)
 
     def delete_body(self, path: str, payload: dict | None = None,
-                    timeout: float = 15.0, tag: str = "") -> None:
+                    timeout: float = 15.0, tag: object = "") -> None:
         """带请求体的 DELETE（资源库跳转边删除接口把 source/target 放 body）。"""
         self._request("DELETE", path, payload, timeout, tag=tag)
 
     def post_file(self, path: str, file_path: str, *, field: str = "file",
-                  timeout: float = 60.0, tag: str = "") -> None:
+                  timeout: float = 60.0, tag: object = "") -> None:
         """multipart 上传单个文件（资源库换图用），成功后按 JSON 回调。
 
         表情/图片接口（`POST /api/resource/elements/{id}/image`）收的是
@@ -204,10 +207,11 @@ class HttpClient(QObject):
 
         def err(exc):
             self.failed.emit(path, error_text(exc))
+            self.failed_tagged.emit(path, tag, error_text(exc))
 
         self._pool.start(_HttpJob(call, ok, err))
 
-    def get_bytes(self, path: str, timeout: float = 4.0) -> None:
+    def get_bytes(self, path: str, timeout: float = 4.0, tag: object = "") -> None:
         """取原始字节（缩略图 JPEG）：不走 json 解析。"""
         import requests
 
@@ -219,15 +223,19 @@ class HttpClient(QObject):
             return resp.content
 
         def ok(data):
-            self.bytes_ready.emit(path, bytes(data or b""))
+            raw = bytes(data or b"")
+            self.bytes_ready.emit(path, raw)
+            self.bytes_tagged.emit(path, tag, raw)
 
         def err(exc):
-            self.failed.emit(path, error_text(exc))
+            message = error_text(exc)
+            self.failed.emit(path, message)
+            self.failed_tagged.emit(path, tag, message)
 
         self._pool.start(_HttpJob(call, ok, err))
 
     def _request(self, method: str, path: str, payload: dict | None,
-                 timeout: float, tag: str = "") -> None:
+                 timeout: float, tag: object = "") -> None:
         import requests
 
         url = base_url(self._port) + path
@@ -244,7 +252,9 @@ class HttpClient(QObject):
             self.json_tagged.emit(path, tag, data)
 
         def err(exc):
-            self.failed.emit(path, error_text(exc))
+            message = error_text(exc)
+            self.failed.emit(path, message)
+            self.failed_tagged.emit(path, tag, message)
 
         self._pool.start(_HttpJob(call, ok, err))
 

@@ -18,11 +18,12 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QDialog, QFormLayout, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QScrollArea, QStackedWidget,
+    QHeaderView, QLabel, QLineEdit, QScrollArea, QStackedWidget,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ui.api.client import HttpClient
+from ui.dialogs import confirm as confirm_dialog
 from ui.dialogs.element_edit import ELEMENT_TYPES, ElementDialog
 from ui.dialogs.image_view import ImageViewDialog
 from ui.dialogs.match_heatmap import MatchHeatmapDialog
@@ -38,10 +39,10 @@ from ui.widgets.scene_canvas import (
 
 ROUTE_SCENES = "/api/resource/scenes"
 BADGES = {
-    "symbol": ("★标志", "#d03050"),
-    "img": ("IMG", "#2080f0"),
-    "coord": ("坐标", "#4a4a4a"),
-    "ocr": ("OCR", "#e8820c"),
+    "symbol": ("★标志", "danger"),
+    "img": ("IMG", "primary"),
+    "coord": ("坐标", "text_secondary"),
+    "ocr": ("OCR", "warning"),
 }
 TYPE_BADGE_KEY = {ELEMENT_TYPE_IMG: "img",
                   ELEMENT_TYPE_COORDINATE: "coord",
@@ -50,9 +51,13 @@ TYPE_BADGE_KEY = {ELEMENT_TYPE_IMG: "img",
 
 def badge_for(element: dict) -> tuple[str, str]:
     """元素角标文案与颜色（树节点/属性头部共用，语义与旧前端 getBadgeInfo 一致）。"""
+    from ui.resources.theme import COLORS
     if element.get("symbol"):
-        return BADGES["symbol"]
-    return BADGES[TYPE_BADGE_KEY.get(int(element.get("element_type") or 0), "img")]
+        text, token = BADGES["symbol"]
+    else:
+        text, token = BADGES[
+            TYPE_BADGE_KEY.get(int(element.get("element_type") or 0), "img")]
+    return text, COLORS.get(token, COLORS["text_secondary"])
 
 
 class SceneEditorPage(QWidget):
@@ -72,6 +77,17 @@ class SceneEditorPage(QWidget):
         self._pending_image_action = ""       # "view" / "ratio"
         self._pending_scene_lookup = False
         self._pending_heatmap_element = ""
+        #: H-11：选中/场景代次 + 元素图片请求序号/快照（迟到回执不得作用到新选中元素）
+        self._generation = 0
+        self._request_seq = 0
+        self._elements_seq = 0
+        self._base_seq = 0
+        self._heatmap_seq = 0
+        self._pending_image_requests: dict[int, dict] = {}
+        self._image_latest_seq: dict[str, int] = {}
+        self._pending_heatmaps: dict[int, dict] = {}
+        self._legacy_image_request: dict | None = None
+        self._http_tagged = False
         self._scene_failure: dict = {}
         self._heatmap_meta: dict[str, dict] = {}
         self._heatmap_dialogs: list[MatchHeatmapDialog] = []
@@ -182,9 +198,7 @@ class SceneEditorPage(QWidget):
         self.canvas.coordinate_picked.connect(self._on_coordinate_picked)
         self.canvas.mode_changed.connect(self._on_canvas_mode_changed)
         if self._http is not None:
-            self._http.json_ready.connect(self._on_json)
-            self._http.bytes_ready.connect(self._on_bytes)
-            self._http.failed.connect(self._on_failed)
+            self._wire_http_signals(self._http)
         self._show_props("empty")
         dense_form(self)
 
@@ -435,9 +449,46 @@ class SceneEditorPage(QWidget):
             return
         self._http = http
         if http is not None:
-            http.json_ready.connect(self._on_json)
-            http.bytes_ready.connect(self._on_bytes)
-            http.failed.connect(self._on_failed)
+            self._wire_http_signals(http)
+
+    def _wire_http_signals(self, http) -> None:
+        """真实 HttpClient 用 tagged 通道；旧测试桩仅实现旧信号时兼容回落。"""
+        self._http_tagged = (hasattr(http, "json_tagged")
+                             and hasattr(http, "bytes_tagged"))
+        if self._http_tagged:
+            http.json_tagged.connect(self._on_json_tagged)
+            http.bytes_tagged.connect(self._on_bytes_tagged)
+            if hasattr(http, "failed_tagged"):
+                http.failed_tagged.connect(self._on_failed_tagged)
+            elif hasattr(http, "failed"):
+                http.failed.connect(
+                    lambda path, msg: self._on_failed_tagged(path, "", msg))
+        else:
+            if hasattr(http, "json_ready"):
+                http.json_ready.connect(self._on_json)
+            if hasattr(http, "bytes_ready"):
+                http.bytes_ready.connect(self._on_bytes)
+            if hasattr(http, "failed"):
+                http.failed.connect(self._on_failed)
+
+    def _call_http(self, method: str, path: str, *args, tag=None, **kwargs) -> None:
+        if self._http is None:
+            return
+        fn = getattr(self._http, method)
+        if self._http_tagged:
+            fn(path, *args, tag=tag, **kwargs)
+        else:
+            fn(path, *args, **kwargs)
+
+    def _bump_generation(self) -> None:
+        """切换树节点/场景或删除元素：所有旧图片/热力图回执立即失效。"""
+        self._generation += 1
+        self._pending_image_requests.clear()
+        self._image_latest_seq.clear()
+        self._pending_heatmaps.clear()
+        self._legacy_image_request = None
+        self._pending_image_element = ""
+        self._pending_image_action = ""
 
     def open_scene(self, scene_id: str = "", name: str = "") -> None:
         """打开一个场景（演示模式 http=None 时加载内置示例）。"""
@@ -446,6 +497,7 @@ class SceneEditorPage(QWidget):
             return
         self._scene_id = scene_id
         self._scene_name = name
+        self._bump_generation()
         self._pending_scene_lookup = not bool(name)
         self._update_title()
         if not scene_id:
@@ -455,7 +507,9 @@ class SceneEditorPage(QWidget):
         self._load_elements()
         self._load_base_image()
         if self._pending_scene_lookup:
-            self._http.get(ROUTE_SCENES, timeout=15.0)
+            self._request_seq += 1
+            self._call_http("get", ROUTE_SCENES, timeout=15.0,
+                            tag=("scene.lookup", scene_id, self._request_seq))
 
     def _open_demo(self) -> None:
         from ui.views.demo_data import demo_resource_payload
@@ -487,13 +541,19 @@ class SceneEditorPage(QWidget):
 
     def _load_elements(self) -> None:
         self.hint.setText("正在加载元素…")
-        self._http.get(f"{ROUTE_SCENES}/{self._scene_id}/elements", timeout=20.0)
+        self._elements_seq += 1
+        self._call_http(
+            "get", f"{ROUTE_SCENES}/{self._scene_id}/elements", timeout=20.0,
+            tag=("scene.elements", self._scene_id, self._elements_seq))
 
     def _load_base_image(self) -> None:
         if self._http is None or not self._scene_id:
             return
-        self._http.get_bytes(f"{ROUTE_SCENES}/{self._scene_id}/base_image",
-                             timeout=30.0)
+        self._base_seq += 1
+        self._call_http(
+            "get_bytes", f"{ROUTE_SCENES}/{self._scene_id}/base_image",
+            timeout=30.0,
+            tag=("scene.base_image.load", self._scene_id, self._base_seq))
 
     def _update_title(self) -> None:
         self.title.setText(f"场景编辑器：{self._scene_name or '未选择场景'}")
@@ -516,11 +576,14 @@ class SceneEditorPage(QWidget):
         root.setExpanded(True)
         self.tree.blockSignals(False)
         # 保持选中
+        old_selected_id = str((self._element or {}).get("id") or "")
         if self._element:
             target_id = self._element.get("id")
             self._element = next((element for element in self._elements
                                   if element.get("id") == target_id), None)
         if self._element is None:
+            if old_selected_id:
+                self._bump_generation()
             self._element = None
             self._show_props("scene")
         else:
@@ -542,6 +605,19 @@ class SceneEditorPage(QWidget):
         else:
             self.props_stack.setCurrentWidget(self.props_empty)
 
+    def refresh_theme(self) -> None:
+        """H-09：主题切换后刷新元素树角标/属性色（保留当前表单与选中）。"""
+        root = self.tree.topLevelItem(0)
+        if root is not None:
+            for index in range(root.childCount()):
+                item = root.child(index)
+                element = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(element, dict):
+                    item.setForeground(1, QColor(badge_for(element)[1]))
+        if self._element:
+            _name, color = badge_for(self._element)
+            self.element_badge.setStyleSheet(f"color: {color};")
+
     def _scene_name_form_fill(self) -> None:
         self.scene_name_edit.setText(self._scene_name)
         if self._scene_id:
@@ -556,6 +632,7 @@ class SceneEditorPage(QWidget):
         self._cancel_canvas_mode()
         if current.parent() is None:
             # 根节点 = 场景属性
+            self._bump_generation()
             self._element = None
             self.canvas.set_selected_element(None)
             self._show_props("scene")
@@ -563,6 +640,7 @@ class SceneEditorPage(QWidget):
         element = current.data(0, Qt.ItemDataRole.UserRole)
         if not isinstance(element, dict):
             return
+        self._bump_generation()
         self._element = element
         self.canvas.set_selected_element(element)
         self._load_element_form(element)
@@ -635,9 +713,10 @@ class SceneEditorPage(QWidget):
         if checked:
             self.el_name_edit.setText("标志")
 
-    def element_payload(self) -> dict:
+    def element_payload(self, base_element: dict | None = None) -> dict:
         """当前元素属性表单 → 更新/新建请求体。"""
-        base = dict(self._element) if self._element else {}
+        source = base_element if base_element is not None else self._element
+        base = dict(source) if source else {}
         element_type = int(self.el_type_box.currentData())
         return {
             "name": self.el_name_edit.text().strip(),
@@ -741,25 +820,62 @@ class SceneEditorPage(QWidget):
         self._pending_image_element = str(self._element.get("id", ""))
         self._pending_image_action = "ratio"
         self.hint.setText("正在加载元素图片…")
-        self._http.get_bytes(f"/api/resource/elements/{self._pending_image_element}/image",
-                             timeout=15.0)
+        self._request_element_image("ratio")
 
-    def _open_ratio_dialog(self, pixmap) -> None:
+    def _request_element_image(self, action: str) -> bool:
+        if self._http is None or not self._element:
+            return False
+        eid = str(self._element.get("id", ""))
+        if not eid:
+            return False
+        self._request_seq += 1
+        seq = self._request_seq
+        snapshot = dict(self._element)
+        req = {
+            "seq": seq, "element_id": eid, "snapshot": snapshot,
+            "action": str(action), "generation": self._generation,
+            "scene_id": self._scene_id,
+        }
+        self._pending_image_element = eid
+        self._pending_image_action = str(action)
+        self._pending_image_requests[seq] = req
+        self._image_latest_seq[eid] = seq
+        self._legacy_image_request = req
+        tag = ("scene.element.image", eid, seq, str(action),
+               self._generation)
+        self._call_http(
+            "get_bytes", f"/api/resource/elements/{eid}/image", timeout=15.0,
+            tag=tag)
+        return True
+
+    def _open_ratio_dialog(self, pixmap, request: dict | None = None) -> None:
         from ui.dialogs.ratio_dialog import RatioDialog
 
-        current = (float(self._element.get("ratio_x") or 0.5),
-                   float(self._element.get("ratio_y") or 0.5))
+        snapshot = dict(request["snapshot"]) if request else dict(self._element or {})
+        eid = str(snapshot.get("id") or "")
+        current = (float(snapshot.get("ratio_x") or 0.5),
+                   float(snapshot.get("ratio_y") or 0.5))
         dialog = RatioDialog(pixmap, current, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        if request is not None:
+            if self._generation != request.get("generation"):
+                return                       # 对话框期间选中/场景已变：不写错元素
+            current_element = self._element or {}
+            if str(current_element.get("id") or "") != eid:
+                return
+        if not eid:
+            return
         ratio_x, ratio_y = dialog.ratio()
-        self._element = dict(self._element)
-        self._element.update({"ratio_x": ratio_x, "ratio_y": ratio_y})
-        self._replace_element_in_list(self._element)
+        updated = dict(snapshot)
+        updated.update({"ratio_x": ratio_x, "ratio_y": ratio_y})
+        self._replace_element_in_list(updated)
+        if self._element is not None and str(self._element.get("id")) == eid:
+            self._element = dict(updated)
         self.ratio_label.setText(f"({ratio_x:.2f}, {ratio_y:.2f})")
         self.canvas.set_selected_element(self._element)
         self.hint.setText(f"Ratio 已更新为 ({ratio_x:.2f}, {ratio_y:.2f})，正在保存…")
-        self._on_save_element()
+        self._on_save_element(updated)
 
     # ---------------------------------------------------------------- 场景操作
     def _require_http(self) -> bool:
@@ -779,7 +895,9 @@ class SceneEditorPage(QWidget):
             self.hint.setText("未指定场景")
             return
         self.hint.setText("正在保存场景名…")
-        self._http.put(f"{ROUTE_SCENES}/{self._scene_id}", {"name": name})
+        self._request_seq += 1
+        self._call_http("put", f"{ROUTE_SCENES}/{self._scene_id}", {"name": name},
+                        tag=("scene.save", self._scene_id, self._request_seq))
 
     def _on_scene_match(self) -> None:
         if not self._require_http():
@@ -790,7 +908,9 @@ class SceneEditorPage(QWidget):
         self.scene_match_btn.setEnabled(False)
         self.scene_match_result.setText("正在识别当前场景…")
         self.hint.setText("正在识别当前场景…")
-        self._http.post(f"{ROUTE_SCENES}/{self._scene_id}/match")
+        self._request_seq += 1
+        self._call_http("post", f"{ROUTE_SCENES}/{self._scene_id}/match",
+                        tag=("scene.match", self._scene_id, self._request_seq))
 
     def _on_pick_base_image(self) -> None:
         if not self._require_http():
@@ -809,8 +929,11 @@ class SceneEditorPage(QWidget):
             self.hint.setText("未指定场景")
             return
         self.hint.setText("正在上传场景底图…")
-        self._http.post_file(f"{ROUTE_SCENES}/{self._scene_id}/base_image", path,
-                             tag="scene.base_image")
+        self._base_seq += 1
+        self._call_http("post_file",
+                        f"{ROUTE_SCENES}/{self._scene_id}/base_image", path,
+                        tag=("scene.base_image.upload", self._scene_id,
+                             self._base_seq))
 
     # ---------------------------------------------------------------- 元素操作
     def _on_add_element(self) -> None:
@@ -827,20 +950,35 @@ class SceneEditorPage(QWidget):
         payload = dialog.payload()
         payload["scene_id"] = self._scene_id
         self.hint.setText(f"正在新建元素「{payload['name']}」…")
-        self._http.post("/api/resource/elements", payload)
+        self._request_seq += 1
+        self._call_http("post", "/api/resource/elements", payload,
+                        tag=("scene.element.add", "", self._scene_id,
+                             self._generation, self._request_seq))
 
-    def _on_save_element(self) -> None:
+    def _on_save_element(self, element_snapshot: dict | None = None) -> None:
         if not self._require_http():
             return
-        if not self._element:
+        snapshot = dict(element_snapshot) if element_snapshot is not None else (
+            dict(self._element) if self._element else None)
+        if not snapshot:
             self.hint.setText("请先选择元素")
             return
-        payload = self.element_payload()
+        eid = str(snapshot.get("id") or "")
+        if not eid:
+            self.hint.setText("元素缺少 id，无法保存")
+            return
+        payload = self.element_payload(snapshot)
         if not payload["name"]:
             self.hint.setText("元素名称不能为空")
             return
         self.hint.setText("正在保存元素修改…")
-        self._http.put(f"/api/resource/elements/{self._element.get('id')}", payload)
+        self._request_seq += 1
+        tag = ("scene.element.save", eid, self._scene_id, self._generation,
+               self._request_seq)
+        if element_snapshot is not None:
+            tag = ("scene.element.ratio_save", eid, self._scene_id,
+                   self._generation, self._request_seq)
+        self._call_http("put", f"/api/resource/elements/{eid}", payload, tag=tag)
 
     def _on_delete_element(self) -> None:
         if not self._require_http():
@@ -848,15 +986,18 @@ class SceneEditorPage(QWidget):
         if not self._element:
             self.hint.setText("请先选择元素")
             return
-        answer = QMessageBox.question(
-            self, "删除元素",
-            f"确定删除元素「{self._element.get('name', '')}」？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm_dialog.confirm(
+                self, "删除元素",
+                f"确定删除元素「{self._element.get('name', '')}」？",
+                confirm_text="删除", destructive=True):
             return
+        eid = str(self._element.get("id") or "")
+        self._bump_generation()
         self.hint.setText("正在删除元素…")
-        self._http.delete(f"/api/resource/elements/{self._element.get('id')}")
+        self._request_seq += 1
+        self._call_http("delete", f"/api/resource/elements/{eid}",
+                        tag=("scene.element.delete", eid, self._scene_id,
+                             self._generation, self._request_seq))
 
     def _on_view_image(self) -> None:
         if not self._require_http():
@@ -864,11 +1005,8 @@ class SceneEditorPage(QWidget):
         if not self._element:
             self.hint.setText("请先选择元素")
             return
-        self._pending_image_element = str(self._element.get("id", ""))
-        self._pending_image_action = "view"
         self.hint.setText("正在加载元素图片…")
-        self._http.get_bytes(f"/api/resource/elements/{self._pending_image_element}/image",
-                             timeout=15.0)
+        self._request_element_image("view")
 
     def _on_pick_image(self) -> None:
         if not self._require_http():
@@ -886,8 +1024,12 @@ class SceneEditorPage(QWidget):
         if not path:
             return
         self.hint.setText("正在上传元素图片…")
-        self._http.post_file(f"/api/resource/elements/{self._element.get('id')}/image",
-                             path)
+        self._request_seq += 1
+        self._call_http("post_file",
+                        f"/api/resource/elements/{self._element.get('id')}/image",
+                        path,
+                        tag=("scene.element.upload", str(self._element.get("id")),
+                             self._scene_id, self._generation, self._request_seq))
 
     def _on_element_match(self) -> None:
         if not self._require_http():
@@ -898,7 +1040,11 @@ class SceneEditorPage(QWidget):
         self.match_btn.setEnabled(False)
         self.element_match_result.setText("正在执行匹配…")
         self.hint.setText("正在执行匹配…")
-        self._http.post(f"/api/resource/elements/{self._element.get('id')}/match")
+        eid = str(self._element.get("id"))
+        self._request_seq += 1
+        self._call_http("post", f"/api/resource/elements/{eid}/match",
+                        tag=("scene.element.match", eid, self._scene_id,
+                             self._generation, self._request_seq))
 
     def _on_element_ocr(self) -> None:
         if not self._require_http():
@@ -909,9 +1055,234 @@ class SceneEditorPage(QWidget):
         self.ocr_btn.setEnabled(False)
         self.element_match_result.setText("正在执行 OCR 识别…")
         self.hint.setText("正在执行 OCR 识别…")
-        self._http.post(f"/api/resource/elements/{self._element.get('id')}/ocr")
+        eid = str(self._element.get("id"))
+        self._request_seq += 1
+        self._call_http("post", f"/api/resource/elements/{eid}/ocr",
+                        tag=("scene.element.ocr", eid, self._scene_id,
+                             self._generation, self._request_seq))
 
     # ---------------------------------------------------------------- 响应
+    def _validate_image_request(self, tag) -> dict | None:
+        if not (isinstance(tag, tuple) and len(tag) >= 5
+                and tag[0] == "scene.element.image"):
+            return None
+        _kind, eid, seq, action, gen = tag[:5]
+        req = self._pending_image_requests.pop(seq, None)
+        if req is not None and self._legacy_image_request is req:
+            self._legacy_image_request = None
+        if req is None:
+            return None
+        if self._image_latest_seq.get(str(eid)) != seq:
+            return None
+        if (req.get("element_id") != eid or req.get("action") != action
+                or req.get("generation") != gen
+                or self._generation != gen or self._scene_id != req.get("scene_id")):
+            return None
+        current = self._element or {}
+        if str(current.get("id") or "") != str(eid):
+            return None
+        if not any(str(el.get("id") or "") == str(eid) for el in self._elements):
+            return None
+        return req
+
+    def _deliver_element_image(self, req: dict, pixmap: QPixmap) -> None:
+        snapshot = dict(req.get("snapshot") or {})
+        action = str(req.get("action") or "view")
+        eid = str(req.get("element_id") or snapshot.get("id") or "")
+        if action == "ratio":
+            if pixmap.isNull():
+                self.hint.setText("元素图片不存在，无法设置 Ratio")
+                return
+            self._open_ratio_dialog(pixmap, request=req)
+            return
+        name = str(snapshot.get("name") or "")
+        dialog = ImageViewDialog(f"元素图片 · {name}", pixmap, self)
+        dialog.exec()
+        if eid and str((self._element or {}).get("id") or "") == eid:
+            self.hint.setText(f"已查看元素图片：{name}")
+
+    def _apply_base_image_bytes(self, pixmap: QPixmap) -> None:
+        if pixmap.isNull():
+            self.canvas.set_base_image(None)
+            self.base_tag.setText("无底图(白色占位)")
+            set_prop(self.base_tag, "tag", "warning")
+            self.hint.setText("该场景没有可用底图")
+        else:
+            self.canvas.set_base_image(pixmap)
+            width, height = pixmap.width(), pixmap.height()
+            self.base_tag.setText(f"底图 {width}×{height}")
+            set_prop(self.base_tag, "tag", "success")
+
+    def _on_bytes_tagged(self, path: str, tag, data: bytes) -> None:
+        kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        if kind == "scene.element.image":
+            req = self._validate_image_request(tag)
+            if req is None:
+                return                       # 迟到/非当前选中/已切换场景：静默丢弃
+            pixmap = QPixmap()
+            if data:
+                pixmap.loadFromData(bytes(data))
+            self._pending_image_element = ""
+            self._pending_image_action = ""
+            self._deliver_element_image(req, pixmap)
+            return
+        if kind == "scene.base_image.load":
+            scene_id = str(tag[1]) if len(tag) > 1 else ""
+            seq = tag[2] if len(tag) > 2 else 0
+            if scene_id != self._scene_id or seq != self._base_seq:
+                return
+            pixmap = QPixmap()
+            if data:
+                pixmap.loadFromData(bytes(data))
+            self._apply_base_image_bytes(pixmap)
+            return
+        if kind == "scene.heatmap":
+            scene_id = str(tag[1]) if len(tag) > 1 else ""
+            eid = str(tag[2]) if len(tag) > 2 else ""
+            seq = tag[3] if len(tag) > 3 else 0
+            gen = tag[4] if len(tag) > 4 else -1
+            req = self._pending_heatmaps.pop(seq, None)
+            if (req is None or scene_id != self._scene_id
+                    or scene_id != req.get("scene_id") or eid != req.get("element_id")
+                    or gen != self._generation or gen != req.get("generation")):
+                return
+            pixmap = QPixmap()
+            if data:
+                pixmap.loadFromData(bytes(data))
+            self._open_heatmap_dialog(eid, pixmap)
+            return
+        self._on_bytes(path, data)
+
+    def _on_json_tagged(self, path: str, tag, data) -> None:
+        kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        result = data if isinstance(data, dict) else {}
+        if kind == "scene.elements":
+            if (len(tag) < 3 or tag[1] != self._scene_id
+                    or tag[2] != self._elements_seq):
+                return                       # 旧场景/旧列表回执
+            self._apply_elements(result.get("elements"))
+            return
+        if kind == "scene.base_image.upload":
+            if len(tag) < 3 or tag[1] != self._scene_id or tag[2] != self._base_seq:
+                return
+            if result.get("ok"):
+                self.hint.setText("底图已更新，正在重新加载…")
+                self._load_base_image()
+            else:
+                self.hint.setText(f"底图上传失败：{result.get('detail') or result}")
+            return
+        if kind == "scene.lookup":
+            if len(tag) < 2 or tag[1] != self._scene_id:
+                return
+            if isinstance(result.get("scenes"), list):
+                for scene in result.get("scenes") or []:
+                    if str(scene.get("id")) == self._scene_id:
+                        self._scene_name = str(scene.get("name", ""))
+                        break
+                self._update_title()
+                self._apply_elements(self._elements)
+            return
+        if kind == "scene.save":
+            if len(tag) < 2 or tag[1] != self._scene_id:
+                return
+            if result.get("ok"):
+                self._scene_name = self.scene_name_edit.text().strip()
+                self._update_title()
+                self._apply_elements(self._elements)
+                self.hint.setText("场景已保存")
+            else:
+                self.hint.setText(f"场景操作失败：{result.get('detail') or result}")
+            return
+        if kind == "scene.match":
+            if len(tag) < 3 or tag[1] != self._scene_id or tag[2] != self._request_seq:
+                self.scene_match_btn.setEnabled(True)
+                return
+            self._show_scene_result(result)
+            return
+        if kind in ("scene.element.match", "scene.element.ocr"):
+            eid = str(tag[1]) if len(tag) > 1 else ""
+            scene_id = str(tag[2]) if len(tag) > 2 else ""
+            gen = tag[3] if len(tag) > 3 else -1
+            if (scene_id != self._scene_id or gen != self._generation
+                    or eid != str((self._element or {}).get("id") or "")):
+                self.match_btn.setEnabled(True)
+                self.ocr_btn.setEnabled(True)
+                return
+            title = "元素 OCR 识别" if kind.endswith("ocr") else "元素匹配"
+            self._show_result(title, result)
+            return
+        if kind in ("scene.element.add", "scene.element.delete",
+                    "scene.element.save", "scene.element.ratio_save",
+                    "scene.element.upload"):
+            if len(tag) < 3 or tag[2] != self._scene_id:
+                return
+            if result.get("ok") or "element" in result:
+                if kind == "scene.element.upload":
+                    self.hint.setText("元素图片已更新，正在刷新…")
+                elif kind == "scene.element.delete":
+                    self.hint.setText("元素已删除，正在刷新…")
+                else:
+                    self.hint.setText("元素已保存，正在刷新…")
+                self._load_elements()
+            else:
+                self.hint.setText(f"元素操作失败：{result.get('detail') or result}")
+            return
+        self._on_json(path, result)
+
+    def _on_failed_tagged(self, path: str, tag, message: str) -> None:
+        kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        if kind == "scene.element.image":
+            req = self._validate_image_request(tag)
+            if req is None:
+                return
+            self._pending_image_element = ""
+            self._pending_image_action = ""
+            self.hint.setText(f"元素图片加载失败：{message}")
+            return
+        if kind == "scene.base_image.load":
+            if len(tag) > 2 and (tag[1] != self._scene_id or tag[2] != self._base_seq):
+                return
+            self.canvas.set_base_image(None)
+            self.base_tag.setText("无底图(白色占位)")
+            set_prop(self.base_tag, "tag", "warning")
+            self.hint.setText(f"场景编辑器请求失败：{message}")
+            return
+        if kind == "scene.base_image.upload":
+            if len(tag) > 2 and (tag[1] != self._scene_id or tag[2] != self._base_seq):
+                return
+            self.hint.setText(f"底图上传失败：{message}")
+            return
+        if kind == "scene.heatmap":
+            seq = tag[3] if len(tag) > 3 else 0
+            gen = tag[4] if len(tag) > 4 else -1
+            req = self._pending_heatmaps.pop(seq, None)
+            if (req is None or (len(tag) > 1 and tag[1] != self._scene_id)
+                    or gen != self._generation):
+                return
+            self.hint.setText(f"热力图加载失败：{message}")
+            return
+        if kind in ("scene.match",):
+            self.scene_match_btn.setEnabled(True)
+            if len(tag) < 2 or tag[1] != self._scene_id:
+                return
+            self.scene_match_state.setText("识别失败")
+            set_prop(self.scene_match_state, "tag", "error")
+            self.scene_match_state.setVisible(True)
+            self.hint.setText(f"场景编辑器请求失败：{message}")
+            return
+        if kind in ("scene.element.match", "scene.element.ocr"):
+            self.match_btn.setEnabled(True)
+            self.ocr_btn.setEnabled(True)
+            eid = str(tag[1]) if len(tag) > 1 else ""
+            gen = tag[3] if len(tag) > 3 else -1
+            if gen != self._generation or eid != str((self._element or {}).get("id") or ""):
+                return
+            label = self.element_match_result
+            label.setText(f"执行失败：{message}")
+            self.hint.setText(f"场景编辑器请求失败：{message}")
+            return
+        self._on_failed(path, message)
+
     def _on_json(self, path: str, data) -> None:
         route = path.split("?")[0]
         result = data if isinstance(data, dict) else {}
@@ -998,17 +1369,21 @@ class SceneEditorPage(QWidget):
                 set_prop(self.base_tag, "tag", "success")
             return
         if "/elements/" in route and route.endswith("/image"):
-            action = self._pending_image_action
-            element_name = self._element.get("name", "") if self._element else ""
-            self._pending_image_action = ""
-            if action == "ratio":
-                if pixmap.isNull():
-                    self.hint.setText("元素图片不存在，无法设置 Ratio")
-                    return
-                self._open_ratio_dialog(pixmap)
+            eid = route.split("/elements/", 1)[-1].split("/image", 1)[0]
+            req = self._legacy_image_request
+            self._legacy_image_request = None
+            if req is None:
+                return                       # 未匹配到请求快照（或已在切换时失效）
+            if req.get("element_id") != eid or req.get("generation") != self._generation:
                 return
-            dialog = ImageViewDialog(f"元素图片 · {element_name}", pixmap, self)
-            dialog.exec()
+            current = self._element or {}
+            if str(current.get("id") or "") != eid:
+                return
+            if not any(str(el.get("id") or "") == eid for el in self._elements):
+                return
+            self._pending_image_element = ""
+            self._pending_image_action = ""
+            self._deliver_element_image(req, pixmap)
             return
 
     def _on_failed(self, path: str, message: str) -> None:
@@ -1135,8 +1510,18 @@ class SceneEditorPage(QWidget):
             return
         self._pending_heatmap_element = element_id
         self.hint.setText("正在加载模板匹配热力图…")
-        self._http.get_bytes(
-            f"{ROUTE_SCENES}/{self._scene_id}/match-heatmap/{element_id}", timeout=20.0)
+        self._heatmap_seq += 1
+        seq = self._heatmap_seq
+        self._pending_heatmaps[seq] = {
+            "element_id": element_id, "scene_id": self._scene_id,
+            "generation": self._generation, "seq": seq,
+        }
+        self._call_http(
+            "get_bytes",
+            f"{ROUTE_SCENES}/{self._scene_id}/match-heatmap/{element_id}",
+            timeout=20.0,
+            tag=("scene.heatmap", self._scene_id, element_id, seq,
+                 self._generation))
 
     def _open_heatmap_dialog(self, element_id: str, pixmap: QPixmap) -> None:
         info = dict(self._heatmap_meta.get(element_id) or {})

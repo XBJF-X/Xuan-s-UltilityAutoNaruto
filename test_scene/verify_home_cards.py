@@ -335,8 +335,6 @@ class CardSelectionTest(unittest.TestCase):
         self.assertEqual([(cid, "copy", True) for cid in ids], calls)
 
     def test_batch_delete_confirms_once_and_deletes_all(self):
-        from PySide6.QtWidgets import QMessageBox
-
         ids = [c.id for c in self.view.model().cards()[:2]]
         deleted = []
 
@@ -345,8 +343,8 @@ class CardSelectionTest(unittest.TestCase):
                 deleted.append(path)
 
         self.window._http = _FakeHttp()
-        with patch("ui.app.QMessageBox.question",
-                   return_value=QMessageBox.StandardButton.Yes) as question, \
+        with patch("ui.dialogs.confirm.confirm",
+                   return_value=True) as question, \
                 patch("ui.app.QTimer.singleShot"):
             self.window._on_card_action(ids, "delete")
         self.assertEqual(question.call_count, 1, "批量删除只能确认一次")
@@ -458,7 +456,8 @@ class PersistedAlertUiTest(unittest.TestCase):
         }
         window._apply_alerts("Config_1", [historical])
         card = next(c for c in window._all_cards if c.id == "Config_1")
-        self.assertEqual(card.failed_count, 1, "历史条幅应展示在卡片失败角标")
+        self.assertEqual(card.failed_count, 0,
+                         "历史条幅 active=False 只展示横幅，不计入活跃失败角标")
         window._apply_snapshot({
             "config_id": "Config_1", "status": "running", "running": True,
             "tasks": [{"name": "天地战场", "activated": True, "status": 2,
@@ -467,7 +466,7 @@ class PersistedAlertUiTest(unittest.TestCase):
         })
         self.assertEqual(card.progress, "1/1",
                          "历史条幅 active=False 不应把可运行任务算作已关闭")
-        self.assertEqual(card.failed_count, 1)
+        self.assertEqual(card.failed_count, 0)
 
 
 if __name__ == "__main__":

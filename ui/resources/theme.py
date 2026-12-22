@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from PySide6.QtGui import QFont
@@ -103,8 +104,82 @@ DARK_COLORS = {
 
 PALETTES = {"light": LIGHT_COLORS, "dark": DARK_COLORS}
 
+#: 固定语义色登记表（H-09/L-03）：仅用于画布节点/连线/业务分类/
+#: 视频黑边等图形语义，不得用作普通文本或页面/卡片背景对比。
+SEMANTIC_COLORS = {
+    "graph_node_normal": "#4682B4",
+    "graph_node_drag": "#39C5BB",
+    "graph_node_highlight": "#f0a020",
+    "graph_node_path": "#ff6d00",
+    "graph_node_selected_text": "#2080f0",
+    "graph_node_no_base_text": "#f5c518",
+    "graph_node_text": "#ffffff",
+    "graph_edge_nav": "#2e7d32",
+    "graph_edge_jump": "#696969",
+    "graph_edge_learned": "#2080f0",
+    "graph_edge_selected": "#f5c518",
+    "category_main": "#50688a",
+    "category_duel": "#9a4938",
+    "category_org": "#7a568f",
+    "category_adv": "#3c7a5a",
+    "category_task": "#47729a",
+    "category_welfare": "#9a6b2f",
+    "category_recruit": "#5e6f9e",
+    "category_intel": "#3f7f8a",
+    "category_guide": "#7a5a3c",
+    "category_other": "#6a6a72",
+    "cluster_mutual": "#5b6abf",
+    "cluster_default": "#60708a",
+    "video_letterbox": "#101418",
+}
+
+#: 固定透明度叠加层语义色（仅图形遮罩/提示底，不用于正文对比）
+SEMANTIC_RGBA = {
+    "scrim_cover": (0, 0, 0, 96),
+    "scrim_heavy": (0, 0, 0, 120),
+    "scrim_handle": (0, 0, 0, 34),
+    "transparent": (0, 0, 0, 0),
+    "roi_overlay": (255, 77, 79, 20),
+}
+
 #: 当前生效颜色（可变 dict：切主题时**原地更新**，自绘控件的 ``COLORS[...]`` 立即生效）
 COLORS = dict(LIGHT_COLORS)
+
+
+class DynamicThemeMap(Mapping):
+    """按当前 ``COLORS`` 实时解析的只读样式表（H-09/L-03）。
+
+    表里以 ``@token`` 开头的值在访问时从 ``COLORS`` 取色，普通字符串保持字面量
+    （如状态文案）。禁止在模块导入期捕获 hex，切换主题后无需重建对象。
+    """
+
+    def __init__(self, table: dict[str, tuple]) -> None:
+        self._table = {str(k): tuple(v) for k, v in table.items()}
+        self._key: tuple | None = None
+        self._resolved: dict[str, tuple] = {}
+
+    def _sync(self) -> None:
+        key = tuple(COLORS.items())
+        if key == self._key:
+            return
+        self._key = key
+        resolved: dict[str, tuple] = {}
+        for name, values in self._table.items():
+            resolved[name] = tuple(
+                COLORS[value[1:]] if isinstance(value, str)
+                and value.startswith("@") and value[1:] in COLORS else value
+                for value in values)
+        self._resolved = resolved
+
+    def __getitem__(self, key: str):
+        self._sync()
+        return self._resolved[key]
+
+    def __iter__(self):
+        return iter(self._table)
+
+    def __len__(self) -> int:
+        return len(self._table)
 
 
 def set_palette(name: str) -> str:

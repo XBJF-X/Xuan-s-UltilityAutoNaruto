@@ -48,6 +48,9 @@ class CardModel(QAbstractListModel):
             return card.name
         if role == Qt.ItemDataRole.ToolTipRole:
             text = f"{card.name}（{card.id}）"
+            if getattr(card, "is_invalid", False):
+                text += f" · 配置损坏（只读）：{card.load_error or '配置文件损坏'}"
+                return text
             if card.failed_count > 0 or card.failed_label:
                 label = card.failed_label or "任务失败"
                 text += f" · 失败：{label}"
@@ -377,6 +380,7 @@ class CardView(QListView):
         menu = QMenu(self)
         menu.addSection(f"已选 {len(ids)} 张")
         items = PRESET_ACTIONS if card.kind == "preset" else ACCOUNT_ACTIONS
+        invalid_selected = [c for c in cards if getattr(c, "is_invalid", False)]
         for key, text, icon_name in items:
             if key is None:
                 menu.addSeparator()
@@ -389,9 +393,13 @@ class CardView(QListView):
                 if mode == "pause" and key == "start":
                     continue
             action = menu.addAction(
-                icons.icon(icon_name or "", COLORS["text_secondary"], 16), text)
+                icons.icon(icon_name or "", COLORS["text_secondary"], px(16)), text)
             action.triggered.connect(
                 lambda _=False, k=key: self.card_action.emit(ids, k))
+            if invalid_selected and key not in ("delete", "open_log"):
+                action.setEnabled(False)
+                action.setToolTip("配置损坏（只读）：请先「重置损坏配置」")
+                continue
             if key in ("start", "pause") and self._start_pause_mode(cards) == "mixed":
                 action.setEnabled(False)
                 action.setToolTip("所选配置状态不一致，请单独操作")
@@ -411,6 +419,13 @@ class CardView(QListView):
                 action.setEnabled(False)
                 if reason:
                     action.setToolTip(reason)
+        if invalid_selected and len(invalid_selected) == len(cards):
+            menu.addSeparator()
+            reset = menu.addAction(
+                icons.icon("RestartAltOutlined", COLORS["danger"], px(16)),
+                "重置损坏配置")
+            reset.triggered.connect(
+                lambda _=False: self.card_action.emit(ids, "reset_corrupt"))
         return menu
 
     def _show_menu(self, pos) -> None:
@@ -440,6 +455,11 @@ def cards_from_configs(configs: list[dict]) -> list[CardData]:
             cfg_id, str(cfg.get("username") or cfg_id), kind,
             task_count=count if kind == "preset" else 0,
             progress=(f"共 {count} 个任务" if kind == "preset" else ""),
+            load_state=str(cfg.get("load_state") or "ok"),
+            load_error=str(cfg.get("load_error") or ""),
         )
+        if card.is_invalid:
+            card.state = "error"
+            card.failed_label = "配置损坏（只读）"
         cards.append(card)
     return cards

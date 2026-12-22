@@ -32,7 +32,7 @@ os.environ.setdefault("XUAN_TEST_ISOLATION", "1")
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
-    from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+    from PySide6.QtWidgets import QApplication, QLabel
     _HAS_QT = True
 except Exception:  # pragma: no cover
     _HAS_QT = False
@@ -732,8 +732,8 @@ class PresetCardsAndAppTest(unittest.TestCase):
         preset = next(c for c in window._all_cards if c.kind == "preset")
         try:
             window._ui_set(preset.id, "pending_run_action", "start")
-            with mock.patch.object(QMessageBox, "question",
-                                   return_value=QMessageBox.StandardButton.Yes) as ask:
+            with mock.patch("ui.dialogs.confirm.confirm",
+                            return_value=True) as ask:
                 window._apply_runtime_state(
                     preset.id, {"emulator": False, "game": False})
             self.assertTrue(ask.called)
@@ -744,8 +744,8 @@ class PresetCardsAndAppTest(unittest.TestCase):
             calls.clear()
             launched.clear()
             window._ui_set(preset.id, "pending_run_action", "start")
-            with mock.patch.object(QMessageBox, "question",
-                                   return_value=QMessageBox.StandardButton.No):
+            with mock.patch("ui.dialogs.confirm.confirm",
+                            return_value=False):
                 window._apply_runtime_state(
                     preset.id, {"emulator": False, "game": False})
             self.assertEqual(calls, [])

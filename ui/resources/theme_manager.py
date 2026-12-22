@@ -182,8 +182,12 @@ def apply(resolved: str | None = None) -> str:
         app.setPalette(_build_palette())
         for widget in app.allWidgets():
             try:
+                refresh = getattr(widget, "refresh_theme", None)
+                if callable(refresh):
+                    refresh()
                 widget.update()
-            except RuntimeError:
+            except (RuntimeError, AttributeError, TypeError) as e:
+                logger.debug("主题刷新控件跳过（已销毁/不支持）: %s", e)
                 continue
     if name != _last_applied:
         _last_applied = name

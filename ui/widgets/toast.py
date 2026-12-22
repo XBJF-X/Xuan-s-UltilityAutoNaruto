@@ -20,14 +20,14 @@ from PySide6.QtCore import QRectF, QTimer, Qt
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QWidget
 
-from ui.resources.theme import COLORS, px
+from ui.resources.theme import DynamicThemeMap, px
 
 #: 级别 → (文字色, 背景色, 边框色)
-LEVEL_STYLE = {
-    "success": (COLORS["success"], COLORS["success_bg"], COLORS["success"]),
-    "error": (COLORS["danger"], COLORS["danger_bg"], COLORS["danger"]),
-    "info": (COLORS["primary"], COLORS["primary_bg"], COLORS["primary"]),
-}
+LEVEL_STYLE = DynamicThemeMap({
+    "success": ("@success", "@success_bg", "@success"),
+    "error": ("@danger", "@danger_bg", "@danger"),
+    "info": ("@primary", "@primary_bg", "@primary"),
+})
 MAX_TOASTS = 3
 MAX_LINES = 6
 
@@ -49,7 +49,8 @@ class Toast(QWidget):
 
     def __init__(self, text: str, level: str, parent: QWidget) -> None:
         super().__init__(parent)
-        fg, bg, border = LEVEL_STYLE.get(level, LEVEL_STYLE["info"])
+        self._level = str(level or "info")
+        fg, bg, border = self._colors()
         self._fg, self._bg, self._border = fg, bg, border
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.text = _clamp_text(text)
@@ -72,7 +73,17 @@ class Toast(QWidget):
         self.setFixedSize(label_w + self.PAD_H * 2, text_h + self.PAD_V * 2)
         self.label.setGeometry(self.PAD_H, self.PAD_V, label_w, text_h)
 
+    def _colors(self) -> tuple[str, str, str]:
+        return LEVEL_STYLE.get(self._level, LEVEL_STYLE["info"])
+
+    def refresh_theme(self) -> None:
+        self._fg, self._bg, self._border = self._colors()
+        self.label.setStyleSheet(
+            f"QLabel {{ color: {self._fg}; background: transparent; }}")
+        self.update()
+
     def paintEvent(self, _event) -> None:  # noqa: N802
+        self._fg, self._bg, self._border = self._colors()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(QPen(QColor(self._border), 1))

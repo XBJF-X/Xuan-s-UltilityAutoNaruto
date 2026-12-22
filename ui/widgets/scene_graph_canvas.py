@@ -17,7 +17,7 @@ from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 
-from ui.resources.theme import COLORS
+from ui.resources.theme import COLORS, SEMANTIC_COLORS
 
 
 MIN_SCALE = 0.2
@@ -44,22 +44,22 @@ EDGE_ALPHA_FOCUSED = 240
 EDGE_ALPHA_DIMMED = 100
 
 NODE_COLORS = {
-    "normal": "#4682B4",
-    "drag": "#39C5BB",
-    "highlight": "#f0a020",
-    "path": "#ff6d00",
-    "selected_text": "#2080f0",
-    "no_base_text": "#f5c518",
-    "text": "#ffffff",
+    "normal": SEMANTIC_COLORS["graph_node_normal"],
+    "drag": SEMANTIC_COLORS["graph_node_drag"],
+    "highlight": SEMANTIC_COLORS["graph_node_highlight"],
+    "path": SEMANTIC_COLORS["graph_node_path"],
+    "selected_text": SEMANTIC_COLORS["graph_node_selected_text"],
+    "no_base_text": SEMANTIC_COLORS["graph_node_no_base_text"],
+    "text": SEMANTIC_COLORS["graph_node_text"],
 }
 EDGE_COLORS = {
     # 绿=导航边（DB 跳转边 + transition 已注册）；灰=跳转边（无导航实现）；
     # 蓝=学习边（内存候选，未入库）；红不再表示“未实现/数据错误”。
-    "nav": "#2e7d32",
-    "jump": "#696969",
-    "learned": "#2080f0",
-    "selected": "#f5c518",
-    "path": "#ff6d00",
+    "nav": SEMANTIC_COLORS["graph_edge_nav"],
+    "jump": SEMANTIC_COLORS["graph_edge_jump"],
+    "learned": SEMANTIC_COLORS["graph_edge_learned"],
+    "selected": SEMANTIC_COLORS["graph_edge_selected"],
+    "path": SEMANTIC_COLORS["graph_node_path"],
 }
 
 
