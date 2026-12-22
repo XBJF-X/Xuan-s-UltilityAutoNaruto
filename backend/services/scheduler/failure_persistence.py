@@ -144,28 +144,61 @@ def save_saved_alerts(config: Any, alerts: Any) -> bool:
                 return True
         except Exception:
             pass
+    setting_dics = getattr(config, "setting_dics", None)
+    had_key = isinstance(setting_dics, dict) and CONFIG_KEY in setting_dics
+    old_value = (copy.deepcopy(setting_dics.get(CONFIG_KEY))
+                 if had_key else None)
+
+    def restore_memory() -> None:
+        """写失败时恢复旧内存（不能留下只改了一半的 Config 字段）。"""
+        current = getattr(config, "setting_dics", None)
+        if not isinstance(current, dict):
+            return
+        if had_key:
+            current[CONFIG_KEY] = copy.deepcopy(old_value)
+        else:
+            current.pop(CONFIG_KEY, None)
+
     try:
         mutator = getattr(config, "mutate", None)
         if callable(mutator):
             payload = copy.deepcopy(normalized)
-            ok = bool(mutator(lambda data: data.__setitem__(CONFIG_KEY, payload)))
+            try:
+                ok = bool(mutator(lambda data: data.__setitem__(CONFIG_KEY, payload)))
+            except Exception:
+                restore_memory()
+                raise
             if not ok:
+                restore_memory()
                 logger.warning("写入配置[%s]失败（事务写盘返回 False）", CONFIG_KEY)
             return ok
         setting_dics = getattr(config, "setting_dics", None)
         saver = getattr(config, "save_config_to_file", None)
         if isinstance(setting_dics, dict) and callable(saver):
-            setting_dics[CONFIG_KEY] = normalized
-            ok = bool(saver())
+            setting_dics[CONFIG_KEY] = copy.deepcopy(normalized)
+            try:
+                ok = bool(saver())
+            except Exception:
+                restore_memory()
+                raise
             if not ok:
+                restore_memory()
                 logger.warning("写入配置[%s]失败（save_config_to_file 返回 False）",
                                CONFIG_KEY)
             return ok
         setter = getattr(config, "set_config", None)
         if callable(setter):
-            setter(CONFIG_KEY, normalized)
+            try:
+                ok = setter(CONFIG_KEY, copy.deepcopy(normalized))
+            except Exception:
+                restore_memory()
+                raise
+            if ok is False:
+                restore_memory()
+                return False
             return True
     except Exception as e:
+        restore_memory()
         logger.warning("写入配置[%s]异常: %s", CONFIG_KEY, e)
         return False
     return False
@@ -180,8 +213,7 @@ def remove_saved_alert(config: Any, key: str) -> bool:
     remaining = [a for a in alerts if alert_entry_key(a) != target]
     if len(remaining) == len(alerts):
         return False
-    save_saved_alerts(config, remaining)
-    return True
+    return bool(save_saved_alerts(config, remaining))
 
 
 __all__ = [

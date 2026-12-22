@@ -15,6 +15,7 @@ v0.18 的处置原则（见 docs/v18开发计划.md §3）：
 from __future__ import annotations
 
 import logging
+import copy
 import threading
 from typing import Any, Optional
 
@@ -222,11 +223,19 @@ class TaskFailureStore:
             self._ensure_loaded_locked()
             if target == SYSTEM_KEY:
                 existed = self._system is not None
+                old_system = copy.deepcopy(self._system)
                 self._system = None
             else:
-                existed = self._tasks.pop(target, None) is not None
+                old_task = self._tasks.pop(target, None)
+                existed = old_task is not None
         if existed:
-            self._persist()
+            if not self._persist():
+                with self._lock:
+                    if target == SYSTEM_KEY:
+                        self._system = old_system
+                    else:
+                        self._tasks[target] = old_task
+                return False
         return existed
 
     def clear(self, task_name: str) -> bool:
@@ -234,10 +243,33 @@ class TaskFailureStore:
         name = str(task_name or "")
         with self._lock:
             self._ensure_loaded_locked()
-            existed = self._tasks.pop(name, None) is not None
+            old_task = self._tasks.pop(name, None)
+            existed = old_task is not None
         if existed:
-            self._persist()
+            if not self._persist():
+                with self._lock:
+                    self._tasks[name] = old_task
+                return False
         return existed
+
+    def capture_task(self, task_name: str) -> Optional[dict]:
+        """H-08 重试事务快照：复制单条任务内存条幅（不写盘）。"""
+        name = str(task_name or "")
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._tasks.get(name)
+            return copy.deepcopy(entry) if entry is not None else None
+
+    def restore_task(self, task_name: str, entry: Optional[dict]) -> bool:
+        """H-08 门禁拒绝时恢复重试前条幅，并尽力写回配置。"""
+        name = str(task_name or "")
+        with self._lock:
+            self._ensure_loaded_locked()
+            if entry is None:
+                self._tasks.pop(name, None)
+            else:
+                self._tasks[name] = copy.deepcopy(entry)
+        return self._persist()
 
     def reset(self) -> None:
         """显式清空内存条幅（仅测试/显式重置；调度器 start 走 ``begin_run``）。"""

@@ -1810,6 +1810,155 @@ class SchedulerService:
         """任务执行结束后恢复其激活前状态——实现见 ActivationManager"""
         return self.activation_manager.restore_one(task)
 
+    @staticmethod
+    def _retry_runtime_state(task):
+        runtime = getattr(task, "_runtime_state", None)
+        if runtime is not None:
+            return runtime
+        ensure = getattr(task, "_ensure_runtime_state", None)
+        if callable(ensure):
+            try:
+                return ensure()
+            except Exception:
+                return None
+        return None
+
+    def _begin_failed_task_retry(self, task_name: str, task, store) -> dict:
+        """H-08：手动重试事务开始（原子重置 runtime + 清条幅，失败可回滚）。"""
+        runtime = self._retry_runtime_state(task)
+        old_runtime = None
+        if runtime is not None:
+            old_runtime = (runtime.status, runtime.failure, runtime.last_error)
+        old_status_attr = None if runtime is not None else getattr(
+            task, "status", getattr(task, "current_status", None))
+        old_force = bool(getattr(task, "force_execute_now", False))
+        store_entry = None
+        store_failed = False
+        if store is not None:
+            try:
+                capture = getattr(store, "capture_task", None)
+                store_entry = (capture(task_name) if callable(capture) else None)
+                store_failed = bool(store.is_failed(task_name))
+            except Exception as e:
+                self.logger.warning("读取任务[%s]失败条幅失败: %s", task_name, e)
+        cfg = getattr(self, "config", None)
+        enabled_before = None
+        if cfg is not None and callable(getattr(cfg, "get_task_base_config", None)):
+            try:
+                enabled_before = cfg.get_task_base_config(
+                    task_name, "是否启用", False)
+            except Exception:
+                enabled_before = None
+        temp_before = False
+        try:
+            am = getattr(self, "activation_manager", None)
+            if am is not None:
+                temp_before = task_name in am.temp_activated_tasks
+        except Exception:
+            temp_before = True
+        tx = {
+            "runtime": runtime,
+            "old_runtime": old_runtime,
+            "old_status_attr": old_status_attr,
+            "old_force": old_force,
+            "store": store,
+            "store_entry": store_entry,
+            "store_touched": False,
+            "enabled_before": enabled_before,
+            "enabled_before_known": enabled_before is not None,
+            "temp_before": temp_before,
+        }
+        # 1) runtime FAILED → WAITING（TaskRuntimeState.retry_reset，锁内原子）
+        if runtime is not None:
+            if runtime.status is TaskStatus.FAILED:
+                runtime.retry_reset()
+        elif old_status_attr in (TaskStatus.FAILED, int(TaskStatus.FAILED)):
+            reset_fn = getattr(task, "reset_runtime_status", None)
+            if callable(reset_fn):
+                reset_fn(TaskStatus.WAITING)
+            else:
+                try:
+                    task.status = TaskStatus.WAITING
+                except Exception:
+                    pass
+        # 2) 同一事务顺序内清条幅（含持久化）；写失败立即回滚 runtime
+        if store is not None and (store_entry is not None or store_failed):
+            tx["store_touched"] = True
+            cleared = False
+            try:
+                cleared = bool(store.clear(task_name))
+            except Exception as e:
+                self.logger.error("手动重试清除任务[%s]错误条幅异常: %s",
+                                  task_name, e, exc_info=True)
+            if not cleared:
+                self._restore_failed_task_retry(task_name, task, tx)
+                tx["ok"] = False
+                tx["reason"] = "清除任务错误条幅写盘失败，未重置重试状态"
+                return tx
+        tx["ok"] = True
+        return tx
+
+    def _restore_failed_task_retry(self, task_name: str, task, tx: dict) -> None:
+        runtime = tx.get("runtime")
+        old_runtime = tx.get("old_runtime")
+        if runtime is not None and old_runtime is not None:
+            status, failure, last_error = old_runtime
+            lock = getattr(runtime, "_lock", None)
+            try:
+                if lock is not None:
+                    with lock:
+                        runtime.status = status
+                        runtime.failure = failure
+                        runtime.last_error = last_error
+                else:
+                    runtime.status = status
+                    runtime.failure = failure
+                    runtime.last_error = last_error
+            except Exception as e:
+                self.logger.error("回滚任务[%s]运行时状态失败: %s", task_name, e,
+                                  exc_info=True)
+        elif tx.get("old_status_attr") is not None:
+            try:
+                task.status = tx["old_status_attr"]
+            except Exception:
+                try:
+                    task.current_status = int(tx["old_status_attr"])
+                except Exception:
+                    pass
+        try:
+            task.force_execute_now = bool(tx.get("old_force", False))
+        except Exception:
+            pass
+        store = tx.get("store")
+        if store is not None and tx.get("store_touched"):
+            try:
+                restore = getattr(store, "restore_task", None)
+                if callable(restore):
+                    restore(task_name, tx.get("store_entry"))
+            except Exception as e:
+                self.logger.error("回滚任务[%s]错误条幅失败: %s", task_name, e,
+                                  exc_info=True)
+
+    def _rollback_temp_retry_enable(self, task_name: str, tx: dict,
+                                    ensured: bool) -> None:
+        if not ensured or tx.get("temp_before"):
+            return
+        try:
+            am = getattr(self, "activation_manager", None)
+            if am is not None:
+                am.temp_activated_tasks.pop(task_name, None)
+        except Exception:
+            pass
+        if tx.get("enabled_before_known"):
+            cfg = getattr(self, "config", None)
+            if cfg is not None and callable(
+                    getattr(cfg, "set_task_base_config", None)):
+                try:
+                    cfg.set_task_base_config(
+                        task_name, "是否启用", bool(tx["enabled_before"]))
+                except Exception:
+                    pass
+
     def execute_task_now(self, task_name: str, enable_if_needed: bool = False,
                          *, source: str = SOURCE_MANUAL,
                          ignore_window: bool = False) -> dict:
@@ -1859,31 +2008,74 @@ class SchedulerService:
             self.logger.error(f"任务 {task_name} 不存在")
             return {"ok": False, "reason": f"任务 {task_name} 不存在",
                     "window_state": None, "schedule": None}
-        if self.task_failure_store.is_failed(task_name):
+        store = self.task_failure_store
+        runtime = self._retry_runtime_state(task)
+        runtime_failed = (runtime is not None
+                          and runtime.status is TaskStatus.FAILED)
+        store_failed = False
+        try:
+            store_failed = bool(store.is_failed(task_name))
+        except Exception:
+            store_failed = False
+        retry_tx = None
+        if runtime_failed or store_failed:
             if source != SOURCE_MANUAL:
                 # 自动激活/预设执行不允许绕过"本次运行已关闭"
                 return {"ok": False,
                         "reason": "任务本次运行内已关闭（需在任务配置里重新启用）",
                         "window_state": None, "schedule": None}
-            # 用户排查后手动执行：这是显式的"重试"意图，先清掉本次运行的失败关闭标记，
-            # 否则即使任务开关是开的也会被永久挡住，直到重启调度器（用户 2026-12-08 反馈）。
-            self.task_failure_store.clear(task_name)
+            retry_tx = self._begin_failed_task_retry(task_name, task, store)
+            if not retry_tx.get("ok"):
+                try:
+                    self._sync_task_state(task)
+                    self._push_snapshot()
+                except Exception:
+                    pass
+                return {"ok": False,
+                        "reason": retry_tx.get("reason", "重试重置失败"),
+                        "window_state": None, "schedule": None}
             self.logger.info(
                 "手动执行已清除任务[%s]本次运行内的失败状态，重新尝试执行", task_name)
+
+        def _rollback(reason: str) -> dict:
+            if retry_tx is not None:
+                self._restore_failed_task_retry(task_name, task, retry_tx)
+                try:
+                    self._sync_task_state(task)
+                    self._push_snapshot()
+                except Exception:
+                    pass
+            return {"ok": False, "reason": reason,
+                    "window_state": None, "schedule": None}
+
         if source == SOURCE_MANUAL and not ignore_window:
             rejected = self._reject_manual_execute_outside_window(task)
             if rejected is not None:
+                if retry_tx is not None:
+                    self._restore_failed_task_retry(task_name, task, retry_tx)
+                    try:
+                        self._sync_task_state(task)
+                        self._push_snapshot()
+                    except Exception:
+                        pass
                 return rejected
+        ensured = False
         if enable_if_needed:
             # 原本未启用的任务会被临时启用，并在其执行结束后恢复原状态
-            self._ensure_task_runnable(task_name)
-        if not task.is_activated and not getattr(task, "is_temp", False):
+            ensured = bool(self._ensure_task_runnable(task_name))
+        if (not getattr(task, "is_activated", False)
+                and not getattr(task, "is_temp", False)):
+            if retry_tx is not None:
+                self._rollback_temp_retry_enable(task_name, retry_tx, ensured)
             self.logger.warning(f"[{task_name}] 已禁用，忽略立即执行请求")
-            return {"ok": False, "reason": "任务已禁用，请先启用再执行",
-                    "window_state": None, "schedule": None}
+            return _rollback("任务已禁用，请先启用再执行")
         ok, _ = task.schedule_execute_now()
-        if ok:
-            task.force_execute_now = True
+        if not ok:
+            if retry_tx is not None:
+                self._rollback_temp_retry_enable(task_name, retry_tx, ensured)
+            self.logger.warning(f"[{task_name}] 排期失败，取消立即执行")
+            return _rollback("任务排期失败，无法立即执行")
+        task.force_execute_now = True
         self.logger.info(f"任务 {task_name} 已请求立即执行")
         self._sync_task_state(task)
         self._push_snapshot()
@@ -2318,6 +2510,14 @@ class SchedulerService:
         task.force_execute_now = False
         # 任务结束（完成/停止/超时），交还超时监视器
         self.executor.finish_task(task)
+        # M-22：运行中重新启用的任务，等 worker ack 后再清理旧条幅（不提前改 RUNNING）
+        try:
+            am = getattr(self, "activation_manager", None)
+            consume = getattr(am, "consume_pending_enable_clear", None)
+            if callable(consume) and consume(task.task_name):
+                self.task_failure_store.clear(task.task_name)
+        except Exception as e:
+            self.logger.warning("worker ack 后清理延迟条幅失败: %s", e)
 
         if not self.running:
             self.logger.debug(f"调度器已停止，忽略任务 {task.task_name} 的完成信号")

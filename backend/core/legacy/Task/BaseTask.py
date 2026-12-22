@@ -462,6 +462,10 @@ class BaseTask(DefaultTransitionHandlers):
     def reset_runtime_status(self, status: TaskStatus = TaskStatus.WAITING) -> None:
         self._ensure_runtime_state().reset(status)
 
+    def reset_failed_for_retry(self) -> bool:
+        """H-08：手动重试专用原子重置（FAILED → WAITING，清失败事实）。"""
+        return self._ensure_runtime_state().retry_reset()
+
     def clear_failure(self) -> None:
         """清空失败事实（不动 status）。"""
         self._ensure_runtime_state().clear_failure()

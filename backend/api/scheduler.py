@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from backend.services.config_service import shared_config_service as _config_service
 from backend.services.scheduler.failure_persistence import (
+    alert_entry_key,
     load_saved_alerts,
     remove_saved_alert,
 )
@@ -592,10 +593,29 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
         raise HTTPException(
             status_code=400,
             detail="任务预设模式由任务预设队列决定执行顺序与条目，不支持单独启用/禁用任务")
-    cfg.set_task_base_config(task_name, "是否启用", state)
+    old_enabled = None
+    if callable(getattr(cfg, "get_task_base_config", None)):
+        try:
+            old_enabled = cfg.get_task_base_config(task_name, "是否启用", None)
+        except Exception:
+            old_enabled = None
+    saved = cfg.set_task_base_config(task_name, "是否启用", state)
+    if saved is False:
+        raise HTTPException(status_code=500,
+                            detail="保存任务启用状态失败，请检查配置写权限/磁盘")
     if state:
         # 离线重新启用任务：同步清除 Config 中该任务的历史错误条幅
-        remove_saved_alert(cfg, task_name)
+        alerts = load_saved_alerts(cfg)
+        if any(alert_entry_key(a) == task_name for a in alerts):
+            if not remove_saved_alert(cfg, task_name):
+                if old_enabled is not None:
+                    try:
+                        cfg.set_task_base_config(task_name, "是否启用", old_enabled)
+                    except Exception:
+                        pass
+                raise HTTPException(
+                    status_code=500,
+                    detail="移除任务历史错误条幅写盘失败，条幅已保留，请重试")
     return {"ok": True, "synced": False}
 
 
@@ -632,5 +652,12 @@ async def dismiss_task_failure(config_id: str, key: str):
     cfg = _config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
+    before = load_saved_alerts(cfg)
+    if not any(alert_entry_key(a) == str(key or "").strip() for a in before):
+        return {"ok": False, "alerts": before, "message": "错误条幅不存在"}
     removed = remove_saved_alert(cfg, key)
-    return {"ok": removed, "alerts": load_saved_alerts(cfg)}
+    if not removed:
+        raise HTTPException(
+            status_code=500,
+            detail="移除历史错误条幅写盘失败，条幅已保留，请重试")
+    return {"ok": True, "alerts": load_saved_alerts(cfg)}

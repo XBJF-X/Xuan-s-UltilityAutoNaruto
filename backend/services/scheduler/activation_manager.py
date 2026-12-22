@@ -36,6 +36,8 @@ class ActivationManager:
         # 待当前任务结束后（服务侧 `_execute_done_callback`）统一激活并立即执行，
         # 避免在任务执行线程中直接激活对扫描循环时序的依赖（更稳定）
         self.pending_activate_tasks: List[str] = []
+        # M-22：任务 RUNNING 时用户重新启用 → 只记配置，等 worker ack 后再清旧条幅。
+        self.pending_enable_clear: set[str] = set()
 
     @property
     def logger(self) -> logging.Logger:
@@ -157,28 +159,48 @@ class ActivationManager:
                 task_name)
             return
         self.config.set_task_base_config(task_name, "是否启用", state)
+        temp_task = service.task_queue.get_task(task_name)
+        task_state = status_of(temp_task) if temp_task is not None else None
+        running = task_state is TaskStatus.RUNNING
         if state:
-            # v0.18：用户手动重新启用 → 清除"本次运行内已关闭"的条幅，恢复正常调度
-            try:
-                service.task_failure_store.clear(task_name)
-            except Exception as e:
-                self.logger.warning("清除任务错误条幅失败（继续启用）: %s", e)
-            task = service.task_queue.get_task(task_name)
-            if task is not None and hasattr(task, "reset_runtime_status"):
-                task.reset_runtime_status(TaskStatus.WAITING)
-                service._sync_task_state(task)
+            self.pending_enable_clear.discard(task_name)
+            if running:
+                # M-22：RUNNING 期间绝不重置运行状态；只记配置，条幅在 worker ack 后清。
+                self.pending_enable_clear.add(task_name)
+                self.logger.info(
+                    "任务 %s 正在运行，已记录启用状态；等待线程退出后再重置/清理条幅",
+                    task_name)
+            else:
+                # v0.18：用户手动重新启用 → 清除"本次运行内已关闭"的条幅，恢复正常调度
+                try:
+                    service.task_failure_store.clear(task_name)
+                except Exception as e:
+                    self.logger.warning("清除任务错误条幅失败（继续启用）: %s", e)
+                if temp_task is not None and hasattr(temp_task, "reset_runtime_status"):
+                    temp_task.reset_runtime_status(TaskStatus.WAITING)
+                    service._sync_task_state(temp_task)
+        else:
+            self.pending_enable_clear.discard(task_name)
         # 用户手动设置优先：清除临时启用登记，避免任务结束后又被恢复为未激活
         self.temp_activated_tasks.pop(task_name, None)
-        temp_task = service.task_queue.get_task(task_name)
         if temp_task:
-            if not state and getattr(temp_task, "status", None) is TaskStatus.RUNNING:
+            if not state and running:
+                # M-22：只请求取消，状态保持 RUNNING 直到 worker 线程 ack（完成回调）
+                # 才转 WAITING；扫描器在此期间不会并发拉起下一个任务。
                 service.executor.stop_task(temp_task)
-                service._update_task_status(task_name, 2)
             self.logger.info(f"任务 {task_name} {'已启用' if state else '已禁用'}")
             service._sync_task_state(temp_task)
         if service.on_task_state_change:
             service.on_task_state_change({"name": task_name, "activated": state})
         service._push_snapshot()
+
+    def consume_pending_enable_clear(self, task_name: str) -> bool:
+        """worker ack 时取出“运行中重新启用”的延迟条幅清理标记。"""
+        name = str(task_name or "")
+        if name not in self.pending_enable_clear:
+            return False
+        self.pending_enable_clear.discard(name)
+        return True
 
     # ---------------- 待激活登记与调度（阶段 4.4b） ----------------
 

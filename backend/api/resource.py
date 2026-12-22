@@ -12,7 +12,10 @@
 """
 import functools
 import logging
+import os
 import re
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +31,8 @@ router = APIRouter()
 
 logger = logging.getLogger("ResourceAPI")
 
-_TEST_SCENE_DIR = str(Path(__file__).resolve().parent.parent.parent / "test_scene")
+_DEFAULT_TEST_SCENE_DIR = str(Path(__file__).resolve().parent.parent.parent / "test_scene")
+_TEST_SCENE_DIR = _DEFAULT_TEST_SCENE_DIR
 
 # 上传图片大小上限（10MB）：旧实现无限制地 `await file.read()` 整份进内存后再解码
 _MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -41,6 +45,45 @@ def _safe_scene_filename(name: str) -> str:
     """将场景名转换为安全的 Windows 文件名（不含非法字符、去除首尾空格与点）。"""
     safe = _WINDOWS_INVALID_CHARS.sub("_", str(name)).strip(" .")
     return safe or "scene"
+
+
+def _is_developer_source_layout() -> bool:
+    """是否源码 checkout 开发布局（打包/冻结/安装 app slot 一律 False）。"""
+    if getattr(sys, "frozen", False):
+        return False
+    root = Path(__file__).resolve().parent.parent.parent
+    if (root / "_build_info.py").exists():
+        return False
+    return ((root / "pyproject.toml").is_file()
+            or (root / "build" / "build_release.py").is_file()
+            or (root / ".git").exists())
+
+
+def _developer_scene_root() -> Path:
+    """M-21：底图写根仅允许开发者源码环境；XUAN_TEST_SCENE_DIR 仅供其隔离。"""
+    if not _is_developer_source_layout():
+        raise HTTPException(
+            status_code=403,
+            detail="仅开发者源码环境可用：打包/安装布局不提供 test_scene 底图写入")
+    override = str(os.environ.get("XUAN_TEST_SCENE_DIR", "") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    current = Path(_TEST_SCENE_DIR)
+    if str(current) != _DEFAULT_TEST_SCENE_DIR:
+        # 兼容只读测试 patch 与本地隔离；仍受上面的源码布局门禁保护。
+        return current
+    return Path(__file__).resolve().parent.parent.parent / "test_scene"
+
+
+def _scene_read_root() -> Path:
+    """读取底图根：测试 patch 优先；隔离 env 仅在源码开发布局生效。"""
+    current = Path(_TEST_SCENE_DIR)
+    if str(current) != _DEFAULT_TEST_SCENE_DIR:
+        return current
+    override = str(os.environ.get("XUAN_TEST_SCENE_DIR", "") or "").strip()
+    if override and _is_developer_source_layout():
+        return Path(override).expanduser().resolve()
+    return current
 
 # ===== 元素图片 / 场景底图 =====
 @router.get("/elements/{element_id}/image")
@@ -102,14 +145,14 @@ def _apply_element_image_upload(element_id: str, data: bytes) -> None:
 @router.get("/scenes/{scene_id}/base_image")
 def get_scene_base_image(scene_id: str):
     """获取场景底图：优先返回 test_scene/{场景名}.png，不存在则返回 1600x900 白色占位图"""
-    from pathlib import Path
     scene_name = _db.get_scene_name_by_id(scene_id)
     if scene_name is None:
         raise HTTPException(status_code=404, detail="场景不存在")
+    scene_root = _scene_read_root()
     candidates = [
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.png",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.jpg",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene_name)}.jpeg",
+        scene_root / f"{_safe_scene_filename(scene_name)}.png",
+        scene_root / f"{_safe_scene_filename(scene_name)}.jpg",
+        scene_root / f"{_safe_scene_filename(scene_name)}.jpeg",
     ]
     for p in candidates:
         if p.exists():
@@ -150,8 +193,36 @@ async def upload_scene_base_image(scene_id: str, file: UploadFile = File(...)):
     return {"ok": True, "path": f"test_scene/{safe_name}.png"}
 
 
+@router.delete("/scenes/{scene_id}/base_image")
+def delete_scene_base_image(scene_id: str):
+    """删除场景底图：仅开发者源码 test_scene 根内安全操作（M-21）。"""
+    scene_name = _db.get_scene_name_by_id(scene_id)
+    if scene_name is None:
+        raise HTTPException(status_code=404, detail="场景不存在")
+    root = _developer_scene_root()
+    safe_name = _safe_scene_filename(scene_name)
+    removed: list[str] = []
+    root_resolved = root.resolve()
+    for ext in (".png", ".jpg", ".jpeg"):
+        candidate = root / f"{safe_name}{ext}"
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file():
+            try:
+                resolved.unlink()
+                removed.append(resolved.name)
+            except OSError as e:
+                raise HTTPException(
+                    status_code=500, detail=f"删除场景底图失败: {e}")
+    return {"ok": True, "removed": removed}
+
+
 def _store_scene_base_image(scene_name: str, data: bytes) -> str:
     """把上传字节统一转 PNG 并落盘，返回安全文件名（在线程池执行）"""
+    dest_dir = _developer_scene_root()
     try:
         import numpy as np
         import cv2
@@ -169,9 +240,33 @@ def _store_scene_base_image(scene_name: str, data: bytes) -> str:
         if data[:8] != b"\x89PNG\r\n\x1a\n":
             raise HTTPException(status_code=400, detail="缺少 cv2 环境，仅支持上传 PNG")
     safe_name = _safe_scene_filename(scene_name)
-    dest_dir = Path(_TEST_SCENE_DIR)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    (dest_dir / f"{safe_name}.png").write_bytes(data)
+    dest = dest_dir / f"{safe_name}.png"
+    tmp_path: Path | None = None
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        root_resolved = dest_dir.resolve()
+        if dest.resolve().parent != root_resolved:
+            raise HTTPException(status_code=400, detail="非法场景底图路径")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{safe_name}.", suffix=".tmp.png", dir=str(dest_dir))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(dest))
+        tmp_path = None
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("场景底图原子写入失败: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"场景底图保存失败: {e}")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return safe_name
 
 _db = ResourceDBManager()
@@ -216,8 +311,10 @@ def create_scene(payload: dict):
     ok = _db.add_scene(name)
     if not ok:
         raise HTTPException(status_code=400, detail="场景创建失败（可能名称已存在）")
-    _invalidate_graph_edges()
     scene = _db.get_scene_by_name(name)
+    if scene is not None:
+        _sync_graph_scene_create(getattr(scene, "id", ""), name)
+    _invalidate_graph_edges()
     return {"scene": _scene_summary(scene) if scene else {"name": name, "id": None}}
 
 
@@ -412,7 +509,7 @@ def get_implemented_transitions():
 def _scene_image_names() -> set[str]:
     """test_scene 目录下现有图片文件名集合（一次性 scandir，~1ms/200 场景）。"""
     try:
-        return {entry.name.lower() for entry in Path(_TEST_SCENE_DIR).iterdir()
+        return {entry.name.lower() for entry in _scene_read_root().iterdir()
                 if entry.is_file() and entry.name.lower().endswith((".png", ".jpg", ".jpeg"))}
     except OSError:
         return set()
@@ -546,10 +643,11 @@ def _load_scene_image(scene_id: str):
     scene = _db.get_scene_by_id(scene_id)
     if scene is None:
         raise HTTPException(status_code=404, detail="场景不存在")
+    scene_root = _scene_read_root()
     candidates = [
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.png",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.jpg",
-        Path(_TEST_SCENE_DIR) / f"{_safe_scene_filename(scene.name)}.jpeg",
+        scene_root / f"{_safe_scene_filename(scene.name)}.png",
+        scene_root / f"{_safe_scene_filename(scene.name)}.jpg",
+        scene_root / f"{_safe_scene_filename(scene.name)}.jpeg",
     ]
     for p in candidates:
         if p.exists():
@@ -735,26 +833,18 @@ def _invalidate_scene_element_dict(scene):
 
 
 def _refresh_graph_element_image(target, new_bgra_bytes):
-    """IMG 元素 bgra 变更后重新推导 gray/mask（与 SceneGraph.__init__ 一致）"""
+    """IMG 元素 bgra 变更后复用统一图像处理（L-06：gray/mask 后释放 bgra）。"""
     if not new_bgra_bytes:
-        return
+        return False
     try:
-        import numpy as np
-        import cv2
-        buf = np.frombuffer(bytes(new_bgra_bytes), dtype=np.uint8)
-        img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
-        if img is None:
-            return
-        object.__setattr__(target, "bgra", np.ascontiguousarray(img))
-        gray = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.uint8)
-        object.__setattr__(target, "gray", gray)
-        if img.shape[-1] == 4:
-            mask = (img[:, :, 3] > 0).astype(np.uint8) * 255
-        else:
-            mask = np.ones_like(gray, dtype=np.uint8) * 255
-        object.__setattr__(target, "mask", mask)
+        from backend.core.scene_graph import apply_element_bgra
+        if not apply_element_bgra(target, new_bgra_bytes):
+            logger.warning("刷新 SceneGraph 元素图像失败：BGRA 解码为空")
+            return False
+        return True
     except Exception as e:
         logger.warning(f"刷新 SceneGraph 元素图像失败: {e}")
+        return False
 
 
 def _sync_graph_element(updated: Element, refresh_image: bool = False):
@@ -767,11 +857,28 @@ def _sync_graph_element(updated: Element, refresh_image: bool = False):
     try:
         from backend.services.scheduler_service import get_shared_scene_graph
         graph = get_shared_scene_graph()
-    except Exception:
-        return
+    except Exception as e:
+        logger.warning("同步 SceneGraph 元素失败（无法取得共享图）: %s", e)
+        return False
     scene = next((s for s in graph.scenes.values() if s.id == updated.scene_id), None)
     if scene is None:
-        return
+        # M-25：共享图已构建但新场景尚未同步时，从数据库补建场景后继续，
+        # 仍找不到则明确报错，不再静默丢弃元素同步。
+        db_scene = None
+        try:
+            db_scene = _db.get_scene_by_id(updated.scene_id)
+        except Exception as e:
+            logger.warning("同步 SceneGraph 元素查询场景失败: %s", e)
+        if db_scene is None:
+            logger.error("同步 SceneGraph 元素[%s]失败：场景 %s 不存在",
+                         getattr(updated, "id", ""), updated.scene_id)
+            return False
+        try:
+            scene = Scene(id=db_scene.id, name=db_scene.name, elements=[])
+        except Exception:
+            scene = Scene(id=db_scene.id, name=db_scene.name)
+            scene.elements = []
+        graph.scenes[db_scene.name] = scene
     target = next((e for e in scene.elements if e.id == updated.id), None)
     if target is None:
         # 新建元素首次同步：直接追加
@@ -788,6 +895,7 @@ def _sync_graph_element(updated: Element, refresh_image: bool = False):
         if refresh_image:
             _refresh_graph_element_image(target, getattr(updated, "bgra", None))
     _invalidate_scene_element_dict(scene)
+    return True
 
 
 def _unsync_graph_element(element_id: str):
@@ -803,6 +911,45 @@ def _unsync_graph_element(element_id: str):
         if len(scene.elements) != before:
             _invalidate_scene_element_dict(scene)
             return
+
+
+def _sync_graph_scene_create(scene_id: str, name: str) -> bool:
+    """M-25：已构建共享 SceneGraph 时同步新建场景（不强制触发首次构建）。"""
+    try:
+        from backend.services.scheduler_service import peek_shared_scene_graph
+        graph = peek_shared_scene_graph()
+    except Exception as e:
+        logger.debug("读取共享 SceneGraph 失败（忽略新建场景同步）: %s", e)
+        return False
+    if graph is None:
+        return True
+    scene_id = str(scene_id or "")
+    name = str(name or "")
+    if not name:
+        return False
+    try:
+        existing = next(
+            (s for s in graph.scenes.values()
+             if str(getattr(s, "id", "")) == scene_id and scene_id),
+            None)
+        if existing is not None:
+            for key, value in list(graph.scenes.items()):
+                if value is existing and key != name:
+                    del graph.scenes[key]
+            existing.name = name
+            graph.scenes[name] = existing
+            return True
+        try:
+            new_scene = Scene(id=scene_id or str(name), name=name, elements=[])
+        except Exception:
+            new_scene = Scene(id=scene_id or str(name), name=name)
+            new_scene.elements = []
+        graph.scenes[name] = new_scene
+        logger.info("已同步新建场景到共享 SceneGraph：%s", name)
+        return True
+    except Exception as e:
+        logger.warning("同步新建场景[%s]到共享 SceneGraph 失败: %s", name, e)
+        return False
 
 
 def _sync_graph_scene_rename(scene_id: str, new_name: str):

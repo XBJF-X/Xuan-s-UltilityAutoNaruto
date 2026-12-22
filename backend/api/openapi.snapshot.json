@@ -2860,6 +2860,45 @@
       }
     },
     "/api/resource/scenes/{scene_id}/base_image": {
+      "delete": {
+        "description": "删除场景底图：仅开发者源码 test_scene 根内安全操作（M-21）。",
+        "operationId": "delete_scene_base_image_api_resource_scenes__scene_id__base_image_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scene_id",
+            "required": true,
+            "schema": {
+              "title": "Scene Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Scene Base Image",
+        "tags": [
+          "资源管理"
+        ]
+      },
       "get": {
         "description": "获取场景底图：优先返回 test_scene/{场景名}.png，不存在则返回 1600x900 白色占位图",
         "operationId": "get_scene_base_image_api_resource_scenes__scene_id__base_image_get",

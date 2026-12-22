@@ -12,7 +12,9 @@ v0.19 状态一致性重构：任务状态从散落的 ``current_status: int`` �
 from __future__ import annotations
 
 import enum
+import threading
 from dataclasses import dataclass
+from dataclasses import field
 from typing import Any, Optional
 
 
@@ -49,22 +51,40 @@ class TaskRuntimeState:
     status: TaskStatus = TaskStatus.WAITING
     failure: Optional[Any] = None
     last_error: str = ""
+    _lock: Any = field(default_factory=threading.RLock, repr=False,
+                       compare=False)
 
     def mark_failed(self, failure: Optional[dict] = None,
                     error: str = "") -> None:
-        self.status = TaskStatus.FAILED
-        self.failure = failure
-        self.last_error = str(error or "")
+        with self._lock:
+            self.status = TaskStatus.FAILED
+            self.failure = failure
+            self.last_error = str(error or "")
 
     def reset(self, status: TaskStatus = TaskStatus.WAITING) -> None:
-        self.status = status
-        self.failure = None
-        self.last_error = ""
+        with self._lock:
+            self.status = status
+            self.failure = None
+            self.last_error = ""
 
     def clear_failure(self) -> None:
         """只清上一轮失败事实，保留当前 status（执行开始时调用）。"""
-        self.failure = None
-        self.last_error = ""
+        with self._lock:
+            self.failure = None
+            self.last_error = ""
+
+    def retry_reset(self) -> bool:
+        """H-08 原子重试重置：仅 FAILED → WAITING，并清失败事实。
+
+        非 FAILED 任务不做任何修改，返回 False 供调用方决定是否继续。
+        """
+        with self._lock:
+            if self.status is not TaskStatus.FAILED:
+                return False
+            self.status = TaskStatus.WAITING
+            self.failure = None
+            self.last_error = ""
+            return True
 
     def snapshot_fields(self) -> dict:
         return {
