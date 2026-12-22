@@ -26,10 +26,11 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import subprocess
 import sys
 import threading
 from typing import Callable, Optional
+
+import xuan_process as xp
 
 __all__ = ["is_supported", "notify", "notify_async", "build_toast_xml"]
 
@@ -46,7 +47,7 @@ MAX_BODY_LENGTH = 200
 _logger = logging.getLogger("NotifyService")
 
 # 便于测试替换的 PowerShell 执行入口（签名与 subprocess.run 一致）
-_runner: Callable[..., "subprocess.CompletedProcess"] = subprocess.run
+_runner: Callable[..., object] = xp.run_hidden
 
 
 def _powershell_path() -> Optional[str]:
@@ -126,8 +127,7 @@ def notify(title: str, message: str, *, logger: Optional[logging.Logger] = None,
            "-EncodedCommand", _encode_script(_build_script(title, message))]
     try:
         proc = _runner(cmd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                       errors="replace", timeout=timeout)
     except Exception as e:
         log.warning(f"发送桌面通知失败（PowerShell 调用异常）: {e}")
         return False

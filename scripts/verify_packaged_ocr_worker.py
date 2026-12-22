@@ -25,6 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import xuan_process as xp
 DEFAULT_PRODUCT = ROOT / "build" / "release"
 
 
@@ -42,7 +43,8 @@ def _fail(msg: str) -> int:
 
 
 def _run(cmd, cwd, timeout=180, env=None):
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, timeout=timeout, env=env)
+    return xp.run_hidden(
+        cmd, cwd=str(cwd), capture_output=True, timeout=timeout, env=env)
 
 
 def _runtime_python(product: Path) -> Path:
@@ -169,7 +171,7 @@ def check_worker_serve(product: Path, code_root: Path) -> int:
                        "--authkey", authkey, "--parent-pid", str(os.getpid())],
                       str(code_root))
     try:
-        proc = subprocess.Popen(
+        proc = xp.popen_hidden(
             cmd, cwd=str(product), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except Exception as e:

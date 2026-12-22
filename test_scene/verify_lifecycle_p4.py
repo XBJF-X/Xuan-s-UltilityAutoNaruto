@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from _factories import bare_new  # noqa: E402
+
 from backend.core.scheduler.state import SchedulerStatus, SchedulerState  # noqa: E402
 from backend.services.scheduler.stop_sequence import StopSequence  # noqa: E402
 from backend.services.scheduler_manager import SchedulerManager  # noqa: E402
@@ -322,7 +324,7 @@ class ManagerStopPrimitiveTest(unittest.TestCase):
     def test_error_stop_async_cleanup_is_not_reported_as_not_running(self):
         from backend.services.scheduler_service import SchedulerService
 
-        svc = object.__new__(SchedulerService)
+        svc = bare_new(SchedulerService)
         svc.logger = logging.getLogger("verify.lifecycle.p4.error")
         svc.running = False
         svc._start_thread = None

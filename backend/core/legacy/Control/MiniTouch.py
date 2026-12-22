@@ -1,5 +1,6 @@
 import select
 import socket
+import subprocess
 import time
 import threading
 import traceback
@@ -10,6 +11,7 @@ from typing import List, Tuple
 # 依赖库自带的 adb 争用同一个 adb server，导致 MiniTouch 初始化时 socket
 # 读不到内容（现象：概率性初始化失败）。见 backend/runtime/adb_env.py。
 from backend.runtime.adb_env import ensure_bundled_adb
+import xuan_process as xp
 
 ensure_bundled_adb()
 
@@ -45,14 +47,19 @@ class _MinitouchPopenProxy:
         return getattr(self._real, name)
 
     def Popen(self, *args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["creationflags"] = xp.hidden_creationflags(
+            int(kwargs.get("creationflags") or 0))
+        opener = (xp.popen_hidden if self._real is subprocess
+                  else getattr(self._real, "Popen"))
         sink = getattr(_MINITOUCH_START_CAPTURE, "sink", None)
         if sink is None:
-            return self._real.Popen(*args, **kwargs)
+            return opener(*args, **kwargs)
         captured_kwargs = dict(kwargs)
         captured_kwargs["stdout"] = self._real.PIPE
         captured_kwargs["stderr"] = self._real.PIPE
         try:
-            proc = self._real.Popen(*args, **captured_kwargs)
+            proc = opener(*args, **captured_kwargs)
         except Exception as e:
             sink.append({"args": list(args), "proc": None,
                          "error": f"{type(e).__name__}: {e}"})

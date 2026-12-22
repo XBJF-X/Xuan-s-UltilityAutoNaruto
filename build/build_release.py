@@ -18,12 +18,14 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import xuan_process as xp
 BUILD = ROOT / "build"
 RELEASE = BUILD / "release"
 RUNTIME = BUILD / "runtime"
@@ -46,7 +48,7 @@ def run(cmd, cwd):
         resolved = shutil.which(full_cmd[0])
         if resolved:
             full_cmd[0] = resolved
-    r = subprocess.run(
+    r = xp.run_hidden(
         full_cmd, cwd=str(cwd),
         capture_output=True, text=True, encoding="utf-8", errors="ignore",
     )
@@ -421,7 +423,7 @@ def _verify_runtime_source_paths() -> None:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)       # 显式验证不依赖环境变量
     neutral = Path(tempfile.gettempdir())
-    result = subprocess.run(
+    result = xp.run_hidden(
         [str(py), "-B", "-c",
          "import backend.main, backend.services.config_service, ui.main\n"
          "print('SRC_IMPORT_OK')"],
@@ -458,7 +460,7 @@ def _verify_runtime() -> None:
         "print('PROVIDERS=' + ','.join(onnxruntime.get_available_providers()))\n"
     )
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             [str(py), "-B", "-c", script], cwd=str(ROOT), capture_output=True,
             text=True, encoding="utf-8", errors="ignore",
         )
@@ -524,7 +526,7 @@ def _verify_qt_runtime() -> None:
     env["QT_QPA_PLATFORM"] = "offscreen"
     env.pop("PYTHONPATH", None)      # 用运行时自带的 site-packages，别混入构建机环境
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             [str(py), "-B", "-c", _QPA_OFFSCREEN_CHECK], cwd=str(ROOT), env=env,
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
         )
@@ -597,7 +599,7 @@ def _check_runtime_psutil() -> None:
     if not py.exists():
         raise SystemExit(f"可移植运行时缺少解释器：{py}")
     # -B：自检不写 .pyc（否则构建机导入一次就在运行时里留下十几 MB 字节码缓存）
-    result = subprocess.run(
+    result = xp.run_hidden(
         [str(py), "-B", "-c", "import psutil; print(psutil.__version__)"],
         cwd=str(ROOT), capture_output=True, text=True,
         encoding="utf-8", errors="ignore",
@@ -637,7 +639,7 @@ def _check_runtime_pyside() -> None:
     script = ("import PySide6, shiboken6\n"
               "from PySide6 import QtCore, QtGui, QtWidgets, QtNetwork, QtSvg\n"
               "print(PySide6.__version__, shiboken6.__version__)\n")
-    result = subprocess.run(
+    result = xp.run_hidden(
         [str(py), "-B", "-c", script], cwd=str(ROOT), capture_output=True,
         text=True, encoding="utf-8", errors="ignore",
     )
@@ -669,7 +671,7 @@ def step_launcher():
 def _git_info() -> tuple[str, str]:
     try:
         def _git(*args):
-            return subprocess.run(
+            return xp.run_hidden(
                 ["git", *args], cwd=str(ROOT), capture_output=True, text=True,
                 timeout=10, encoding="utf-8", errors="ignore",
             )
@@ -816,12 +818,11 @@ def _check_release_ui() -> None:
         raise SystemExit("runtime 缺少 python.exe")
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
-    result = subprocess.run(
+    result = xp.run_hidden(
         [str(runtime_py), "-B", "-c",
          "import backend.main, ui.main; print('V18_IMPORT_OK')"],
         cwd=str(RELEASE), env=env, capture_output=True, text=True, timeout=120,
         encoding="utf-8", errors="ignore",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if result.returncode != 0 or "V18_IMPORT_OK" not in (result.stdout or ""):
         raise SystemExit(

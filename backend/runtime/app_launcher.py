@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from backend.runtime.adb_env import build_adb_command
+import xuan_process as xp
 
 _ACTION_MAIN = "android.intent.action.MAIN"
 _CATEGORY_LAUNCHER = "android.intent.category.LAUNCHER"
@@ -66,9 +67,9 @@ def run_adb_command(cmd: list[str], timeout: float) -> CommandResult:
     if not cmd:
         return CommandResult(-1, error="adb 命令为空（无法定位 adb）")
     try:
-        done = subprocess.run(
+        done = xp.run_hidden(
             cmd, capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="ignore", creationflags=_CREATE_NO_WINDOW)
+            encoding="utf-8", errors="ignore")
     except subprocess.TimeoutExpired:
         return CommandResult(-1, error="adb 无响应（超时）")
     except Exception as e:  # adb 缺失/权限问题等

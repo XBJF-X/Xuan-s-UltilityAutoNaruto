@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from _factories import bare_new  # noqa: E402
+
 from backend.core.emulator_env import KIND_LD, KIND_MUMU, MumuInstanceInfo  # noqa: E402
 from backend.core.emulator_ports import EmulatorBinding, manager_instances  # noqa: E402
 from backend.core.serial_authority import (  # noqa: E402
@@ -45,7 +47,7 @@ class RuntimePlusOneAuthorityTest(unittest.TestCase):
 
     def _mini_serial(self, authority, cfg, current):
         from backend.core.legacy.Control.MiniTouch import MiniTouch
-        obj = object.__new__(MiniTouch)
+        obj = bare_new(MiniTouch)
         obj.config = cfg
         obj.serial = current
         obj._authority = authority
@@ -279,7 +281,7 @@ class AdbKeeperHardeningTest(unittest.TestCase):
 class DroidCastAndProcessHelperTest(unittest.TestCase):
     def _screen(self, serial="emulator-5560"):
         from backend.core.legacy.Screen.DroidCastRaw import DroidCastRaw
-        screen = object.__new__(DroidCastRaw)
+        screen = bare_new(DroidCastRaw)
         screen.serial = serial
         screen.adb_command = ["adb"]
         screen.device_port = 8080
@@ -435,7 +437,7 @@ class ControllerRecoveryAndMumuParseTest(unittest.TestCase):
 
     def test_limited_adb_reboot_checks_returncode_and_timeout(self):
         from backend.services.scheduler.recovery_state import RecoveryStateMachine
-        machine = object.__new__(RecoveryStateMachine)
+        machine = bare_new(RecoveryStateMachine)
         with mock.patch("xuan_process.run_hidden",
                         return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
             ok, detail = machine._limited_adb_reboot("emulator-5560")
@@ -491,7 +493,7 @@ class ControllerRecoveryAndMumuParseTest(unittest.TestCase):
 
     def test_screen_mumu_state_uses_shared_probe_parser(self):
         from backend.core.legacy.Screen.MuMu import MuMu
-        screen = object.__new__(MuMu)
+        screen = bare_new(MuMu)
         screen.config = _Cfg(**{"MuMu安装路径": "C:/mumu", "MuMu实例索引": 2})
         screen.logger = logging.getLogger("verify.p3.mumu")
         screen._ready = False

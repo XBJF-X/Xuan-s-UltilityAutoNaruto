@@ -8,8 +8,11 @@
 - Gitee 首次推送需在系统凭据中配置账号（Git Credential Manager 会弹窗），失败会给出提示；
 - Release 发布不在本脚本范围（GitHub/Gitee 需在网页端手动发布）。
 """
-import subprocess
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import xuan_process as xp  # noqa: E402
 
 GITEE_URL = "https://gitee.com/xuan-bu-jiu-fei/Xuan-s-UltilityAutoNaruto.git"
 REMOTES = [
@@ -20,7 +23,7 @@ REMOTES = [
 
 def run(*args):
     print(f"\n>>> git {' '.join(args)}")
-    r = subprocess.run(["git", *args])
+    r = xp.run_hidden(["git", *args])
     if r.returncode != 0:
         print(f"\n[失败] git {' '.join(args)} 返回码 {r.returncode}")
         sys.exit(r.returncode)
@@ -28,8 +31,8 @@ def run(*args):
 
 
 def get_output(*args):
-    r = subprocess.run(["git", *args], capture_output=True, text=True,
-                       encoding="utf-8", errors="ignore")
+    r = xp.run_hidden(["git", *args], capture_output=True, text=True,
+                      encoding="utf-8", errors="ignore")
     return (r.stdout or "").strip()
 
 

@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from _factories import bare_new  # noqa: E402
+
 from backend.core.enums import ElementType  # noqa: E402
 from backend.core.task_state import TaskRuntimeState, TaskStatus  # noqa: E402
 from backend.core.legacy.Task.BaseTask import BaseTask  # noqa: E402
@@ -87,7 +89,7 @@ def _make_task(config, name="任务A", window=OPEN):
     class _T(BaseTask):
         schedule = cls_schedule
 
-    task = object.__new__(_T)
+    task = bare_new(_T)
     task.task_name = name
     task.logger = logging.getLogger("verify.p5.task")
     task.tz_info = _TZ

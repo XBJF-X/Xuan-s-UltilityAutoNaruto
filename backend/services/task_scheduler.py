@@ -31,6 +31,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+import xuan_process as xp
 from xml.sax.saxutils import escape as _xml_escape
 
 logger = logging.getLogger("TaskScheduler")
@@ -183,23 +185,22 @@ def build_task_xml(entry: dict, *, user_id: str, command: str,
 
 
 def _default_run(args: list[str], timeout: float = 20.0):
-    return subprocess.run(
+    return xp.run_hidden(
         args,
         capture_output=True,
         text=True,
         encoding=locale.getpreferredencoding(False) or "mbcs",
         errors="replace",
         timeout=timeout,
-        creationflags=CREATE_NO_WINDOW,
     )
 
 
 def _default_whoami() -> str:
     try:
-        res = subprocess.run(
+        res = xp.run_hidden(
             ["whoami"], capture_output=True, text=True,
             encoding=locale.getpreferredencoding(False) or "mbcs",
-            errors="replace", timeout=8.0, creationflags=CREATE_NO_WINDOW)
+            errors="replace", timeout=8.0)
         value = (res.stdout or "").strip()
         if res.returncode == 0 and value:
             return value

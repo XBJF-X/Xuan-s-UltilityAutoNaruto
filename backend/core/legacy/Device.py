@@ -244,7 +244,7 @@ class Device:
     def stop_emulator(self) -> bool:
         """统一薄委托 EmulatorController 按实例序号关闭模拟器（M-06）。"""
         try:
-            from backend.services.emulator_control import EmulatorController
+            from backend.core.emulator_control import EmulatorController
             controller = EmulatorController.from_config(
                 self.config, serial=str(getattr(self, "serial", "") or ""))
             if not controller.supported:
@@ -258,7 +258,7 @@ class Device:
     def start_emulator(self) -> bool:
         """统一薄委托 EmulatorController 按实例序号启动模拟器（M-06）。"""
         try:
-            from backend.services.emulator_control import EmulatorController
+            from backend.core.emulator_control import EmulatorController
             controller = EmulatorController.from_config(
                 self.config, serial=str(getattr(self, "serial", "") or ""))
             if not controller.supported:

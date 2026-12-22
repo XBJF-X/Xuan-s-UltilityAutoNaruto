@@ -17,11 +17,11 @@
 import json
 import logging
 import re
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
 from backend.utils import get_real_path
+import xuan_process as xp
 
 _logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ def _git_head_commit() -> str:
     try:
         root = Path(get_real_path(""))
         if (root / ".git").exists():
-            r = subprocess.run(
+            r = xp.run_hidden(
                 ["git", "rev-parse", "--short", "HEAD"],
                 cwd=str(root), capture_output=True, text=True,
                 timeout=5, encoding="utf-8", errors="ignore",

@@ -18,12 +18,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import xuan_process as xp
 
 OK = "PASS"
 WARN = "WARN"
@@ -92,9 +94,9 @@ def _read_min_release_tag(root: Path) -> str:
 
 def _git(root: Path, *args: str) -> tuple[int, str]:
     try:
-        result = subprocess.run(["git", *args], cwd=str(root), capture_output=True,
-                                text=True, timeout=15, encoding="utf-8",
-                                errors="ignore")
+        result = xp.run_hidden(
+            ["git", *args], cwd=str(root), capture_output=True,
+            text=True, timeout=15, encoding="utf-8", errors="ignore")
         return result.returncode, (result.stdout or "").strip()
     except Exception as e:                        # git 不可用/超时：按失败返回空
         return 1, str(e)
@@ -319,7 +321,7 @@ def check_build_env(root: Path, skip: bool = False) -> list[Check]:
                           req.read_text(encoding="utf-8", errors="ignore"))
         pinned = match.group(1) if match else ""
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             [str(venv_py), "-B", "-c",
              "import backend.core.wmi_compat as _w; _w.install_wmi_fallback()\n"
                 "import PySide6, shiboken6, PyInstaller; print(PySide6.__version__)"],

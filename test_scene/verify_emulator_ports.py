@@ -127,7 +127,10 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(target.actual_serial, "emulator-5555")
         self.assertTrue(target.manual)
         self.assertEqual(target.serial_source, "manual")
-        self.assertTrue(target.running)
+        # M-03：无强绑定事实时 ADB 在线不伪造实例 running
+        self.assertFalse(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertEqual(target.online_serial, "emulator-5555")
         self.assertFalse(target.verified)
         self.assertIn("未能确认", target.note)
 
@@ -195,17 +198,21 @@ class EmulatorResolverTest(unittest.TestCase):
         target = resolve_target(cfg, bindings=[], states={"emulator-5556": "device"})
         self.assertFalse(target.conflict)
         self.assertEqual(target.actual_serial, "emulator-5556")
-        self.assertTrue(target.running)
+        self.assertFalse(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertEqual(target.online_serial, "emulator-5556")
         self.assertFalse(target.verified)
         self.assertEqual(target.serial_source, "adb")
-        self.assertEqual(target.running_source, "adb")
+        self.assertEqual(target.running_source, "")
         self.assertIn("未能确认", target.note)
 
     def test_unknown_owner_still_allows_serial_online(self):
         cfg = _Cfg(**{"截图模式": 4, "雷电实例索引": 1, "串口": "emulator-5556"})
         target = resolve_target(cfg, bindings=[], states={"emulator-5556": "device"})
         self.assertFalse(target.conflict)
-        self.assertTrue(target.running)
+        self.assertFalse(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertEqual(target.online_serial, "emulator-5556")
         self.assertFalse(target.verified)
 
     def test_ld_manual_serial_alias_matches_index_binding(self):
@@ -249,7 +256,8 @@ class EmulatorResolverTest(unittest.TestCase):
         self.assertEqual(target.actual_serial, "127.0.0.1:5559")
         self.assertEqual(target.online_serial, "127.0.0.1:5559")
         self.assertTrue(target.adb_online)
-        self.assertTrue(target.running)
+        self.assertFalse(target.running)
+        self.assertEqual(target.running_source, "")
         self.assertFalse(target.verified)
         self.assertIn("别名", target.note)
 

@@ -128,7 +128,7 @@ class ScreenManager:
 
     def stop_emulator(self) -> bool:
         """按当前截图实例的实现关闭模拟器实例（不支持返回 False）。"""
-        from backend.services.emulator_control import EmulatorController
+        from backend.core.emulator_control import EmulatorController
         controller = EmulatorController.from_config(self.config, serial=self.serial)
         if not controller.supported:
             return False
@@ -139,7 +139,7 @@ class ScreenManager:
 
     def start_emulator(self) -> bool:
         """按当前截图实例的实现启动模拟器实例（不支持返回 False）。"""
-        from backend.services.emulator_control import EmulatorController
+        from backend.core.emulator_control import EmulatorController
         controller = EmulatorController.from_config(self.config, serial=self.serial)
         if not controller.supported:
             return False

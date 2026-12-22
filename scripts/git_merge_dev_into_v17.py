@@ -11,8 +11,11 @@
 
 铁律：v17 永不做功能开发提交，见 ``.clinerules/08-branch-workflow.md``。
 """
-import subprocess
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import xuan_process as xp  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -23,15 +26,15 @@ class GitError(RuntimeError):
 
 def run(*args):
     print(f"\n>>> git {' '.join(args)}")
-    r = subprocess.run(["git", *args])
+    r = xp.run_hidden(["git", *args])
     if r.returncode != 0:
         raise GitError(f"git {' '.join(args)} 返回码 {r.returncode}")
 
 
 def get_output(*args):
     """返回 (stdout.strip(), returncode)。"""
-    r = subprocess.run(["git", *args], capture_output=True, text=True,
-                       encoding="utf-8", errors="ignore")
+    r = xp.run_hidden(["git", *args], capture_output=True, text=True,
+                      encoding="utf-8", errors="ignore")
     return (r.stdout or "").strip(), r.returncode
 
 
@@ -101,7 +104,7 @@ def main():
     finally:
         if switched:
             print(f"\n[清理] 切回原分支 {original}")
-            subprocess.run(["git", "checkout", original])
+            xp.run_hidden(["git", "checkout", original])
 
     if not ok:
         sys.exit(1)

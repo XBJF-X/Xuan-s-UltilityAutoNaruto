@@ -6,23 +6,26 @@
 见 ``.clinerules/08-branch-workflow.md``。远端推送动作由用户手动触发本任务，
 Cline 不代为执行 ``git push``。
 """
-import subprocess
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import xuan_process as xp  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def run(*args):
     print(f"\n>>> git {' '.join(args)}")
-    r = subprocess.run(["git", *args])
+    r = xp.run_hidden(["git", *args])
     if r.returncode != 0:
         print(f"\n[失败] git {' '.join(args)} 返回码 {r.returncode}")
         sys.exit(r.returncode)
 
 
 def get_output(*args):
-    r = subprocess.run(["git", *args], capture_output=True, text=True,
-                       encoding="utf-8", errors="ignore")
+    r = xp.run_hidden(["git", *args], capture_output=True, text=True,
+                      encoding="utf-8", errors="ignore")
     return (r.stdout or "").strip()
 
 
