@@ -62,16 +62,13 @@ def rebuild_ocr_engine() -> dict:
     """
     logging.getLogger("OCRDevice").info("按设置重建共享 OCR 引擎")
     try:
-        from backend.core.legacy.OnnxOcr import reset_shared_onnx_ocr
-        reset_shared_onnx_ocr()
+        from backend.runtime.ocr_worker_client import apply_settings
+        ok = bool(apply_settings("rebuild"))
     except Exception as e:
         logger.warning("重建 OCR 引擎失败: %s", e, exc_info=e)
         return {"ok": False}
-    try:
-        from backend.runtime import gpu_adapters as gpu
-        gpu.clear_cache()
-    except Exception as e:
-        logger.debug("清理 OCR 设备缓存失败（忽略）: %s", e)
+    if not ok:
+        return {"ok": False}
     try:
         from backend.api.utils.deps import check_ocr_accel
         check_ocr_accel(refresh=True)

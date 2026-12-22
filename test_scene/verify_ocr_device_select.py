@@ -131,6 +131,7 @@ class _ResolveBase(unittest.TestCase):
     def _resolve(self, settings, adapters=None, probe_ok=(True,)):
         adapters = self.ADAPTERS if adapters is None else adapters
         probe_calls = []
+        parent_calls = []
 
         def _fake_probe(index, model_path=None):
             probe_calls.append(index)
@@ -139,13 +140,16 @@ class _ResolveBase(unittest.TestCase):
 
         with mock.patch.object(gpu, "_read_settings", lambda: settings), \
                 mock.patch.object(gpu, "list_adapters", lambda: list(adapters)), \
-                mock.patch.object(gpu, "probe_dml", _fake_probe), \
-                mock.patch.object(gpu, "probe_dml_isolated", lambda index, **kw: None), \
+                mock.patch.object(gpu, "probe_dml", lambda index, **kw: parent_calls.append(index) or False), \
+                mock.patch.object(gpu, "probe_dml_isolated", _fake_probe), \
+                mock.patch.object(gpu, "_ocr_worker_explicit_off", lambda: False), \
                 mock.patch.object(gpu, "_probe_map", lambda fp: {}), \
                 mock.patch.object(gpu, "_remember_probe", lambda *a, **kw: None), \
                 mock.patch.object(gpu, "_load_cache", lambda fp: None), \
                 mock.patch.object(gpu, "_save_cache", lambda fp, ch: None):
             choice = gpu.resolve_ocr_device()
+        self.assertEqual(parent_calls, [],
+                         "auto/on 隔离探测失败不得回落父进程 probe_dml")
         return choice, probe_calls
 
     @staticmethod

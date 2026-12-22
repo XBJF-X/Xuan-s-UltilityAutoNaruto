@@ -162,15 +162,17 @@ class SwitchAndFallbackTest(unittest.TestCase):
         ensure.assert_not_called()
         self.assertEqual(self.stub.calls, 1)
 
-    def test_call_failure_restarts_then_falls_back(self):
+    def test_call_failure_restarts_then_raises_without_inproc_fallback(self):
         client = self._client_with_stub()
         down = owc._WorkerDown("boom")
         with mock.patch.object(owc, "_read_switch", return_value="auto"), \
                 mock.patch.object(client, "_ensure_started_locked", return_value=True), \
                 mock.patch.object(client, "_call_locked", side_effect=[down, down]) as call, \
                 mock.patch.object(client, "_teardown_locked") as teardown:
-            out = client.ocr(np.zeros((10, 10, 3), dtype=np.uint8))
-        self.assertEqual(out, "INPROC", "两次都失败后必须回落进程内")
+            with self.assertRaises(owc.OcrWorkerError) as cm:
+                client.ocr(np.zeros((10, 10, 3), dtype=np.uint8))
+        self.assertIn("boom", str(cm.exception))
+        self.assertEqual(self.stub.calls, 0, "auto/on 不得回落进程内 DML")
         self.assertEqual(call.call_count, 2, "首次 + 重试 1 次")
         self.assertGreaterEqual(teardown.call_count, 1, "失败后必须清理进程")
 
@@ -189,10 +191,16 @@ class SwitchAndFallbackTest(unittest.TestCase):
                 mock.patch.object(client, "_ensure_started_locked",
                                   wraps=client._ensure_started_locked) as ensure:
             for _ in range(owc.MAX_START_FAILURES):
-                self.assertEqual(client.ocr(np.zeros((10, 10, 3), dtype=np.uint8)), "INPROC")
+                with self.assertRaises(owc.OcrWorkerError):
+                    client.ocr(np.zeros((10, 10, 3), dtype=np.uint8))
+            self.assertEqual(self.stub.calls, 0,
+                             "auto/on 启动失败不得回落进程内引擎")
             self.assertTrue(client.status()["circuit"], "真实启动失败 3 次后必须熔断")
             before = ensure.call_count
-            self.assertEqual(client.ocr(np.zeros((10, 10, 3), dtype=np.uint8)), "INPROC")
+            with self.assertRaises(owc.OcrWorkerError) as cm:
+                client.ocr(np.zeros((10, 10, 3), dtype=np.uint8))
+        self.assertIn("熔断", str(cm.exception))
+        self.assertEqual(self.stub.calls, 0)
         self.assertEqual(ensure.call_count, before, "熔断后不得再尝试启动")
 
     def test_success_resets_failure_counter(self):

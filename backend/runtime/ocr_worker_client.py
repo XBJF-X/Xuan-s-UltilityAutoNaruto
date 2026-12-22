@@ -9,18 +9,18 @@ DML 的 device / D3D12 堆绑在进程上，进程内无论怎么 destroy 都只
 ## 关键行为
 1. **接口同签名**：ocr(image, box, image_size, raw_json) 与 OnnxOcr.ocr 一致，
    Recognizer 里只换"取引擎"那一行；
-2. **三级回落**（§3.11）：同目录 python.exe 副本 ocr_worker.exe（任务管理器可辨认）
-   → sys.executable + -m backend.workers.ocr_worker → 进程内 OCR（兜底）；
-3. **S2 熔断**：连续 3 次启动失败即熔断，本进程内不再尝试（重启程序才重试），
-   期间一律走进程内兜底；日志/计数明确标注；
-4. **单次调用超时**（默认 10s，小于 watchdog）→ 杀 worker → 重启 → 重试 1 次；
+2. **隔离策略（9A）**：auto/on 始终使用隔离子进程；仅显式 off 走进程内引擎；
+   子进程不可用时返回带原因的明确错误，**不再回落父进程 DML**；
+3. **S2 熔断**：连续 3 次启动失败即熔断，熔断期间快速报错（不创建进程内引擎）；
+4. **调用超时**：首次业务调用有独立预算（默认 30s，覆盖已知 8~9s 首帧），
+   正常后续调用守 10s；超时分类报错，不进入无限重启循环；
 5. **日志回流**：worker 的日志随响应回传，用同名 logger 重放（任务日志不缺行）。
 
 ## 开关
 [助手设置] OCR子进程 = auto|on|off（默认 auto）：
-- auto：能起就起，失败按 S2 熔断后回落进程内；
-- on：强制子进程（起不来会 ERROR 提示，但仍回落以保证可用）；
-- off：完全禁用子进程（等于旧行为，只保留 B 的 reset 回收）。
+- auto：使用隔离子进程（推荐；与 on 相同，不再按低内存模式切换）；
+- on：强制隔离子进程；
+- off：显式使用进程内引擎（唯一允许在父进程建 OCR 引擎的配置）。
 """
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import xuan_process as xp
+
 logger = logging.getLogger("ocr_worker_client")
 
 SETTING_SECTION = "助手设置"
@@ -44,6 +46,9 @@ SETTING_KEY = "OCR子进程"
 SWITCH_TTL_SECONDS = 5.0
 START_TIMEOUT = 30.0          # 冷启动含模型加载（实测 0.64s，留足余量）
 CALL_TIMEOUT = 10.0           # 单次推理上限（< watchdog 阈值）
+FIRST_CALL_TIMEOUT = 30.0     # 首次业务调用预算（覆盖 DML 首帧 8~9s + 余量）
+ROTATE_GRACE_SECONDS = 15.0   # 设置轮换等待在途调用自然完成的上限
+ROTATE_WAIT_TIMEOUT = 40.0    # 轮换期间新请求排队上限（可取消）
 MAX_START_FAILURES = 3        # S2：连续 3 次启动失败即熔断
 #: worker 空闲多久后自动停止释放内存（秒）。默认 180s：任务间短暂停顿不会重启，
 #: 长时间等待/空闲时回收约 260MB；可用 XUAN_OCR_WORKER_IDLE_SECONDS 覆盖（测试用）。
@@ -75,6 +80,7 @@ WORKER_STDERR_FILE = "ocr_worker.stderr.log"
 
 _switch_cache: Tuple[float, str] = (0.0, "auto")
 _switch_lock = threading.Lock()
+_rotation_lock = threading.Lock()
 
 _rename_lock = threading.Lock()
 _rename_state: Dict[str, Optional[str]] = {"value": None, "checked": None}
@@ -107,6 +113,10 @@ def _reset_switch_cache() -> None:
         _switch_cache = (0.0, "auto")
 
 
+class OcrWorkerError(RuntimeError):
+    """auto/on 子进程不可用/超时/轮换中止时的明确错误（不回落进程内引擎）。"""
+
+
 def _renamed_exe() -> Optional[str]:
     """复制解释器为 ocr_worker.exe（任务管理器可辨认）；不可用/自检失败时返回 None。
 
@@ -133,8 +143,8 @@ def _renamed_exe() -> Optional[str]:
                     return None
                 shutil.copy2(str(src), str(dst))
                 logger.info("已创建 worker 可执行副本: %s", dst)
-            probe = subprocess.run([str(dst), "-c", "print('ok')"],
-                                   capture_output=True, timeout=20)
+            probe = xp.run_hidden([str(dst), "-c", "print('ok')"],
+                                  capture_output=True, timeout=20)
             if probe.returncode != 0 or b"ok" not in (probe.stdout or b""):
                 logger.warning("ocr_worker.exe 自检失败（code=%s），回落 sys.executable",
                                probe.returncode)
@@ -155,6 +165,10 @@ class OcrWorkerClient:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        # 门锁独立于 OCR 调用锁：在途调用执行期间仍可标记 rotating 并让新请求排队；
+        # 若复用 self._lock，轮换连 begin_rotation 都拿不到锁，无法阻止新请求。
+        self._gate_lock = threading.RLock()
+        self._state_cv = threading.Condition(self._gate_lock)
         self._proc: Optional[subprocess.Popen] = None
         self._conn = None
         self._state_enum = OcrWorkerState.OFF
@@ -165,36 +179,91 @@ class OcrWorkerClient:
         self._stderr_path = ""
         self._last_activity = 0.0
         self._idle_thread: Optional[threading.Thread] = None
+        self._first_call_pending = True
+        self._active_call_timeout = CALL_TIMEOUT
+        # M-30 设置轮换协调：在途调用计数 + 轮换门（新请求排队）
+        self._inflight = 0
+        self._rotating = False
+        self._rotation_epoch = 0
+        self._rotation_error = ""
+        self._rotation_error_epoch = 0
+        self._rotation_aborted_epoch = 0
+        self._rotation_abort_reason = ""
+        self._aborted_epochs: set[int] = set()
+        self._starting_proc: Optional[subprocess.Popen] = None
 
     # ---------------- 对外 ----------------
 
     def ocr(self, image, box=None, image_size=(1600, 900), raw_json: bool = False) -> Any:
-        """与 OnnxOcr.ocr 同签名；worker 不可用时自动回落进程内引擎。"""
-        switch = _read_switch()
-        with self._lock:
-            self._last_activity = time.monotonic()
-            if switch == "off":
-                return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
-            if self._circuit:
-                return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
-            last_exc: Optional[BaseException] = None
-            for attempt in range(2):        # 首次 + 重启后重试 1 次
-                try:
-                    if not self._ensure_started_locked(switch, reason="ocr"):
+        """与 OnnxOcr.ocr 同签名；auto/on 仅走隔离子进程，失败明确报错。"""
+        call_epoch = self._enter_ocr_call()
+        try:
+            with self._lock:
+                self._last_activity = time.monotonic()
+                # 轮换排队结束后才读取新设置（不在轮换期间访问旧配置/旧引擎）
+                switch = _read_switch()
+                if switch == "off":
+                    return self._in_process().ocr(
+                        image, box, image_size, raw_json=raw_json)
+                if self._circuit:
+                    raise OcrWorkerError(
+                        f"OCR 子进程不可用（已熔断，OCR子进程={switch}）："
+                        f"{self._last_error or '连续启动失败'}")
+                last_exc: Optional[BaseException] = None
+                for attempt in range(2):        # 崩溃时重启后重试 1 次；不回落进程内
+                    try:
+                        if not self._ensure_started_locked(switch, reason="ocr"):
+                            last_exc = OcrWorkerError(
+                                f"OCR 子进程启动失败：{self._last_error or '未知原因'}")
+                            break
+                        if (self._rotation_aborted_epoch
+                                and any(call_epoch < aborted
+                                        for aborted in self._aborted_epochs)):
+                            self._teardown_locked(wait=0.2, graceful=False)
+                            raise OcrWorkerError(
+                                "OCR 设置轮换中止在途调用："
+                                f"{self._rotation_abort_reason or '超时'}")
+                        self._active_call_timeout = (
+                            FIRST_CALL_TIMEOUT if self._first_call_pending
+                            else CALL_TIMEOUT)
+                        result = self._call_locked(
+                            image, box, image_size, raw_json)
+                        if (self._rotation_aborted_epoch
+                                and any(call_epoch < aborted
+                                        for aborted in self._aborted_epochs)):
+                            raise OcrWorkerError(
+                                "OCR 设置轮换中止在途调用："
+                                f"{self._rotation_abort_reason or '超时'}")
+                        self._first_call_pending = False
+                        self._start_failures = 0      # 一次成功即证明 worker 健康
+                        return result
+                    except _WorkerDown as e:
+                        last_exc = e
+                        self._last_error = str(e)
+                        logger.warning("OCR 子进程不可用（第 %d 次）: %s",
+                                       attempt + 1, e)
+                        if (self._rotation_aborted_epoch
+                                and any(call_epoch < aborted
+                                        for aborted in self._aborted_epochs)):
+                            self._teardown_locked(wait=0.2, graceful=False)
+                            raise OcrWorkerError(
+                                "OCR 设置轮换中止在途调用："
+                                f"{self._rotation_abort_reason or e}") from e
+                        if "推理超时" in str(e):
+                            self._teardown_locked(wait=0.2, graceful=True)
+                            raise OcrWorkerError(
+                                f"OCR 子进程{self._last_error}") from e
+                        self._teardown_locked()
+                        if attempt == 0:
+                            continue
                         break
-                    result = self._call_locked(image, box, image_size, raw_json)
-                    self._start_failures = 0      # 一次成功即证明 worker 健康
-                    return result
-                except _WorkerDown as e:
-                    last_exc = e
-                    self._last_error = str(e)
-                    logger.warning("OCR 子进程不可用（第 %d 次）: %s", attempt + 1, e)
-                    self._teardown_locked()
-            # 走兜底
-            if switch == "on":
-                logger.error("[助手设置] OCR子进程=on 但 worker 起不来（%s），"
-                             "本次回落到进程内推理", self._last_error or last_exc or "未知原因")
-            return self._in_process().ocr(image, box, image_size, raw_json=raw_json)
+                    except OcrWorkerError:
+                        raise
+                raise OcrWorkerError(
+                    f"OCR 子进程不可用（OCR子进程={switch}）："
+                    f"{self._last_error or last_exc or '未知原因'}")
+        finally:
+            self._leave_ocr_call()
 
     def ensure_started(self, warm_frame: bool = True) -> bool:
         """预热：确保 worker 已启动，并（可选）跑一帧极小图把首帧成本也吃掉。
@@ -212,18 +281,8 @@ class OcrWorkerClient:
             except Exception as e:      # 预热绝不抛给调用方
                 logger.debug("预热 OCR 子进程失败（忽略）: %s", e)
                 return False
-            if not started or not warm_frame:
-                return started
-            try:
-                import numpy as np
-                dummy = np.zeros((16, 16, 3), dtype=np.uint8)
-                t0 = time.perf_counter()
-                self._call_locked(dummy, None, (16, 16), True)
-                logger.info("OCR 子进程首帧预热完成 %.0fms",
-                            (time.perf_counter() - t0) * 1000)
-            except Exception as e:
-                # 预热帧失败不影响后续真实调用（失败会走重启/熔断逻辑）
-                logger.debug("OCR 子进程首帧预热失败（忽略）: %s", e)
+            # P6.1：worker 在握手前已完成模型加载+warm；ensure_started 只需等握手，
+            # 不再由客户端重复发一帧（避免慢首帧在握手后再次触发超时）。
             return started
 
     def shutdown(self, wait: float = 3.0) -> bool:
@@ -245,6 +304,148 @@ class OcrWorkerClient:
     def state(self) -> str:
         return self._state_enum.value
 
+    # ---------------- M-30 轮换门 / 在途计数 ----------------
+
+    def _enter_ocr_call(self) -> int:
+        """进入 OCR 调用：轮换期间排队（带超时），结束后才读新配置。"""
+        with self._state_cv:
+            waited = False
+            epoch = self._rotation_epoch
+            if self._rotating:
+                waited = True
+                deadline = time.monotonic() + ROTATE_WAIT_TIMEOUT
+                while self._rotating:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        raise OcrWorkerError(
+                            "OCR 设置在轮换中，等待可用引擎超时，请重试")
+                    self._state_cv.wait(min(remain, 0.1))
+                if (waited and self._rotation_error
+                        and self._rotation_error_epoch == epoch):
+                    raise OcrWorkerError(
+                        f"OCR 设置轮换失败：{self._rotation_error}")
+            self._inflight += 1
+            return self._rotation_epoch
+
+    def _leave_ocr_call(self) -> None:
+        with self._state_cv:
+            if self._inflight > 0:
+                self._inflight -= 1
+            self._state_cv.notify_all()
+
+    def _begin_rotation(self) -> int:
+        with self._state_cv:
+            self._rotation_epoch += 1
+            self._rotating = True
+            self._rotation_error = ""
+            self._rotation_aborted_epoch = 0
+            self._rotation_abort_reason = ""
+            self._state_cv.notify_all()
+            return self._rotation_epoch
+
+    def _wait_inflight_rotation(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._state_cv:
+            while self._inflight > 0:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    return False
+                self._state_cv.wait(min(remain, 0.1))
+            return True
+
+    def _mark_rotation_abort(self, epoch: int, reason: str) -> None:
+        with self._state_cv:
+            self._rotation_aborted_epoch = int(epoch)
+            self._aborted_epochs.add(int(epoch))
+            self._rotation_abort_reason = str(reason or "")
+
+    def _finish_rotation(self, epoch: int, error: str = "") -> None:
+        with self._state_cv:
+            self._rotation_error = str(error or "")
+            self._rotation_error_epoch = int(epoch)
+            self._rotating = False
+            self._state_cv.notify_all()
+
+    def _reset_after_settings(self) -> None:
+        """设置轮换后清掉客户端旧错误/熔断/首帧标记，worker 下次启动读新设置。"""
+        self._last_error = ""
+        self._start_failures = 0
+        self._circuit = False
+        self._first_call_pending = True
+        self._active_call_timeout = CALL_TIMEOUT
+        self._state_enum = OcrWorkerState.OFF
+        try:
+            from backend.runtime import runtime_stats
+            runtime_stats.note_worker(self.state)
+        except Exception:
+            pass
+
+    def _rotate_for_settings(self, reason: str = "settings") -> bool:
+        """单客户端设置轮换：等 in-flight → 停旧 worker → reset 父引擎/缓存 → 新 worker。"""
+        epoch = self._begin_rotation()
+        error = ""
+        try:
+            finished = self._wait_inflight_rotation(ROTATE_GRACE_SECONDS)
+            if not finished:
+                error = (f"等待在途 OCR 调用完成超时（{ROTATE_GRACE_SECONDS:.0f}s），"
+                         "已强制终止旧 worker")
+                self._mark_rotation_abort(epoch, error)
+            wait = 0.2 if not finished else 3.0
+            try:
+                self._teardown_locked(wait=wait, graceful=True)
+            except Exception as e:
+                if not error:
+                    error = f"停止旧 OCR 子进程失败: {e}"
+            # reset 父进程共享引擎（清除旧设备选择；off/on 都不允许双引擎并存）
+            try:
+                from backend.core.legacy.OnnxOcr import reset_shared_onnx_ocr
+                reset_shared_onnx_ocr()
+            except Exception as e:
+                logger.warning("轮换重置进程内 OCR 引擎失败: %s", e)
+                if not error:
+                    error = f"重置进程内 OCR 引擎失败: {e}"
+            try:
+                from backend.runtime import gpu_adapters as _gpu
+                _gpu.clear_cache()
+            except Exception as e:
+                logger.debug("轮换清理 GPU 探测缓存失败（忽略）: %s", e)
+            _reset_switch_cache()
+            self._reset_after_settings()
+            if not error:
+                switch = _read_switch()
+                if switch in ("auto", "on"):
+                    try:
+                        started = bool(self.ensure_started(warm_frame=False))
+                    except Exception as e:
+                        started = False
+                        self._last_error = f"{type(e).__name__}: {e}"
+                    if not started:
+                        error = (f"新 OCR 子进程启动失败："
+                                 f"{self._last_error or '未知原因'}")
+                else:
+                    # off：停止 worker 并清旧引擎后，用新设置进程内重建；
+                    # 建引擎失败必须让轮换返回 False（排队请求收到明确错误）。
+                    try:
+                        from backend.core.legacy.OnnxOcr import get_shared_onnx_ocr
+                        built_inproc = get_shared_onnx_ocr()
+                        if built_inproc is None:
+                            error = "进程内 OCR 引擎重建返回空"
+                    except Exception as e:
+                        logger.error("轮换后重建进程内 OCR 引擎失败: %s", e,
+                                     exc_info=True)
+                        error = f"重建进程内 OCR 引擎失败: {type(e).__name__}: {e}"
+            logger.info("OCR 设置轮换完成（reason=%s, ok=%s, error=%s）",
+                        reason, not error, error or "-")
+            return not bool(error)
+        finally:
+            # 即使步骤异常也要释放排队门，避免新请求无限等待
+            self._finish_rotation(epoch, error or "")
+
+    def apply_settings(self, reason: str = "settings") -> bool:
+        """供设置 API/重建 endpoint 调用：串行化轮换，返回真实成功/失败。"""
+        with _rotation_lock:
+            return self._rotate_for_settings(reason)
+
     # ---------------- 启动/连接 ----------------
 
     def _candidate_cmds(self) -> List[str]:
@@ -262,7 +463,8 @@ class OcrWorkerClient:
         self._teardown_locked()
         import secrets
         authkey = secrets.token_hex(16)
-        root = str(Path(__file__).resolve().parents[2])
+        from backend.runtime.app_paths import app_root
+        root = str(app_root())
         stderr_target = None
         try:
             from backend.runtime.log_paths import day_dir
@@ -295,20 +497,24 @@ class OcrWorkerClient:
             if engine_flag in ("fake", "auto"):
                 args += ["--engine", engine_flag]
             cmd = worker_argv(exe, args, root)
+            proc = None
             try:
-                proc = subprocess.Popen(
+                proc = xp.popen_hidden(
                     cmd,
                     cwd=root, env=env,
                     stdout=subprocess.PIPE, stderr=stderr_target or subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
                 )
+                self._starting_proc = proc
                 handshake = self._read_handshake(proc)
                 conn = Client(("127.0.0.1", int(handshake["port"])), authkey=authkey.encode())
+                self._starting_proc = None
                 self._proc = proc
                 self._conn = conn
                 self._pid = int(handshake.get("pid") or proc.pid)
                 self._state_enum = OcrWorkerState.ALIVE
                 self._start_failures = 0
+                self._first_call_pending = True
                 from backend.runtime import runtime_stats
                 runtime_stats.note_worker("alive", self._pid)
                 # 事件采样：worker 就绪 = "OCR 引擎已加载（在子进程里）"，
@@ -323,12 +529,20 @@ class OcrWorkerClient:
                 self._ensure_idle_guard_locked()
                 return True
             except Exception as e:
+                if proc is not None and self._starting_proc is proc:
+                    self._starting_proc = None
                 self._last_error = f"{type(e).__name__}: {e}"
                 logger.warning("启动 OCR 子进程失败（exe=%s）: %s", exe, e)
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
                 self._state_enum = OcrWorkerState.OFF
         # 全部候选都失败 → 计数（S2 熔断）
         self._note_start_failure()
@@ -434,21 +648,24 @@ class OcrWorkerClient:
     # ---------------- 调用 ----------------
 
     def _call_locked(self, image, box, image_size, raw_json) -> Any:
-        if self._conn is None:
+        conn = self._conn
+        if conn is None:
             raise _WorkerDown("连接未建立")
         try:
-            self._conn.send(("ocr", image, box, image_size, bool(raw_json)))
+            conn.send(("ocr", image, box, image_size, bool(raw_json)))
         except Exception as e:
             raise _WorkerDown(f"发送失败: {e}") from e
-        deadline = time.monotonic() + CALL_TIMEOUT
+        call_timeout = float(getattr(
+            self, "_active_call_timeout", CALL_TIMEOUT) or CALL_TIMEOUT)
+        deadline = time.monotonic() + call_timeout
         while True:
             remain = deadline - time.monotonic()
             if remain <= 0:
-                raise _WorkerDown(f"推理超时（{CALL_TIMEOUT:.0f}s）")
+                raise _WorkerDown(f"推理超时（{call_timeout:.0f}s）")
             try:
-                if not self._conn.poll(min(remain, 1.0)):
+                if not conn.poll(min(remain, 1.0)):
                     continue
-                msg = self._conn.recv()
+                msg = conn.recv()
             except (EOFError, OSError) as e:
                 raise _WorkerDown(f"连接断开: {e}") from e
             except Exception as e:
@@ -473,7 +690,12 @@ class OcrWorkerClient:
 
     def _teardown_locked(self, wait: float = 3.0, graceful: bool = False) -> bool:
         proc, conn = self._proc, self._conn
+        starting = self._starting_proc
         self._proc, self._conn, self._pid = None, None, 0
+        self._starting_proc = None
+        if proc is None and starting is not None:
+            # 启动线程还卡在握手读取：杀掉正在启动的子进程让其立即收敛
+            proc, graceful = starting, False
         if proc is None:
             self._state_enum = (OcrWorkerState.CIRCUIT_OPEN if self._circuit
                             else OcrWorkerState.OFF)
@@ -544,6 +766,17 @@ def shutdown_ocr_worker(wait: float = 3.0) -> bool:
     return client.shutdown(wait=wait)
 
 
+def apply_settings(reason: str = "settings") -> bool:
+    """M-30 统一 OCR 设置轮换入口（设置 API / rebuild 共用）。
+
+    串行化执行：阻止新 OCR 请求进入旧引擎并排队 → 等在途调用 → 停旧 worker
+    → 清父进程共享引擎/设备缓存 → 清开关/熔断缓存 → 按新设置启动（auto/on）
+    或留在进程内（off）。返回真实成功/失败；失败时排队请求收到明确错误。
+    """
+    client = get_ocr_client()
+    return client.apply_settings(reason)
+
+
 def reset_for_tests() -> None:
     """清空单例与开关缓存（仅供离线回归）。"""
     global _client
@@ -561,6 +794,8 @@ def reset_for_tests() -> None:
 
 
 __all__ = [
-    "OcrWorkerClient", "get_ocr_client", "shutdown_ocr_worker", "reset_for_tests",
-    "START_TIMEOUT", "CALL_TIMEOUT", "MAX_START_FAILURES",
+    "OcrWorkerClient", "OcrWorkerError", "get_ocr_client", "shutdown_ocr_worker",
+    "apply_settings", "reset_for_tests",
+    "START_TIMEOUT", "CALL_TIMEOUT", "FIRST_CALL_TIMEOUT",
+    "ROTATE_GRACE_SECONDS", "ROTATE_WAIT_TIMEOUT", "MAX_START_FAILURES",
 ]

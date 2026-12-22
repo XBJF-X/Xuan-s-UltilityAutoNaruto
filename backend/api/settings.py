@@ -56,4 +56,18 @@ async def set_setting(req: SetSettingRequest):
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not settings_service.set(req.section, req.key, req.value):
         raise HTTPException(status_code=500, detail="保存设置失败（磁盘写入未成功，已回滚）")
+    if req.section == "助手设置" and req.key in (
+            "OCR加速", "OCR加速设备", "OCR低内存模式", "OCR子进程"):
+        try:
+            from backend.runtime.ocr_worker_client import apply_settings
+            rotated = bool(apply_settings(f"setting:{req.key}"))
+        except Exception as e:
+            rotated = False
+            raise HTTPException(
+                status_code=500,
+                detail=f"设置已保存，但 OCR 引擎轮换异常：{type(e).__name__}: {e}") from e
+        if not rotated:
+            raise HTTPException(
+                status_code=500,
+                detail="设置已保存，但 OCR 引擎轮换/新子进程启动失败，请查看日志或重试")
     return {"ok": True}

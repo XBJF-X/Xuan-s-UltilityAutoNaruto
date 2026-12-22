@@ -56,6 +56,8 @@ scripts/*
 !scripts/ocr_task_check.py
 # Qt UI 图标导出器（ui/resources/icons/*.svg 由它生成，换/补图标时复现用，见 ui-qt-full-rewrite-plan.md §10）
 !scripts/extract_ui_icons.py
+# V18 打包产物 OCR 自检（P6/L-10：runtime/python.exe 布局）
+!scripts/verify_packaged_ocr_worker.py
 docs/scheduler-architecture-review.md
 .cline/
 # Cline 规则（本地开发约束，不共享仓库状态；文件保留在本地工作区）

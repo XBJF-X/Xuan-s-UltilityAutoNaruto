@@ -916,17 +916,30 @@ def step_inno():
     log("Inno Setup 完成 -> " + str(out_file))
 
 
+def step_verify_ocr():
+    """L-10：在真实 V18 构建产物上验证 OCR worker probe/serve/rename（临时隔离）。"""
+    log("[verify_ocr] 打包产物 OCR 子进程自检（runtime/python.exe 布局）")
+    script = ROOT / "scripts" / "verify_packaged_ocr_worker.py"
+    if not script.is_file():
+        raise SystemExit(f"缺少打包 OCR 自检脚本: {script}")
+    run([sys.executable, str(script), "--product", str(RELEASE),
+         "--code-root", "product"], ROOT)
+    log("[verify_ocr] 打包产物 OCR 子进程自检通过")
+
+
 STEPS = {
-    "all": ["step_runtime", "step_launcher", "step_assemble", "step_inno"],
+    "all": ["step_runtime", "step_launcher", "step_assemble", "step_verify_ocr", "step_inno"],
     "runtime": ["step_runtime"],
     "launcher": ["step_launcher"],
     "assemble": ["step_assemble"],
+    "verify_ocr": ["step_verify_ocr"],
     "inno": ["step_inno"],
 }
 _FNS = {
     "step_runtime": step_runtime,
     "step_launcher": step_launcher,
     "step_assemble": step_assemble,
+    "step_verify_ocr": step_verify_ocr,
     "step_inno": step_inno,
 }
 
@@ -937,6 +950,7 @@ steps:
   runtime   构造可移植 Python 运行时 -> build/runtime
   launcher  PyInstaller 打包薄引导器 -> build/dist/Xuan（exe + _internal）
   assemble  组装 V18 布局 -> build/release/
+  verify_ocr 真实构建产物上的 OCR worker 自检（runtime/python.exe，隔离日志）
   inno      Inno Setup 打包安装程序 -> build/out/XuanInstaller_<version>.exe
   all       以上全部（默认）
 示例:

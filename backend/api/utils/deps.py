@@ -94,6 +94,31 @@ def _ocr_accel_enabled() -> bool:
         return True
 
 
+def _facade_attr(name: str, fallback):
+    """兼容既有测试/调用 patch backend.api.utils.<name> 的门面契约。"""
+    pkg = sys.modules.get("backend.api.utils")
+    if pkg is not None and hasattr(pkg, name):
+        value = getattr(pkg, name)
+        if value is not None:
+            return value
+    return fallback
+
+
+def _get_accel_cache():
+    pkg = sys.modules.get("backend.api.utils")
+    if pkg is not None and hasattr(pkg, "_OCR_ACCEL_CACHE"):
+        return getattr(pkg, "_OCR_ACCEL_CACHE")
+    return _OCR_ACCEL_CACHE
+
+
+def _set_accel_cache(value) -> None:
+    global _OCR_ACCEL_CACHE
+    _OCR_ACCEL_CACHE = value
+    pkg = sys.modules.get("backend.api.utils")
+    if pkg is not None and hasattr(pkg, "_OCR_ACCEL_CACHE"):
+        setattr(pkg, "_OCR_ACCEL_CACHE", value)
+
+
 def _read_ocr_setting(key: str, default: str = "") -> str:
     """读一个 OCR 相关设置项（失败按默认值，不抛异常）。"""
     try:
@@ -129,9 +154,11 @@ def _ocr_device_summary() -> dict:
     }
     try:
         from backend.runtime import gpu_adapters as gpu
-        pref = gpu.normalize_device_pref(
-            _read_ocr_setting(gpu.KEY_DEVICE, gpu.DEFAULT_DEVICE_PREF))
-        low_memory = gpu.parse_bool(_read_ocr_setting(gpu.KEY_LOW_MEMORY, "False"))
+        device_raw = _read_ocr_setting(gpu.KEY_DEVICE, gpu.DEFAULT_DEVICE_PREF)
+        enabled_raw = _read_ocr_setting(gpu.KEY_ENABLED, "True")
+        low_raw = _read_ocr_setting(gpu.KEY_LOW_MEMORY, "False")
+        pref = gpu.normalize_device_pref(device_raw)
+        low_memory = gpu.parse_bool(low_raw)
         adapters = gpu.list_adapters()
         best = gpu.recommend(adapters)
         summary.update({
@@ -140,22 +167,13 @@ def _ocr_device_summary() -> dict:
             "adapters": [a.as_dict() for a in adapters],
             "recommended": best.as_dict() if best is not None else None,
         })
-        if low_memory:
-            summary["predicted"] = {"use_gpu": False, "reason": "low_memory"}
-        elif pref == "cpu":
-            summary["predicted"] = {"use_gpu": False, "reason": "user_cpu"}
-        elif pref.isdigit() and any(a.index == int(pref) for a in adapters):
-            picked = next(a for a in adapters if a.index == int(pref))
-            summary["predicted"] = {"use_gpu": True, "index": picked.index,
-                                    "name": picked.name, "kind": picked.kind,
-                                    "reason": "user_pick"}
-        elif best is not None:
-            summary["predicted"] = {"use_gpu": True, "index": best.index,
-                                    "name": best.name, "kind": best.kind,
-                                    "reason": "auto"}
-        else:
-            summary["predicted"] = {"use_gpu": False,
-                                    "reason": "no_usable_adapter"}
+        # L-08：predicted 复用实际开关优先级（含 OCR加速=False），不再自行推断 GPU。
+        predicted_choice = gpu.predict_ocr_device({
+            gpu.KEY_ENABLED: enabled_raw,
+            gpu.KEY_DEVICE: device_raw,
+            gpu.KEY_LOW_MEMORY: low_raw,
+        }, adapters)
+        summary["predicted"] = predicted_choice.as_dict()
         predicted = summary["predicted"] or {}
         summary["suggest_discrete"] = bool(
             predicted.get("use_gpu")
@@ -203,15 +221,20 @@ def check_ocr_accel(refresh: bool = False) -> dict:
         }
     """
     global _OCR_ACCEL_CACHE
-    if _OCR_ACCEL_CACHE is not None and not refresh:
-        return _copy_accel_result(_OCR_ACCEL_CACHE)
+    cache_value = _get_accel_cache()
+    if cache_value is not None and not refresh:
+        return _copy_accel_result(cache_value)
 
     with _OCR_ACCEL_LOCK:
-        if _OCR_ACCEL_CACHE is not None and not refresh:
-            return _copy_accel_result(_OCR_ACCEL_CACHE)
+        cache_value = _get_accel_cache()
+        if cache_value is not None and not refresh:
+            return _copy_accel_result(cache_value)
 
-        probe = _probe_onnxruntime_providers()
-        enabled = _ocr_accel_enabled()
+        probe_fn = _facade_attr("_probe_onnxruntime_providers",
+                                _probe_onnxruntime_providers)
+        enabled_fn = _facade_attr("_ocr_accel_enabled", _ocr_accel_enabled)
+        probe = probe_fn()
+        enabled = enabled_fn()
         supported = "DmlExecutionProvider" in probe["providers"]
 
         if probe["error"]:
@@ -237,7 +260,7 @@ def check_ocr_accel(refresh: bool = False) -> dict:
             # 甚至可能是软件适配器而静默回落 CPU）
             "device": _ocr_device_summary(),
         }
-        _OCR_ACCEL_CACHE = result
+        _set_accel_cache(result)
 
         if reason == "no_dml_provider":
             logger.warning(

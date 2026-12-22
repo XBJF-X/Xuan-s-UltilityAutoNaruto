@@ -12,7 +12,6 @@
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Sequence
 
 _BOOTSTRAP = (
@@ -22,8 +21,9 @@ _BOOTSTRAP = (
 
 
 def project_root() -> str:
-    """项目根（backend/runtime/worker_launch.py → 上三级）。"""
-    return str(Path(__file__).resolve().parents[2])
+    """当前 app 源码根（dev=仓库根；打包=active app slot，经 app_paths）。"""
+    from backend.runtime.app_paths import app_root
+    return str(app_root())
 
 
 def worker_argv(exe: str, args: Sequence[str], root: str = "") -> list:

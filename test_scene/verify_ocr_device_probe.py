@@ -203,36 +203,36 @@ class IsolatedClientTest(unittest.TestCase):
 
     def test_ok_payload(self):
         payload = json.dumps({"dml": True, "providers": ["DmlExecutionProvider"]})
-        with mock.patch.object(client.subprocess, "run", self._fake_run(payload.encode())):
+        with mock.patch.object(client.xp, "run_hidden", self._fake_run(payload.encode())):
             self.assertTrue(client.probe_dml_isolated(0))
 
     def test_dml_false_payload(self):
         payload = json.dumps({"dml": False, "providers": ["CPUExecutionProvider"]})
-        with mock.patch.object(client.subprocess, "run", self._fake_run(payload.encode())):
+        with mock.patch.object(client.xp, "run_hidden", self._fake_run(payload.encode())):
             self.assertFalse(client.probe_dml_isolated(0))
 
     def test_noise_before_json(self):
         stdout = b"[Python Init] Model loaded\n" + json.dumps({"dml": True}).encode()
-        with mock.patch.object(client.subprocess, "run", self._fake_run(stdout)):
+        with mock.patch.object(client.xp, "run_hidden", self._fake_run(stdout)):
             self.assertTrue(client.probe_dml_isolated(0), "应取最后一行 JSON")
 
     def test_timeout_returns_none(self):
-        with mock.patch.object(client.subprocess, "run",
-                               self._fake_run(exc=subprocess.TimeoutExpired("x", 1))):
+        with mock.patch.object(client.xp, "run_hidden",
+                               self._fake_run(exc=client.xp.subprocess.TimeoutExpired("x", 1))):
             self.assertIsNone(client.probe_dml_isolated(0))
 
     def test_nonzero_exit_returns_none(self):
-        with mock.patch.object(client.subprocess, "run",
+        with mock.patch.object(client.xp, "run_hidden",
                                self._fake_run(b"boom", returncode=3)):
             self.assertIsNone(client.probe_dml_isolated(0))
 
     def test_garbage_output_returns_none(self):
-        with mock.patch.object(client.subprocess, "run", self._fake_run(b"not json")):
+        with mock.patch.object(client.xp, "run_hidden", self._fake_run(b"not json")):
             self.assertIsNone(client.probe_dml_isolated(0))
 
     def test_unattempted_payload_returns_none(self):
         payload = json.dumps({"dml": None, "attempted": False})
-        with mock.patch.object(client.subprocess, "run", self._fake_run(payload.encode())):
+        with mock.patch.object(client.xp, "run_hidden", self._fake_run(payload.encode())):
             self.assertIsNone(client.probe_dml_isolated(0), "未尝试不能当不可用")
 
 

@@ -32,6 +32,8 @@ logger = logging.getLogger("ocr_worker")
 
 # 连接断开后多久没有新连接就退出（父进程被硬杀时不会再来连，worker 必须自己走）
 RECONNECT_GRACE_SECONDS = 60.0
+WARM_TIMEOUT = 25.0
+PARENT_WATCH_INTERVAL = 0.5
 
 # 当前连接（用于把日志回流给父进程；None 表示还没连上）
 _conn = None
@@ -117,7 +119,7 @@ def _parent_alive(parent_pid: int, expected_create: float) -> bool:
         return False
 
 
-def _watch_parent(parent_pid: int, interval: float = 5.0) -> None:
+def _watch_parent(parent_pid: int, interval: float = PARENT_WATCH_INTERVAL) -> None:
     """父进程死亡即退出（Windows 上子进程不会自动被回收）。"""
     if parent_pid <= 0:
         return
@@ -160,7 +162,20 @@ def _cmd_serve(args) -> int:
     if not authkey:
         logger.error("--mode=serve 必须带 --authkey（否则本机任何进程都能连上来）")
         return 2
+    # M-32：看门狗必须在引擎构建之前启动（覆盖模型初始化卡死阶段），
+    # 不能只覆盖握手完成后的推理期。
+    if int(getattr(args, "parent_pid", 0) or 0) > 0:
+        interval = float(getattr(args, "parent_watch_interval",
+                                 PARENT_WATCH_INTERVAL) or PARENT_WATCH_INTERVAL)
+        _watch_parent(int(args.parent_pid), interval=max(0.1, interval))
     engine = _build_engine(args.engine)
+    # P6.1：就绪握手前先 warm（真实/假引擎均执行一次轻量推理），成功后才报 ready；
+    # 父进程拿到握手时首帧成本已经付掉。
+    warm_timeout = float(getattr(args, "warm_timeout", WARM_TIMEOUT)
+                         or WARM_TIMEOUT)
+    if not _warm_engine(engine, timeout=warm_timeout):
+        logger.error("OCR worker 预热失败或超时（%.1fs），不报告 ready", warm_timeout)
+        return 3
     listener = Listener(("127.0.0.1", int(args.port)), authkey=authkey)
     host, port = listener.address[0], listener.address[1]
     # 第一行 stdout 必须是握手 JSON（父进程按行读取）
@@ -169,9 +184,6 @@ def _cmd_serve(args) -> int:
     sys.stdout.flush()
     logger.info("ocr_worker 推理服务就绪 %s:%d pid=%d engine=%s",
                 host, port, os.getpid(), args.engine)
-    if args.parent_pid > 0:
-        _watch_parent(int(args.parent_pid))
-
     grace = max(0.0, float(getattr(args, "reconnect_grace", RECONNECT_GRACE_SECONDS)))
     idle_timer = None
 
@@ -229,6 +241,40 @@ def _cmd_serve(args) -> int:
                 idle_timer.start()
 
 
+def _warm_engine(engine, timeout: float = WARM_TIMEOUT) -> bool:
+    """构建引擎后、握手前跑一帧极小输入；失败/超时返回 False。"""
+    try:
+        try:
+            import numpy as _np
+            dummy = _np.zeros((16, 16, 3), dtype=_np.uint8)
+        except Exception:
+            dummy = None
+        done = threading.Event()
+        errors: List[BaseException] = []
+
+        def _work() -> None:
+            try:
+                engine.ocr(dummy, None, (16, 16), raw_json=True)
+            except Exception as exc:  # noqa: BLE001 - 回传父线程分类
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_work, name="ocr-worker-warm",
+                                  daemon=True)
+        worker.start()
+        if not done.wait(max(0.1, float(timeout))):
+            logger.error("OCR worker 预热超时 %.1fs", timeout)
+            return False
+        if errors:
+            logger.warning("OCR worker 预热异常: %s", errors[0])
+            return False
+        return True
+    except Exception as e:
+        logger.warning("OCR worker 预热调度异常: %s", e)
+        return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _setup_logging()
     parser = argparse.ArgumentParser(prog="ocr_worker")
@@ -240,6 +286,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--parent-pid", type=int, default=0)
     parser.add_argument("--reconnect-grace", type=float, default=RECONNECT_GRACE_SECONDS,
                         help="连接断开后多久没有重连就退出（秒，0=不退出）")
+    parser.add_argument("--parent-watch-interval", type=float,
+                        default=PARENT_WATCH_INTERVAL,
+                        help="父进程存活检查间隔（秒）")
+    parser.add_argument("--warm-timeout", type=float, default=WARM_TIMEOUT,
+                        help="worker 就绪前预热超时（秒）")
     args = parser.parse_args(argv)
     if args.mode == "probe":
         return _cmd_probe(args.index)

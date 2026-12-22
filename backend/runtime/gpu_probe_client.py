@@ -20,15 +20,20 @@ from __future__ import annotations
 import json
 import logging
 import os
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import xuan_process as xp
+
 logger = logging.getLogger("OCRDevice")
 
 DEFAULT_TIMEOUT = 20.0
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+def _project_root() -> Path:
+    """L-10：dev/打包统一经 app_paths 的当前 app 根定位（不在打包时落盘）。"""
+    from backend.runtime.app_paths import app_root
+    return Path(app_root())
 
 
 def _worker_cmd(index: int) -> list:
@@ -43,7 +48,7 @@ def _worker_env() -> Dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     pythonpath = env.get("PYTHONPATH") or ""
-    root = str(_PROJECT_ROOT)
+    root = str(_project_root())
     if root not in pythonpath.split(os.pathsep):
         env["PYTHONPATH"] = root + (os.pathsep + pythonpath if pythonpath else "")
     return env
@@ -65,14 +70,14 @@ def _parse_payload(stdout: bytes) -> Optional[Dict[str, Any]]:
 def probe_dml_isolated(index: int, timeout: float = DEFAULT_TIMEOUT) -> Optional[bool]:
     """在子进程里探测某一 DXGI 下标上的 DirectML；不可探测时返回 None。"""
     try:
-        proc = subprocess.run(
+        proc = xp.run_hidden(
             _worker_cmd(index),
-            cwd=str(_PROJECT_ROOT),
+            cwd=str(_project_root()),
             env=_worker_env(),
             capture_output=True,
             timeout=max(1.0, float(timeout)),
         )
-    except subprocess.TimeoutExpired:
+    except xp.subprocess.TimeoutExpired:
         logger.warning("OCR 子进程探测超时（#%d，%.0fs），按未探测处理", index, timeout)
         return None
     except Exception as e:

@@ -86,7 +86,7 @@ SETTING_FIELDS: tuple[SettingField, ...] = (
                  group="OCR图像文字识别", hint="开启后 OCR 常驻内存更小，速度略慢"),
     SettingField("OCR子进程", "OCR 子进程", KIND_CHOICE, "auto",
                  choices=("auto", "on", "off"), group="OCR图像文字识别",
-                 hint="auto=按低内存模式自动决定；on/off 强制开关"),
+                 hint="auto=使用隔离子进程（推荐）；on=强制使用隔离子进程；off=进程内引擎"),
     SettingField("启动提示", "启动提示", KIND_BOOL, "True", group="程序行为",
                  hint="程序启动时弹出使用引导弹窗"),
     SettingField("结束后执行", "结束后执行", KIND_CHOICE, "none",
