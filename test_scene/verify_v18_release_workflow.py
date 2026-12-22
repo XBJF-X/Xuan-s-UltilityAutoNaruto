@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -27,6 +28,7 @@ if str(ROOT) not in sys.path:
 import yaml  # noqa: E402
 
 from backend.services.update_v18.sources import DEFAULT_MANIFEST_URL  # noqa: E402
+from backend.services.update_v18 import manifest as mf  # noqa: E402
 
 
 class ReleaseWorkflowStagingTest(unittest.TestCase):
@@ -233,6 +235,7 @@ class VerifyReleaseScriptTest(unittest.TestCase):
             installer = {
                 "version": "0.18.3",
                 "sha256": hashlib.sha256(inst.read_bytes()).hexdigest(),
+                "size": inst.stat().st_size,
                 "urls": ["https://example.invalid/releases/download/v0.18.3/"
                          "XuanInstaller_V0.18.3.exe"],
             }
@@ -301,6 +304,66 @@ class VerifyReleaseScriptTest(unittest.TestCase):
             rc, out, err = self._run(assets, key, td / "pages", "false")
             self.assertEqual(rc, 0, err)
             self.assertIn("RELEASE_VERIFY_OK", out)
+
+    def test_signed_installer_size_mismatch_is_rejected(self):
+        from build import verify_update_release as v
+
+        with tempfile.TemporaryDirectory() as t:
+            td = Path(t)
+            assets, _key = self._make_release(td)
+            item = {
+                "version": "0.18.3",
+                "sha256": hashlib.sha256(b"installer-bytes").hexdigest(),
+                "size": 999,
+                "urls": ["https://example.invalid/releases/download/v0.18.3/"
+                         "XuanInstaller_V0.18.3.exe"],
+            }
+            with self.assertRaises(v.VerifyError) as ctx:
+                v._verify_installer(assets, item)
+            self.assertIn("installer 大小不匹配", str(ctx.exception))
+
+
+class MakeManifestInstallerSizeTest(unittest.TestCase):
+    def test_build_packs_records_installer_size(self):
+        from build import make_manifest as mm
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            release = root / "release"
+            for kind, slot, text in (
+                    ("app", "app-18.0.2", "app"),
+                    ("deps", "deps-base", "deps"),
+                    ("assets", "assets-base", "assets")):
+                directory = release / kind / "versions" / slot
+                directory.mkdir(parents=True)
+                (directory / "payload.txt").write_text(text, encoding="utf-8")
+            state = release / "state"
+            state.mkdir(parents=True)
+            (state / "install.json").write_text(json.dumps({
+                "active": {"app": "app-18.0.2", "deps": "deps-base",
+                           "assets": "assets-base"},
+            }), encoding="utf-8")
+            installer = root / "XuanInstaller_V0.18.2.exe"
+            installer.write_bytes(b"installer-bytes")
+            with mock.patch.object(mm, "RELEASE", release):
+                packs = mm.build_packs(
+                    "0.18.2", "abc123", installer,
+                    "https://example.invalid/releases/download/v0.18.2",
+                    root / "out")
+            self.assertEqual(packs["installer"]["size"],
+                             len(b"installer-bytes"))
+            self.assertEqual(packs["installer"]["sha256"],
+                             hashlib.sha256(b"installer-bytes").hexdigest())
+            payload = {
+                "schema": 1, "channel": "stable",
+                "release": {"version": "0.18.2", "commit": "abc123",
+                            "min_launcher": "0.18.0"},
+                "artifacts": packs["artifacts"],
+                "installer": packs["installer"],
+            }
+            validated = mf.validate_payload(payload)
+            self.assertEqual(validated["installer"]["size"],
+                             len(b"installer-bytes"))
 
 
 if __name__ == "__main__":

@@ -126,8 +126,20 @@ def validate_payload(payload: Any) -> dict:
         inst_sha = str(installer.get("sha256") or "").lower()
         if not SHA256_RE.fullmatch(inst_sha):
             raise ManifestError("manifest.installer.sha256 非法")
-        installer = {"version": str(installer.get("version") or version),
-                     "sha256": inst_sha, "urls": [str(u) for u in inst_urls]}
+        clean_installer = {"version": str(installer.get("version") or version),
+                           "sha256": inst_sha,
+                           "urls": [str(u) for u in inst_urls]}
+        # size 为可选新增字段：0.18.9 及更早签名 manifest 没有它，仍须可更新；
+        # 新版本由 make_manifest 写入后参与签名，客户端可用它做下载进度总大小。
+        if "size" in installer:
+            try:
+                inst_size = int(installer.get("size"))
+            except (TypeError, ValueError) as e:
+                raise ManifestError("manifest.installer.size 非法") from e
+            if inst_size <= 0 or inst_size > 2 * 1024 * 1024 * 1024:
+                raise ManifestError("manifest.installer.size 越界")
+            clean_installer["size"] = inst_size
+        installer = clean_installer
     return {
         "schema": SCHEMA_VERSION,
         "channel": channel,

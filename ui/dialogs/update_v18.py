@@ -107,7 +107,9 @@ class UpdateDialogV18(DenseDialog):
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
+        self.progress.setFormat("%p%")
         self.progress.setValue(0)
+        self.progress.setAccessibleName("更新下载进度")
         self.progress.setVisible(False)
         root.addWidget(self.progress)
         root.addStretch(1)
@@ -127,7 +129,8 @@ class UpdateDialogV18(DenseDialog):
         root.addLayout(row)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(1000)
+        # 后端以 200ms 节流写进度；本地状态轮询 250ms 足够顺滑且开销很小
+        self._timer.setInterval(250)
         self._timer.timeout.connect(self._poll_status)
 
         if http is not None:
@@ -151,6 +154,38 @@ class UpdateDialogV18(DenseDialog):
         self.install_btn.setEnabled(False)
         self.install_btn.setToolTip("")
 
+    def _reset_progress(self, *, visible: bool = False) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setFormat("%p%")
+        self.progress.setTextVisible(True)
+        self.progress.setValue(0)
+        self.progress.setVisible(visible)
+
+    def _set_progress_determinate(self, percent) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setFormat("%p%")
+        self.progress.setTextVisible(True)
+        try:
+            value = int(float(percent))
+        except (TypeError, ValueError):
+            value = 0
+        self.progress.setValue(max(0, min(100, value)))
+
+    def _set_progress_busy(self) -> None:
+        """总大小未知：用 Qt 的忙碌动画，不显示假的 0%/百分比。"""
+        self.progress.setRange(0, 0)
+        self.progress.setFormat("")
+        self.progress.setTextVisible(False)
+
+    @staticmethod
+    def _int_or_none(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
     def _show_error(self, action: str, message: str, *, retry: bool) -> None:
         raw = str(message or "").strip() or "未知错误"
         self.status.setText(friendly_update_error(action, raw))
@@ -158,7 +193,7 @@ class UpdateDialogV18(DenseDialog):
         self._phase = ""
         self._installing = False
         self._timer.stop()
-        self.progress.setVisible(False)
+        self._reset_progress()
         self.check_btn.setEnabled(self._http is not None)
         if retry:
             self.install_btn.setVisible(True)
@@ -174,8 +209,7 @@ class UpdateDialogV18(DenseDialog):
         self._latest = {}
         self._plan = {}
         self._installing = False
-        self.progress.setVisible(False)
-        self.progress.setValue(0)
+        self._reset_progress()
         self._hide_install()
         self.status.setToolTip("")
         self.check_btn.setEnabled(False)
@@ -191,9 +225,8 @@ class UpdateDialogV18(DenseDialog):
             return
         if self._phase == "":
             self.status.setToolTip("")
-            self.status.setText("正在下载并暂存更新…")
-            self.progress.setVisible(True)
-            self.progress.setValue(10)
+            self.status.setText("正在准备下载更新…")
+            self._reset_progress(visible=True)
             self.install_btn.setEnabled(False)
             self.check_btn.setEnabled(False)
             self._http.post("/api/update/stage", {"channel": "stable"}, timeout=30.0)
@@ -251,8 +284,7 @@ class UpdateDialogV18(DenseDialog):
         self._phase = ""
         self._installing = False
         self.status.setToolTip("")
-        self.progress.setVisible(False)
-        self.progress.setValue(0)
+        self._reset_progress()
         version = str(self._latest.get("version") or "")
         if self._plan.get("noop"):
             self.status.setText("已是最新版本")
@@ -276,9 +308,22 @@ class UpdateDialogV18(DenseDialog):
         if phase:
             self.status.setToolTip("")
             self.status.setText(str(data.get("message") or phase))
+        percent = self._int_or_none(data.get("percent"))
+        total = self._int_or_none(data.get("total"))
+        if phase == "checking":
+            self.progress.setVisible(True)
+            self._set_progress_busy()
+            return
+        if phase in ("downloading-installer", "downloading", "extracting"):
+            self.progress.setVisible(True)
+            if percent is not None and total is not None and total > 0:
+                self._set_progress_determinate(percent)
+            else:
+                self._set_progress_busy()
+            return
         if phase in ("staged", "staged-installer"):
             self.progress.setVisible(True)
-            self.progress.setValue(100)
+            self._set_progress_determinate(100)
             self._timer.stop()
             self.install_btn.setVisible(True)
             self.install_btn.setEnabled(True)
@@ -286,6 +331,8 @@ class UpdateDialogV18(DenseDialog):
         elif phase == "apply-requested":
             self._timer.stop()
             self.install_btn.setEnabled(False)
+            if not self.progress.isHidden():
+                self._set_progress_determinate(100)
             self.status.setText("正在等待程序重启并应用更新…")
 
 

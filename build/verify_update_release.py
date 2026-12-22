@@ -93,6 +93,11 @@ def _verify_installer(assets_dir: Path, item: dict) -> dict:
     for url in urls:
         name = _basename(url)
         path = _asset_path(assets_dir, name)
+        expected_size = item.get("size")
+        if expected_size is not None and int(expected_size) != path.stat().st_size:
+            raise VerifyError(
+                f"installer 大小不匹配: {name} 实际={path.stat().st_size} "
+                f"期望={expected_size}")
         actual_sha = _sha256(path)
         expected_sha = str(item.get("sha256") or "").lower()
         if actual_sha != expected_sha:

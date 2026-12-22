@@ -115,6 +115,7 @@ def build_packs(version: str, commit: str, installer: Path | None,
         installer_info = {
             "version": version,
             "sha256": sha256_file(installer),
+            "size": installer.stat().st_size,
             "urls": [f"{base}/{inst_name}"],
         }
     return {"artifacts": artifacts, "installer": installer_info}

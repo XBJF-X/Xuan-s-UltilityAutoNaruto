@@ -177,6 +177,177 @@ class V18UpdateDialogTest(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_installer_download_progress_drives_bar_and_staged_restart(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
+
+        http = mock.Mock()
+        dialog = UpdateDialogV18(http, "0.18.4")
+        try:
+            self.assertEqual(dialog._timer.interval(), 250)
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "18.0.5"},
+                "plan": {"mode": "installer", "noop": False,
+                         "artifacts": [], "installer": {"size": 142_274_408}},
+            })
+            dialog._on_install()
+            http.post.assert_called_once_with(
+                "/api/update/stage", {"channel": "stable"}, timeout=30.0)
+            self.assertFalse(dialog.progress.isHidden())
+            self.assertEqual(dialog.progress.value(), 0)
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            self.assertEqual(dialog.status.text(), "正在准备下载更新…")
+            self.assertTrue(dialog._timer.isActive())
+            self.assertFalse(dialog.install_btn.isEnabled())
+
+            dialog._on_status({
+                "phase": "downloading-installer", "percent": 37,
+                "downloaded": 52_641_730, "total": 142_274_408,
+                "message": "正在下载完整安装包… 52.6 / 142.3 MB",
+            })
+            self.assertFalse(dialog.progress.isHidden())
+            self.assertEqual(dialog.progress.value(), 37)
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            self.assertEqual(dialog.progress.format(), "%p%")
+            self.assertTrue(dialog.progress.isTextVisible())
+            self.assertEqual(dialog.status.text(),
+                             "正在下载完整安装包… 52.6 / 142.3 MB")
+            self.assertTrue(dialog._timer.isActive())
+
+            dialog._on_status({
+                "phase": "downloading-installer", "percent": 98,
+                "downloaded": 142_274_408, "total": 142_274_408,
+                "message": "完整安装包下载完成，正在校验安装包完整性…",
+            })
+            self.assertEqual(dialog.progress.value(), 98)
+            self.assertIn("正在校验安装包完整性", dialog.status.text())
+
+            dialog._on_status({
+                "phase": "staged-installer", "percent": 100,
+                "downloaded": 142_274_408, "total": 142_274_408,
+                "message": "安装包已暂存，等待 launcher 应用",
+            })
+            self.assertEqual(dialog.progress.value(), 100)
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            self.assertFalse(dialog._timer.isActive())
+            self.assertFalse(dialog.install_btn.isHidden())
+            self.assertTrue(dialog.install_btn.isEnabled())
+            self.assertEqual(dialog.install_btn.text(), "立即重启并安装")
+        finally:
+            dialog._timer.stop()
+            dialog.deleteLater()
+
+    def test_unknown_total_uses_busy_bar_and_error_resets_progress(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
+
+        http = mock.Mock()
+        dialog = UpdateDialogV18(http, "0.18.4")
+        try:
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "18.0.5"},
+                "plan": {"mode": "installer", "noop": False,
+                         "artifacts": [], "installer": {}},
+            })
+            dialog._on_install()
+            dialog._on_status({
+                "phase": "downloading-installer", "percent": 0,
+                "downloaded": 5_000_000, "total": 0,
+                "message": "正在下载完整安装包… 已下载 5.0 MB",
+            })
+            self.assertFalse(dialog.progress.isHidden())
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 0))
+            self.assertFalse(dialog.progress.isTextVisible(),
+                             "大小未知时不能显示假的 0%")
+            self.assertIn("已下载 5.0 MB", dialog.status.text())
+
+            dialog._on_status({
+                "phase": "downloading-installer", "percent": 4,
+                "downloaded": 5_699_000, "total": 142_274_408,
+                "message": "正在下载完整安装包… 5.7 / 142.3 MB",
+            })
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            self.assertEqual(dialog.progress.value(), 4)
+            self.assertTrue(dialog.progress.isTextVisible())
+            self.assertEqual(dialog.progress.format(), "%p%")
+
+            dialog._on_status({
+                "phase": "downloading-installer", "percent": 50,
+                "downloaded": 71_137_204, "total": 142_274_408,
+                "message": "正在下载完整安装包… 71.1 / 142.3 MB",
+            })
+            self.assertEqual(dialog.progress.value(), 50)
+
+            dialog._on_status({
+                "phase": "error", "error": "Read timed out",
+                "message": "暂存失败",
+            })
+            self.assertTrue(dialog.progress.isHidden())
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            self.assertEqual(dialog.progress.value(), 0)
+            self.assertTrue(dialog.progress.isTextVisible())
+            self.assertIn("下载更新失败", dialog.status.text())
+            self.assertIn("无法连接 GitHub", dialog.status.text())
+            self.assertFalse(dialog.install_btn.isHidden())
+            self.assertTrue(dialog.install_btn.isEnabled())
+            self.assertEqual(dialog.install_btn.text(), "重试更新")
+            self.assertFalse(dialog._timer.isActive())
+        finally:
+            dialog._timer.stop()
+            dialog.deleteLater()
+
+    def test_app_download_and_extracting_progress_updates_bar(self):
+        from ui.dialogs.update_v18 import UpdateDialogV18
+
+        http = mock.Mock()
+        dialog = UpdateDialogV18(http, "0.18.4")
+        try:
+            dialog._on_check({
+                "ok": True,
+                "latest": {"version": "18.0.5"},
+                "plan": {"mode": "app", "noop": False,
+                         "artifacts": [{"kind": "app"}, {"kind": "deps"}]},
+            })
+            dialog._on_install()
+            dialog._on_status({
+                "phase": "checking", "message": "正在检查更新…",
+            })
+            self.assertFalse(dialog.progress.isHidden())
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 0))
+            dialog._on_status({
+                "phase": "downloading", "percent": 73,
+                "downloaded": 100_000_000, "total": 120_000_000,
+                "message": "正在下载程序（1/2）… 100.0 / 120.0 MB",
+            })
+            self.assertEqual(dialog.progress.value(), 73)
+            self.assertEqual((dialog.progress.minimum(),
+                              dialog.progress.maximum()), (0, 100))
+            dialog._on_status({
+                "phase": "extracting", "percent": 77,
+                "downloaded": 100_000_000, "total": 120_000_000,
+                "message": "正在解压更新程序（1/2）…",
+            })
+            self.assertEqual(dialog.progress.value(), 77)
+            self.assertIn("正在解压更新程序", dialog.status.text())
+            dialog._on_status({
+                "phase": "staged", "percent": 100,
+                "downloaded": 120_000_000, "total": 120_000_000,
+                "message": "更新已暂存，等待 launcher 应用",
+            })
+            self.assertEqual(dialog.progress.value(), 100)
+            self.assertEqual(dialog.install_btn.text(), "立即重启并安装")
+            self.assertFalse(dialog._timer.isActive())
+        finally:
+            dialog._timer.stop()
+            dialog.deleteLater()
+
     def test_main_window_uses_v18_dialog(self):
         """顶栏检查更新必须打开 V18 manifest 弹窗，而不是旧分支弹窗。"""
         from ui.app import MainWindow
