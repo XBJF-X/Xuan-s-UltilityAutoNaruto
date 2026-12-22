@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -241,6 +242,94 @@ class LaunchChainActiveConnectTest(unittest.TestCase):
         self.assertTrue(snap["ok"])
         self.assertEqual(conn.call_args.args[0], ["127.0.0.1:5559"])
         self.assertEqual(launched, ["127.0.0.1:5559"])
+
+
+class LaunchGameBootReadinessTest(unittest.TestCase):
+    """刚拉起 MuMu 后 Android 包管理器未就绪：启动链在总 deadline 内等待火影出现。"""
+
+    def setUp(self):
+        from backend.api import device as device_api
+        self.api = device_api
+        self.api._LAUNCH_STATE.clear()
+        self.api._LAUNCH_THREADS.clear()
+
+    def tearDown(self):
+        self.api._LAUNCH_STATE.clear()
+        self.api._LAUNCH_THREADS.clear()
+
+    def test_launch_game_waits_transient_package_readiness(self):
+        target = SimpleNamespace(
+            conflict="", family_label="MuMu", index=2,
+            usable_serial="emulator-5558")
+        cfg = _cfg(**{"串口": ""})
+        with mock.patch.object(self.api, "_resolved_target",
+                               return_value=target), \
+                mock.patch.object(self.api, "_serial_has_game",
+                                  side_effect=[False, False, True]) as has, \
+                mock.patch("backend.runtime.app_launcher.launch_app",
+                           return_value=(True, "已启动")) as launch, \
+                mock.patch.object(self.api.time, "sleep") as sleep:
+            ok, message = self.api._launch_game(
+                cfg, wait_deadline=time.time() + 5.0)
+        self.assertTrue(ok, message)
+        self.assertEqual(has.call_count, 3, "包管理器暂不可用应轮询而非立即判缺失")
+        self.assertGreaterEqual(sleep.call_count, 2)
+        launch.assert_called_once_with(
+            "emulator-5558", "com.tencent.KiHan", timeout=25.0)
+
+    def test_launch_game_missing_package_reports_after_deadline(self):
+        target = SimpleNamespace(
+            conflict="", family_label="MuMu", index=2,
+            usable_serial="emulator-5558")
+        cfg = _cfg(**{"串口": ""})
+        with mock.patch.object(self.api, "_resolved_target",
+                               return_value=target), \
+                mock.patch.object(self.api, "_serial_has_game",
+                                  return_value=False) as has, \
+                mock.patch("backend.runtime.app_launcher.launch_app") as launch:
+            ok, message = self.api._launch_game(
+                cfg, wait_deadline=time.time() - 1.0)
+        self.assertFalse(ok)
+        self.assertIn("没有检测到火影", message)
+        has.assert_called_once()
+        launch.assert_not_called()
+
+    def test_launch_chain_real_game_step_uses_deadline_and_boot_retry(self):
+        cfg, target = _target(True, {"127.0.0.1:5559": "device"})
+        self.assertTrue(target.adb_online)
+        launched = []
+
+        def fake_launch(serial, package, *, timeout=25.0):
+            launched.append((serial, package, timeout))
+            return True, "已启动 com.tencent.KiHan"
+
+        class _Controller:
+            def describe(self):
+                return "mumu 实例 2"
+
+            def start(self):
+                raise AssertionError("在线实例不应重复启动")
+
+        with mock.patch.object(self.api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(self.api, "_resolved_target",
+                                  return_value=target), \
+                mock.patch.object(self.api, "_serial_has_game",
+                                  side_effect=[False, True]) as has, \
+                mock.patch("backend.runtime.app_launcher.launch_app",
+                           side_effect=fake_launch), \
+                mock.patch("backend.services.emulator_control."
+                           "EmulatorController.from_config",
+                           return_value=_Controller()), \
+                mock.patch.object(self.api.time, "sleep"), \
+                mock.patch.object(self.api, "LAUNCH_WAIT_DEVICE_SECONDS", 5.0):
+            self.api._run_launch_chain("Config_4")
+        snap = self.api._launch_snapshot("Config_4")
+        self.assertEqual(snap["phase"], "done")
+        self.assertTrue(snap["ok"])
+        self.assertEqual(has.call_count, 2)
+        self.assertEqual(launched,
+                         [("127.0.0.1:5559", "com.tencent.KiHan", 25.0)])
 
 
 if __name__ == "__main__":

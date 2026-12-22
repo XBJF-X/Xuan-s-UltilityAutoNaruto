@@ -764,13 +764,19 @@ def _try_connect_offline_target(cfg, target, *, context: str = ""):
         return None
     if not connected:
         return None
-    logger.info("%s 自动 adb connect 成功: %s", context, "、".join(connected))
     _invalidate_authority(f"{context} adb connect {','.join(connected)}")
     try:
-        return _resolved_target(cfg)
+        refreshed = _resolved_target(cfg)
     except Exception as e:
         logger.debug("%s 自动 connect 后重解析失败: %s", context, e)
         return None
+    if (refreshed is not None and not getattr(refreshed, "conflict", "")
+            and getattr(refreshed, "adb_online", False)):
+        logger.info("%s 自动 adb connect 成功: %s", context, "、".join(connected))
+    else:
+        logger.debug("%s adb connect 已返回成功，等待设备在线（可能仍在启动）: %s",
+                     context, "、".join(connected))
+    return refreshed
 
 
 def _serial_has_game(serial: str) -> bool:
@@ -782,7 +788,8 @@ def _serial_has_game(serial: str) -> bool:
     return package_installed(serial, "com.tencent.KiHan", timeout=12.0)
 
 
-def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
+def _launch_game(cfg, serial: str = "", *,
+                 wait_deadline: float | None = None) -> tuple[bool, str]:
     """用 adb 拉起游戏（不依赖 MiniTouch 是否初始化）。
 
     启动方式统一交给 ``backend.runtime.app_launcher.launch_app``：
@@ -797,12 +804,24 @@ def _launch_game(cfg, serial: str = "") -> tuple[bool, str]:
     serial = serial or target.usable_serial or _config_serial(cfg)
     if not serial:
         return False, "未解析到可用的模拟器串口"
-    if not _serial_has_game(serial):
+    has_game = _serial_has_game(serial)
+    # 一键启动刚拉起 MuMu/Android 时，adb 在线不代表系统包管理器已可用：
+    # 启动链把同一个总 deadline 传入，短暂轮询到火影可被识别后再启动。
+    while not has_game and wait_deadline is not None and time.time() < wait_deadline:
+        if _global_action_pending():
+            return False, "程序正在执行全局结束动作，已取消进入火影"
+        time.sleep(min(0.5, max(0.0, wait_deadline - time.time())))
+        has_game = _serial_has_game(serial)
+    if not has_game:
         return False, (
             f"串口 {serial} 上没有检测到火影（com.tencent.KiHan）；"
             f"请先在 {target.family_label} 实例 {target.index} 安装/更新火影，"
             f"或确认配置的模拟器类型/实例索引/串口是否一致")
     return launch_app(serial, "com.tencent.KiHan", timeout=25.0)
+
+
+#: 供启动链识别 ``_launch_game`` 是否被测试/调用方替换为短签名替身。
+_LAUNCH_GAME_IMPL = _launch_game
 
 
 @router.post("/{config_id}/game/start")
@@ -1090,7 +1109,7 @@ def _run_launch_chain(config_id: str) -> None:
             # MuMu 12 等实例进程/端口已就绪但 adb server 尚未登记时，主动做一次
             # 有界 adb connect（只连归属本实例的安全本地候选，不重扫 server）。
             now = time.monotonic()
-            if now - last_connect_at >= 1.0:
+            if now - last_connect_at >= 2.0:
                 last_connect_at = now
                 reconnected = _try_connect_offline_target(
                     cfg, resolved, context=f"launch-chain/{config_id}")
@@ -1139,7 +1158,11 @@ def _run_launch_chain(config_id: str) -> None:
             return
         _launch_update(config_id, phase="game",
                        message=f"启动火影…（串口 {serial or '未配置'}）")
-        ok, message = _launch_game(cfg, serial=serial)
+        if _launch_game is _LAUNCH_GAME_IMPL:
+            ok, message = _launch_game(cfg, serial=serial, wait_deadline=deadline)
+        else:
+            # 兼容只接受 (cfg, serial=...) 的测试/旧替身
+            ok, message = _launch_game(cfg, serial=serial)
         if not ok:
             _launch_fail(config_id, cfg, step="game", message=message,
                          started_monotonic=started)
