@@ -302,10 +302,8 @@ class MuMu(Screen):
         return ok
 
     def emulator_state(self) -> EmulatorRuntimeState:
-        """MuMuManager info 状态；解析不到时用 adb boot_completed 回退。"""
-        import json
-        import subprocess
-
+        """MuMuManager info 状态；统一走 emulator_env 解析器，失败回退 adb boot_completed。"""
+        from backend.core.emulator_env import probe_mumu_instance
         manager = self._manager_path()
         index = self.config.get_config("MuMu实例索引", 0)
         if not manager:
@@ -313,35 +311,15 @@ class MuMu(Screen):
                 supported=False, present=bool(self.ready),
                 booted=bool(self.ready), window_ready=bool(self.ready),
                 detail="未找到 MuMuManager.exe")
-        try:
-            result = subprocess.run(
-                [str(manager), "info", "-v", str(index)],
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=30)
-            raw = (result.stdout or "").strip()
-            data = {}
-            try:
-                data = json.loads(raw) if raw else {}
-            except Exception:
-                data = {}
-            if isinstance(data, dict) and data:
-                # MuMuManager 不同版本字段名不完全一致，按语义取候选键。
-                present = bool(
-                    data.get("is_process_started")
-                    or data.get("is_started")
-                    or data.get("player_state") in (1, "running", "started")
-                    or data.get("running"))
-                booted = bool(
-                    data.get("is_android_started")
-                    or data.get("is_booted")
-                    or data.get("booted")
-                    or data.get("android_started"))
-                return EmulatorRuntimeState(
-                    supported=True, present=present, booted=booted,
-                    window_ready=present,
-                    detail=f"MuMuManager info: {raw[:200]}")
-        except Exception as e:
-            self.logger.debug("查询 MuMuManager 状态失败: %s", e)
+        info = probe_mumu_instance(manager, int(index), timeout=30)
+        if info is not None:
+            running = bool(info.running)
+            detail = "MuMuManager info: running"
+            if info.resolution:
+                detail += f", resolution={info.resolution[0]}x{info.resolution[1]}"
+            return EmulatorRuntimeState(
+                supported=True, present=running, booted=running,
+                window_ready=running, detail=detail)
 
         booted = self.adb_boot_completed()
         if booted is None:

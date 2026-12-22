@@ -72,7 +72,8 @@ class RecoveryStateMachine:
     """把 L2 重启游戏 / L3 启停模拟器拆成条件驱动状态。"""
 
     def __init__(self, controller: Any, *, budget_seconds: float = 600.0,
-                 poll_interval: float = 0.5, incident: Any = None) -> None:
+                 poll_interval: float = 0.5, incident: Any = None,
+                 emulator_controller: Any = None) -> None:
         self.controller = controller
         self.incident = incident
         self.emulator = EmulatorProbe(
@@ -85,6 +86,8 @@ class RecoveryStateMachine:
         self.detail = ""
         self.attempt = 0
         self._last_phase = None
+        self._emulator_controller = emulator_controller
+        self._emulator_controller_loaded = emulator_controller is not None
 
     # ---------------- 对外状态 ----------------
 
@@ -329,39 +332,93 @@ class RecoveryStateMachine:
         except Exception as e:
             self.controller.logger.debug("[恢复状态] 重连失败: %s", e)
 
+    def _get_emulator_controller(self):
+        """按配置/依赖注入取得统一 EmulatorController（M-06 唯一启停策略）。"""
+        if not self._emulator_controller_loaded:
+            self._emulator_controller_loaded = True
+            try:
+                service = getattr(self.controller, "service", None)
+                cfg = (getattr(service, "config", None)
+                       or getattr(getattr(self.controller, "device", None), "config", None))
+                if cfg is not None:
+                    from backend.core.control_health import resolve_control_serial
+                    from backend.services.emulator_control import EmulatorController
+                    serial = resolve_control_serial(getattr(self.controller, "device", None)) or ""
+                    self._emulator_controller = EmulatorController.from_config(
+                        cfg, serial=serial)
+            except Exception as e:
+                self.controller.logger.debug("[恢复状态] 构造 EmulatorController 失败: %s", e)
+                self._emulator_controller = None
+        return self._emulator_controller
+
+    def _limited_adb_reboot(self, serial: str) -> tuple[bool, str]:
+        """受限 adb reboot 兜底（hidden helper + 超时 + 返回码，绝不伪报成功）。"""
+        if not serial:
+            return False, "未解析到有效串口，无法 adb reboot"
+        try:
+            from backend.runtime.adb_env import build_adb_command
+            import xuan_process as xp
+            argv = build_adb_command("-s", serial, "reboot")
+            if not argv:
+                return False, "adb 可执行文件不可用"
+            done = xp.run_hidden(argv, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=10)
+            if int(getattr(done, "returncode", 1) or 0) != 0:
+                detail = ((getattr(done, "stderr", "") or getattr(done, "stdout", "")
+                           or "").strip())
+                return False, detail or f"adb reboot 退出码 {getattr(done, 'returncode', '')}"
+            return True, "adb reboot 指令已发送"
+        except Exception as e:
+            return False, f"adb reboot 失败: {e}"
+
     def restart_emulator(self) -> bool:
         self._set_phase(RecoveryPhase.EMULATOR_STOPPING, "关闭模拟器")
-        stopped = False
-        try:
-            with self.controller.operationer.ignoring_stop():
-                stopped = bool(self.controller.device.stop_emulator())
-        except Exception as e:
-            self.controller.logger.error("[恢复状态] 关闭模拟器失败: %s", e)
-
-        if not stopped:
-            # 部分后端只支持 adb reboot：走 reboot 状态，之后同样按条件等待。
-            self._set_phase(RecoveryPhase.EMULATOR_REBOOTING, "模拟器不支持单独关闭，改用 adb 重启")
+        controller = self._get_emulator_controller()
+        supported = bool(controller is not None and getattr(controller, "supported", False))
+        if supported:
             try:
                 with self.controller.operationer.ignoring_stop():
-                    if not self.controller.device.restart_emulator():
-                        self._set_phase(RecoveryPhase.FAILED, "模拟器重启指令失败")
-                        return False
+                    ok, detail = controller.stop()
             except Exception as e:
-                self._set_phase(RecoveryPhase.FAILED, f"模拟器重启指令异常: {e}")
+                ok, detail = False, f"模拟器关闭指令异常: {e}"
+            if not ok:
+                self._set_phase(RecoveryPhase.FAILED, f"模拟器关闭指令失败: {detail}")
                 return False
-        else:
             if not self._wait_emulator_exit():
                 return False
             self._set_phase(RecoveryPhase.EMULATOR_STARTING, "启动模拟器")
             try:
                 with self.controller.operationer.ignoring_stop():
-                    if not self.controller.device.start_emulator():
-                        self._set_phase(RecoveryPhase.FAILED, "模拟器启动指令失败")
-                        return False
+                    ok, detail = controller.start()
             except Exception as e:
-                self._set_phase(RecoveryPhase.FAILED, f"模拟器启动指令异常: {e}")
+                ok, detail = False, f"模拟器启动指令异常: {e}"
+            if not ok:
+                self._set_phase(RecoveryPhase.FAILED, f"模拟器启动指令失败: {detail}")
                 return False
             if not self._wait_emulator_process():
+                return False
+        else:
+            # 明确没有可用的实例关闭控制器（other/未找到控制台）才允许受限 rebot 兜底。
+            self._set_phase(RecoveryPhase.EMULATOR_REBOOTING,
+                            "控制器不支持单独关闭实例，改用受限 adb reboot")
+            try:
+                from backend.core.control_health import resolve_control_serial
+                serial = resolve_control_serial(getattr(self.controller, "device", None))
+            except Exception:
+                serial = ""
+            if not serial:
+                cfg = getattr(getattr(self.controller, "service", None), "config", None)
+                try:
+                    serial = str(cfg.get_config("串口", "") or "") if cfg is not None else ""
+                except Exception:
+                    serial = ""
+            try:
+                with self.controller.operationer.ignoring_stop():
+                    ok, detail = self._limited_adb_reboot(str(serial).strip())
+            except Exception as e:
+                ok, detail = False, f"模拟器重启指令异常: {e}"
+            if not ok:
+                self._set_phase(RecoveryPhase.FAILED, f"模拟器重启指令失败: {detail}")
                 return False
 
         if not self._wait_emulator_boot():

@@ -137,15 +137,25 @@ class PrecheckWarningTest(unittest.TestCase):
 
     def _precheck(self, serial_in_config, serials):
         from unittest.mock import patch
+        from backend.core.serial_authority import (
+            SerialAuthority, reset_serial_authority,
+        )
 
         from backend.api import scheduler as sched_api
 
         cfg = _FakeConfig(serial_in_config)
-        with patch.object(sched_api.scheduler_manager, "_instances", {}), \
-                patch("backend.api.device.get_adb_serials", return_value=list(serials)), \
-                patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
-                      return_value=False):
-            return sched_api._precheck_serial(cfg)
+        authority = SerialAuthority(
+            process_probe=lambda: [], manager_probe=lambda: [],
+            adb_probe=lambda: {s: "device" for s in serials})
+        reset_serial_authority(authority)
+        self.addCleanup(reset_serial_authority)
+        try:
+            with patch.object(sched_api.scheduler_manager, "_instances", {}), \
+                    patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
+                          return_value=False):
+                return sched_api._precheck_serial(cfg)
+        finally:
+            reset_serial_authority()
 
     def test_shifted_serial_is_warning_not_error(self):
         errors, warnings = self._precheck("127.0.0.1:16384", ["127.0.0.1:16385"])

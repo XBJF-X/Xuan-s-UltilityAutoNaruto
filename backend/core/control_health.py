@@ -232,9 +232,41 @@ def resolve_control_serial(device) -> str:
         return ""
 
 
+def stable_control_key(device=None, serial: str = "",
+                       config=None) -> str:
+    """连点引擎/触点的稳定控制身份：优先 config_id；否则回退别名规范键。
+
+    串口只作为命令寻址与旧调用兼容，不再作为长驻引擎的唯一键：同一配置的
+    控制通道从 emulator-5556 切到 127.0.0.1:5557 时仍命中同一稳定身份。
+    """
+    cfg = config if config is not None else getattr(device, "config", None)
+    config_id = ""
+    if cfg is not None:
+        try:
+            config_id = str(getattr(getattr(cfg, "config_path", None), "stem", "")
+                            or getattr(cfg, "config_id", "") or "")
+        except Exception:
+            config_id = ""
+    if config_id:
+        return f"config:{config_id}"
+    current = resolve_control_serial(device) if device is not None else ""
+    current = str(current or serial or "").strip().replace("：", ":")
+    if not current:
+        return ""
+    try:
+        from backend.core.legacy.Control.adb_bootstrap import (
+            normalize_serial, serial_aliases,
+        )
+        normalized = normalize_serial(current)
+        aliases = sorted(serial_aliases(normalized))
+        return aliases[0] if aliases else normalized
+    except Exception:
+        return current
+
+
 #: 进程级单例（MiniTouch 写、watchdog 读）
 control_health = ControlHealthBus()
 
 
 __all__ = ["ControlHealth", "ControlHealthBus", "control_health",
-           "resolve_control_serial"]
+           "resolve_control_serial", "stable_control_key"]

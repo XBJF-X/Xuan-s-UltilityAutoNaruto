@@ -242,9 +242,8 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
     except Exception as e:
         _logger.debug(f"端口占用检测失败（忽略）: {e}")
 
-    # 设备在线检查：仅当 adb 能枚举到该串口才算在线（MuMu/雷电 可能不出现，降级为警告）
+    # 设备在线检查：只消费 SerialAuthority 的强制刷新结果（L-01），不再 raw 比较。
     try:
-        from backend.api.device import get_adb_serials
         # 冷启动竞态：程序退出会 adb kill-server，下次首次查询时 adb server 刚启动、
         # 本机模拟器端口尚未扫描完，此时直接查询会把在线设备误报为"不在列表中"。
         # 这里短暂等待。**只有设备列表完全为空时才允许重启一次 server 强制重扫**：
@@ -256,30 +255,72 @@ def _precheck_serial(cfg) -> tuple[list[str], list[str]]:
                               allow_rescan=False, allow_rescan_when_empty=True)
         except Exception as e:
             _logger.debug(f"adb 就绪等待失败（继续按当前设备列表判断）: {e}")
-        # ensure_adb_device 已做过冷启动等待，这里再给一个很短的稳定窗口即可，
-        # 不能把启动预检拖到 3s（串口列表弹窗才需要完整等待）。
-        serials = get_adb_serials(wait_seconds=0.5)
-        if serial not in serials:
+        from backend.core.serial_authority import get_serial_authority
+        authority = get_serial_authority()
+        authority.invalidate("adb", reason="调度器串口预检")
+        try:
+            checked = authority.resolve_target(cfg, force_adb=True)
+        except Exception as e:
+            _logger.debug(f"预检刷新串口权威失败（按当前目标继续）: {e}")
+            checked = target if "target" in locals() else None
+        if checked is not None and getattr(checked, "conflict", ""):
+            errors.append(checked.conflict)
+            return errors, warnings
+        online_serial = ""
+        checked_family = ""
+        if checked is not None:
+            checked_family = str(getattr(checked, "family", "") or "")
+            if not checked_family:
+                try:
+                    from backend.core.emulator_ports import config_target_identity
+                    checked_family = str(config_target_identity(cfg)[0] or "")
+                except Exception:
+                    checked_family = ""
+            if getattr(checked, "adb_online", False) and not getattr(checked, "conflict", ""):
+                online_serial = str(getattr(checked, "online_serial", "") or "")
+            if getattr(checked, "actual_serial", ""):
+                serial = str(checked.actual_serial)
+            elif not serial:
+                serial = str(checked.expected_serial or "")
+        if not online_serial and serial:
+            try:
+                if authority.adb_device_states().get(serial) == "device":
+                    online_serial = serial
+            except Exception:
+                pass
+        if not online_serial:
+            states = {}
+            try:
+                states = authority.adb_device_states()
+            except Exception:
+                states = {}
             from backend.core.legacy.Control.adb_bootstrap import describe_serial_problem
-            msg = describe_serial_problem(
-                serial, {s: "device" for s in serials})
-            mode = cfg.get_config("截图模式", 2)
-            # MuMu 端口被占会自动 +1：配置里的偶数端口不在线、而 +1 在线时，
-            # 启动阶段会自动改用 +1（Todo：「偶数端口自动+1尝试」）。
-            from backend.core.legacy.Control.adb_bootstrap import serial_candidates
-
-            shifted = next((c for c in serial_candidates(serial)[1:] if c in serials), "")
-            if shifted:
+            msg = describe_serial_problem(serial, states)
+            runtime = None
+            try:
+                runtime = authority.resolve_runtime(cfg, serial)
+            except Exception as e:
+                _logger.debug(f"预检运行时权威解析失败: {e}")
+            if runtime is not None and getattr(runtime, "conflict", ""):
+                errors.append(runtime.conflict)
+                return errors, warnings
+            shifted = (str(getattr(runtime, "serial", "") or "")
+                       if runtime is not None and getattr(runtime, "changed", False) else "")
+            if shifted and shifted != serial:
+                note = str(getattr(runtime, "note", "") or "") or (
+                    f"检测到在线串口 {shifted}（自动修正）")
                 warnings.append(
-                    f"{msg}；检测到 {shifted} 在线（MuMu 端口被占会自动 +1），"
+                    f"{msg}；{note}，"
                     f"启动时会自动改用 {shifted}。建议把「助手设置-串口」改成它")
-            elif not serials:
+            elif not states:
                 # adb 冷启动尚未扫到任何设备：**瞬态**，实测 3~5.5s 自愈。
                 # 不能在这里拦截启动，否则就是"第一次点启动必失败、过一会再点就好"。
                 # 交给 start() 的设备就绪等待（有界重试）处理。
                 warnings.append(msg + "（adb 正在冷启动/扫描本机模拟器端口，调度器会自动等待就绪）")
-            elif mode in (3, 4):
-                warnings.append(msg + "（MuMu/雷电 设备可能不会出现在 adb devices 中，将继续尝试连接）")
+            elif checked_family in ("mumu", "ld"):
+                family_label = "MuMu" if checked_family == "mumu" else "雷电"
+                warnings.append(
+                    msg + f"（{family_label} 设备可能不会出现在 adb devices 中，将继续尝试连接）")
             else:
                 errors.append(msg)
     except Exception as e:

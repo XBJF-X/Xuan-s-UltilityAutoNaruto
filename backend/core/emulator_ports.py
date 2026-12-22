@@ -32,10 +32,10 @@ MuMu 在目标端口被占用时会**自动 +1**（5556 → 5557），雷电不�
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from backend.core.emulator_env import (
@@ -400,18 +400,33 @@ def _default_ld_path() -> str:
 
 
 def _mumu_indices(manager: str) -> list[int]:
-    """从 ``MuMuManager info -v all`` 读取实例索引。"""
-    import subprocess
+    """发现 MuMu 实例索引（目录/进程事实）；不再重复同一 JSON-only ``-v all`` 命令。"""
+    indices: set[int] = set()
     try:
-        done = subprocess.run([str(manager), "info", "-v", "all"],
-                              capture_output=True, text=True, timeout=15,
-                              encoding="utf-8", errors="ignore")
-        data = json.loads(done.stdout or "{}")
-        if isinstance(data, dict):
-            return sorted(int(k) for k in data if str(k).isdigit())
+        manager_path = Path(str(manager)).resolve()
+        for base in (manager_path.parent, manager_path.parent.parent,
+                     manager_path.parent.parent.parent):
+            for folder in ("vms", "emulators", "instances"):
+                container = base / folder
+                if container.is_dir():
+                    for child in container.iterdir():
+                        if child.is_dir() and child.name.isdigit():
+                            indices.add(int(child.name))
+            if base.is_dir():
+                for child in base.iterdir():
+                    match = re.match(r"^(?:vm|mumu|instance|实例)[#_-]?(\d+)$",
+                                     child.name, re.IGNORECASE)
+                    if match and child.is_dir():
+                        indices.add(int(match.group(1)))
     except Exception as e:
-        logger.debug("读取 MuMu 实例列表失败: %s", e)
-    return []
+        logger.debug("从安装目录发现 MuMu 实例索引失败: %s", e)
+    try:
+        for binding in discover_process_bindings():
+            if binding.family == KIND_MUMU:
+                indices.add(int(binding.index))
+    except Exception as e:
+        logger.debug("从进程发现 MuMu 实例索引失败: %s", e)
+    return sorted(indices)
 
 
 def _adb_states() -> dict[str, str]:
@@ -511,8 +526,9 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
             target.actual_serial = online
             target.online_serial = online
             target.adb_online = True
-            target.running = True
-            target.running_source = SERIAL_SOURCE_ADB
+            # M-03：纯 ADB 在线只证明设备可操作，不代表实例已被强证据确认运行。
+            target.running = False
+            target.running_source = ""
         return target
 
     # 显式类型优先于截图模式，但二者必须一致：否则会出现“按雷电索引解析串口、
@@ -598,8 +614,9 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         target.online_serial = online_configured
         target.adb_online = bool(online_configured)
         if online_configured:
-            target.running = True
-            target.running_source = SERIAL_SOURCE_ADB
+            # 无绑定/无归属事实时 ADB 在线只是弱证据：不伪造实例 running。
+            target.running = False
+            target.running_source = ""
             if actual != configured:
                 target.note = (
                     f"手动串口 {configured} 当前离线，检测到同设备在线别名 {actual}；"
@@ -664,8 +681,6 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         target.actual_serial = actual or expected
         target.online_serial = actual
         target.adb_online = bool(actual)
-        if actual:
-            target.running = True
         if not target.actual_serial:
             target.note = _unresolved_note(target)
         else:
@@ -691,8 +706,9 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
             target.actual_serial = online
             target.online_serial = online
             target.adb_online = True
-            target.running = True
-            target.running_source = SERIAL_SOURCE_ADB
+            # M-03：弱 ADB 在线只填 online_serial/adb_online；running 仅来自强绑定。
+            target.running = False
+            target.running_source = ""
             target.verified = False
             target.serial_source = SERIAL_SOURCE_ADB
             if online == expected:

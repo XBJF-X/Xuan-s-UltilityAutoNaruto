@@ -84,38 +84,55 @@ def _resolve_tap_interval_seconds() -> float:
     return max(_MIN_TAP_INTERVAL_SECONDS, min(seconds, _MAX_TAP_INTERVAL_SECONDS))
 
 
-def get_click_engine(device, serial: str, logger=None) -> "ClickEngine":
+def get_click_engine(device, serial: str, logger=None, *, config=None) -> "ClickEngine":
     """取（或创建）某设备的全局连点引擎。
 
     :param device: ``Device`` 实例（引擎据此取控制实例、转换坐标）
     :param serial: 设备串口（引擎单例的键）
     :param logger: 可选日志器
     """
-    key = normalize_serial(serial)
-    if not key:
+    from backend.core.control_health import stable_control_key
+    normalized_serial = normalize_serial(serial)
+    key = stable_control_key(device, normalized_serial, config)
+    if not normalized_serial or not key:
         raise ValueError("设备串口为空，无法创建连点引擎")
     with _engines_lock:
         engine = _engines.get(key)
         if engine is None or not engine.alive:
-            engine = ClickEngine(device, key, logger)
+            engine = ClickEngine(device, normalized_serial, logger)
+            engine.identity_key = key
             _engines[key] = engine
         else:
             # 同一串口复用引擎：只更新设备引用（调度器重建 Device 后仍指向新实例）
             engine.device = device
+            if normalized_serial:
+                engine.serial = normalized_serial
         return engine
 
 
-def shutdown_device_clickers(serial: str, logger=None):
+def shutdown_device_clickers(serial: str, logger=None, *, device=None,
+                             config=None) -> None:
     """关闭并移除某设备的连点引擎（设备/调度器释放时调用）。
 
     只应在对应设备的任务确实停下后调用；调用后该串口的连点会话全部失效。
     """
-    key = normalize_serial(serial)
+    from backend.core.control_health import stable_control_key
+    normalized = normalize_serial(serial)
+    key = stable_control_key(device, normalized, config)
+    keys: list[str] = []
     with _engines_lock:
-        engine = _engines.pop(key, None)
-    if engine is not None:
+        for registry_key, candidate in list(_engines.items()):
+            identity = str(getattr(candidate, "identity_key", registry_key) or registry_key)
+            if registry_key == key or identity == key:
+                keys.append(registry_key)
+        engines = [_engines.pop(k) for k in keys]
+    if not engines:
+        logger = logger or _logger
+        logger.debug(f"[{normalized or key}] 未发现连点引擎，无需关闭")
+        return
+    for engine in engines:
         engine.shutdown()
-        (logger or _logger).debug(f"[{key}] 连点引擎已关闭")
+    (logger or _logger).debug(f"[{normalized or key}] 连点引擎已关闭")
 
 
 def shutdown_all_clickers(logger=None):
@@ -173,6 +190,7 @@ class ClickEngine:
     def __init__(self, device, serial: str, logger=None):
         self.device = device
         self.serial = normalize_serial(serial)
+        self.identity_key = self.serial
         self.logger = (logger or _logger).getChild("ClickEngine")
         self._lock = threading.RLock()
         self._sessions: List[ClickerSession] = []
@@ -497,7 +515,8 @@ class ClickEngine:
         if not lifted:
             if not touch_residue.clean_stale_contacts(
                     self.serial, logger=self.logger,
-                    reason="MiniTouch 健康巡检前抬起失败"):
+                    reason="MiniTouch 健康巡检前抬起失败",
+                    config=getattr(self.device, "config", None)):
                 self.logger.warning(
                     "重建前抬起触点失败且兜底清理未成功，设备端可能残留按下中的触点")
         return True

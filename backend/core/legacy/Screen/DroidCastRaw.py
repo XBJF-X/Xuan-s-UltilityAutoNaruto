@@ -1,9 +1,6 @@
-import logging
 import os
 import signal
-import subprocess
 import time
-from threading import Timer
 
 import cv2
 import numpy as np
@@ -13,6 +10,7 @@ from backend.utils import get_real_path
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Screen import Screen
 from backend.runtime.adb_env import ensure_bundled_adb, get_adb_executable
+import xuan_process as xp
 
 # 统一使用依赖库自带的 adb（避免与用户本机 adb 争用 server）
 ensure_bundled_adb()
@@ -38,7 +36,8 @@ class DroidCastRaw(Screen):
 
     def __init__(self, config: Config, parent_logger, *, serial: str = ""):
         super().__init__(config, parent_logger)
-        self.serial = serial or config.get_config("串口")  # 设备序列号（优先有效快照）
+        self.serial = str(serial or config.get_config("串口", "") or "").strip().replace("：", ":")
+        self.init_error = ""
         # 实例级覆盖：统一使用项目自带 adb（类属性保留仅为兼容旧引用）
         self.adb_command = [get_adb_executable()]
         self.device_port = 8080  # 设备上的服务端口
@@ -47,24 +46,44 @@ class DroidCastRaw(Screen):
         self.service_thread = None
 
     def init(self):
-        signal.signal(signal.SIGINT, self._handler)
-        logging.basicConfig(level=logging.DEBUG)
-
+        self._ready = False
+        self.init_error = ""
+        try:
+            signal.signal(signal.SIGINT, self._handler)
+        except (ValueError, OSError):
+            # 非主线程初始化时不能安装信号处理器；不影响截图主流程。
+            pass
         try:
             self._cleanup_ports()
             self._identify_device()
             self._push_apk()
             self._start_droidcastraw_service()
-            Timer(2, self._forward_port).start()
+            if self.STARTUP_DELAY_SECONDS > 0:
+                time.sleep(self.STARTUP_DELAY_SECONDS)
+            self._forward_port()
             self._ready = True
         except self.DeviceConnect as e:
+            self.init_error = str(e)
+            self._ready = False
             self.logger.error(f"设备连接错误：{e}")
         except self.PushApk as e:
+            self.init_error = str(e)
+            self._ready = False
             self.logger.error(f"安装包推送错误：{e}")
         except self.ForwardPort as e:
+            self.init_error = str(e)
+            self._ready = False
             self.logger.error(f"端口转发错误: {e}")
+        except self.StartService as e:
+            self.init_error = str(e)
+            self._ready = False
+            self.logger.error(f"DroidCast 服务启动错误：{e}")
         except Exception as e:
+            self.init_error = str(e)
+            self._ready = False
             self.logger.error(f"未知错误：{e}")
+
+    STARTUP_DELAY_SECONDS = 2.0
 
     def _cleanup_ports(self):
         """连接前清理设备和电脑上的端口占用"""
@@ -85,8 +104,11 @@ class DroidCastRaw(Screen):
         if return_code == 0 and output.strip():
             pids = output.strip().split()
             for pid in pids:
-                self._run_adb(["shell", f"kill {pid}"])
-                self.logger.debug(f"已终止设备上占用端口的进程：{pid}")
+                rc, _, err = self._run_adb(["shell", f"kill {pid}"])
+                if rc == 0:
+                    self.logger.debug(f"已终止设备上占用端口的进程：{pid}")
+                else:
+                    self.logger.debug(f"终止设备端口占用进程 {pid} 失败（忽略）: {err}")
         else:
             self.logger.debug(f"设备端口 {self.device_port} 未被占用或清理失败")
 
@@ -97,65 +119,62 @@ class DroidCastRaw(Screen):
         self.logger.debug("跳过重启ADB服务（共享 server，避免影响其他配置）")
 
     def _start_droidcastraw_service(self):
-        """改进的服务启动方法"""
+        """启动 DroidCast 服务（统一 hidden adb + 明确返回码判定）。"""
+        if not self.serial:
+            raise self.DeviceConnect("缺少在线设备 serial，无法启动 DroidCast 服务")
         # 先清理可能存在的旧进程
         self._run_adb(["shell", "pkill -f DroidCast_raw"])
 
-        # 启动服务并重定向输出到文件
-        subprocess.run(self.adb_command + [
+        # 启动服务并重定向输出到文件；_run_adb 会附带 -s <serial> 并检查返回码。
+        return_code, output, stderr = self._run_adb([
             "shell",
             "CLASSPATH=/data/local/tmp/DroidCast_raw-release-1.1.apk",
             "app_process",
             "/",
             "ink.mol.droidcast_raw.Main",
             f"--port={self.device_port}",
-            "> /sdcard/droidcast.log 2>&1 &"  # 重定向日志到文件
-        ], check=False)
+            "> /sdcard/droidcast.log 2>&1 &",
+        ])
+        if return_code != 0:
+            raise self.StartService(
+                f"启动 DroidCast 服务失败（退出码 {return_code}）："
+                f"{(stderr or output or '').strip()}")
         self.logger.info("DroidCast服务启动命令已执行")
 
-    def _run_adb(self, args, pipe_output=True):
-        """执行adb命令，使用全局参数中的设备序列号"""
+    def _run_adb(self, args, pipe_output=True, timeout: float = 15.0):
+        """统一走 hidden helper 执行 adb（带 -s 设备串口），返回 (rc, stdout, stderr)。"""
+        argv = list(self.adb_command)
         if self.serial:
-            args = self.adb_command + ['-s', self.serial] + args
-        else:
-            args = self.adb_command + args
-
-        output = subprocess.PIPE if pipe_output else None
-        process = subprocess.Popen(
-            [str(arg) for arg in args],
-            stdout=output,
-            stderr=subprocess.PIPE,
-            encoding='utf-8'
-        )
-        stdout, stderr = process.communicate()
-        return process.returncode, stdout, stderr
+            argv += ["-s", self.serial]
+        elif any(str(arg) in ("shell", "push", "forward") for arg in args):
+            return 1, "", "缺少设备 serial"
+        argv += [str(arg) for arg in args]
+        try:
+            done = xp.run_hidden(argv, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=timeout)
+        except Exception as e:
+            return 124, "", f"adb 命令执行失败: {e}"
+        return (int(getattr(done, "returncode", 1) or 0),
+                str(getattr(done, "stdout", "") or ""),
+                str(getattr(done, "stderr", "") or ""))
 
     def _identify_device(self):
-        return_code, output, stderr = self._run_adb(["devices"])
-        if return_code != 0:
-            raise self.DeviceConnect(f"ADB命令执行失败：{stderr.strip()}")
-
-        self.logger.debug("已连接设备列表：")
-        self.logger.debug(output.strip())
-
-        devices = []
-        for line in output.strip().split('\n')[1:]:
-            if 'device' in line:
-                devices.append(line.split()[0])
-
-        if not devices:
-            raise self.DeviceConnect("未发现任何在线设备，请确保设备已连接并开启USB调试")
-
+        """M-01：直接接受启动边界/权威解析出的在线 serial，不再自行执行 adb devices。"""
         if self.serial:
-            if self.serial not in devices:
-                raise self.DeviceConnect(f"指定的设备序列号 {self.serial} 未找到，请检查是否正确")
             self.logger.debug(f"已选择设备：{self.serial}")
-        else:
-            if len(devices) == 1:
-                self.serial = devices[0]
-                self.logger.debug(f"自动选择唯一设备：{self.serial}")
-            else:
-                raise self.DeviceConnect(f"发现多个设备，请传入设备序列号（可选：{', '.join(devices)}）")
+            return
+        try:
+            from backend.core.serial_authority import get_serial_authority
+            online = get_serial_authority().list_adb_serials()
+        except Exception as e:
+            raise self.DeviceConnect(f"串口权威查询在线设备失败：{e}") from e
+        if not online:
+            raise self.DeviceConnect("未发现任何在线设备，请确保设备已连接并开启USB调试")
+        if len(online) == 1:
+            self.serial = online[0]
+            self.logger.debug(f"自动选择权威在线唯一设备：{self.serial}")
+            return
+        raise self.DeviceConnect(f"发现多个在线设备，请传入设备序列号（可选：{', '.join(online)}）")
 
     def _push_apk(self):
         apk_local_path = get_real_path("_internal/minidevice/bin/DroidCast_1.3.1.apk")
@@ -174,7 +193,7 @@ class DroidCastRaw(Screen):
             ]
         )
         if return_code != 0:
-            raise self.ForwardPort(stderr.strip())
+            raise self.ForwardPort((stderr or output or "").strip())
         else:
             self.logger.info(f"转发端口成功：{output}")
 
@@ -213,8 +232,13 @@ class DroidCastRaw(Screen):
         return image
 
     def release(self):
-        # 释放资源，但是懒得释放了
-        pass
+        self._ready = False
+        try:
+            db = getattr(self, "adb_command", None)
+            if db and getattr(self, "pc_port", 0):
+                self._run_adb(["forward", "--remove", f"tcp:{self.pc_port}"], timeout=5.0)
+        except Exception as e:
+            self.logger.debug("释放 DroidCast 端口转发失败（忽略）: %s", e)
 
 
 if __name__ == "__main__":

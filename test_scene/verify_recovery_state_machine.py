@@ -101,6 +101,23 @@ class _Operationer:
         self.app_starts += 1
 
 
+class _FakeEmulatorController:
+    """统一 EmulatorController 替身：通过设备状态变化模拟外部可观察结果。"""
+
+    supported = True
+
+    def __init__(self, device):
+        self.device = device
+
+    def stop(self):
+        ok = bool(self.device.stop_emulator())
+        return ok, "" if ok else "stop failed"
+
+    def start(self):
+        ok = bool(self.device.start_emulator())
+        return ok, "" if ok else "start failed"
+
+
 class _Watchdog:
     def __init__(self):
         self.scenes = ["主场景", "主场景"]
@@ -141,7 +158,9 @@ class _Controller:
 class RecoveryStateMachineTest(unittest.TestCase):
     def test_emulator_restart_waits_for_observable_states(self):
         controller = _Controller()
-        machine = RecoveryStateMachine(controller, poll_interval=0.001)
+        machine = RecoveryStateMachine(
+            controller, poll_interval=0.001,
+            emulator_controller=_FakeEmulatorController(controller.device))
         # boot 要等 start 之后才完成
         controller.device.booted = True
         machine.restart_emulator()
@@ -166,14 +185,17 @@ class RecoveryStateMachineTest(unittest.TestCase):
 
         controller.device.start_emulator = start
         machine = RecoveryStateMachine(
-            controller, budget_seconds=0.03, poll_interval=0.005)
+            controller, budget_seconds=0.03, poll_interval=0.005,
+            emulator_controller=_FakeEmulatorController(controller.device))
         with self.assertRaises(RecoveryBudgetExceeded):
             machine.restart_emulator()
 
     def test_user_stop_cancels(self):
         controller = _Controller()
         controller.stop_requested = True
-        machine = RecoveryStateMachine(controller, poll_interval=0.001)
+        machine = RecoveryStateMachine(
+            controller, poll_interval=0.001,
+            emulator_controller=_FakeEmulatorController(controller.device))
         with self.assertRaises(RecoveryCancelled):
             machine.restart_emulator()
 
@@ -190,7 +212,9 @@ class RecoveryStateMachineTest(unittest.TestCase):
         controller = _Controller()
         controller.device.stop_emulator = lambda: False
         controller.device.restart_emulator = lambda: False
-        machine = RecoveryStateMachine(controller, poll_interval=0.001)
+        machine = RecoveryStateMachine(
+            controller, poll_interval=0.001,
+            emulator_controller=_FakeEmulatorController(controller.device))
         self.assertFalse(machine.restart_emulator())
         self.assertIs(machine.phase, RecoveryPhase.FAILED)
 

@@ -5,6 +5,8 @@ import subprocess
 import threading
 import time
 
+import xuan_process as xp
+
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
@@ -418,7 +420,7 @@ def get_runtime_state(config_id: str):
         try:
             if online:
                 cmd = [cmd[0], "-s", online, *cmd[1:]]
-            done = subprocess.run(cmd, capture_output=True, text=True, timeout=8,
+            done = xp.run_hidden(cmd, capture_output=True, text=True, timeout=8,
                                   encoding="utf-8", errors="ignore")
         except subprocess.TimeoutExpired:
             return False, "adb 无响应"
@@ -486,10 +488,10 @@ def clean_stale_contacts(config_id: str):
 
     from backend.core.legacy.Control import touch_residue
 
-    before = touch_residue.detect_touch_state(serial, logger=logger)
+    before = touch_residue.detect_touch_state(serial, logger=logger, config=cfg)
     cleaned = touch_residue.clean_stale_contacts(
-        serial, logger=logger, reason="用户手动清理残留触点")
-    after = touch_residue.detect_touch_state(serial, logger=logger)
+        serial, logger=logger, reason="用户手动清理残留触点", config=cfg)
+    after = touch_residue.detect_touch_state(serial, logger=logger, config=cfg)
 
     if not cleaned:
         raise HTTPException(
@@ -639,7 +641,9 @@ def stop_emulator(config_id: str):
     target = _resolved_target(cfg)
     if target.conflict:
         raise HTTPException(status_code=409, detail=target.conflict)
-    if not target.running:
+    # M-03：只有“无强实例证据且无 ADB 在线弱证据”才跳过停止；弱在线仍尝试
+    # 通过统一控制器关闭，避免把仅 ADB 可见的实例误报为未运行而跳过。
+    if not target.running and not getattr(target, "adb_online", False):
         return {"ok": True, "action": "emulator.stop",
                 "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
     ok, message = _emulator(config_id, target).stop()

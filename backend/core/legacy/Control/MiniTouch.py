@@ -744,20 +744,24 @@ class MiniTouch(Control):
     def _cleanup_stale_contacts(self, reason: str) -> bool:
         """裸 evdev 兜底清理残留触点（不依赖 minitouch 内部状态）。"""
         return touch_residue.clean_stale_contacts(
-            self.serial, logger=self.logger, reason=reason)
+            self.serial, logger=self.logger, reason=reason, config=self.config)
 
     def _current_online_serial(self) -> str:
-        """当前在线串口别名（复用既有 ``choose_online_serial``，不做重扫/等待）。
+        """当前在线串口别名（委托 ``SerialAuthority.resolve_runtime``，不做重扫/等待）。
 
         ``emulator-N`` 与 ``127.0.0.1:(N+1)`` 是同一设备的不同别名；释放时若
         配置串口已离线、只有别名在线，核心绑定的旧串口不能继续用于下停止命令。
         查询失败时沿用 ``self.serial``，由调用方现有的设备缺失兜底处理。
         """
         try:
-            from backend.core.legacy.Control.adb_bootstrap import choose_online_serial
-
-            active, _note = choose_online_serial(self.serial)
-            active = str(active or self.serial).strip().replace("：", ":")
+            from backend.core.serial_authority import get_serial_authority
+            authority = self._authority or get_serial_authority()
+            resolved = authority.resolve_runtime(self.config, self.serial)
+            if getattr(resolved, "conflict", ""):
+                self.logger.error("串口归属冲突：%s", resolved.conflict)
+                return self.serial
+            active = str(getattr(resolved, "serial", "") or self.serial)
+            active = active.strip().replace("：", ":")
             return active or self.serial
         except Exception as e:
             self.logger.debug(
@@ -899,7 +903,7 @@ class MiniTouch(Control):
                     # 会把连点拖成「点一次卡几秒」，因此只挂起标记，由任务边界清理。
                     if touch_residue.mark_pending_cleanup(
                             self.serial, logger=self.logger,
-                            reason="重连时旧连接抬起失败"):
+                            reason="重连时旧连接抬起失败", config=self.config):
                         self.logger.warning(
                             "重建前旧连接已断开，触点抬起失败：设备端可能残留按下中的触点，"
                             "将在连点启动/结束、调度器启停等任务边界清理（不在连点中途阻塞）")
@@ -1203,7 +1207,7 @@ class MiniTouch(Control):
         if not lifted:
             if touch_residue.mark_pending_cleanup(
                     self.serial, logger=self.logger,
-                    reason="解绑控制实例时抬起失败"):
+                    reason="解绑控制实例时抬起失败", config=self.config):
                 self.logger.warning(
                     "解绑控制实例前触点抬起失败：设备端可能残留按下中的触点，"
                     "将在任务边界清理")
@@ -1261,7 +1265,7 @@ class MiniTouch(Control):
         if not lifted:
             touch_residue.mark_pending_cleanup(
                 self.serial, logger=self.logger,
-                reason="释放控制实例时抬起失败")
+                reason="释放控制实例时抬起失败", config=self.config)
         self._unregister_active()
         self.logger.info("MiniTouch 已完全释放")
         # 释放后"没人在用控制通道"：把健康状态清零，否则上一轮的失效状态

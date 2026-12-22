@@ -43,7 +43,8 @@ class ADB(Control):
 
     def _run_cmd(self, cmd: str, timeout: float = 10) -> Tuple[bool, str]:
         try:
-            result = subprocess.run(
+            import xuan_process as xp
+            result = xp.run_hidden(
                 cmd,
                 shell=True,
                 capture_output=True,

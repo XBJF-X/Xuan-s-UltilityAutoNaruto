@@ -242,25 +242,37 @@ class Device:
     # ---------------- v0.18：模拟器启停与重连（卡死恢复 L3） ----------------
 
     def stop_emulator(self) -> bool:
-        """按实例序号关闭模拟器（MuMu/雷电支持；其它类型由基类返回 False）。"""
+        """统一薄委托 EmulatorController 按实例序号关闭模拟器（M-06）。"""
         try:
-            return bool(self.screen_manager.stop_emulator())
+            from backend.services.emulator_control import EmulatorController
+            controller = EmulatorController.from_config(
+                self.config, serial=str(getattr(self, "serial", "") or ""))
+            if not controller.supported:
+                return False
+            ok, _detail = controller.stop()
+            return bool(ok)
         except Exception as e:
             self.logger.error(f"关闭模拟器失败: {e}")
             return False
 
     def start_emulator(self) -> bool:
-        """按实例序号启动模拟器。"""
+        """统一薄委托 EmulatorController 按实例序号启动模拟器（M-06）。"""
         try:
-            return bool(self.screen_manager.start_emulator())
+            from backend.services.emulator_control import EmulatorController
+            controller = EmulatorController.from_config(
+                self.config, serial=str(getattr(self, "serial", "") or ""))
+            if not controller.supported:
+                return False
+            ok, _detail = controller.start()
+            return bool(ok)
         except Exception as e:
             self.logger.error(f"启动模拟器失败: {e}")
             return False
 
     def restart_emulator(self) -> bool:
-        """重启模拟器（含"不支持单独关闭"时的 adb reboot 兜底）。"""
+        """重启模拟器（统一委托 stop→start；不支持时返回 False 交恢复状态机兜底）。"""
         try:
-            return bool(self.screen_manager.restart_emulator())
+            return bool(self.stop_emulator() and self.start_emulator())
         except Exception as e:
             self.logger.error(f"重启模拟器失败: {e}")
             return False

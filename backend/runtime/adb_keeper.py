@@ -33,7 +33,6 @@
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
 import socket
@@ -41,6 +40,8 @@ import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional
+
+import xuan_process as xp
 
 logger = logging.getLogger("ADBKeeper")
 
@@ -82,49 +83,75 @@ def _run_adb(*args: str, timeout: float) -> subprocess.CompletedProcess:
     失败由调用方处理；这里只负责把路径与超时定好，避免各处重复。
     """
     from backend.runtime.adb_env import build_adb_command
-    return subprocess.run(
-        build_adb_command(*args),
+    cmd = build_adb_command(*args)
+    if not cmd:
+        raise FileNotFoundError("adb 不可用")
+    return xp.run_hidden(
+        cmd,
         capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=timeout)
 
 
-def parse_devices(output: str) -> List[str]:
-    """从 ``adb devices`` 输出里取串口列表（忽略表头与空行）。"""
-    serials: List[str] = []
+class AdbCommandError(RuntimeError):
+    """adb 返回非零返回码或输出无法解析。"""
+
+
+def parse_device_rows(output: str) -> list[tuple[str, str]]:
+    """解析 ``adb devices`` 为 ``[(serial, state), ...]``（忽略表头/空行/daemon 行）。"""
+    rows: list[tuple[str, str]] = []
     for line in (output or "").splitlines():
         line = line.strip()
         if not line or line.lower().startswith("list of devices"):
             continue
+        if line.startswith("*") or line.lower().startswith("adb server"):
+            continue
         parts = line.split()
-        if parts:
-            serials.append(parts[0])
-    return serials
+        if len(parts) >= 2:
+            rows.append((parts[0], parts[1]))
+    return rows
+
+
+def parse_devices(output: str) -> List[str]:
+    """仅返回状态为 ``device`` 的在线串口（offline/unauthorized 不算在线）。"""
+    return [serial for serial, state in parse_device_rows(output) if state == "device"]
+
+
+def _probe_states(timeout: float = DEVICES_TIMEOUT) -> dict[str, str]:
+    result = _run_adb("devices", timeout=timeout)
+    rc = int(getattr(result, "returncode", 1) or 0)
+    if rc != 0:
+        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
+        raise AdbCommandError(f"adb devices 返回码 {rc}: {detail}")
+    return dict(parse_device_rows(getattr(result, "stdout", "") or ""))
+
+
+def _rows_probe() -> list[tuple[str, str]]:
+    return [(serial, state) for serial, state in _probe_states().items()]
 
 
 def collect_config_serials() -> List[str]:
-    """从 ``config/*.json`` 收集 ``ip:port`` 形式的串口（用于预热时 adb connect）。
-
-    只读、best-effort：任何单个文件读取/解析失败都跳过，不影响预热。
-    """
+    """通过 ConfigService 只读收集 ``ip:port`` 形式串口（预热 adb connect）。"""
     try:
-        from pathlib import Path
-
-        from backend.utils import get_real_path
-        config_dir = Path(get_real_path("config"))
+        from backend.services.config_service import get_config_service
+        svc = get_config_service()
+        items = svc.list_configs()
     except Exception as e:
-        logger.debug("定位 config 目录失败，跳过 adb connect 预热: %s", e)
+        logger.debug("读取配置服务失败，跳过 adb connect 预热: %s", e)
         return []
 
     serials: List[str] = []
-    for path in sorted(config_dir.glob("*.json")):
+    for item in items:
+        config_id = str((item or {}).get("id") or "")
+        if not config_id:
+            continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            cfg = svc.get_config(config_id)
+            if cfg is None:
+                continue
+            serial = str(cfg.get_config("串口", "") or "").strip().replace("：", ":")
         except Exception as e:
-            logger.debug("读取配置 %s 失败（跳过）: %s", path.name, e)
+            logger.debug("读取配置 %s 串口失败（跳过）: %s", config_id, e)
             continue
-        if not isinstance(data, dict):
-            continue
-        serial = str(data.get("串口", "") or "").strip().replace("：", ":")
         if serial and _IP_PORT_RE.match(serial) and serial not in serials:
             serials.append(serial)
     return serials
@@ -204,7 +231,10 @@ def warm_up(force: bool = False, connect_serials: bool = True,
         _server_was_running = adb_server_listening()
 
         try:
-            _run_adb("start-server", timeout=START_SERVER_TIMEOUT)
+            result = _run_adb("start-server", timeout=START_SERVER_TIMEOUT)
+            rc = int(getattr(result, "returncode", 1) or 0)
+            if rc != 0:
+                raise AdbCommandError(f"返回码 {rc}")
         except FileNotFoundError as e:
             error = f"未找到 adb 可执行文件: {e}"
             logger.warning("adb 预热跳过：%s", error)
@@ -218,10 +248,9 @@ def warm_up(force: bool = False, connect_serials: bool = True,
             logger.warning("adb 预热失败：%s", error)
             return False
 
-        # 关键一步：devices 让 server 开始/完成本机模拟器端口扫描
+        # 关键一步：devices 让 server 开始/完成本机模拟器端口扫描；只信 device 状态。
         try:
-            result = _run_adb("devices", timeout=DEVICES_TIMEOUT)
-            devices = parse_devices(result.stdout)
+            states = _probe_states()
         except subprocess.TimeoutExpired:
             error = f"adb devices 超过 {DEVICES_TIMEOUT:.0f}s 未返回"
             logger.warning("adb 预热未完成：%s", error)
@@ -233,24 +262,36 @@ def warm_up(force: bool = False, connect_serials: bool = True,
 
         if connect_serials:
             for serial in collect_config_serials():
-                if serial in devices:
+                if states.get(serial) == "device":
                     continue
                 try:
-                    _run_adb("connect", serial, timeout=CONNECT_TIMEOUT)
-                    logger.debug("adb connect %s（预热）", serial)
+                    connected = _run_adb("connect", serial, timeout=CONNECT_TIMEOUT)
+                    crc = int(getattr(connected, "returncode", 1) or 0)
+                    if crc != 0:
+                        logger.debug("adb connect %s 返回码 %s（忽略）", serial, crc)
+                    else:
+                        logger.debug("adb connect %s（预热）", serial)
                 except Exception as e:
                     logger.debug("adb connect %s 失败（忽略）: %s", serial, e)
 
-        # 扫描是异步的：第一次 devices 可能是空列表，有界地再等一等，
-        # 让"预热"真的等到设备出现（否则用户点启动时还是要走重试路径）
-        deadline = time.monotonic() + max(0.0, float(wait_first_device))
-        while not devices and time.monotonic() < deadline:
-            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
-            try:
-                devices = parse_devices(_run_adb("devices", timeout=DEVICES_TIMEOUT).stdout)
-            except Exception as e:
-                logger.debug("预热轮询 devices 失败（继续等）: %s", e)
-
+        devices = [serial for serial, state in states.items() if state == "device"]
+        if not devices and float(wait_first_device) > 0:
+            from backend.core.serial_authority import wait_adb_serials_stable
+            stable = wait_adb_serials_stable(
+                _rows_probe, wait_seconds=max(0.0, float(wait_first_device)),
+                poll_seconds=0.5, settle_seconds=0.5)
+            if stable:
+                try:
+                    states = _probe_states()
+                except Exception as e:
+                    error = f"adb devices 等待后查询失败: {e}"
+                    logger.warning("adb 预热失败：%s", error)
+                    return False
+                devices = [serial for serial, state in states.items() if state == "device"]
+        if not devices:
+            error = "adb devices 中没有任何 device 状态的在线设备"
+            logger.warning("adb 预热未成功：%s", error)
+            return False
         ok = True
         return True
     finally:

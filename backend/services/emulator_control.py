@@ -31,6 +31,7 @@ from backend.core.emulator_env import (
 )
 from backend.runtime.adb_env import build_adb_command
 from backend.core.legacy.Control.adb_bootstrap import serial_aliases
+import xuan_process as xp
 
 logger = logging.getLogger("EmulatorControl")
 
@@ -46,6 +47,29 @@ _ACTION = {
 }
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_ALREADY_RUNNING_HINTS = (
+    "already running", "already started", "already launched", "already",
+    "已运行", "已在运行", "运行中", "已启动", "已经在运行",
+)
+_ALREADY_STOPPED_HINTS = (
+    "not running", "not started", "already closed", "already stopped",
+    "未运行", "没有运行", "未启动", "已关闭",
+)
+
+
+def _invalidate_authority(action: str, detail: str = "") -> None:
+    """控制器动作成功（含幂等已运行/已停止）后失效权威串口事实缓存。"""
+    try:
+        from backend.core.serial_authority import get_serial_authority
+        get_serial_authority().invalidate(
+            "all", reason=f"EmulatorController {action} {detail}".strip())
+    except Exception as e:
+        logger.debug("模拟器动作后失效串口权威缓存失败（忽略）: %s", e)
+
+
+def _matches_hint(text: str, hints) -> bool:
+    lowered = str(text or "").lower()
+    return any(hint.lower() in lowered for hint in hints)
 
 
 @dataclass(frozen=True)
@@ -134,15 +158,21 @@ class EmulatorController:
         if self.target.kind == KIND_MUMU:
             ok, detail = run_mumu_manager_action(
                 self.target.exe, cli, self.target.index,
-                timeout=timeout, creationflags=_CREATE_NO_WINDOW)
+                timeout=timeout)
             if ok:
+                _invalidate_authority(action, cli)
                 return True, f"{self.describe()} → {cli}"
+            if action == "start" and _matches_hint(detail, _ALREADY_RUNNING_HINTS):
+                _invalidate_authority(action, "already-running")
+                return True, f"{self.describe()} 已在运行（幂等启动）：{detail}"
+            if action == "stop" and _matches_hint(detail, _ALREADY_STOPPED_HINTS):
+                _invalidate_authority(action, "already-stopped")
+                return True, f"{self.describe()} 已停止（幂等关闭）：{detail}"
             return False, f"{Path(self.target.exe).name} {cli} 失败: {detail}"
         argv = self.build_command(action)
         try:
-            done = subprocess.run(argv, capture_output=True, timeout=timeout,
-                                  creationflags=_CREATE_NO_WINDOW,
-                                  encoding="utf-8", errors="ignore")
+            done = xp.run_hidden(argv, capture_output=True, timeout=timeout,
+                                 encoding="utf-8", errors="ignore")
         except subprocess.TimeoutExpired:
             return False, f"{Path(argv[0]).name} {argv[1]} 超时（{timeout}s）"
         except Exception as e:      # 启动器缺失/权限不足等
@@ -150,7 +180,14 @@ class EmulatorController:
         if done.returncode != 0:
             tail = (done.stderr or done.stdout or "").strip().splitlines()
             detail = tail[-1] if tail else f"退出码 {done.returncode}"
+            if action == "start" and _matches_hint(detail, _ALREADY_RUNNING_HINTS):
+                _invalidate_authority(action, "already-running")
+                return True, f"{self.describe()} 已在运行（幂等启动）：{detail}"
+            if action == "stop" and _matches_hint(detail, _ALREADY_STOPPED_HINTS):
+                _invalidate_authority(action, "already-stopped")
+                return True, f"{self.describe()} 已停止（幂等关闭）：{detail}"
             return False, f"{Path(argv[0]).name} {argv[1]} 失败: {detail}"
+        _invalidate_authority(action, argv[1])
         return True, f"{self.describe()} → {argv[1]}"
 
     # ---------------------------------------------------------------- 状态
@@ -169,11 +206,17 @@ class EmulatorController:
     def adb_serials(timeout: int = DEFAULT_ADB_TIMEOUT) -> list[str]:
         """``adb devices`` 里处于 device 状态的串口（不依赖 adbutils）。"""
         try:
-            done = subprocess.run(build_adb_command("devices"), capture_output=True,
-                                  timeout=timeout, creationflags=_CREATE_NO_WINDOW,
-                                  encoding="utf-8", errors="ignore")
+            cmd = build_adb_command("devices")
+            if not cmd:
+                return []
+            done = xp.run_hidden(cmd, capture_output=True,
+                                 timeout=timeout,
+                                 encoding="utf-8", errors="ignore")
         except Exception as e:
             logger.warning("adb devices 执行失败: %s", e)
+            return []
+        if int(getattr(done, "returncode", 1) or 0) != 0:
+            logger.warning("adb devices 返回码 %s", getattr(done, "returncode", ""))
             return []
         serials: list[str] = []
         for line in (done.stdout or "").splitlines():

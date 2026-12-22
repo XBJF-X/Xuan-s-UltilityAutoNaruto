@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import logging
-import subprocess
 from typing import Any, Callable
 
 
@@ -55,8 +54,12 @@ def _default_minitouch_pids(serial: str) -> list[int]:
         from backend.runtime.adb_env import build_adb_command, ensure_bundled_adb
 
         ensure_bundled_adb()
-        proc = subprocess.run(
-            build_adb_command("-s", serial, "shell", "pidof", "minitouch"),
+        import xuan_process as xp
+        cmd = build_adb_command("-s", serial, "shell", "pidof", "minitouch")
+        if not cmd:
+            return []
+        proc = xp.run_hidden(
+            cmd,
             capture_output=True, text=True, timeout=2.0,
             encoding="utf-8", errors="replace")
         if proc.returncode != 0:

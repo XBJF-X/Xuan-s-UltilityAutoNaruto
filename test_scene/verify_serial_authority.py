@@ -163,7 +163,9 @@ class AuthorityCacheAndSourceTest(unittest.TestCase):
         self.assertEqual(target.running_source, "manager")
         self.assertEqual(target.actual_serial, "emulator-5556")
         state = authority.emulator_state(cfg)
-        self.assertTrue(state["emulator"])
+        self.assertFalse(state["emulator"],
+                         "ae: M-03 管理器强运行但 ADB 离线 → emulator(可操作) False")
+        self.assertTrue(state["instance_running"])
         self.assertEqual(state["serial_source"], "manager")
         self.assertTrue(state["snapshot_id"])
         self.assertGreater(state["observed_at"], 0.0)
@@ -208,11 +210,17 @@ class AuthorityCacheAndSourceTest(unittest.TestCase):
             _Cfg(**{"模拟器类型": 1, "截图模式": 4,
                     "雷电实例索引": 1, "串口": ""}))
         self.assertEqual(target.actual_serial, "emulator-5556")
-        self.assertTrue(target.running)
+        self.assertFalse(target.running,
+                         "M-03：纯弱 ADB 在线不再把实例标记为 running")
+        self.assertEqual(target.running_source, "")
         self.assertFalse(target.verified)
         self.assertEqual(target.serial_source, "adb")
-        self.assertEqual(target.running_source, "adb")
+        self.assertEqual(target.online_serial, "emulator-5556")
         self.assertIn("未能确认", target.note)
+        state = authority.emulator_state(_Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                                                 "雷电实例索引": 1, "串口": ""}))
+        self.assertTrue(state["emulator"], "弱 ADB 在线仍表示 ADB 可操作就绪")
+        self.assertFalse(state["instance_running"])
 
     def test_list_adb_serials_and_emulator_states(self):
         authority = SerialAuthority(

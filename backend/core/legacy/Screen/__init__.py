@@ -56,13 +56,13 @@ class Screen(abc.ABC):
             self.logger.warning("未配置串口，无法通过 adb 重启模拟器")
             return False
         try:
-            import subprocess
             from backend.runtime.adb_env import get_adb_executable
+            import xuan_process as xp
             self.logger.info(f"通过 adb 重启模拟器: {serial}")
-            subprocess.run(
+            done = xp.run_hidden(
                 [get_adb_executable(), "-s", serial, "reboot"],
                 capture_output=True, timeout=30)
-            return True
+            return int(getattr(done, "returncode", 1)) == 0
         except Exception as e:
             self.logger.error(f"adb 重启模拟器失败: {e}")
             return False
@@ -96,15 +96,17 @@ class Screen(abc.ABC):
         if not serial:
             return None
         try:
-            import subprocess
             from backend.runtime.adb_env import get_adb_executable
-            result = subprocess.run(
+            import xuan_process as xp
+            result = xp.run_hidden(
                 [get_adb_executable(), "-s", serial, "shell",
                  "getprop", "sys.boot_completed"],
                 capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=10,
             )
-            return result.stdout.strip() == "1"
+            if int(getattr(result, "returncode", 1)) != 0:
+                return None
+            return str(result.stdout or "").strip() == "1"
         except Exception as e:
             self.logger.debug("查询 adb 启动完成失败: %s", e)
             return None

@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
+import xuan_process as xp
+
 logger = logging.getLogger("EmulatorEnv")
 
 # ===== MuMu =====
@@ -201,10 +203,13 @@ def parse_ld_list2(output: str) -> dict[int, LdInstanceInfo]:
 def _run(cmd: Sequence[str], timeout: int = _PROBE_TIMEOUT) -> str:
     """执行探测命令并返回 stdout（失败返回空串，由调用方按"未探测到"处理）"""
     try:
-        return subprocess.run(
+        done = xp.run_hidden(
             list(cmd), capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="ignore",
-        ).stdout or ""
+        )
+        if int(getattr(done, "returncode", 0) or 0) != 0:
+            return ""
+        return done.stdout or ""
     except Exception as e:
         logger.debug("模拟器探测命令失败 %s: %s", cmd[:1], e)
         return ""
@@ -248,21 +253,50 @@ def probe_mumu_instances(manager: str | os.PathLike,
     if not Path(manager).exists():
         return {}
     output = _run([str(manager), "info", "-v", "all"], timeout=timeout)
+    return parse_mumu_instances_output(output)
+
+
+def parse_mumu_instances_output(output: str) -> dict[int, MumuInstanceInfo]:
+    """解析 ``info -v all``：新版 JSON 字典与旧版按索引文本段统一走 parse_mumu_info。"""
     text = str(output or "").strip().lstrip("\ufeff")
-    if not text.startswith("{"):
+    if not text:
         return {}
+    out: dict[int, MumuInstanceInfo] = {}
     try:
         data = json.loads(text)
     except (TypeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    out: dict[int, MumuInstanceInfo] = {}
-    for key, value in data.items():
-        if not str(key).isdigit():
-            continue
-        if isinstance(value, dict):
-            out[int(key)] = parse_mumu_info(json.dumps(value, ensure_ascii=False))
+        data = None
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if not str(key).strip().isdigit():
+                continue
+            if isinstance(value, dict):
+                info = parse_mumu_info(json.dumps(value, ensure_ascii=False))
+            else:
+                info = parse_mumu_info(str(value or ""))
+            out[int(str(key).strip())] = info
+        if out:
+            return out
+    blocks: dict[int, list[str]] = {}
+    current: int | None = None
+    index_re = re.compile(
+        r"^\s*(?:\[\s*(\d+)\s*\]|(?:instance|index|实例|索引)\s*[:=#]?\s*(\d+)"
+        r"|(\d+)\s*[:：,])",
+        re.IGNORECASE)
+    for line in text.splitlines():
+        match = index_re.match(line)
+        if match:
+            token = next((g for g in match.groups() if g is not None), None)
+            if token is not None:
+                current = int(token)
+                blocks.setdefault(current, [])
+        if current is not None:
+            blocks[current].append(line)
+    for idx, lines in blocks.items():
+        block = "\n".join(lines)
+        info = parse_mumu_info(block)
+        if info.running or info.resolution is not None or "state" in block.lower():
+            out[idx] = info
     return out
 
 
@@ -328,8 +362,7 @@ def _mumu_control_error_detail(stdout: str, stderr: str,
 
 
 def run_mumu_manager_action(manager: str | os.PathLike, action: str, index: int,
-                            *, timeout: int = 30,
-                            creationflags: int = 0) -> tuple[bool, str]:
+                            *, timeout: int = 30) -> tuple[bool, str]:
     """执行 MuMu 实例启动/关闭，兼容新旧 MuMuManager 并返回可读错误。
 
     返回 ``(ok, detail)``：
@@ -350,9 +383,8 @@ def run_mumu_manager_action(manager: str | os.PathLike, action: str, index: int,
     failures: list[str] = []
     for argv in commands:
         try:
-            done = subprocess.run(
+            done = xp.run_hidden(
                 argv, capture_output=True, timeout=timeout,
-                creationflags=creationflags,
                 encoding="utf-8", errors="ignore")
         except subprocess.TimeoutExpired:
             return False, f"超时（{timeout}s）"

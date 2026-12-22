@@ -47,11 +47,8 @@ class Clicker:
         # U2 已弃用：存量配置里的 1 归一化为 MiniTouch（见 resolve_control_mode）
         self.control_mode = resolve_control_mode(
             self.config.get_config('控制模式'), self.logger)
-        # 设备已持有启动边界解析出的有效串口；仅在旧测试/无 device 时回退配置。
-        device = getattr(operationer, "device", None)
-        self.device_serial = str(
-            getattr(device, "serial", "") or self.config.get_config("串口", "") or ""
-        ).strip().replace("：", ":")
+        # M-05：不缓存构造时的 device.serial；控制串口每次经 control_health 解析。
+        self._device_serial_override = ""
 
         self.running = False
 
@@ -65,12 +62,41 @@ class Clicker:
         self._stopped_event.set()
 
     # ------------------------- 引擎与会话 -------------------------
+    def _resolve_device_serial(self) -> str:
+        if self._device_serial_override:
+            return str(self._device_serial_override).strip().replace("：", ":")
+        device = getattr(self.operationer, "device", None)
+        serial = ""
+        if device is not None:
+            try:
+                from backend.core.control_health import resolve_control_serial
+                serial = resolve_control_serial(device) or ""
+            except Exception:
+                serial = ""
+            if not serial:
+                serial = str(getattr(device, "serial", "") or "")
+        if not serial:
+            serial = str(self.config.get_config("串口", "") or "")
+        return serial.strip().replace("：", ":")
+
+    @property
+    def device_serial(self) -> str:
+        """当前有效控制串口（动态解析；仅测试兼容 setter 可覆盖）。"""
+        return self._resolve_device_serial()
+
+    @device_serial.setter
+    def device_serial(self, value) -> None:
+        self._device_serial_override = str(value or "")
+
     def _get_engine(self):
         """取（或创建）本设备共享的连点引擎。"""
         device = getattr(self.operationer, "device", None)
         if device is None:
             raise RuntimeError("操作器未持有设备实例，无法启动连点")
-        return get_click_engine(device, self.device_serial, self.logger)
+        serial = self._resolve_device_serial()
+        if not serial:
+            raise RuntimeError("设备串口为空，无法启动连点")
+        return get_click_engine(device, serial, self.logger, config=self.config)
 
     def _current_session(self) -> Optional[ClickerSession]:
         with self._state_lock:

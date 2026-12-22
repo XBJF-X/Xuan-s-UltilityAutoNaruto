@@ -128,26 +128,28 @@ class ScreenManager:
 
     def stop_emulator(self) -> bool:
         """按当前截图实例的实现关闭模拟器实例（不支持返回 False）。"""
-        screen = self.current_screen
-        if screen is None:
-            self.logger.warning("当前没有截图实例，无法关闭模拟器")
+        from backend.services.emulator_control import EmulatorController
+        controller = EmulatorController.from_config(self.config, serial=self.serial)
+        if not controller.supported:
             return False
-        return bool(screen.stop_emulator())
+        ok, detail = controller.stop()
+        if not ok:
+            self.logger.warning("关闭模拟器失败: %s", detail)
+        return bool(ok)
 
     def start_emulator(self) -> bool:
         """按当前截图实例的实现启动模拟器实例（不支持返回 False）。"""
-        screen = self.current_screen
-        if screen is None:
-            self.logger.warning("当前没有截图实例，无法启动模拟器")
+        from backend.services.emulator_control import EmulatorController
+        controller = EmulatorController.from_config(self.config, serial=self.serial)
+        if not controller.supported:
             return False
-        return bool(screen.start_emulator())
+        ok, detail = controller.start()
+        if not ok:
+            self.logger.warning("启动模拟器失败: %s", detail)
+        return bool(ok)
 
     def restart_emulator(self) -> bool:
-        screen = self.current_screen
-        if screen is None:
-            self.logger.warning("当前没有截图实例，无法重启模拟器")
-            return False
-        return bool(screen.restart_emulator())
+        return bool(self.stop_emulator() and self.start_emulator())
 
     def recreate(self) -> bool:
         """释放并重新创建截图实例（模拟器重启后重连）。"""

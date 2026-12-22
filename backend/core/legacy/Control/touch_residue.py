@@ -162,8 +162,8 @@ def _is_device_missing_error(exc: Exception) -> bool:
         "device"))
 
 
-def _resolve_active_serial(serial: str) -> str:
-    """设备暂时以 ADB 候选别名在线时，复用既有 ``choose_online_serial`` 选别名。
+def _resolve_active_serial(serial: str, config=None) -> str:
+    """设备暂时以 ADB 候选别名在线时，委托权威 ``resolve_runtime`` 选别名。
 
     例：原串口 ``emulator-5560`` 不在线，但重连后仅 ``127.0.0.1:5561`` 在线；
     残留清理后续 ``getevent``/``sendevent`` 必须与在线别名一致，不能继续用旧串口。
@@ -173,15 +173,41 @@ def _resolve_active_serial(serial: str) -> str:
     if not text:
         return text
     try:
-        from backend.core.legacy.Control.adb_bootstrap import choose_online_serial
-
-        active, _note = choose_online_serial(text)
-        return _normalize_serial(active) or text
+        from backend.core.serial_authority import get_serial_authority
+        resolved = get_serial_authority().resolve_runtime(config, text)
+        if getattr(resolved, "conflict", ""):
+            return text
+        return _normalize_serial(getattr(resolved, "serial", "")) or text
     except Exception:
         return text
 
 
-def detect_touch_state(serial: str, logger=None) -> dict:
+def _pending_key(serial, *, config=None, identity_key: str = "") -> str:
+    """稳定挂起键：优先显式身份/config_id，否则串口等价别名规范键。"""
+    if identity_key:
+        return str(identity_key)
+    cfg = config
+    config_id = ""
+    if cfg is not None:
+        try:
+            config_id = str(getattr(getattr(cfg, "config_path", None), "stem", "")
+                            or getattr(cfg, "config_id", "") or "")
+        except Exception:
+            config_id = ""
+    if config_id:
+        return f"config:{config_id}"
+    text = _normalize_serial(serial)
+    if not text:
+        return ""
+    try:
+        from backend.core.legacy.Control.adb_bootstrap import serial_aliases
+        aliases = sorted(serial_aliases(text))
+        return aliases[0] if aliases else text
+    except Exception:
+        return text
+
+
+def detect_touch_state(serial: str, logger=None, *, config=None) -> dict:
     """读取设备当前触摸状态（用于残留自检；读不到时 ``available=False``）。"""
     log = logger or logging.getLogger(__name__)
     if not serial:
@@ -192,7 +218,7 @@ def detect_touch_state(serial: str, logger=None) -> dict:
         return parse_touch_state(_adb_shell(active_serial, "dumpsys input"))
     except Exception as e:
         if _is_device_missing_error(e):
-            candidate = _resolve_active_serial(active_serial)
+            candidate = _resolve_active_serial(active_serial, config=config)
             if candidate and candidate != active_serial:
                 try:
                     log.debug("触摸状态自检改用在线别名: %s → %s", active_serial, candidate)
@@ -204,7 +230,8 @@ def detect_touch_state(serial: str, logger=None) -> dict:
                 "raw_pointer_count": 0, "points": []}
 
 
-def mark_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
+def mark_pending_cleanup(serial: str, logger=None, reason: str = "", *,
+                         config=None, identity_key: str = "") -> bool:
     """挂起一次残留触点清理（**不在热路径执行**，交给任务边界）。
 
     用于 `MiniTouch._reconnect`：旧连接已断、抬起命令发不出去时，设备端可能残留
@@ -213,13 +240,13 @@ def mark_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
 
     :return: True=本次是新挂起（调用方可据此只告警一次）
     """
-    serial = _normalize_serial(serial)
-    if not serial:
+    key = _pending_key(serial, config=config, identity_key=identity_key)
+    if not key:
         return False
     with _pending_lock:
-        if serial in _pending_serials:
+        if key in _pending_serials:
             return False
-        _pending_serials.add(serial)
+        _pending_serials.add(key)
     log = logger or logging.getLogger(__name__)
     log.debug(
         f"已挂起残留触点清理（{reason or '无原因标记'}），"
@@ -227,16 +254,17 @@ def mark_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
     return True
 
 
-def has_pending_cleanup(serial: str) -> bool:
+def has_pending_cleanup(serial: str, *, config=None, identity_key: str = "") -> bool:
     """是否存在挂起的残留触点清理（供自检/测试查询）。"""
-    serial = _normalize_serial(serial)
-    if not serial:
+    key = _pending_key(serial, config=config, identity_key=identity_key)
+    if not key:
         return False
     with _pending_lock:
-        return serial in _pending_serials
+        return key in _pending_serials
 
 
-def flush_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
+def flush_pending_cleanup(serial: str, logger=None, reason: str = "", *,
+                          config=None) -> bool:
     """在**任务边界**执行挂起的残留清理；无挂起时零开销（不访问设备）。
 
     节流：同一串口 `_PENDING_CLEAN_MIN_INTERVAL` 秒内最多清理一次，超限时保留
@@ -250,23 +278,26 @@ def flush_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
         return False
     log = logger or logging.getLogger(__name__)
     now = time.monotonic()
+    key = _pending_key(serial, config=config)
+    if not key:
+        return False
     with _pending_lock:
-        if serial not in _pending_serials:
+        if key not in _pending_serials:
             return False
-        last = _last_pending_clean_at.get(serial, 0.0)
+        last = _last_pending_clean_at.get(key, 0.0)
         if now - last < _PENDING_CLEAN_MIN_INTERVAL:
             log.debug(
                 f"挂起的残留触点清理被节流跳过（距上次 "
                 f"{now - last:.1f}s < {_PENDING_CLEAN_MIN_INTERVAL:.0f}s），"
                 f"保留至下一次任务边界")
             return False
-        _pending_serials.discard(serial)
-        _last_pending_clean_at[serial] = now
+        _pending_serials.discard(key)
+        _last_pending_clean_at[key] = now
 
     cleaned = clean_stale_contacts(
         serial, logger=log,
         reason=reason or "任务边界补清理挂起的残留触点",
-        remark_pending=False)
+        remark_pending=False, config=config)
     if not cleaned:
         log.warning(
             "挂起的残留触点清理未成功；若模拟器出现「一次点击触发多个坐标」的异常，"
@@ -275,7 +306,7 @@ def flush_pending_cleanup(serial: str, logger=None, reason: str = "") -> bool:
 
 
 def clean_stale_contacts(serial: str, logger=None, reason: str = "",
-                         *, remark_pending: bool = True) -> bool:
+                         *, remark_pending: bool = True, config=None) -> bool:
     """抬起设备端所有 MT slot，清除残留触点（幂等）。
 
     边界清理只做一次被动尝试：设备不在线时直接挂起等待下次边界，**不等待、
@@ -295,13 +326,14 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "",
     if not pending_serial:
         log.warning(f"残留触点清理跳过（串口为空）{f'：{reason}' if reason else ''}")
         return False
+    pending_key = _pending_key(pending_serial, config=config)
 
     active_serial = pending_serial
     try:
         output = _adb_shell(active_serial, "getevent -pl")
     except Exception as e:
         if _is_device_missing_error(e):
-            candidate = _resolve_active_serial(active_serial)
+            candidate = _resolve_active_serial(active_serial, config=config)
             if candidate and candidate != active_serial:
                 try:
                     log.debug("残留触点清理改用在线别名: %s → %s",
@@ -313,14 +345,16 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "",
                              "将在下次任务边界重试", retry_error)
                     if remark_pending:
                         mark_pending_cleanup(pending_serial, logger=log,
-                                             reason="清理时设备暂不可用")
+                                             reason="清理时设备暂不可用",
+                                             config=config)
                     return False
             else:
                 log.info("残留触点清理暂缓：adb 暂未发现设备 %s（含候选别名），"
                          "将在下次任务边界重试", pending_serial)
                 if remark_pending:
                     mark_pending_cleanup(pending_serial, logger=log,
-                                         reason="清理时 adb 未发现设备")
+                                         reason="清理时 adb 未发现设备",
+                                         config=config)
                 return False
         else:
             log.warning(f"残留触点清理失败：读取输入设备列表出错（{e}）")
@@ -343,20 +377,21 @@ def clean_stale_contacts(serial: str, logger=None, reason: str = "",
         return False
     # 清理成功即视为挂起诉求已满足（用户手动清理/启停自检同样覆盖）
     with _pending_lock:
-        _pending_serials.discard(pending_serial)
+        _pending_serials.discard(pending_key)
     log.info(
         f"已清理设备端残留触点（{reason or '无原因标记'}）: {', '.join(cleaned)}"
     )
     return True
 
 
-def ensure_no_stale_contacts(serial: str, logger=None, reason: str = "") -> bool:
+def ensure_no_stale_contacts(serial: str, logger=None, reason: str = "",
+                             *, config=None) -> bool:
     """自检 + 自愈：先读触摸状态，存在未结束手势（疑似残留）才清理并记日志。
 
     :return: True=检测到并已清理；False=无残留（或读取失败，未做清理）
     """
     log = logger or logging.getLogger(__name__)
-    state = detect_touch_state(serial, logger=log)
+    state = detect_touch_state(serial, logger=log, config=config)
     if not state.get("available"):
         return False
     if not state.get("active"):
@@ -370,7 +405,8 @@ def ensure_no_stale_contacts(serial: str, logger=None, reason: str = "") -> bool
         f"触点数={count}{f'，坐标=[{points}]' if points else ''}"
         f"{'，pointerIds=' + '/'.join(state['pointer_ids']) if state.get('pointer_ids') else ''}"
     )
-    cleaned = clean_stale_contacts(serial, logger=log, reason=f"{reason}｜自检发现残留")
+    cleaned = clean_stale_contacts(serial, logger=log,
+                                   reason=f"{reason}｜自检发现残留", config=config)
     if not cleaned:
         log.warning(
             "残留触点清理未成功，若模拟器出现「一次点击触发多个坐标」的异常，"

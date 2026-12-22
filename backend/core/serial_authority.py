@@ -275,12 +275,14 @@ class SerialAuthority:
     def emulator_state(self, config, *, force: bool = False) -> dict:
         """统一模拟器状态快照（进程/端口 + 管理器 + adb；不含截图/控制健康）。
 
-        ``emulator`` 沿用“实例在运行”（running）语义；ADB 目标串口是否实际
-        在线看 ``adb_online/adb_ready/online_serial``（所有调用方统一消费）。
+        M-03：``emulator`` 表示 ADB 可操作就绪（``adb_online && !conflict``），
+        与强实例证据 ``instance_running``（进程/监听端口/管理器）分离；纯 ADB
+        弱在线不再把实例标为 running。``emulator_online`` 同步为 adb_ready。
         """
         target = self.resolve_target(config, force=force)
         data = target_snapshot_dict(target)
-        data["emulator"] = bool(target.running)
+        data["instance_running"] = bool(target.running)
+        data["emulator"] = bool(data.get("adb_ready"))
         data["emulator_online"] = bool(data.get("adb_ready"))
         return data
 
@@ -319,12 +321,18 @@ class SerialAuthority:
 
     # ---------------------------------------------------------------- 运行时重解析
     def resolve_runtime(self, config, current_serial: str = "") -> RuntimeResolution:
-        """MiniTouch 重连/端口漂移：在同一目标身份下选当前/别名在线串口。
+        """MiniTouch/touch_residue 运行时选择唯一入口（M-04）。
 
-        - 发现归属冲突 → conflict 非空（调用方应报错，不静默切换）；
-        - 当前串口在线 → 保持（防 5557 ↔ emulator-5556 ping-pong）；
-        - 当前不在线 → 优先目标实际串口，再别名/候选；全部离线保持原值。
+        交给权威对象统一评估：当前在线 → preferred/online_serial → 严格别名 →
+        ``serial_candidates`` 的 +1 自愈。任何候选属于其它实例/family、或已有
+        绑定串口时与绑定不是同一设备，都不得采用；+1 只在 ADB state=device 时
+        生效。冲突阻断优先于自动修正。
         """
+        from backend.core.emulator_ports import config_target_identity
+        from backend.core.legacy.Control.adb_bootstrap import (
+            normalize_serial, serial_aliases, serial_candidates,
+        )
+        current = normalize_serial(str(current_serial or ""))
         target: Optional[EmulatorTarget] = None
         try:
             # 走公开兼容入口，保证测试可 patch emulator_ports.resolve_target；
@@ -338,22 +346,138 @@ class SerialAuthority:
             conflict = str(target.conflict)
             return RuntimeResolution(serial=current_serial, conflict=conflict,
                                      note=conflict, target=target)
-        preferred = str(getattr(target, "online_serial", "") or
-                        getattr(target, "actual_serial", "") or "")
         try:
-            from backend.core.legacy.Control import adb_bootstrap
-
-            states = adb_bootstrap.adb_device_states()
+            states = self.adb_device_states(force=True)
         except Exception as e:
             self.logger.debug("重连时查询 adb 列表失败（保持当前串口）: %s", e)
-            return RuntimeResolution(serial=current_serial, target=target)
-        chosen, note = adb_bootstrap.choose_online_serial(
-            current_serial, preferred, states=states)
-        chosen = chosen or current_serial or preferred
-        return RuntimeResolution(
-            serial=chosen, note=note or "",
-            changed=bool(chosen and chosen != current_serial),
-            target=target)
+            states = {}
+        preferred = normalize_serial(str(
+            getattr(target, "online_serial", "") or
+            getattr(target, "actual_serial", "") or "")) if target is not None else ""
+        config_family, config_index = config_target_identity(config)
+        family = str(getattr(target, "family", "") or config_family) \
+            if target is not None else config_family
+        index = int(getattr(target, "index", config_index) or 0) \
+            if target is not None else config_index
+        try:
+            bindings = list(getattr(target, "all_bindings", None) or []) \
+                if target is not None else []
+        except Exception:
+            bindings = []
+        binding_serial = ""
+        if target is not None:
+            binding_serial = str(getattr(target, "binding_serial", "") or "")
+            if not binding_serial:
+                binding = getattr(target, "binding", None)
+                binding_serial = str(getattr(binding, "serial", "") or "") if binding else ""
+        binding_note = ""
+
+        def _online(candidate: str) -> bool:
+            return bool(candidate) and states.get(candidate) == "device"
+
+        def _foreign_owner(candidate: str):
+            if not candidate:
+                return None
+            aliases = serial_aliases(candidate)
+            for binding in bindings:
+                try:
+                    owner_aliases = serial_aliases(str(getattr(binding, "serial", "") or ""))
+                except Exception:
+                    continue
+                if aliases & owner_aliases and (
+                        getattr(binding, "family", "") != family
+                        or int(getattr(binding, "index", 0) or 0) != index):
+                    return binding
+            return None
+
+        def _owner_text(candidate: str, owner) -> str:
+            try:
+                from backend.core.emulator_ports import _ownership_conflict
+                return _ownership_conflict(target, candidate, owner)
+            except Exception:
+                return (
+                    f"串口 {candidate} 属于 {getattr(owner, 'family_label', getattr(owner, 'family', ''))}"
+                    f" 实例 {getattr(owner, 'index', '')}，但配置要求 {family} 实例 {index}；"
+                    "已拒绝自动切换")
+
+        def _fits_binding(candidate: str) -> bool:
+            if not binding_serial:
+                return True
+            return bool(serial_aliases(candidate) & serial_aliases(binding_serial))
+
+        if _online(current):
+            owner = _foreign_owner(current)
+            if owner is not None:
+                text = _owner_text(current, owner)
+                return RuntimeResolution(serial=current, conflict=text, note=text,
+                                         target=target)
+            if _fits_binding(current):
+                return RuntimeResolution(serial=current, target=target)
+            binding_note = (f"当前在线串口 {current} 与实例绑定串口 {binding_serial} "
+                            "不是同一设备，拒绝采用")
+        if preferred and preferred != current and _online(preferred):
+            owner = _foreign_owner(preferred)
+            if owner is not None:
+                text = _owner_text(preferred, owner)
+                return RuntimeResolution(serial=current, conflict=text, note=text,
+                                         target=target)
+            if _fits_binding(preferred):
+                return RuntimeResolution(
+                    serial=preferred,
+                    note=(f"配置串口 {current} 与实例实际串口不一致，已改用 {preferred}"
+                          "（按权威解析）"),
+                    changed=bool(preferred != current), target=target)
+        seen = {current, preferred}
+        rejected: tuple[str, object] | None = None
+        for base in (preferred, current):
+            if not base:
+                continue
+            for candidate in sorted(serial_aliases(base)):
+                if not candidate or candidate in seen:
+                    continue
+                seen.add(candidate)
+                if not _online(candidate):
+                    continue
+                owner = _foreign_owner(candidate)
+                if owner is not None:
+                    rejected = (candidate, owner)
+                    continue
+                if not _fits_binding(candidate):
+                    continue
+                note = (f"串口 {current} 不在线，检测到同设备在线别名 {candidate}"
+                        "（ADB 严格别名）→ 本次改用该串口")
+                return RuntimeResolution(serial=candidate, note=note,
+                                         changed=bool(candidate != current), target=target)
+        for base in (preferred, current):
+            if not base:
+                continue
+            for candidate in serial_candidates(base)[1:]:
+                if not candidate or candidate in seen:
+                    continue
+                seen.add(candidate)
+                if not _online(candidate):
+                    continue
+                owner = _foreign_owner(candidate)
+                if owner is not None:
+                    rejected = (candidate, owner)
+                    continue
+                if not _fits_binding(candidate):
+                    continue
+                hint = ("ADB 别名/端口自动修正，MuMu 偶数端口 +1 策略"
+                        if family == "mumu" else "ADB 别名/端口自动修正")
+                note = (f"串口 {current} 不在线，检测到 {candidate} 在线"
+                        f"（{hint}）→ 本次改用 {candidate}")
+                return RuntimeResolution(serial=candidate, note=note,
+                                         changed=bool(candidate != current), target=target)
+        chosen = current or preferred
+        note = binding_note
+        if not note and rejected is not None:
+            candidate, owner = rejected
+            note = (f"候选在线串口 {candidate} 属于其他实例 "
+                    f"({getattr(owner, 'family_label', getattr(owner, 'family', ''))}"
+                    f" 实例 {getattr(owner, 'index', '')})，已拒绝自动切换")
+        return RuntimeResolution(serial=chosen, note=note or "",
+                                 changed=False, target=target)
 
 
 _AUTHORITY: Optional[SerialAuthority] = None

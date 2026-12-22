@@ -75,7 +75,8 @@ class DeviceRuntime:
             from backend.core.legacy.Control.clicker_engine import (
                 shutdown_device_clickers,
             )
-            shutdown_device_clickers(serial, self.logger)
+            shutdown_device_clickers(
+                serial, self.logger, device=self.device, config=self.config)
         except Exception as e:
             self.logger.debug(f"关闭连点引擎失败（不影响停止流程）: {e}")
 
@@ -97,9 +98,9 @@ class DeviceRuntime:
         try:
             touch_residue.flush_pending_cleanup(
                 serial, logger=self.logger,
-                reason=f"{reason}｜补清理挂起的残留触点")
+                reason=f"{reason}｜补清理挂起的残留触点", config=self.config)
             return touch_residue.ensure_no_stale_contacts(
-                serial, logger=self.logger, reason=reason)
+                serial, logger=self.logger, reason=reason, config=self.config)
         except Exception as e:
             self.logger.warning(f"残留触点自检异常（忽略，继续调度流程）: {e}")
             return False

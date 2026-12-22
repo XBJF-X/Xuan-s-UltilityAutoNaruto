@@ -200,7 +200,8 @@ class EmulatorControllerTest(unittest.TestCase):
             self.assertIn("shutdown", message)
             args, kwargs = run.call_args
             self.assertEqual(args[:3], (exe, "shutdown", 3))
-            self.assertIn("creationflags", kwargs)
+            self.assertNotIn("creationflags", kwargs,
+                             "M-15：隐藏窗口 flags 由统一 xuan_process helper 注入，调用方不再自行传递")
             with mock.patch.object(
                     ec, "run_mumu_manager_action",
                     return_value=(False, "player index not found（errcode -200）")):

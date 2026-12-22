@@ -49,7 +49,8 @@ class AdbKeeperWarmUpTest(unittest.TestCase):
             "emulator-5556\toffline\n"
         )
         self.assertEqual(self.keeper.parse_devices(output),
-                         ["emulator-5560", "emulator-5556"])
+                         ["emulator-5560"],
+                         "只有 state=device 才算在线；offline 不得进入在线列表")
         self.assertEqual(self.keeper.parse_devices(""), [])
 
     def test_run_adb_forces_utf8_decoding(self):
@@ -98,6 +99,10 @@ class AdbKeeperWarmUpTest(unittest.TestCase):
 
         def _fake_run(*args, timeout):
             calls.append(args)
+            if args[0] == "devices":
+                return subprocess.CompletedProcess(
+                    list(args), 0,
+                    "List of devices attached\nemulator-5560\tdevice\n", "")
             return subprocess.CompletedProcess(list(args), 0, "", "")
 
         with mock.patch.object(self.keeper, "_run_adb", _fake_run), \
@@ -261,19 +266,27 @@ class PrecheckClassificationTest(unittest.TestCase):
 
     def _precheck(self, serials, mode=2, serial="emulator-5560", resolved=None):
         from backend.api import scheduler as sched_api
+        from backend.core.serial_authority import (
+            SerialAuthority, reset_serial_authority,
+        )
         cfg = _FakeCfg({"串口": serial, "截图模式": mode})
         class _Target:
             conflict = ""
             note = ""
             actual_serial = serial
         target = resolved if resolved is not None else _Target()
-        with mock.patch("backend.api.device.get_adb_serials",
-                        lambda **kwargs: list(serials)), \
-                mock.patch("backend.core.emulator_ports.resolve_target",
-                           lambda *a, **k: target), \
-                mock.patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
-                           lambda *a, **k: False):
-            return sched_api._precheck_serial(cfg)
+        authority = SerialAuthority(
+            process_probe=lambda: [], manager_probe=lambda: [],
+            adb_probe=lambda: {s: "device" for s in serials})
+        if resolved is not None:
+            authority.resolve_target = lambda *a, **k: target
+        reset_serial_authority(authority)
+        try:
+            with mock.patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
+                            lambda *a, **k: False):
+                return sched_api._precheck_serial(cfg)
+        finally:
+            reset_serial_authority()
 
     def test_empty_adb_list_is_transient_warning_not_error(self):
         errors, warnings = self._precheck([])
