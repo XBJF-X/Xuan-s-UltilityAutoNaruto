@@ -106,6 +106,9 @@ class EmulatorTarget:
     #: 解析快照的观测时间与序号（由 SerialAuthority 填充）
     observed_at: float = 0.0
     snapshot_id: str = ""
+    #: ADB 在线就绪事实：与 running（实例在运行）区分，供所有调用方共用
+    adb_online: bool = False
+    online_serial: str = ""
 
     @property
     def family_label(self) -> str:
@@ -125,7 +128,8 @@ class EmulatorTarget:
     def aliases(self) -> tuple[str, ...]:
         """有效串口 + 配置串口（手动兜底时）的 ADB 别名集合。"""
         values: set[str] = set()
-        for text in (self.actual_serial, self.configured_serial):
+        for text in (self.actual_serial, self.online_serial,
+                     self.configured_serial):
             if text:
                 values |= set(serial_aliases(text))
         return tuple(sorted(values))
@@ -455,6 +459,11 @@ def _online_alias(serial: str, states: dict[str, str]) -> str:
     return ""
 
 
+def online_alias(serial: str, states: dict[str, str]) -> str:
+    """公开的同设备在线串口选择（SerialAuthority/API 归还统一复用）。"""
+    return _online_alias(serial, states)
+
+
 def _ownership_conflict(target: EmulatorTarget, candidate: str,
                         owner: EmulatorBinding) -> str:
     return (
@@ -497,6 +506,13 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
     if family == KIND_OTHER:
         target.serial_source = (SERIAL_SOURCE_MANUAL if configured
                                 else SERIAL_SOURCE_EXPECTED)
+        online = _online_alias(configured, states) if configured else ""
+        if online:
+            target.actual_serial = online
+            target.online_serial = online
+            target.adb_online = True
+            target.running = True
+            target.running_source = SERIAL_SOURCE_ADB
         return target
 
     # 显式类型优先于截图模式，但二者必须一致：否则会出现“按雷电索引解析串口、
@@ -537,6 +553,7 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
             target.running = False
             return target
         target.serial_source = SERIAL_SOURCE_MANUAL
+        online_configured = _online_alias(configured, states)
         if target_binding is not None:
             if binding_serial and not _serials_same_device(configured, binding_serial):
                 target.conflict = (
@@ -545,24 +562,26 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
                 target.actual_serial = configured
                 target.running = False
                 return target
-            # 手动优先；若手动填的是离线别名而实例绑定串口在线，则采用在线那个。
-            actual = configured
-            if (binding_serial
-                    and states.get(binding_serial) == "device"
-                    and states.get(configured) != "device"):
-                actual = binding_serial
+            # 手动优先，但实际运行串口必须是同设备当前在线别名：
+            # 配置 emulator-5558、绑定串口 emulator-5558 均离线而 adb 只列
+            # 127.0.0.1:5559(device) 时，不能把离线 emulator-5558 当实际串口。
+            online_binding = (_online_alias(binding_serial, states)
+                              if binding_serial else "")
+            actual = online_configured or online_binding or configured
             target.actual_serial = actual
+            target.online_serial = online_configured or online_binding
+            target.adb_online = bool(target.online_serial)
             target.binding = target_binding
             target.running = bool(target_binding.running)
             target.running_source = str(target_binding.source or "")
             target.verified = bool(
                 target_binding.source == "process"
-                and (target_binding.port > 0
+                and (target_binding.port > 0 or target.adb_online
                      or states.get(binding_serial) == "device"
                      or states.get(actual) == "device"))
             if actual != configured:
                 target.note = (
-                    f"手动串口 {configured} 与实例实际串口 {actual} 为同一设备的 ADB 别名，"
+                    f"手动串口 {configured} 当前离线，与实例实际串口 {actual} 为同一设备别名，"
                     f"运行时使用在线串口 {actual}")
             elif target_binding.source == "manager":
                 target.note = (
@@ -574,13 +593,21 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
                     f"监听端口未确认")
             return target
         # 无绑定/归属事实：手动串口仍可用，但标记未验证归属。
-        target.actual_serial = configured
-        if states.get(configured) == "device":
+        actual = online_configured or configured
+        target.actual_serial = actual
+        target.online_serial = online_configured
+        target.adb_online = bool(online_configured)
+        if online_configured:
             target.running = True
             target.running_source = SERIAL_SOURCE_ADB
-            target.note = (
-                f"按手动串口使用；adb 在线，但未能确认它属于配置的"
-                f"{target.family_label}实例")
+            if actual != configured:
+                target.note = (
+                    f"手动串口 {configured} 当前离线，检测到同设备在线别名 {actual}；"
+                    f"按手动串口使用，但未能确认它属于配置的{target.family_label}实例")
+            else:
+                target.note = (
+                    f"按手动串口使用；adb 在线，但未能确认它属于配置的"
+                    f"{target.family_label}实例")
         else:
             target.note = "按手动串口使用；未能确认串口归属（模拟器可能未运行或未识别到该实例）"
         return target
@@ -598,6 +625,8 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
                 return target
             actual = _online_alias(binding_serial, states) or binding_serial
             target.actual_serial = actual
+            target.online_serial = _online_alias(binding_serial, states)
+            target.adb_online = bool(target.online_serial)
             target.binding = target_binding
             target.serial_source = str(target_binding.source or SERIAL_SOURCE_PROCESS)
             target.running = bool(target_binding.running)
@@ -605,6 +634,7 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
             target.verified = bool(
                 target_binding.source == "process"
                 and (target_binding.port > 0
+                     or target.adb_online
                      or states.get(binding_serial) == "device"
                      or states.get(actual) == "device"))
             if actual != binding_serial:
@@ -632,6 +662,10 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         target.verified = False
         actual = _online_alias(expected, states) if expected else ""
         target.actual_serial = actual or expected
+        target.online_serial = actual
+        target.adb_online = bool(actual)
+        if actual:
+            target.running = True
         if not target.actual_serial:
             target.note = _unresolved_note(target)
         else:
@@ -655,6 +689,8 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         online = _online_alias(expected, states)
         if online:
             target.actual_serial = online
+            target.online_serial = online
+            target.adb_online = True
             target.running = True
             target.running_source = SERIAL_SOURCE_ADB
             target.verified = False
@@ -668,6 +704,8 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
 
     # 4) expected 兜底（不伪造串口）
     target.actual_serial = expected
+    target.online_serial = ""
+    target.adb_online = False
     target.serial_source = SERIAL_SOURCE_EXPECTED
     if not expected:
         target.note = _unresolved_note(target)
@@ -713,7 +751,8 @@ __all__ = [
     "BASE_CONSOLE_PORT", "EmulatorBinding", "EmulatorTarget",
     "SERIAL_SOURCE_MANUAL", "SERIAL_SOURCE_PROCESS", "SERIAL_SOURCE_MANAGER",
     "SERIAL_SOURCE_ADB", "SERIAL_SOURCE_EXPECTED",
-    "expected_serial", "config_target_identity", "discover_process_bindings",
+    "expected_serial", "config_target_identity", "online_alias",
+    "discover_process_bindings",
     "discover_bindings", "manager_bindings", "resolve_target",
     "resolve_target_from_facts", "describe_target", "manager_instances",
 ]

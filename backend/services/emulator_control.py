@@ -30,6 +30,7 @@ from backend.core.emulator_env import (
     find_ld_console, find_mumu_manager, run_mumu_manager_action,
 )
 from backend.runtime.adb_env import build_adb_command
+from backend.core.legacy.Control.adb_bootstrap import serial_aliases
 
 logger = logging.getLogger("EmulatorControl")
 
@@ -154,10 +155,14 @@ class EmulatorController:
 
     # ---------------------------------------------------------------- 状态
     def is_running(self, timeout: int = DEFAULT_ADB_TIMEOUT) -> bool:
-        """当前实例是否已在 adb 里（按串口判断；没配串口时看有没有任何设备）。"""
+        """当前实例是否已在 adb 里（同设备别名等价；没配串口时看有没有任何设备）。
+
+        仅作底层诊断；就绪判定统一由 SerialAuthority 快照提供。
+        """
         serials = self.adb_serials(timeout)
         if self.target.serial:
-            return self.target.serial in serials
+            wanted = serial_aliases(self.target.serial)
+            return any(wanted & serial_aliases(item) for item in serials)
         return bool(serials)
 
     @staticmethod

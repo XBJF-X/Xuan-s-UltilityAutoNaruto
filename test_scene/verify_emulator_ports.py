@@ -222,6 +222,77 @@ class EmulatorResolverTest(unittest.TestCase):
                          "手动填的是离线别名时，实际使用在线的同设备串口")
         self.assertIn("别名", target.note)
 
+    def test_mumu_manual_emulator_serial_uses_online_tcp_alias(self):
+        """现场：配置/绑定 emulator-5558 都离线，仅 127.0.0.1:5559 在线。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                                    pid=7428, port=5559, source="process")]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 2, "串口": "emulator-5558"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"127.0.0.1:5559": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "127.0.0.1:5559",
+                         "不能把离线的 emulator-5558 当实际串口")
+        self.assertEqual(target.online_serial, "127.0.0.1:5559")
+        self.assertTrue(target.adb_online)
+        self.assertTrue(target.running)
+        self.assertTrue(target.verified)
+        self.assertEqual(target.serial_source, "manual")
+        self.assertIn("别名", target.note)
+
+    def test_mumu_manual_no_binding_uses_online_tcp_alias(self):
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 2, "串口": "emulator-5558"})
+        target = resolve_target(cfg, bindings=[],
+                                states={"127.0.0.1:5559": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "127.0.0.1:5559")
+        self.assertEqual(target.online_serial, "127.0.0.1:5559")
+        self.assertTrue(target.adb_online)
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+        self.assertIn("别名", target.note)
+
+    def test_mumu_manager_manual_binding_uses_online_tcp_alias(self):
+        bindings = [EmulatorBinding(KIND_MUMU, 3, "emulator-5560",
+                                    source="manager")]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 3, "串口": "emulator-5560"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"127.0.0.1:5561": "device"})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "127.0.0.1:5561")
+        self.assertEqual(target.online_serial, "127.0.0.1:5561")
+        self.assertTrue(target.adb_online)
+        self.assertTrue(target.running)
+        self.assertFalse(target.verified)
+        self.assertIn("别名", target.note)
+
+    def test_mumu_manual_alias_offline_marks_adb_not_online(self):
+        bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                                    pid=7428, port=5559, source="process")]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 2, "串口": "emulator-5558"})
+        target = resolve_target(cfg, bindings=bindings, states={})
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "emulator-5558")
+        self.assertEqual(target.online_serial, "")
+        self.assertFalse(target.adb_online,
+                         "绑定/实例在运行不等于 ADB 在线")
+        self.assertTrue(target.running)
+
+    def test_mumu_manual_prefers_configured_when_both_aliases_online(self):
+        bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                                    pid=7428, port=5559, source="process")]
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 2, "串口": "emulator-5558"})
+        target = resolve_target(cfg, bindings=bindings,
+                                states={"emulator-5558": "device",
+                                        "127.0.0.1:5559": "device"})
+        self.assertEqual(target.actual_serial, "emulator-5558")
+        self.assertEqual(target.online_serial, "emulator-5558")
+        self.assertTrue(target.adb_online)
+
     def test_ld_manual_serial_conflicts_with_index_binding(self):
         """手动串口与索引绑定不是同一设备时必须冲突并阻止启动。"""
         bindings = [EmulatorBinding(KIND_LD, 1, "emulator-5556", source="process")]

@@ -726,12 +726,8 @@ class MainWindow(QMainWindow):
             page.preset_queue_changed.connect(self._on_preset_queue_changed)
 
     def _on_start_requested(self, config_id: str) -> None:
-        """详情页头部启动按钮：账号直接启动；预设先查设备/火影并可一键启动后执行。"""
-        card = next((c for c in self._all_cards if c.id == config_id), None)
-        if card is not None and card.kind == "preset":
-            self._gate_then_run(config_id, "start")
-            return
-        self._start_scheduler(config_id)
+        """详情页头部启动按钮：与首页右键共用同一门禁/启动入口。"""
+        self._perform_card_action(config_id, "start")
 
     def _on_card_action(self, card_ids, action: str) -> None:
         """卡片右键菜单：单卡走原逻辑，多卡对全部选中卡依次执行同一动作。"""
@@ -860,22 +856,12 @@ class MainWindow(QMainWindow):
     def _card_action_gate(self, card, action: str) -> tuple[bool, str]:
         """右键菜单门禁：返回 (是否可点, 置灰原因)。
 
-        预设「执行一次」不再因模拟器/火影未启动被置灰点不动：点击后由
-        ``_apply_runtime_state`` 弹确认一键启动后执行（P1 修复）。
+        启动类动作只拦进行中的一键启动；模拟器/火影就绪性在点击后统一由
+        ``_gate_then_run`` 请求最新 ``/runtime-state`` 判定，不再依据缓存的
+        runtime_state 置灰入口（避免一次旧结果把首页锁死，且详情页/首页一致）。
         """
         if action in LAUNCH_ACTIONS and self._launch_busy(card.id):
             return False, "一键启动进行中，请等它跑完"
-        if action in ("start", "run_once") and getattr(card, "kind", "account") == "preset":
-            return True, ""
-        if action in ("start", "run_once"):
-            state = self._ui_get(card.id, "runtime_state", {}) or {}
-            if state:
-                if state.get("conflict"):
-                    return False, str(state.get("conflict"))
-                if not state.get("emulator", True):
-                    return False, "模拟器未启动：请先「启动模拟器」或「一键启动」"
-                if not state.get("game", True):
-                    return False, "火影忍者未启动：请先「启动火影」或「一键启动」"
         return True, ""
 
     def _preset_queue_is_empty(self, config_id: str) -> bool:
@@ -907,7 +893,7 @@ class MainWindow(QMainWindow):
         self._store.ui_state(config_id).runtime_state = dict(data or {})
         action = self._ui_pop(config_id, "pending_run_action", "")
         if not action:
-            return                               # 只是刷新状态（菜单门禁用）
+            return                               # 仅记录最近一次查询结果
         state = self._store.ui_state(config_id).runtime_state
         if state.get("conflict"):
             self.toast(str(state.get("conflict")), "error", 8000)

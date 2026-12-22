@@ -1570,16 +1570,9 @@ class Round11FeedbackTest(unittest.TestCase):
 
             window._store.ui_state(card.id).runtime_state = {"emulator": False, "game": False}
             enabled, reason = window._card_action_gate(card, "start")
-            self.assertFalse(enabled)
-            self.assertIn("模拟器", reason)
-
-            window._store.ui_state(card.id).runtime_state = {"emulator": True, "game": False}
-            enabled, reason = window._card_action_gate(card, "start")
-            self.assertFalse(enabled)
-            self.assertIn("火影", reason)
-
-            window._store.ui_state(card.id).runtime_state = {"emulator": True, "game": True}
-            self.assertTrue(window._card_action_gate(card, "start")[0])
+            self.assertTrue(enabled,
+                            "缓存的 runtime_state 不能把入口置灰；点击后统一查最新状态")
+            self.assertEqual(reason, "")
         finally:
             window.deleteLater()
 
@@ -1611,6 +1604,52 @@ class Round11FeedbackTest(unittest.TestCase):
             window._apply_runtime_state(card.id, {"emulator": True, "game": True})
             self.assertTrue(any("scheduler/start" in c[1] for c in window._http.calls),
                             "条件满足时要真的启动")
+        finally:
+            window.deleteLater()
+
+    def test_home_and_detail_start_share_fresh_runtime_gate(self):
+        from ui.app import MainWindow
+
+        class _FakeHttp:
+            def __init__(self):
+                self.calls = []
+
+            def post(self, path, payload=None, timeout=None):
+                self.calls.append(("POST", path))
+
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path))
+
+        window = MainWindow(demo=True)
+        try:
+            window._http = _FakeHttp()
+            card = next(c for c in window._all_cards if c.kind == "account")
+            # 旧 false 缓存不应影响两条入口；各自点击后都重新取最新权威状态。
+            window._store.ui_state(card.id).runtime_state = {
+                "emulator": False, "game": False,
+            }
+            state_path = f"/api/device/{card.id}/runtime-state"
+            start_path = f"/api/scheduler/start/{card.id}"
+
+            window._on_start_requested(card.id)
+            self.assertEqual(window._http.calls, [("GET", state_path)])
+            window._apply_runtime_state(card.id, {
+                "emulator": True, "game": True, "serial": "127.0.0.1:5559",
+                "adb_online": True,
+            })
+            self.assertEqual(window._http.calls, [
+                ("GET", state_path), ("POST", start_path),
+            ])
+
+            window._http.calls.clear()
+            window._perform_card_action(card.id, "start")
+            self.assertEqual(window._http.calls, [("GET", state_path)],
+                             "首页右键启动同样先查最新状态")
+            window._apply_runtime_state(card.id, {
+                "emulator": True, "game": True, "serial": "127.0.0.1:5559",
+                "adb_online": True,
+            })
+            self.assertIn(("POST", start_path), window._http.calls)
         finally:
             window.deleteLater()
 

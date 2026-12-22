@@ -362,53 +362,63 @@ def get_emulator_target(config_id: str):
 
 @router.get("/{config_id}/runtime-state")
 def get_runtime_state(config_id: str):
-    """模拟器/游戏当前是否已经在跑（卡片右键菜单的门禁用）。
+    """模拟器/游戏当前是否已经在跑（首页与详情启动入口共用的权威校验）。
 
-    * ``emulator``：配置里的串口出现在 ``adb devices`` 列表里；
-    * ``game``：``adb shell pidof com.tencent.KiHan`` 有输出（返回非空 pid）。
+    不再自行枚举 ``adb devices`` 或做原始串口字符串比较：
+    * ``emulator`` = SerialAuthority 快照的 ``adb_online``（同设备在线别名已解析）；
+    * 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan`` 得 ``game``。
 
-    同步路由：里面有两次 adb 子进程调用，不能跑在事件循环线程上。
-    任何一步失败都只影响该字段（不会 500），前端据此决定是否允许"启动调度器"。
+    同步路由：内含 adb 子进程调用，不能跑在事件循环线程上。任何一步失败只影响
+    对应字段（不会 500），前端统一在点击启动时消耗本次新鲜结果。
     """
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
-    serial = _config_serial(cfg)
-    target = None
-    conflict = ""
-    verified = False
-    family = ""
-    instance_index = 0
-    serial_source = ""
-    running_source = ""
-    # V19：不能只看"配置串口在 adb 里"就认为目标模拟器已就绪。
-    # 串口可能属于另一台 MuMu/雷电实例（MuMu 端口被占会 +1），必须按
-    # 终端管理器 + VM LISTEN 端口解析实际归属。
     try:
-        from backend.core.emulator_ports import resolve_target
-
-        target = resolve_target(cfg)
-        family = target.family
-        instance_index = target.index
-        conflict = target.conflict
-        verified = target.verified
-        serial_source = str(getattr(target, "serial_source", "") or "")
-        running_source = str(getattr(target, "running_source", "") or "")
-        if target.actual_serial:
-            serial = target.actual_serial
-        if conflict:
-            logger.warning("运行状态门禁：%s", conflict)
+        target = _resolved_target(cfg)
     except Exception as e:
-        logger.debug("运行状态查询的实例归属解析跳过: %s", e)
+        logger.debug("运行状态快照解析失败（按未就绪返回）: %s", e)
+        target = None
+
+    configured = str(getattr(target, "configured_serial", "") or "") \
+        if target is not None else _config_serial(cfg)
+    conflict = str(getattr(target, "conflict", "") or "") if target is not None else ""
+    family = str(getattr(target, "family", "") or "") if target is not None else ""
+    instance_index = int(getattr(target, "index", 0) or 0) if target is not None else 0
+    verified = bool(getattr(target, "verified", False)) if target is not None else False
+    instance_running = bool(getattr(target, "running", False)) if target is not None else False
+    serial_source = str(getattr(target, "serial_source", "") or "") if target is not None else ""
+    running_source = str(getattr(target, "running_source", "") or "") if target is not None else ""
+    actual = str(getattr(target, "actual_serial", "") or "") if target is not None else ""
+    online = ""
+    if target is not None and not conflict and getattr(target, "adb_online", False):
+        online = str(getattr(target, "online_serial", "") or "")
+    emulator = bool(online)
+    serial = online or actual or configured
+    game = False
+    detail = ""
+    if conflict:
+        detail = conflict
+        logger.warning("运行状态门禁：%s", conflict)
+    elif target is None:
+        detail = "模拟器状态解析失败，请稍后重试"
+    elif not emulator:
+        if instance_running:
+            detail = (f"模拟器实例在运行，但串口 {actual or configured or '未配置'} "
+                      f"尚未在 ADB 在线（等待连接/授权）")
+        elif serial:
+            detail = f"模拟器未就绪（adb 里没有在线串口 {serial}）"
+        else:
+            detail = "未配置可用串口"
     from backend.runtime.adb_env import build_adb_command
 
     def _adb(*args) -> tuple[bool, str]:
         cmd = build_adb_command(*args)
         if not cmd:
             return False, "adb 不可用"
-        if serial:
-            cmd = [cmd[0], "-s", serial, *cmd[1:]]
         try:
+            if online:
+                cmd = [cmd[0], "-s", online, *cmd[1:]]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=8,
                                   encoding="utf-8", errors="ignore")
         except subprocess.TimeoutExpired:
@@ -416,25 +426,6 @@ def get_runtime_state(config_id: str):
         except Exception as e:                       # adb 缺失/权限问题等
             return False, f"adb 调用失败: {e}"
         return done.returncode == 0, (done.stdout or "")
-
-    emulator = False
-    game = False
-    detail = ""
-    if conflict:
-        detail = conflict
-    elif serial:
-        ok, serials = _adb("devices")
-        if ok:
-            lines = [line.strip() for line in serials.splitlines()[1:] if line.strip()]
-            online = {line.split()[0] for line in lines
-                      if len(line.split()) >= 2 and line.split()[1] == "device"}
-            emulator = serial in online
-            if not emulator:
-                detail = f"模拟器未就绪（adb 里没有 {serial}）"
-        else:
-            detail = "adb 未就绪"
-    else:
-        detail = "未配置串口"
 
     if emulator:
         ok, out = _adb("shell", "pidof", "com.tencent.KiHan")
@@ -450,6 +441,10 @@ def get_runtime_state(config_id: str):
         "conflict": conflict,
         "serial_source": serial_source,
         "running_source": running_source,
+        "configured_serial": configured,
+        "online_serial": online,
+        "adb_online": emulator,
+        "instance_running": instance_running,
     }
 
 
@@ -800,13 +795,18 @@ def _run_launch_chain(config_id: str) -> None:
             _launch_fail(config_id, cfg, step="preflight",
                          message=target.conflict, started_monotonic=started)
             return
-        # 启动边界同样以解析后的有效串口为准（手动别名/端口漂移/自动 expected）。
-        serial = str(getattr(target, "actual_serial", "") or "")
-        if not serial:
-            serial = _config_serial(cfg)
-        # 标准模拟器自动模式若仍未解析出串口，不能把任意在线 ADB 设备当成目标。
-        standard_auto_unresolved = (
-            getattr(target, "family", "") in ("ld", "mumu") and not serial)
+        # 所有就绪判断只消费 SerialAuthority 快照（在线别名来自同一套解析），
+        # 不再自行枚举 adb serials 做原样字符串比较。
+        def _online_serial(t) -> str:
+            if t is None or getattr(t, "conflict", ""):
+                return ""
+            if not bool(getattr(t, "adb_online", False)):
+                return ""
+            return str(getattr(t, "online_serial", "") or "")
+
+        serial = (_online_serial(target)
+                  or str(getattr(target, "actual_serial", "") or "")
+                  or _config_serial(cfg))
 
         _launch_update(config_id, phase="emulator", ok=None,
                        message=f"检查模拟器连接…（{emulator.describe()}；"
@@ -827,35 +827,29 @@ def _run_launch_chain(config_id: str) -> None:
         _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
-        next_resolve = 0.0
         while time.time() < deadline:
-            serials = EmulatorController.adb_serials()
-            # 启动过程中重新解析实例归属：MuMu 端口被占会自动 +1，
-            # 不能一直等配置里那个已经不属于目标实例的 serial。
-            if time.time() >= next_resolve:
-                resolved = _resolved_target(cfg)
-                if resolved.conflict:
-                    _launch_fail(config_id, cfg, step="adb",
-                                 message=resolved.conflict,
-                                 started_monotonic=started)
-                    return
-                if resolved.actual_serial:
-                    serial = resolved.actual_serial
-                standard_auto_unresolved = (
-                    getattr(resolved, "family", "") in ("ld", "mumu")
-                    and not serial)
-                next_resolve = time.time() + 1.0
-            ready = (serial in serials if serial
-                     else (False if standard_auto_unresolved else bool(serials)))
-            if ready:
+            # 每秒重解析实例归属/ADB 在线别名（含端口被占 +1 与别名等价）。
+            resolved = _resolved_target(cfg)
+            if resolved.conflict:
+                _launch_fail(config_id, cfg, step="adb",
+                             message=resolved.conflict,
+                             started_monotonic=started)
+                return
+            online = _online_serial(resolved)
+            if online:
+                serial = online
+                ready = True
                 break
+            if getattr(resolved, "actual_serial", ""):
+                serial = str(resolved.actual_serial)
             time.sleep(1.0)
         if not ready:
-            if standard_auto_unresolved and not serial:
+            if not serial:
                 detail = ("无法解析目标模拟器的串口；请确认实例索引与多开器一致、"
                           "模拟器已启动，或在配置页手动填写串口 / 从串口列表选择")
             else:
-                detail = f"串口 {serial or '未配置'} 未出现在 adb devices 里"
+                detail = (f"串口 {serial or '未配置'} 尚未在 ADB 在线"
+                          f"（未出现在 adb devices 里或仅为离线别名）")
             _launch_fail(
                 config_id, cfg, step="adb",
                 message=(f"等待 adb 超时（{int(LAUNCH_WAIT_DEVICE_SECONDS)}s）："
@@ -869,7 +863,9 @@ def _run_launch_chain(config_id: str) -> None:
             _launch_fail(config_id, cfg, step="adb", message=target.conflict,
                          started_monotonic=started)
             return
-        serial = target.actual_serial or serial
+        serial = (_online_serial(target)
+                  or str(getattr(target, "actual_serial", "") or "")
+                  or serial)
         _launch_update(config_id, phase="game",
                        message=f"启动火影…（串口 {serial or '未配置'}）")
         ok, message = _launch_game(cfg, serial=serial)

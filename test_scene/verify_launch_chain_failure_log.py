@@ -81,6 +81,8 @@ class _Target:
         self.actual_serial = "127.0.0.1:5561"
         self.usable_serial = "127.0.0.1:5561"
         self.running = running
+        self.adb_online = bool(running)
+        self.online_serial = self.actual_serial if self.adb_online else ""
 
 
 class _BaseLogTest(unittest.TestCase):
@@ -140,6 +142,10 @@ class _BaseLogTest(unittest.TestCase):
 
     def _patch_chain(self, cfg, target, controller, game, serials,
                      config_id="Config_1"):
+        # 统一就绪快照：序列为空表示 ADB 离线（用于超时路径），否则在线别名可用。
+        if hasattr(target, "adb_online"):
+            target.adb_online = bool(serials)
+            target.online_serial = target.actual_serial if target.adb_online else ""
         return [
             mock.patch.object(device_api.config_service, "get_config",
                               side_effect=lambda cid: cfg if cid == config_id else None),

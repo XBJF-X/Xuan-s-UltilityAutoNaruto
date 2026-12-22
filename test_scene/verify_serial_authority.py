@@ -126,7 +126,7 @@ class AuthorityCacheAndSourceTest(unittest.TestCase):
             adb_probe=lambda: calls.append(1) or {})
         target = authority.resolve_target(
             _Cfg(**{"模拟器类型": 3, "截图模式": 0, "串口": "127.0.0.1:5555"}))
-        self.assertEqual(calls, [], "其他/手动模式不应触发进程/管理器/adb 探测")
+        self.assertEqual(calls, [1], "其他/手动模式只查 ADB 在线事实，不探测进程/管理器")
         self.assertEqual(target.actual_serial, "127.0.0.1:5555")
         self.assertEqual(target.serial_source, "manual")
 
@@ -170,6 +170,34 @@ class AuthorityCacheAndSourceTest(unittest.TestCase):
         self.assertEqual(data["serial_source"], "manager")
         self.assertIn("aliases", data)
         self.assertEqual(data["expected_serial"], "emulator-5556")
+
+    def test_manual_emulator_serial_uses_online_tcp_alias_snapshot(self):
+        """MuMu 手动 emulator-5558 + 绑定 emulator-5558，只有 TCP 别名在线。"""
+        bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                                    pid=7428, port=5559, source="process")]
+        authority = SerialAuthority(
+            process_probe=lambda: bindings,
+            manager_probe=lambda: [],
+            adb_probe=lambda: {"127.0.0.1:5559": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 2, "串口": "emulator-5558"})
+        target = authority.resolve_target(cfg)
+        self.assertFalse(target.conflict)
+        self.assertEqual(target.actual_serial, "127.0.0.1:5559")
+        self.assertEqual(target.online_serial, "127.0.0.1:5559")
+        self.assertTrue(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertTrue(target.verified)
+        self.assertIn("别名", target.note)
+        data = target_snapshot_dict(target)
+        self.assertTrue(data["adb_online"])
+        self.assertTrue(data["adb_ready"])
+        self.assertEqual(data["online_serial"], "127.0.0.1:5559")
+        state = authority.emulator_state(cfg)
+        self.assertTrue(state["emulator"])
+        self.assertTrue(state["emulator_online"])
+        self.assertTrue(state["adb_online"])
+        self.assertEqual(state["online_serial"], "127.0.0.1:5559")
 
     def test_adb_weak_source_only(self):
         authority = SerialAuthority(

@@ -9,6 +9,8 @@
 - **解析**：``resolve_target(config)`` → ``EmulatorTarget`` 快照（family、实例索引、
   configured/expected/actual、serial_source、running/verified、conflict/note、aliases）；
 - **模拟器状态**：``emulator_state(config)``（进程/端口 + 管理器运行 + adb 弱判断）；
+- **ADB 在线事实**：``EmulatorTarget.adb_online/online_serial`` 与快照字段
+  ``adb_online/online_serial/adb_ready``；所有入口统一消费，不各自解析 adb 文本；
 - **运行时重解析**：``resolve_runtime()`` 供 MiniTouch 重连/端口漂移选择在线别名；
 - **事实源优先级**：进程+监听端口 > 管理器运行实例 > adb 在线弱判断 > expected；
 - **缓存/限频**：process/manager/adb 各自 TTL + 单飞；launch-chain 每秒调用
@@ -141,6 +143,10 @@ def target_snapshot_dict(target: EmulatorTarget) -> dict:
         "serial_source": str(getattr(target, "serial_source", "") or ""),
         "running": bool(getattr(target, "running", False)),
         "running_source": str(getattr(target, "running_source", "") or ""),
+        "adb_online": bool(getattr(target, "adb_online", False)),
+        "online_serial": str(getattr(target, "online_serial", "") or ""),
+        "adb_ready": bool(getattr(target, "adb_online", False)
+                          and not getattr(target, "conflict", "")),
         "verified": bool(getattr(target, "verified", False)),
         "conflict": str(getattr(target, "conflict", "") or ""),
         "note": str(getattr(target, "note", "") or ""),
@@ -239,7 +245,11 @@ class SerialAuthority:
             return self._finish(resolve_target_from_facts(None, [], {}))
         family = config_target_identity(config)[0]
         if family == KIND_OTHER:
-            return self._finish(resolve_target_from_facts(config, [], {}))
+            # 其它/手动串口不探测进程/管理器，但仍需 ADB 在线事实供就绪判定。
+            states = self._cached(
+                "adb", self._adb_ttl, self._adb_probe,
+                force=force or force_adb, empty={})
+            return self._finish(resolve_target_from_facts(config, [], states))
 
         process = self._cached(
             "process", self._process_ttl, self._process_probe,
@@ -263,10 +273,15 @@ class SerialAuthority:
         return self.resolve_target(config, **kwargs)
 
     def emulator_state(self, config, *, force: bool = False) -> dict:
-        """统一模拟器状态快照（进程/端口 + 管理器 + adb；不含截图/控制健康）。"""
+        """统一模拟器状态快照（进程/端口 + 管理器 + adb；不含截图/控制健康）。
+
+        ``emulator`` 沿用“实例在运行”（running）语义；ADB 目标串口是否实际
+        在线看 ``adb_online/adb_ready/online_serial``（所有调用方统一消费）。
+        """
         target = self.resolve_target(config, force=force)
         data = target_snapshot_dict(target)
         data["emulator"] = bool(target.running)
+        data["emulator_online"] = bool(data.get("adb_ready"))
         return data
 
     # ---------------------------------------------------------------- adb 列举
@@ -323,7 +338,8 @@ class SerialAuthority:
             conflict = str(target.conflict)
             return RuntimeResolution(serial=current_serial, conflict=conflict,
                                      note=conflict, target=target)
-        preferred = str(getattr(target, "actual_serial", "") or "")
+        preferred = str(getattr(target, "online_serial", "") or
+                        getattr(target, "actual_serial", "") or "")
         try:
             from backend.core.legacy.Control import adb_bootstrap
 

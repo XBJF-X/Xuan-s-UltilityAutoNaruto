@@ -247,6 +247,26 @@ class EmulatorControllerTest(unittest.TestCase):
         finally:
             EmulatorController.adb_serials = orig
 
+    def test_is_running_matches_tcp_alias_for_emulator_serial(self):
+        from backend.services.emulator_control import (
+            EmulatorController, EmulatorTarget,
+        )
+
+        ctl = EmulatorController(EmulatorTarget(
+            "mumu", Path("x"), 2, "emulator-5558", ""))
+        orig = EmulatorController.adb_serials
+        try:
+            EmulatorController.adb_serials = staticmethod(
+                lambda timeout=8: ["127.0.0.1:5559"])
+            self.assertTrue(ctl.is_running(),
+                            "emulator-5558 与在线 127.0.0.1:5559 是同一设备别名")
+            EmulatorController.adb_serials = staticmethod(
+                lambda timeout=8: ["127.0.0.1:5557"])
+            self.assertFalse(ctl.is_running(),
+                             "其它实例的在线 TCP 别名不能算目标就绪")
+        finally:
+            EmulatorController.adb_serials = orig
+
 
 class LaunchGameArgvTest(unittest.TestCase):
     """启动火影：API 层委托共享 helper（不再直接拼 monkey 命令）。
@@ -362,6 +382,13 @@ class LaunchChainTest(unittest.TestCase):
             expected_serial = "127.0.0.1:5555"
             actual_serial = "127.0.0.1:5555"
             @property
+            def adb_online(self):
+                return (running_first or (state["started"] and emulator_ok)
+                        or bool(serials))
+            @property
+            def online_serial(self):
+                return "127.0.0.1:5555" if self.adb_online else ""
+            @property
             def running(self):
                 return running_first or state["started"] or (
                     "127.0.0.1:5555" in serials)
@@ -416,6 +443,8 @@ class LaunchChainTest(unittest.TestCase):
             actual_serial = "emulator-5556"
             running = False
             usable_serial = ""
+            adb_online = False
+            online_serial = ""
 
         self.api._resolved_target = lambda cfg: _ConflictTarget()
         self.api._run_launch_chain("Config_1")
@@ -428,6 +457,165 @@ class LaunchChainTest(unittest.TestCase):
         state = self.api._launch_snapshot("Config_unknown")
         self.assertEqual(state["phase"], "idle")
         self.assertIsNone(state["ok"])
+
+
+class RuntimeStateAliasTest(unittest.TestCase):
+    """统一就绪校验：只消费 SerialAuthority 快照，不再自行解析 adb 文本。"""
+
+    @staticmethod
+    def _cfg(**values):
+        class _Cfg:
+            def get_config(self, key, default=None):
+                return values.get(key, default)
+        return _Cfg()
+
+    @staticmethod
+    def _target(bindings, states):
+        from backend.core.emulator_env import KIND_MUMU
+        from backend.core.emulator_ports import (
+            EmulatorBinding, resolve_target_from_facts,
+        )
+        cfg = RuntimeStateAliasTest._cfg(**{
+            "模拟器类型": 2, "截图模式": 3,
+            "MuMu实例索引": 2, "串口": "emulator-5558",
+        })
+        if bindings is True:
+            bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                                        pid=7428, port=5559,
+                                        source="process")]
+        return cfg, resolve_target_from_facts(cfg, bindings or [], states)
+
+    def test_alias_online_runtime_state_detects_emulator_and_game(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from backend.api import device as device_api
+
+        cfg, target = self._target(True, {"127.0.0.1:5559": "device"})
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="4321\n", stderr="")
+
+        with mock.patch.object(device_api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(device_api, "_resolved_target",
+                                  return_value=target), \
+                mock.patch.object(device_api.subprocess, "run",
+                                  side_effect=fake_run):
+            data = device_api.get_runtime_state("Config_mumu_alias")
+        self.assertTrue(data["emulator"])
+        self.assertTrue(data["game"])
+        self.assertTrue(data["adb_online"])
+        self.assertTrue(data["instance_running"])
+        self.assertEqual(data["serial"], "127.0.0.1:5559")
+        self.assertEqual(data["online_serial"], "127.0.0.1:5559")
+        self.assertEqual(data["configured_serial"], "emulator-5558")
+        self.assertEqual(len(calls), 1, "在线判定不能再次调用 adb devices")
+        cmd = calls[0]
+        self.assertIn("shell", cmd)
+        self.assertIn("pidof", cmd)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "127.0.0.1:5559")
+        self.assertNotIn("emulator-5558", cmd)
+
+    def test_running_instance_without_adb_alias_is_not_ready(self):
+        from unittest import mock
+        from backend.api import device as device_api
+
+        cfg, target = self._target(True, {})
+        with mock.patch.object(device_api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(device_api, "_resolved_target",
+                                  return_value=target), \
+                mock.patch.object(device_api.subprocess, "run") as run_mock:
+            data = device_api.get_runtime_state("Config_mumu_offline")
+        self.assertFalse(data["emulator"])
+        self.assertFalse(data["game"])
+        self.assertTrue(data["instance_running"])
+        self.assertEqual(data["serial"], "emulator-5558")
+        self.assertEqual(data["online_serial"], "")
+        self.assertIn("尚未在 ADB 在线", data["detail"])
+        run_mock.assert_not_called()
+
+    def test_conflict_blocks_runtime_state_without_adb_call(self):
+        from unittest import mock
+        from backend.api import device as device_api
+        from backend.core.emulator_env import KIND_MUMU
+        from backend.core.emulator_ports import (
+            EmulatorBinding, resolve_target_from_facts,
+        )
+
+        cfg = self._cfg(**{
+            "模拟器类型": 2, "截图模式": 3,
+            "MuMu实例索引": 2, "串口": "emulator-5560",
+        })
+        target = resolve_target_from_facts(cfg, [
+            EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
+                            pid=7428, port=5559, source="process"),
+        ], {"127.0.0.1:5559": "device"})
+        self.assertTrue(target.conflict)
+        with mock.patch.object(device_api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(device_api, "_resolved_target",
+                                  return_value=target), \
+                mock.patch.object(device_api.subprocess, "run") as run_mock:
+            data = device_api.get_runtime_state("Config_mumu_conflict")
+        self.assertFalse(data["emulator"])
+        self.assertFalse(data["game"])
+        self.assertTrue(data["conflict"])
+        self.assertEqual(data["detail"], target.conflict)
+        run_mock.assert_not_called()
+
+    def test_launch_chain_alias_online_runs_game_on_online_serial(self):
+        from unittest import mock
+        from backend.api import device as device_api
+        from backend.services.emulator_control import EmulatorController
+
+        cfg, before = self._target(False, {})
+        _cfg2, after = self._target(True, {"127.0.0.1:5559": "device"})
+        self.assertFalse(before.running)
+        self.assertTrue(after.adb_online)
+        state = {"started": False}
+        started_calls = []
+        launched = []
+
+        class _FakeController:
+            def describe(self):
+                return "MuMu 实例 2"
+
+            def start(self):
+                started_calls.append(1)
+                state["started"] = True
+                return True, "已启动"
+
+        def resolve_after(c):
+            return after if state["started"] else before
+
+        def fake_game(c, serial=""):
+            launched.append(serial)
+            return True, "已启动 com.tencent.KiHan"
+
+        device_api._LAUNCH_STATE.clear()
+        try:
+            with mock.patch.object(device_api.config_service, "get_config",
+                                   return_value=cfg), \
+                    mock.patch.object(device_api, "_resolved_target",
+                                      side_effect=resolve_after), \
+                    mock.patch.object(device_api, "_launch_game",
+                                      side_effect=fake_game), \
+                    mock.patch.object(EmulatorController, "from_config",
+                                      new=staticmethod(lambda c: _FakeController())), \
+                    mock.patch.object(device_api, "LAUNCH_WAIT_DEVICE_SECONDS",
+                                      0.05):
+                device_api._run_launch_chain("Config_mumu_alias")
+            result = device_api._launch_snapshot("Config_mumu_alias")
+            self.assertEqual(result["phase"], "done")
+            self.assertTrue(result["ok"])
+            self.assertEqual(started_calls, [1])
+            self.assertEqual(launched, ["127.0.0.1:5559"],
+                             "启动火影必须用权威快照的在线 TCP 别名")
+        finally:
+            device_api._LAUNCH_STATE.clear()
 
 
 class ThrottleTimingTest(unittest.TestCase):

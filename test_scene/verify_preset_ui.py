@@ -685,7 +685,8 @@ class PresetCardsAndAppTest(unittest.TestCase):
         finally:
             window.deleteLater()
 
-    def test_preset_card_gate_not_blocked_and_account_gate_still_blocks(self):
+    def test_cached_runtime_state_does_not_disable_cards(self):
+        from types import SimpleNamespace
         from ui.app import MainWindow
         window = MainWindow(demo=True)
         try:
@@ -698,8 +699,17 @@ class PresetCardsAndAppTest(unittest.TestCase):
             enabled, _reason = window._card_action_gate(preset, "start")
             self.assertTrue(enabled, "预设「执行一次」不能因模拟器/火影未启动被置灰")
             enabled, reason = window._card_action_gate(account, "start")
-            self.assertFalse(enabled)
-            self.assertIn("模拟器", reason)
+            self.assertTrue(enabled, "账号启动也不得被旧 runtime_state 缓存置灰")
+            self.assertEqual(reason, "")
+            # 点击后的新状态仍由 _apply_runtime_state 统一门禁/确认。
+            window._ui_set(account.id, "pending_run_action", "start")
+            calls = []
+            window._http = SimpleNamespace(
+                post=lambda *a, **k: calls.append("POST"),
+                get=lambda *a, **k: calls.append("GET"))
+            window._apply_runtime_state(
+                account.id, {"emulator": False, "game": False})
+            self.assertEqual(calls, [], "新鲜状态未就绪时账号启动仍需拦截")
         finally:
             window.deleteLater()
 
