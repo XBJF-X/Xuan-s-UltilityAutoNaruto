@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from backend.services.update_v18 import service as update_service
 from backend.services.update_v18 import sources as update_sources
@@ -66,4 +66,7 @@ def rollback_packages():
 @router.post("/rollback")
 def rollback(payload: dict | None = None):
     version = str((payload or {}).get("version") or "")
-    return update_service.request_rollback(version)
+    result = update_service.request_rollback(version)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=str(result.get("message") or "无法回滚到指定版本"))
+    return result

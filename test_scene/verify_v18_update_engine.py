@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -661,6 +663,7 @@ class ServiceStageTest(unittest.TestCase):
 
 class LauncherApplyTest(unittest.TestCase):
     def test_apply_staged_update_switches_active_slot(self):
+        from unittest import mock
         import launcher
 
         with tempfile.TemporaryDirectory() as td:
@@ -668,20 +671,37 @@ class LauncherApplyTest(unittest.TestCase):
             state = base / "state"
             state.mkdir()
             staging = base / "cache" / "staging" / "txn"
-            (staging / "app" / "unpacked" / "backend").mkdir(parents=True)
-            (staging / "app" / "unpacked" / "backend" / "main.py").write_text(
-                "x", encoding="utf-8")
-            (staging / "app" / "unpacked" / "src").mkdir(parents=True)
-            (staging / "app" / "unpacked" / "src" / "database.db").write_bytes(b"new-db")
+            staging.mkdir(parents=True)
+            archive = staging / "app" / "app-18.0.0.zip"
+            archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("backend/main.py", "x")
+                zf.writestr("src/database.db", b"new-db")
+            sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            size = archive.stat().st_size
             install = {"schema": 1, "active": {"app": "app-17"},
                        "app": {"version": "17.0.0"}}
             (state / "install.json").write_text(json.dumps(install), encoding="utf-8")
             update = {"phase": "apply-requested", "txn": "txn",
+                      "manifest_envelope": {"payload": {"x": 1}},
+                      "manifest_sha256": "a" * 64,
                       "staged_dir": str(staging),
                       "target": {"version": "18.0.0", "channel": "stable",
-                                 "commit": "abc", "app_id": "app-18.0.0"}}
+                                 "commit": "abc", "mode": "app",
+                                 "app_id": "app-18.0.0",
+                                 "artifact_meta": [{
+                                     "kind": "app", "id": "app-18.0.0",
+                                     "sha256": sha, "size": size}]}}
+            summary = {
+                "version": "18.0.0", "channel": "stable", "commit": "abc",
+                "artifacts": {"app": {"id": "app-18.0.0",
+                                      "sha256": sha, "size": size}},
+                "installer": None,
+            }
             (state / "update.json").write_text(json.dumps(update), encoding="utf-8")
-            self.assertTrue(launcher._apply_staged_v18_update(str(base)))
+            with mock.patch.object(launcher, "_verify_staged_manifest_info",
+                                   return_value=summary):
+                self.assertTrue(launcher._apply_staged_v18_update(str(base)))
             new_install = json.loads((state / "install.json").read_text(encoding="utf-8"))
             self.assertEqual(new_install["active"]["app"], "app-18.0.0")
             self.assertEqual(new_install["app"]["id"], "app-18.0.0")
@@ -759,6 +779,382 @@ class LauncherApplyTest(unittest.TestCase):
                 json.dumps({"phase": "apply-requested"}), encoding="utf-8")
             req = launcher._check_v18_update_request(str(base))
             self.assertEqual(req.get("mode"), "v18-update")
+
+
+class UpdateTransactionSafetyTest(unittest.TestCase):
+    @staticmethod
+    def _env(root: Path) -> dict:
+        return {
+            "XUAN_INSTALL_ROOT": str(root),
+            "XUAN_DATA_ROOT": str(root / "data"),
+            "XUAN_LOG_ROOT": str(root / "log"),
+            "XUAN_SCREENSHOTS_ROOT": str(root / "shots"),
+            "XUAN_STATE_DIR": str(root / "state"),
+            "XUAN_CACHE_DIR": str(root / "cache"),
+        }
+
+    def test_begin_transaction_clears_all_previous_transaction_fields(self):
+        from backend.services.update_v18 import state as st
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.dict(os.environ, self._env(root), clear=False):
+                st.begin_update_transaction(
+                    "installer", "staged-installer", txn="old",
+                    target={"version": "18.0.2", "mode": "installer"},
+                    staged_dir=str(root / "cache" / "staging" / "old"),
+                    installer=str(root / "cache/staging/old/installer/XuanInstaller.exe"),
+                    manifest_envelope={"payload": {"old": 1}},
+                    manifest_sha256="a" * 64,
+                    manifest_url="https://example/latest.json")
+                st.begin_update_transaction(
+                    "app", "downloading", txn="new",
+                    target={"version": "18.0.3", "mode": "app"})
+                state = st.load_update_state()
+                self.assertEqual(state["txn"], "new")
+                self.assertEqual(state["mode"], "app")
+                self.assertEqual(state["phase"], "downloading")
+                self.assertIsNone(state["installer"])
+                self.assertEqual(state["staged_dir"], "")
+                self.assertEqual(state["target"], {"version": "18.0.3", "mode": "app"})
+                self.assertEqual(state["manifest_envelope"], {})
+                self.assertEqual(state["manifest_sha256"], "")
+                self.assertEqual(state["manifest_url"], "")
+
+    def test_app_only_stage_after_full_clears_stale_installer(self):
+        from backend.services.update_v18 import service, state as st
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            envelope = {"payload": {"release": {"version": "18.0.3"}},
+                        "signature": "sig"}
+            manifest = {
+                "channel": "stable",
+                "_manifest_url": "https://example/latest.json",
+                "_envelope": envelope,
+                "release": {"version": "18.0.3", "commit": "abc",
+                            "min_launcher": "18.0.0"},
+                "artifacts": {
+                    "app": {"id": "app-18.0.3", "sha256": "a" * 64,
+                            "size": 100, "urls": ["https://example/app.zip"]},
+                },
+                "installer": None,
+            }
+            install = {"schema": 1, "installer": {"version": "18.0.2"},
+                       "app": {"version": "18.0.2", "id": "app-18.0.2"}}
+            with mock.patch.dict(os.environ, self._env(root), clear=False):
+                st.save_install_state(install)
+                # 模拟上次完整包更新留下的字段
+                st.begin_update_transaction(
+                    "installer", "staged-installer", txn="old-full",
+                    installer=str(root / "cache/old/XuanInstaller.exe"),
+                    target={"mode": "installer", "version": "18.0.2"},
+                    manifest_envelope={"old": 1}, manifest_sha256="b" * 64)
+                staged = {
+                    "txn": "txn-app", "staging_dir": str(root / "cache" / "staging" / "txn-app"),
+                    "artifacts": [], "installer": "",
+                }
+                with mock.patch.object(service.src, "load_manifest", return_value=manifest), \
+                        mock.patch.object(service.stager, "stage_update", return_value=staged):
+                    result = service.stage_update("stable")
+                self.assertTrue(result["ok"], result)
+                state = st.load_update_state()
+                self.assertEqual(state["phase"], "staged")
+                self.assertEqual(state["target"]["mode"], "app")
+                self.assertIsNone(state["installer"])
+                self.assertEqual(state["manifest_sha256"], mf.envelope_digest(envelope))
+                self.assertEqual(state["manifest_envelope"], envelope)
+                self.assertTrue(service.request_apply()["ok"])
+                from launcher import _check_v18_update_request
+                with mock.patch("launcher._verify_staged_manifest_info", return_value={
+                        "version": "18.0.3", "channel": "stable", "commit": "abc",
+                        "artifacts": {"app": {"id": "app-18.0.3",
+                                              "sha256": "a" * 64, "size": 100}},
+                        "installer": None}):
+                    req = _check_v18_update_request(str(root))
+                self.assertEqual(req.get("mode"), "v18-update",
+                                 "即使遗留 installer 字段，也按已验签 target.mode=app 走 app 更新")
+
+
+class LauncherVerifyHardeningTest(unittest.TestCase):
+    @staticmethod
+    def _state(app_id: str = "app-18.0.0", *, mode: str = "app",
+               sha: str = "a" * 64, size: int = 100) -> dict:
+        envelope = {"payload": {"release": {"version": "18.0.0"}}, "signature": "sig"}
+        target = {
+            "version": "18.0.0", "mode": mode, "channel": "stable",
+            "commit": "abc", "app_id": app_id,
+            "artifact_meta": [{"kind": "app", "id": app_id, "sha256": sha, "size": size}],
+        }
+        if mode == "installer":
+            target = {"version": "18.0.0", "mode": "installer",
+                      "installer": {"sha256": sha, "size": size}}
+        return {
+            "txn": "txn", "phase": "apply-requested",
+            "manifest_envelope": envelope,
+            "manifest_sha256": mf.envelope_digest(envelope),
+            "staged_dir": "", "target": target,
+        }
+
+    @staticmethod
+    def _summary(app_id: str = "app-18.0.0", *, sha: str = "a" * 64,
+                 size: int = 100, installer: dict | None = None) -> dict:
+        return {
+            "version": "18.0.0", "channel": "stable", "commit": "abc",
+            "artifacts": {"app": {"id": app_id, "sha256": sha, "size": size}},
+            "installer": installer,
+        }
+
+    def _base(self, td: str) -> Path:
+        base = Path(td)
+        (base / "state").mkdir(parents=True)
+        (base / "runtime").mkdir()
+        (base / "runtime" / "python.exe").write_bytes(b"")
+        return base
+
+    def test_missing_envelope_and_digest_mismatch_fail_closed(self):
+        import launcher
+        from backend.services.update_v18 import state as st
+
+        with tempfile.TemporaryDirectory() as td:
+            base = self._base(td)
+            env = UpdateTransactionSafetyTest._env(base)
+            with mock.patch.dict(os.environ, env, clear=False):
+                bad = self._state()
+                bad["manifest_envelope"] = {}
+                self.assertIsNone(launcher._verify_staged_manifest_info(str(base), bad))
+                self.assertFalse(launcher._verify_staged_manifest(str(base), bad))
+                bad2 = self._state()
+                bad2["manifest_sha256"] = "f" * 64
+                with mock.patch.object(launcher.xp, "run_hidden") as runner:
+                    self.assertIsNone(launcher._verify_staged_manifest_info(str(base), bad2))
+                    runner.assert_not_called()
+                # apply 入口不能 fail-open
+                (base / "state" / "update.json").write_text(json.dumps(bad), encoding="utf-8")
+                self.assertFalse(launcher._apply_staged_v18_update(str(base)))
+                self.assertEqual(st.load_update_state()["phase"], "failed")
+
+    def test_verified_summary_validation_and_tamper_rejection(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = self._base(td)
+            env = UpdateTransactionSafetyTest._env(base)
+            with mock.patch.dict(os.environ, env, clear=False):
+                state = self._state()
+                ok_result = mock.Mock(returncode=0,
+                                      stdout=json.dumps(self._summary()).encode(),
+                                      stderr=b"")
+                with mock.patch.object(launcher.xp, "run_hidden", return_value=ok_result) as runner:
+                    info = launcher._verify_staged_manifest_info(str(base), state)
+                self.assertIsNotNone(info)
+                self.assertEqual(info["version"], "18.0.0")
+                runner.assert_called_once()
+                wrong_ver = self._summary()
+                wrong_ver["version"] = "18.0.1"
+                with mock.patch.object(launcher.xp, "run_hidden",
+                                       return_value=mock.Mock(returncode=0,
+                                                              stdout=json.dumps(wrong_ver).encode(),
+                                                              stderr=b"")):
+                    self.assertIsNone(launcher._verify_staged_manifest_info(str(base), state))
+                bad_sha = self._summary(sha="c" * 64)
+                with mock.patch.object(launcher.xp, "run_hidden",
+                                       return_value=mock.Mock(returncode=0,
+                                                              stdout=json.dumps(bad_sha).encode(),
+                                                              stderr=b"")):
+                    self.assertIsNone(launcher._verify_staged_manifest_info(str(base), state))
+                bad_rc = mock.Mock(returncode=2, stdout=b"", stderr=b"bad")
+                with mock.patch.object(launcher.xp, "run_hidden", return_value=bad_rc):
+                    self.assertIsNone(launcher._verify_staged_manifest_info(str(base), state))
+
+    def test_full_installer_must_match_staging_and_sha(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = self._base(td)
+            inst_bytes = b"installer-payload"
+            sha = hashlib.sha256(inst_bytes).hexdigest()
+            staging = base / "cache" / "staging" / "txn"
+            exe = staging / "installer" / "XuanInstaller.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(inst_bytes)
+            state = self._state(mode="installer", sha=sha, size=len(inst_bytes))
+            state.update({"txn": "txn", "staged_dir": str(staging), "installer": str(exe)})
+            summary = {"version": "18.0.0", "channel": "stable", "commit": "abc",
+                       "artifacts": {}, "installer": {"sha256": sha,
+                                                      "size": len(inst_bytes),
+                                                      "version": "18.0.0"}}
+            self.assertEqual(launcher._validated_installer_path(str(base), state, summary),
+                             str(exe.resolve()))
+            exe.write_bytes(b"tampered-installer")
+            self.assertEqual(launcher._validated_installer_path(str(base), state, summary), "")
+            state["installer"] = str(base / "elsewhere" / "XuanInstaller.exe")
+            self.assertEqual(launcher._validated_installer_path(str(base), state, summary), "")
+
+    def test_check_request_branches_on_verified_mode_not_stale_installer(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = self._base(td)
+            state = self._state(mode="app")
+            state["installer"] = str(base / "cache/old/XuanInstaller.exe")
+            (base / "state" / "update.json").write_text(json.dumps(state), encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest_info",
+                                   return_value=self._summary()):
+                req = launcher._check_v18_update_request(str(base))
+            self.assertEqual(req["mode"], "v18-update")
+            full_state = self._state(mode="installer")
+            full_state.update({"txn": "txn",
+                               "staged_dir": str(base / "cache" / "staging" / "txn"),
+                               "installer": str(base / "cache/staging/txn/installer/X.exe")})
+            (base / "state" / "update.json").write_text(json.dumps(full_state), encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest_info",
+                                   return_value={"installer": {"sha256": "a" * 64, "size": 100}}), \
+                    mock.patch.object(launcher, "_validated_installer_path",
+                                      return_value=full_state["installer"]):
+                req2 = launcher._check_v18_update_request(str(base))
+            self.assertEqual(req2["mode"], "full")
+
+    def test_apply_rejects_tampered_archive_hash(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = self._base(td)
+            staging = base / "cache" / "staging" / "txn"
+            archive = staging / "app" / "app-18.0.0.zip"
+            archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("x", "y")
+            state = self._state()
+            state.update({"staged_dir": str(staging), "txn": "txn"})
+            (base / "state" / "update.json").write_text(json.dumps(state), encoding="utf-8")
+            (base / "state" / "install.json").write_text(json.dumps(
+                {"schema": 1, "active": {"app": "app-old"}, "app": {"version": "17.0.0"}}),
+                encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest_info",
+                                   return_value=self._summary(sha="f" * 64)):
+                self.assertFalse(launcher._apply_staged_v18_update(str(base)))
+            install = json.loads((base / "state" / "install.json").read_text(encoding="utf-8"))
+            self.assertEqual(install["active"]["app"], "app-old")
+
+
+class LauncherRollbackValidationTest(unittest.TestCase):
+    def _make_slots(self, base: Path, versions: dict[str, str]) -> None:
+        for slot, actual in versions.items():
+            d = base / "app" / "versions" / slot
+            d.mkdir(parents=True)
+            (d / "_version.py").write_text(f'__version__ = "{actual}"\n', encoding="utf-8")
+
+    def test_request_rollback_rejects_missing_version_without_state_change(self):
+        from backend.services.update_v18 import service, state as st
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self._make_slots(base, {"app-0.18.9": "0.18.9", "app-0.18.10": "0.18.10"})
+            env = UpdateTransactionSafetyTest._env(base)
+            with mock.patch.dict(os.environ, env, clear=False):
+                st.save_update_state({"schema": 1, "phase": "done", "txn": "t",
+                                      "manifest_envelope": {"x": 1},
+                                      "manifest_sha256": "a" * 64})
+                before = st.load_update_state()
+                result = service.request_rollback("0.18.8")
+                self.assertFalse(result["ok"])
+                self.assertEqual(st.load_update_state(), before)
+                slots = service.rollback_available()["versions"]
+                self.assertEqual(slots[:2], ["app-0.18.10", "app-0.18.9"],
+                                 "必须按版本语义排序，而不是字典序")
+                ok = service.request_rollback("0.18.9")
+                self.assertTrue(ok["ok"])
+                after = st.load_update_state()
+                self.assertEqual(after["phase"], "rollback-requested")
+                self.assertEqual(after["target"]["slot"], "app-0.18.9")
+                self.assertEqual(after["target"]["version"], "0.18.9")
+
+    def test_apply_rollback_exact_version_and_actual_slot_version(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "state").mkdir()
+            self._make_slots(base, {"app-0.18.10": "0.18.10", "app-0.18.9": "0.18.9",
+                                    "app-0.18.8": "0.18.8"})
+            (base / "state" / "install.json").write_text(json.dumps({
+                "schema": 1, "active": {"app": "app-0.18.10"},
+                "app": {"id": "app-0.18.10", "slot": "app-0.18.10",
+                        "version": "0.18.10"}}), encoding="utf-8")
+            state = {"phase": "rollback-requested", "target": {"version": "0.18.7"}}
+            (base / "state" / "update.json").write_text(json.dumps(state), encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest", return_value=True):
+                self.assertFalse(launcher._apply_v18_rollback(str(base)),
+                                 "不存在的版本不能回退到任意其他 slot")
+            self.assertEqual(json.loads((base / "state" / "install.json")
+                                        .read_text(encoding="utf-8"))["active"]["app"],
+                             "app-0.18.10")
+            # 正确版本：读取 slot 实际版本并写回
+            state["target"] = {"version": "0.18.9"}
+            (base / "state" / "update.json").write_text(json.dumps(state), encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest", return_value=True):
+                self.assertTrue(launcher._apply_v18_rollback(str(base)))
+            install = json.loads((base / "state" / "install.json").read_text(encoding="utf-8"))
+            self.assertEqual(install["active"]["app"], "app-0.18.9")
+            self.assertEqual(install["app"]["version"], "0.18.9")
+            self.assertEqual(install["app"]["slot"], "app-0.18.9")
+            # slot 文件内的实际版本与请求不一致时拒绝
+            self._make_slots(base, {"app-0.18.7": "9.9.9"})
+            state["target"] = {"version": "0.18.7"}
+            (base / "state" / "update.json").write_text(json.dumps(state), encoding="utf-8")
+            with mock.patch.object(launcher, "_verify_staged_manifest", return_value=True):
+                self.assertFalse(launcher._apply_v18_rollback(str(base)))
+
+
+class LauncherHealthGateTest(unittest.TestCase):
+    def test_readiness_struct_and_health_gate(self):
+        import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "state").mkdir()
+            env = UpdateTransactionSafetyTest._env(base)
+            with mock.patch.dict(os.environ, env, clear=False):
+                install = {"schema": 1, "pending_health": True,
+                           "health_attempted": True, "active": {"app": "app-18.2.0"}}
+                (base / "state" / "install.json").write_text(json.dumps(install),
+                                                             encoding="utf-8")
+                (base / "state" / "update.json").write_text(json.dumps(
+                    {"phase": "applied"}), encoding="utf-8")
+                # degraded -> responsive 但绝不 healthy/清 pending_health
+                resp = mock.Mock(status_code=200)
+                resp.json.return_value = {"status": "degraded", "db_ok": True,
+                                          "failed_modules": ["routes"]}
+                with mock.patch("requests.get", return_value=resp):
+                    degraded = launcher.wait_ready(4199, timeout=0.5)
+                self.assertTrue(degraded["responsive"])
+                self.assertFalse(degraded["healthy"])
+                self.assertFalse(launcher._update_health_gate_ok(degraded, True))
+                self.assertTrue(launcher._update_health_gate_ok(degraded, False),
+                                "非更新启动的 degraded 行为保持可启动")
+                self.assertFalse(launcher._mark_v18_healthy(str(base), healthy=False))
+                still = json.loads((base / "state" / "install.json").read_text(encoding="utf-8"))
+                self.assertTrue(still["pending_health"])
+                self.assertEqual(json.loads((base / "state" / "update.json")
+                                            .read_text(encoding="utf-8"))["phase"], "applied")
+                # ok+db_ok+无失败模块 -> healthy
+                ok_resp = mock.Mock(status_code=200)
+                ok_resp.json.return_value = {"status": "ok", "db_ok": True,
+                                             "failed_modules": []}
+                with mock.patch("requests.get", return_value=ok_resp):
+                    ready = launcher.wait_ready(4199, timeout=0.5)
+                self.assertTrue(ready["healthy"])
+                self.assertTrue(launcher._update_health_gate_ok(ready, True))
+                self.assertTrue(launcher._mark_v18_healthy(str(base), healthy=True))
+                done = json.loads((base / "state" / "install.json").read_text(encoding="utf-8"))
+                self.assertFalse(done["pending_health"])
+                self.assertEqual(json.loads((base / "state" / "update.json")
+                                            .read_text(encoding="utf-8"))["phase"], "done")
+                # ok 但 db_ok=False / failed_modules 非空 -> 不健康
+                bad = {"responsive": True, "healthy": False, "status": "ok",
+                       "db_ok": False, "failed_modules": []}
+                self.assertFalse(launcher._update_health_gate_ok(bad, True))
 
 
 if __name__ == "__main__":

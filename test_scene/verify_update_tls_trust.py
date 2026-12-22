@@ -248,5 +248,73 @@ class UpdateV18IntegrationTest(_Base):
         self.assertIn("证书校验失败", str(ctx.exception))
 
 
+class _RedirectResponse:
+    def __init__(self, status=302, location="", url=""):
+        self.status_code = status
+        self.headers = {"Location": location} if location else {}
+        self.url = url
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class RedirectTrustTest(_Base):
+    def test_http_redirect_is_rejected_without_following(self):
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            return _RedirectResponse(302, "http://example.com/plain.zip", url=url)
+
+        with mock.patch.object(http_trust, "_do_get", side_effect=fake_get):
+            with self.assertRaises(ValueError):
+                http_trust.get("https://example.com/start")
+        self.assertEqual(len(calls), 1, "降级到 http 的重定向必须在发出第二跳前拒绝")
+        self.assertEqual(calls[0][0], "https://example.com/start")
+        self.assertIs(calls[0][1].get("allow_redirects"), False,
+                      "必须禁用 requests 自动跟随重定向")
+
+    def test_https_redirect_followed_and_relative_location_supported(self):
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append((url, kwargs))
+            if len(calls) == 1:
+                return _RedirectResponse(302, "/next/latest.json", url=url)
+            return _FakeResponse(200, b"ok")
+
+        with mock.patch.object(http_trust, "_do_get", side_effect=fake_get):
+            resp = http_trust.get("https://example.com/start")
+        self.assertEqual(resp.content, b"ok")
+        self.assertEqual([url for url, _ in calls],
+                         ["https://example.com/start",
+                          "https://example.com/next/latest.json"])
+        self.assertTrue(all(kwargs.get("allow_redirects") is False
+                            for _, kwargs in calls))
+
+    def test_redirect_loop_and_too_many_redirects_rejected(self):
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            return _RedirectResponse(302, "https://example.com/loop", url=url)
+
+        with mock.patch.object(http_trust, "_do_get", side_effect=fake_get):
+            with self.assertRaises(ValueError):
+                http_trust.get("https://example.com/start")
+        self.assertEqual(len(calls), http_trust.MAX_REDIRECTS + 1)
+
+    def test_final_response_url_must_be_https(self):
+        def fake_get(url, **kwargs):
+            resp = _FakeResponse(200, b"ok")
+            resp.url = "http://example.com/downgraded"
+            return resp
+
+        with mock.patch.object(http_trust, "_do_get", side_effect=fake_get):
+            with self.assertRaises(ValueError):
+                http_trust.get("https://example.com/start")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

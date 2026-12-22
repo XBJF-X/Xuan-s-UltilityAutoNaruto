@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 
@@ -170,6 +171,29 @@ def _manifest_digest(manifest_text: bytes) -> str:
     return hashlib.sha256(manifest_text).hexdigest()
 
 
+def _manifest_state_fields(manifest: dict) -> dict:
+    """把本次已验签 envelope 与摘要绑定进 update.json。"""
+    envelope = manifest.get("_envelope") or {}
+    digest = mf.envelope_digest(envelope) if isinstance(envelope, dict) and envelope else ""
+    return {
+        "manifest_envelope": envelope if isinstance(envelope, dict) else {},
+        "manifest_sha256": digest,
+        "manifest_url": str(manifest.get("_manifest_url") or ""),
+    }
+
+
+def _artifact_meta(artifacts: list[dict]) -> list[dict]:
+    return [
+        {
+            "kind": str(item.get("kind") or ""),
+            "id": str(item.get("id") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "size": _nonneg_int(item.get("size")),
+        }
+        for item in artifacts
+    ]
+
+
 def check_update(channel: str = "stable") -> dict:
     """拉取签名 manifest 并返回计划（不下载 artifact）。"""
     with _LOCK:
@@ -198,31 +222,51 @@ def stage_update(channel: str = "stable") -> dict:
     if not _LOCK.acquire(blocking=False):
         return {"ok": False, "message": "已有更新任务在执行"}
     try:
-        st.update_phase("checking", message="正在检查更新...")
+        # 先开启全新事务（显式清空旧 installer/target/staging/manifest），
+        # 即使之后检查/下载失败也不会把上一事务的完整包字段留给下一次 app 更新。
+        st.begin_update_transaction("", "checking", txn="", message="正在检查更新...")
         manifest = src.load_manifest(channel)
         install_state = st.load_install_state()
         plan = mf.build_update_plan(install_state, manifest)
         if plan.get("noop"):
+            st.reset_update_state()
             st.update_phase("idle", percent=0, downloaded=0, total=0,
                             message="已是最新版本")
             return {"ok": True, "noop": True, "plan": plan}
+        manifest_fields = _manifest_state_fields(manifest)
         if plan.get("mode") == "installer":
             txn = st.new_txn_id()
             installer = plan.get("installer")
             progress = _StageProgress("installer", installer=installer)
-            st.update_phase(
-                "downloading-installer", txn=txn,
-                message="正在下载完整安装包…",
+            target = {
+                "version": plan.get("version"),
+                "mode": "installer",
+                "channel": plan.get("channel", ""),
+                "commit": str((manifest.get("release") or {}).get("commit") or ""),
+                "installer": {
+                    "sha256": str((installer or {}).get("sha256") or ""),
+                    "size": _nonneg_int((installer or {}).get("size")),
+                },
+            }
+            st.begin_update_transaction(
+                "installer", "downloading-installer", txn=txn,
+                target=target, message="正在下载完整安装包…",
+                **manifest_fields,
                 **progress.start_fields("downloading-installer"))
             staged = stager.stage_update(
                 [], installer, txn, on_progress=progress.handle)
+            installer_path = str(staged.get("installer") or "")
+            installer_size = _nonneg_int((installer or {}).get("size"))
+            if not installer_size and installer_path and os.path.isfile(installer_path):
+                installer_size = os.path.getsize(installer_path)
+            target["installer"]["size"] = installer_size
             st.update_phase(
                 "staged-installer",
                 txn=txn,
-                target={"version": plan.get("version"), "mode": "installer"},
+                target=target,
                 staged_dir=staged["staging_dir"],
                 installer=staged.get("installer", ""),
-                manifest_envelope=manifest.get("_envelope") or {},
+                **manifest_fields,
                 **progress.final_fields(),
                 message="安装包已暂存，等待 launcher 应用",
             )
@@ -230,26 +274,27 @@ def stage_update(channel: str = "stable") -> dict:
         txn = st.new_txn_id()
         artifacts = plan.get("artifacts") or []
         progress = _StageProgress("app", artifacts=artifacts)
-        st.update_phase(
-            "downloading", txn=txn, message="正在下载更新…",
+        target = {
+            "version": plan.get("version"),
+            "mode": "app",
+            "channel": plan.get("channel"),
+            "commit": str((manifest.get("release") or {}).get("commit") or ""),
+            **{f"{a['kind']}_id": a["id"] for a in artifacts},
+            "artifacts": [{"kind": a["kind"], "id": a["id"]} for a in artifacts],
+            "artifact_meta": _artifact_meta(artifacts),
+        }
+        st.begin_update_transaction(
+            "app", "downloading", txn=txn, target=target,
+            message="正在下载更新…", **manifest_fields,
             **progress.start_fields("downloading"))
         staged = stager.stage_update(
             artifacts, None, txn, on_progress=progress.handle)
         st.update_phase(
             "staged",
             txn=txn,
-            target={
-                "version": plan.get("version"),
-                "channel": plan.get("channel"),
-                "commit": str((manifest.get("release") or {}).get("commit") or ""),
-                **{f"{a['kind']}_id": a["id"]
-                   for a in plan.get("artifacts") or []},
-                "artifacts": [{"kind": a["kind"], "id": a["id"]}
-                              for a in plan.get("artifacts") or []],
-            },
+            target=target,
             staged_dir=staged["staging_dir"],
-            manifest_url=manifest.get("_manifest_url", ""),
-            manifest_envelope=manifest.get("_envelope") or {},
+            **manifest_fields,
             **progress.final_fields(),
             message="更新已暂存，等待 launcher 应用",
         )
@@ -279,17 +324,47 @@ def request_apply() -> dict:
 def rollback_available() -> dict:
     """读取本地旧 slot 列表（launcher 也可提供）；只读。"""
     from backend.runtime import app_paths
-    versions = []
+    versions: list[str] = []
     app_root = app_paths.install_root() / "app" / "versions"
     if app_root.is_dir():
-        versions = sorted((p.name for p in app_root.iterdir() if p.is_dir()),
-                          reverse=True)
+        versions = sorted(
+            (p.name for p in app_root.iterdir() if p.is_dir()),
+            key=mf.version_sort_key, reverse=True)
     return {"ok": True, "versions": versions}
 
 
 def request_rollback(version: str = "") -> dict:
+    from backend.runtime import app_paths
+
+    requested = str(version or "").strip()
+    if requested.startswith("app-"):
+        requested = requested[len("app-"):]
+    app_root = app_paths.install_root() / "app" / "versions"
+    slots = [p.name for p in app_root.iterdir() if p.is_dir()] if app_root.is_dir() else []
+    slots.sort(key=mf.version_sort_key, reverse=True)
+    target_slot = ""
+    target_version = ""
+    if requested:
+        for slot in slots:
+            if slot == f"app-{requested}" or slot.removeprefix("app-") == requested:
+                target_slot = slot
+                target_version = slot.removeprefix("app-")
+                break
+        if not target_slot:
+            return {"ok": False, "message": f"没有可回滚到版本 {requested} 的 app slot"}
+    else:
+        install_state = st.load_install_state()
+        current = str((install_state.get("active") or {}).get("app") or "")
+        target_slot = next((slot for slot in slots if slot != current), "")
+        if not target_slot:
+            return {"ok": False, "message": "没有可回滚的旧 app slot"}
+        target_version = target_slot.removeprefix("app-")
     state = st.load_update_state()
-    st.update_phase("rollback-requested", target={"version": version},
+    if not (state.get("manifest_envelope") and state.get("manifest_sha256")):
+        return {"ok": False, "message": "缺少已验签的 manifest，无法处理回滚请求"}
+    st.update_phase("rollback-requested",
+                    target={"version": target_version, "slot": target_slot},
+                    installer=None,
                     message="等待 launcher 回滚")
     return {"ok": True, "txn": state.get("txn", "")}
 

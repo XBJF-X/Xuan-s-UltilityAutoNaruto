@@ -19,12 +19,15 @@ Xuan 引导器（Release 打包入口）
   python launcher.py --selftest # 无窗口自检：启动后端 → 等端口 → 退出（构建验证用）
 """
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import secrets
 import shutil
 import socket
+import stat
+import zipfile
 import subprocess
 import sys
 import threading
@@ -32,6 +35,8 @@ import time
 import signal
 from datetime import datetime
 from pathlib import Path
+
+import xuan_process as xp
 
 DEFAULT_PORT = 4199
 BACKEND_TIMEOUT = 60
@@ -98,7 +103,7 @@ def _get_runtime_commit(base_dir: str) -> str:
     # 1) 开发模式：本地仓库 HEAD 最真实
     try:
         if os.path.isdir(os.path.join(base_dir, ".git")):
-            r = subprocess.run(
+            r = xp.run_hidden(
                 ["git", "rev-parse", "--short", "HEAD"], cwd=base_dir,
                 capture_output=True, text=True, timeout=5,
                 encoding="utf-8", errors="ignore",
@@ -151,6 +156,21 @@ def _find_bundled_adb(base_dir: str = "") -> str:
         candidates.append(os.path.join(
             base_dir, "_internal", "venv", "Lib", "site-packages",
             "adbutils", "binaries", exe_name))
+        # V18 真实布局：runtime 独立于 app slot；deps slot 也可能携带依赖。
+        candidates.append(os.path.join(
+            base_dir, "runtime", "Lib", "site-packages",
+            "adbutils", "binaries", exe_name))
+        try:
+            state = _load_install_state(base_dir)
+            deps_dir = _v18_deps_dir(base_dir, state)
+            if deps_dir:
+                candidates.append(os.path.join(
+                    deps_dir, "Lib", "site-packages", "adbutils",
+                    "binaries", exe_name))
+                candidates.append(os.path.join(
+                    deps_dir, "adbutils", "binaries", exe_name))
+        except Exception:
+            pass
     exe_dir = os.path.dirname(os.path.abspath(sys.executable))
     candidates.extend([
         os.path.join(exe_dir, "adbutils", "binaries", exe_name),
@@ -177,7 +197,7 @@ def _ensure_bundled_adb_env(base_dir: str = "") -> str:
         LOG.info("使用项目自带 adb: %s", exe)
         return exe
     LOG.warning("未找到依赖库自带的 adb（adbutils/binaries），回退使用 PATH 中的 adb")
-    return "adb"
+    return ""
 
 
 
@@ -275,7 +295,7 @@ def check_dependencies(py_exe: str, base_dir: str, internal: str) -> bool:
         "import uvicorn, fastapi; print('OK')"
     ]
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             check_cmd,
             env=env,
             capture_output=True,
@@ -283,7 +303,6 @@ def check_dependencies(py_exe: str, base_dir: str, internal: str) -> bool:
             encoding="utf-8",
             errors="replace",
             timeout=10,
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
         )
         if result.returncode == 0 and "OK" in result.stdout:
             LOG.info("依赖检查通过 (uvicorn + fastapi)")
@@ -316,10 +335,9 @@ def check_qt_ui(py_exe: str, base_dir: str, internal: str) -> tuple[bool, str]:
         "print('QT_OK', PySide6.__version__)",
     ]
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             check_cmd, env=env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
         )
         if result.returncode == 0 and "QT_OK" in (result.stdout or ""):
             LOG.info("Qt UI 自检通过 (%s)", (result.stdout or "").strip())
@@ -338,8 +356,8 @@ def kill_process(pid: int):
     try:
         if sys.platform == "win32":
             # /T 结束整个进程树：旧实例启动的 uvicorn 后端子进程一并终止
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           check=False, capture_output=True)
+            xp.run_hidden(["taskkill", "/F", "/T", "/PID", str(pid)],
+                          check=False, capture_output=True)
         else:
             os.kill(pid, signal.SIGTERM)
             time.sleep(0.3)
@@ -357,11 +375,10 @@ def _tasklist_image(pid: int) -> str | None:
     if sys.platform != "win32" or pid <= 0:
         return None
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        r = subprocess.run(
+        r = xp.run_hidden(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
             capture_output=True, text=True, encoding="gbk", errors="replace",
-            timeout=10, creationflags=flags,
+            timeout=10,
         )
         for line in r.stdout.splitlines():
             parts = line.strip().strip('"').split('","')
@@ -387,42 +404,128 @@ def _pid_is_alive(pid: int) -> bool:
         return True
 
 
-def _find_listener_pid(port: int) -> int | None:
-    """返回监听 127.0.0.1:<port> 的进程 PID；无监听或出错返回 None。"""
+def _backend_record_path(base_dir: str) -> str:
+    return os.path.join(base_dir, "state", "backend_process.json")
+
+
+def _read_backend_record(base_dir: str) -> dict:
+    path = _backend_record_path(base_dir)
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        r = subprocess.run(
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _remove_backend_record(base_dir: str, pid: int | None = None) -> None:
+    if not base_dir:
+        return
+    path = _backend_record_path(base_dir)
+    if not os.path.isfile(path):
+        return
+    if pid is not None:
+        record = _read_backend_record(base_dir)
+        try:
+            if int(record.get("pid") or 0) != int(pid):
+                return
+        except (TypeError, ValueError):
+            return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _write_backend_record(base_dir: str, proc, py_exe: str, port: int) -> None:
+    """记录本次启动的后端身份，供崩溃后的精确孤儿清理（不凭映像名杀进程）。"""
+    payload = {
+        "pid": int(getattr(proc, "pid", 0) or 0),
+        "port": int(port),
+        "runtime_python": os.path.abspath(str(py_exe)),
+        "base_dir": os.path.normcase(os.path.abspath(base_dir)),
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    try:
+        _write_json_atomic(_backend_record_path(base_dir), payload)
+    except Exception as e:
+        LOG.warning("写入后端身份记录失败（将不自动清理孤儿）: %s", e)
+
+
+def _backend_process_owned(pid: int, base_dir: str, record: dict) -> bool:
+    """严格校验 PID 是否确为本安装启动的后端，无法确认时返回 False。"""
+    if not isinstance(record, dict) or not base_dir:
+        return False
+    try:
+        if int(record.get("pid") or 0) != int(pid):
+            return False
+    except (TypeError, ValueError):
+        return False
+    rec_base = os.path.normcase(os.path.abspath(str(record.get("base_dir") or "")))
+    want_base = os.path.normcase(os.path.abspath(base_dir))
+    if not rec_base or rec_base != want_base:
+        return False
+    runtime_py = str(record.get("runtime_python") or "").strip()
+    if not runtime_py:
+        return False
+    cmdline = xp.process_command_line(pid)
+    if not cmdline:
+        return False
+    cmd_norm = os.path.normcase(cmdline).lower()
+    runtime_norm = os.path.normcase(os.path.abspath(runtime_py)).lower()
+    if runtime_norm not in cmd_norm:
+        return False
+    if "uvicorn" not in cmd_norm or "backend.main:app" not in cmd_norm:
+        return False
+    image = _tasklist_image(pid) if sys.platform == "win32" else None
+    if image and image.lower() not in ("python.exe", "pythonw.exe"):
+        return False
+    return True
+
+
+def _find_listener_pid(port: int) -> int | None:
+    """返回监听指定 TCP 端口（精确端口匹配）的 PID；无监听或出错返回 None。"""
+    try:
+        r = xp.run_hidden(
             ["netstat", "-ano", "-p", "tcp"],
             capture_output=True, text=True, encoding="gbk", errors="replace",
-            timeout=15, creationflags=flags,
+            timeout=15,
         )
-        needle = f"127.0.0.1:{port}"
+        want_port = int(port)
         for line in r.stdout.splitlines():
-            if "LISTENING" in line and needle in line:
-                parts = line.split()
-                if parts:
-                    try:
-                        return int(parts[-1])
-                    except ValueError:
-                        return None
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            if parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+                continue
+            local = parts[1]
+            if ":" not in local:
+                continue
+            _host, port_text = local.rsplit(":", 1)
+            try:
+                if int(port_text) != want_port:
+                    continue
+                return int(parts[4])
+            except ValueError:
+                continue
         return None
     except Exception:
         return None
 
 
-def _ensure_default_port_free():
+def _ensure_default_port_free(base_dir: str = ""):
     """清理占用默认端口的残留后端进程（launcher 崩溃后 uvicorn 孤儿），避免新实例端口漂移。"""
+    base = base_dir or get_base_dir()
     listener = _find_listener_pid(DEFAULT_PORT)
     if listener is None:
         return
-    image = _tasklist_image(listener) if sys.platform == "win32" else None
-    if image is not None and image.lower() in ("python.exe", "pythonw.exe"):
-        LOG.info("端口 %d 被残留后端占用 (PID=%d, %s)，正在终止...", DEFAULT_PORT, listener, image)
+    record = _read_backend_record(base)
+    if _backend_process_owned(listener, base, record):
+        LOG.info("端口 %d 被本安装残留后端占用 (PID=%d)，正在终止...", DEFAULT_PORT, listener)
         kill_process(listener)
         time.sleep(0.5)
     else:
-        LOG.warning("端口 %d 被其他程序占用 (PID=%d, %s)，本实例将改用空闲端口",
-                    DEFAULT_PORT, listener, image or "?")
+        LOG.warning("端口 %d 被占用 (PID=%d)，但无法确认属于本安装后端，跳过终止；本实例将改用空闲端口",
+                    DEFAULT_PORT, listener)
 
 
 def _remove_pid_file(base_dir: str):
@@ -492,7 +595,7 @@ def ensure_single_instance(base_dir: str, interactive: bool = True,
                 LOG.warning("PID %d 已被其他程序占用（%s），跳过终止", old_pid, image)
         _remove_pid_file(base_dir)
     # 端口占用兜底：清理残留的 uvicorn 孤儿进程（launcher 崩溃时 pid 文件无法记录）
-    _ensure_default_port_free()
+    _ensure_default_port_free(base_dir)
     # 写入当前进程 PID（失败不阻塞启动，例如安装在只读目录）
     try:
         with open(pid_file, "w") as f:
@@ -503,7 +606,7 @@ def ensure_single_instance(base_dir: str, interactive: bool = True,
 
 
 def _graceful_stop_backend(proc, port: int, shutdown_token: str, log_file,
-                           timeout: float = 8.0) -> None:
+                           timeout: float = 8.0, base_dir: str = "") -> None:
     """先请求后端优雅退出（lifespan 清理），超时才 terminate/kill。"""
     if proc is None:
         return
@@ -535,30 +638,50 @@ def _graceful_stop_backend(proc, port: int, shutdown_token: str, log_file,
         log_file.close()
     except Exception:
         pass
+    _remove_backend_record(base_dir, getattr(proc, "pid", None))
 
 
 def wait_ready(port: int, timeout: float = BACKEND_TIMEOUT,
-               proc: subprocess.Popen | None = None) -> bool:
-    """轮询 /api/ready：端口通 + DB/关键模块就绪，替代裸 TCP connect。"""
+               proc: subprocess.Popen | None = None) -> dict:
+    """轮询 /api/ready，返回结构化就绪结果。
+
+    ``responsive``：HTTP 200 且 status in ok/degraded，后端进程可继续使用；
+    ``healthy``：status == "ok" 且 db_ok=True 且无 failed_modules，只有它
+    才能在更新后把 pending_health 标记为健康通过。
+    """
     deadline = time.time() + timeout
     import requests
 
     while time.time() < deadline:
         if proc is not None and proc.poll() is not None:
             LOG.error("后端进程提前退出 (returncode=%s)", proc.poll())
-            return False
+            return {"responsive": False, "healthy": False, "status": "",
+                    "db_ok": False, "failed_modules": [], "exited": True}
         try:
             resp = requests.get(f"http://127.0.0.1:{int(port)}/api/ready", timeout=1.0)
             if resp.status_code == 200:
                 data = resp.json()
-                if str(data.get("status") or "") in ("ok", "degraded"):
-                    if data.get("failed_modules"):
-                        LOG.warning("后端就绪但部分模块导入失败: %s", data["failed_modules"])
-                    return True
+                status = str(data.get("status") or "")
+                failed_modules = list(data.get("failed_modules") or [])
+                db_ok = data.get("db_ok") is True
+                if status in ("ok", "degraded"):
+                    healthy = status == "ok" and db_ok and not failed_modules
+                    if failed_modules:
+                        LOG.warning("后端部分模块导入失败: %s", failed_modules)
+                    if status == "degraded" and not db_ok:
+                        LOG.warning("后端数据库不可读（/api/ready degraded）")
+                    return {
+                        "responsive": True,
+                        "healthy": bool(healthy),
+                        "status": status,
+                        "db_ok": bool(db_ok),
+                        "failed_modules": failed_modules,
+                    }
         except Exception:
             pass
         time.sleep(0.5)
-    return False
+    return {"responsive": False, "healthy": False, "status": "",
+            "db_ok": False, "failed_modules": [], "exited": False}
 
 
 def _load_install_state(base_dir: str) -> dict:
@@ -720,10 +843,6 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
     if shutdown_token:
         env["XUAN_SHUTDOWN_TOKEN"] = str(shutdown_token)
 
-    flags = 0
-    if hasattr(subprocess, "CREATE_NO_WINDOW"):
-        flags |= getattr(subprocess, "CREATE_NO_WINDOW")
-
     backend_log = os.path.join(_day_log_dir(log_dir), "backend.log")
     log_file = open(backend_log, "a", encoding="utf-8", buffering=1)
     log_file.write(
@@ -734,15 +853,15 @@ def start_backend(base_dir: str, py_exe: str, internal: str, log_dir: str,
     log_file.flush()
 
     LOG.info("启动后端: %s -m uvicorn backend.main:app --port %d (cwd=%s)", py_exe, used_port, base_dir)
-    proc = subprocess.Popen(
+    proc = xp.popen_hidden(
         [py_exe, "-m", "uvicorn", "backend.main:app",
          "--host", "127.0.0.1", "--port", str(used_port)],
         cwd=base_dir,
         env=env,
-        creationflags=flags,
         stdout=log_file,
         stderr=log_file,
     )
+    _write_backend_record(base_dir, proc, py_exe, used_port)
     return proc, log_file, used_port
 
 
@@ -783,16 +902,17 @@ def stop_adb_server(base_dir: str = ""):
     server 可能是两个进程，用错二进制会杀掉/干扰另一个 server。
     清理失败不影响程序退出，但会记录日志供排查。
     """
-    exe = _find_bundled_adb(base_dir or get_base_dir()) or "adb"
+    exe = _find_bundled_adb(base_dir or get_base_dir())
+    if not exe:
+        LOG.warning("未找到随包 adb，跳过 adb server 清理（不猜测 PATH 中的其它 adb）")
+        return
     # adb.exe 是控制台程序；Xuan.exe（windowed launcher）直接 spawn 时，Windows
     # 会为它新开一个控制台/Windows Terminal 窗口，关闭程序时黑框一闪（0.18.5 实测）。
     # 必须 CREATE_NO_WINDOW；capture_output 仍可正常读取输出。
-    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             [exe, "kill-server"], capture_output=True, text=True, timeout=15,
             encoding="utf-8", errors="ignore",
-            creationflags=no_window,
         )
         if result.returncode == 0:
             LOG.info("adb server 已停止（adb kill-server）")
@@ -826,11 +946,14 @@ def _write_json_atomic(path: str, payload: dict) -> None:
     os.replace(tmp, target)
 
 
-def _mark_v18_healthy(base_dir: str) -> None:
+def _mark_v18_healthy(base_dir: str, *, healthy: bool = True) -> bool:
     install_path = os.path.join(base_dir, "state", "install.json")
     install_state = _read_json(install_path)
     if not install_state.get("pending_health"):
-        return
+        return False
+    if not healthy:
+        LOG.warning("更新后健康检查未通过：保留 pending_health，不标记更新完成")
+        return False
     install_state["pending_health"] = False
     install_state["health_attempted"] = False
     install_state["healthy_at"] = datetime.now().isoformat(timespec="seconds")
@@ -840,6 +963,16 @@ def _mark_v18_healthy(base_dir: str) -> None:
     if update_state:
         update_state.update({"phase": "done", "error": ""})
         _write_json_atomic(state_path, update_state)
+    return True
+
+
+def _update_health_gate_ok(readiness: dict, pending_health: bool) -> bool:
+    """更新后首次启动只有在 healthy 时才可继续；degraded 仍算响应但不算健康。"""
+    if not isinstance(readiness, dict) or not readiness.get("responsive"):
+        return False
+    if pending_health and not readiness.get("healthy"):
+        return False
+    return True
 
 
 def _recover_pending_v18_update(base_dir: str) -> bool:
@@ -875,74 +1008,246 @@ def _recover_pending_v18_update(base_dir: str) -> bool:
     return True
 
 
-def _verify_staged_manifest(base_dir: str, update_state: dict,
-                            *, expect_version: bool = True) -> bool:
-    """launcher 最终验签：用当前 runtime 的旧 app（可信）验证已暂存 envelope。
+def _envelope_digest_local(envelope: dict) -> str:
+    raw = json.dumps(envelope, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
-    ``expect_version=False`` 用于回滚：回滚目标是旧版本，但 envelope 仍然是
-    触发本次更新的新版本 manifest，不能要求 manifest.version == target.version。
+
+def _verify_staged_manifest_info(base_dir: str, update_state: dict,
+                                 *, expect_version: bool = True) -> dict | None:
+    """最终验签并返回已验签摘要；缺 envelope/摘要/版本或绑定不符一律拒绝。
+
+    验签在隔离的 runtime 里进行；脚本返回经校验 payload 的 version/artifacts/
+    installer 摘要。launcher 再与 state.target / manifest_sha256 核对，字段缺失
+    不再 fail-open。``expect_version=False`` 仅用于回滚（旧目标版本配新 envelope）。
     """
     envelope = update_state.get("manifest_envelope") or {}
-    if not envelope:
-        # 兼容无 envelope 的旧测试/本地状态；真实更新必须携带
-        return True
+    if not isinstance(envelope, dict) or not envelope:
+        LOG.error("V18 更新验签失败：缺少 manifest_envelope（拒绝应用）")
+        return None
+    want_digest = str(update_state.get("manifest_sha256") or "").strip().lower()
+    if not want_digest or _envelope_digest_local(envelope).lower() != want_digest:
+        LOG.error("V18 更新验签失败：manifest 摘要缺失或不匹配")
+        return None
     state = _load_install_state(base_dir)
     runtime_py = os.path.join(base_dir, "runtime", "python.exe")
     if not os.path.exists(runtime_py):
         LOG.error("V18 更新验签失败：runtime/python.exe 不存在")
-        return False
+        return None
     env = dict(os.environ)
     _apply_v18_env(env, base_dir, state)
     env.pop("PYTHONPATH", None)  # 隔离解释器用 sitecustomize 的 active 路径
     script = (
-        "import sys\n"
-        "from backend.services.update_v18.manifest import load_envelope, public_keys_from_env\n"
+        "import json, sys\n"
+        "from backend.services.update_v18.manifest import load_envelope, public_keys_from_env, verified_summary\n"
         "try:\n"
         "    data = load_envelope(sys.stdin.buffer.read(), public_keys=public_keys_from_env())\n"
-        "    print(str((data.get('release') or {}).get('version') or ''))\n"
+        "    print(json.dumps(verified_summary(data), ensure_ascii=False))\n"
         "except Exception as e:\n"
         "    print('VERIFY_ERROR:' + str(e))\n"
         "    raise SystemExit(2)\n"
     )
     try:
-        result = subprocess.run(
+        result = xp.run_hidden(
             [runtime_py, "-B", "-c", script], input=json.dumps(
                 envelope, ensure_ascii=False).encode("utf-8"),
             env=env, cwd=base_dir, capture_output=True, timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         out = (result.stdout or b"").decode("utf-8", errors="replace").strip()
         if result.returncode != 0 or not out:
             detail = (result.stderr or b"").decode("utf-8", errors="replace")[-1000:]
             LOG.error("V18 更新 manifest 验签失败: %s %s", out, detail)
-            return False
-        target_version = str((update_state.get("target") or {}).get("version") or "")
-        if expect_version and target_version and out != target_version:
-            LOG.error("V18 manifest 版本不匹配: manifest=%s target=%s", out, target_version)
-            return False
-        LOG.info("V18 更新 manifest 验签通过: version=%s", out)
-        return True
+            return None
+        try:
+            summary = json.loads(out)
+        except Exception:
+            LOG.error("V18 更新 manifest 验签输出非法: %s", out[:500])
+            return None
+        if not isinstance(summary, dict) or not str(summary.get("version") or "").strip():
+            LOG.error("V18 更新 manifest 验签摘要缺失版本")
+            return None
+        if expect_version:
+            target = update_state.get("target")
+            if not isinstance(target, dict):
+                LOG.error("V18 更新验签失败：缺少 target")
+                return None
+            target_version = str(target.get("version") or "")
+            if not target_version or summary.get("version") != target_version:
+                LOG.error("V18 manifest 版本不匹配: manifest=%s target=%s",
+                          summary.get("version"), target_version)
+                return None
+            mode = str(target.get("mode") or "")
+            if mode not in ("app", "installer"):
+                LOG.error("V18 更新验签失败：target.mode 非法: %r", mode)
+                return None
+            artifacts = summary.get("artifacts") if isinstance(summary.get("artifacts"), dict) else {}
+            if mode == "installer":
+                inst = summary.get("installer")
+                if not isinstance(inst, dict) or not inst.get("sha256"):
+                    LOG.error("V18 完整包更新缺少已验签 installer 摘要")
+                    return None
+                t_inst = target.get("installer") if isinstance(target.get("installer"), dict) else {}
+                if str(t_inst.get("sha256") or "").lower() != str(inst.get("sha256") or "").lower():
+                    LOG.error("V18 installer SHA 与已验签 manifest 不一致")
+                    return None
+                exp_size = int(inst.get("size") or 0)
+                if exp_size and int(t_inst.get("size") or 0) != exp_size:
+                    LOG.error("V18 installer 大小与已验签 manifest 不一致")
+                    return None
+            else:
+                meta_list = target.get("artifact_meta")
+                if not isinstance(meta_list, list):
+                    LOG.error("V18 app 更新缺少已验签 artifact 摘要")
+                    return None
+                meta_by_kind = {str(x.get("kind") or ""): x for x in meta_list
+                                if isinstance(x, dict)}
+                selected = [k for k in ("app", "deps", "assets")
+                            if str(target.get(f"{k}_id") or "")]
+                if not selected:
+                    LOG.error("V18 app 更新 target 没有任何 artifact")
+                    return None
+                for kind in selected:
+                    art = artifacts.get(kind)
+                    meta = meta_by_kind.get(kind)
+                    if not isinstance(art, dict) or not isinstance(meta, dict):
+                        LOG.error("V18 artifact %s 缺少已验签摘要", kind)
+                        return None
+                    if str(art.get("id") or "") != str(target.get(f"{kind}_id") or ""):
+                        LOG.error("V18 artifact %s id 与 manifest 不一致", kind)
+                        return None
+                    if (str(art.get("sha256") or "").lower()
+                            != str(meta.get("sha256") or "").lower()
+                            or int(art.get("size") or 0) != int(meta.get("size") or 0)):
+                        LOG.error("V18 artifact %s 的 SHA/大小与已验签 manifest 不一致", kind)
+                        return None
+        LOG.info("V18 更新 manifest 验签通过: version=%s", summary.get("version"))
+        return summary
     except Exception as e:
         LOG.warning("V18 更新 manifest 验签异常: %s", e)
-        return False
+        return None
+
+
+def _verify_staged_manifest(base_dir: str, update_state: dict,
+                            *, expect_version: bool = True) -> bool:
+    """兼容布尔入口：最终验签是否通过（真实需求见 _verify_staged_manifest_info）。"""
+    return _verify_staged_manifest_info(
+        base_dir, update_state, expect_version=expect_version) is not None
+
+
+def _validated_installer_path(base_dir: str, update_state: dict,
+                              summary: dict | None) -> str:
+    """校验安装器属于当前 txn/staging 且 SHA/大小匹配已验签 manifest。"""
+    if not isinstance(summary, dict):
+        return ""
+    inst = summary.get("installer")
+    if not isinstance(inst, dict) or not inst.get("sha256"):
+        return ""
+    txn = str(update_state.get("txn") or "")
+    if not txn or any(ch in txn for ch in ("/", "\\", "..")):
+        LOG.error("V18 installer 校验失败：txn 非法")
+        return ""
+    staging = Path(str(update_state.get("staged_dir") or "")).resolve()
+    expected = (Path(base_dir) / "cache" / "staging" / txn).resolve()
+    if staging != expected:
+        LOG.error("V18 installer 校验失败：staged_dir 不属于当前 txn")
+        return ""
+    path = Path(str(update_state.get("installer") or "")).resolve()
+    inst_dir = (staging / "installer").resolve()
+    if not path.is_relative_to(inst_dir) or not path.is_file():
+        LOG.error("V18 installer 校验失败：安装器不在当前 staging/installer 下")
+        return ""
+    try:
+        size = path.stat().st_size
+        exp_size = int(inst.get("size") or 0)
+        if exp_size and size != exp_size:
+            LOG.error("V18 installer 校验失败：大小不匹配 %s != %s", size, exp_size)
+            return ""
+        digest = _sha256_file(path)
+        if digest.lower() != str(inst.get("sha256") or "").lower():
+            LOG.error("V18 installer 校验失败：SHA256 不匹配")
+            return ""
+    except Exception as e:
+        LOG.error("V18 installer 校验异常: %s", e)
+        return ""
+    return str(path)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_extract_zip_launcher(zip_path: Path, dest_dir: Path) -> Path:
+    """launcher 本地安全解压（仅用于校验过 SHA 的已签名 artifact）。"""
+    dest = Path(dest_dir).resolve()
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    total = 0
+    count = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                count += 1
+                if count > 200000:
+                    raise RuntimeError("zip 文件数超过上限")
+                name = info.filename.replace("\\", "/")
+                if not name or name.endswith("/"):
+                    continue
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise RuntimeError(f"zip 路径非法: {name!r}")
+                mode = info.external_attr >> 16
+                if mode and stat.S_ISLNK(mode):
+                    raise RuntimeError(f"zip 不允许符号链接: {name!r}")
+                target = (dest / name).resolve()
+                if not target.is_relative_to(dest):
+                    raise RuntimeError(f"zip 路径越界: {name!r}")
+                total += int(info.file_size)
+                if total > 3 * 1024 * 1024 * 1024:
+                    raise RuntimeError("zip 解压后超过大小上限")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+    except zipfile.BadZipFile as e:
+        raise RuntimeError(f"zip 损坏: {e}") from e
+    return dest
 
 
 def _apply_staged_v18_update(base_dir: str) -> bool:
-    """应用 backend 暂存的 app/deps/assets；只由 launcher 在进程停止后调用。"""
+    """应用经最终验签的 app/deps/assets；只由 launcher 在进程停止后调用。"""
     state_path = os.path.join(base_dir, "state", "update.json")
     update_state = _read_json(state_path)
     if str(update_state.get("phase") or "") not in ("apply-requested", "staged"):
         return False
-    staging = Path(str(update_state.get("staged_dir") or ""))
-    if not staging.is_dir():
-        LOG.error("V18 更新暂存目录不存在: %s", staging)
-        update_state.update({"phase": "failed", "error": "staging missing"})
-        _write_json_atomic(state_path, update_state)
-        return False
-    if not _verify_staged_manifest(base_dir, update_state):
+    summary = _verify_staged_manifest_info(base_dir, update_state)
+    if not summary:
         update_state.update({"phase": "failed", "error": "manifest signature verification failed"})
         _write_json_atomic(state_path, update_state)
         return False
+    target = update_state.get("target") if isinstance(update_state.get("target"), dict) else {}
+    if str(target.get("mode") or "") != "app":
+        LOG.error("V18 app 应用失败：target.mode 不是 app（完整包应由安装器处理）")
+        update_state.update({"phase": "failed", "error": "target mode is not app"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    txn = str(update_state.get("txn") or "")
+    if not txn or any(ch in txn for ch in ("/", "\\", "..")):
+        LOG.error("V18 app 应用失败：txn 非法")
+        update_state.update({"phase": "failed", "error": "invalid txn"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    expected_staging = (Path(base_dir) / "cache" / "staging" / txn).resolve()
+    staging = Path(str(update_state.get("staged_dir") or "")).resolve()
+    if staging != expected_staging or not staging.is_dir():
+        LOG.error("V18 暂存目录不在当前事务路径: %s (expected %s)", staging, expected_staging)
+        update_state.update({"phase": "failed", "error": "staging dir invalid"})
+        _write_json_atomic(state_path, update_state)
+        return False
+
     install_path = os.path.join(base_dir, "state", "install.json")
     install_state = _read_json(install_path)
     backups = Path(base_dir) / "state" / "backups"
@@ -950,36 +1255,53 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
     if Path(install_path).is_file():
         shutil.copy2(install_path,
                      backups / ("install-" + datetime.now().strftime("%Y%m%d%H%M%S") + ".json"))
-    target = update_state.get("target") or {}
-    version = str(target.get("version") or "")
+    arts = summary.get("artifacts") if isinstance(summary.get("artifacts"), dict) else {}
+    version = str(summary.get("version") or "")
+    commit = str(summary.get("commit") or "")
+    channel = str(summary.get("channel") or "stable")
     previous = {
         "active": dict(install_state.get("active") or {}),
         "app": dict(install_state.get("app") or {}),
         "deps": dict(install_state.get("deps") or {}),
         "assets": dict(install_state.get("assets") or {}),
     }
+    swap_backups: list[tuple[Path, Path]] = []
     try:
         for kind in ("app", "deps", "assets"):
             artifact_id = str(target.get(f"{kind}_id") or "")
             if not artifact_id:
                 continue
-            source = staging / kind / "unpacked"
-            if not source.is_dir():
-                source = staging / kind
-            if not source.is_dir():
-                raise RuntimeError(f"缺少 {kind} 暂存目录")
+            meta = arts.get(kind)
+            if not isinstance(meta, dict) or str(meta.get("id") or "") != artifact_id:
+                raise RuntimeError(f"{kind} artifact 未通过 manifest 验签核对")
+            zip_path = staging / kind / f"{artifact_id}.zip"
+            if not zip_path.is_file():
+                raise RuntimeError(f"缺少 {kind} 暂存归档: {zip_path}")
+            if int(meta.get("size") or 0) and zip_path.stat().st_size != int(meta.get("size")):
+                raise RuntimeError(f"{kind} 暂存归档大小不匹配")
+            if _sha256_file(zip_path).lower() != str(meta.get("sha256") or "").lower():
+                raise RuntimeError(f"{kind} 暂存归档 SHA256 不匹配")
+            source = _safe_extract_zip_launcher(
+                zip_path, staging / kind / f"_verified_{artifact_id}")
             target_dir = Path(base_dir) / kind / "versions" / artifact_id
             target_dir.parent.mkdir(parents=True, exist_ok=True)
+            old_path = None
             if target_dir.exists():
-                shutil.rmtree(target_dir)
-            # 同一卷内优先 rename；失败则 copy
+                old_path = target_dir.with_name(
+                    target_dir.name + f".old-{datetime.now().strftime('%Y%m%d%H%M%S%f')}")
+                os.replace(str(target_dir), str(old_path))
+                swap_backups.append((target_dir, old_path))
             try:
-                os.replace(str(source), str(target_dir))
-            except OSError:
-                shutil.copytree(source, target_dir)
+                try:
+                    os.replace(str(source), str(target_dir))
+                except OSError:
+                    shutil.copytree(source, target_dir)
+            except Exception:
+                if old_path is not None and old_path.exists() and not target_dir.exists():
+                    os.replace(str(old_path), str(target_dir))
+                raise
             install_state.setdefault("active", {})[kind] = artifact_id
             if kind == "app":
-                # V18 数据库由开发者维护：app 更新同步覆盖 data/database.db
                 db_src = target_dir / "src" / "database.db"
                 if db_src.is_file():
                     data_dir = Path(base_dir) / "data"
@@ -988,8 +1310,8 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
                 install_state["app"] = {
                     "id": artifact_id,
                     "version": version,
-                    "commit": str(target.get("commit") or ""),
-                    "channel": str(target.get("channel") or "stable"),
+                    "commit": commit,
+                    "channel": channel,
                     "slot": artifact_id,
                 }
             elif kind in ("deps", "assets"):
@@ -1001,35 +1323,69 @@ def _apply_staged_v18_update(base_dir: str) -> bool:
         _write_json_atomic(install_path, install_state)
         update_state.update({"phase": "applied", "error": ""})
         _write_json_atomic(state_path, update_state)
+        for _target, old_path in swap_backups:
+            shutil.rmtree(old_path, ignore_errors=True)
         LOG.info("V18 更新已应用: version=%s", version)
         return True
     except Exception as e:
         LOG.exception("V18 更新应用失败: %s", e)
+        for target_dir, old_path in reversed(swap_backups):
+            try:
+                if old_path.exists():
+                    if target_dir.exists():
+                        shutil.rmtree(target_dir, ignore_errors=True)
+                    os.replace(str(old_path), str(target_dir))
+            except Exception:
+                LOG.error("恢复旧 slot 目录失败: %s", target_dir)
         update_state.update({"phase": "failed", "error": str(e)})
         _write_json_atomic(state_path, update_state)
         return False
 
 
 def _check_v18_update_request(base_dir: str) -> dict:
-    """返回需要 launcher 处理的更新/回滚请求。"""
+    """返回需要 launcher 处理的更新/回滚请求（按已验签 mode 分支，不看历史 installer）。"""
     update_state = _read_json(os.path.join(base_dir, "state", "update.json"))
     phase = str(update_state.get("phase") or "")
     if phase == "apply-requested":
-        installer = str(update_state.get("installer") or "")
-        if installer:
-            return {"mode": "full", "installer": installer, "source": "v18",
-                    "update_state": update_state}
+        info = _verify_staged_manifest_info(base_dir, update_state)
+        target = update_state.get("target") if isinstance(update_state.get("target"), dict) else {}
+        if info and str(target.get("mode") or "") == "installer":
+            installer = _validated_installer_path(base_dir, update_state, info)
+            if installer:
+                return {"mode": "full", "installer": installer, "source": "v18",
+                        "update_state": update_state}
+            LOG.error("V18 完整更新安装器路径/摘要校验失败，拒绝启动安装器")
         return {"mode": "v18-update", "source": "v18", "update_state": update_state}
     if phase == "rollback-requested":
         return {"mode": "v18-rollback", "source": "v18", "target": update_state.get("target") or {}}
     return {}
 
 
+def _semver_key(value: str) -> tuple:
+    text = str(value or "").strip().lstrip("vV")
+    parts = []
+    for part in text.replace("-", ".").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return (tuple(parts), text)
+
+
+def _read_slot_version(slot_dir: Path) -> str:
+    import re
+    try:
+        version_text = (slot_dir / "_version.py").read_text(encoding="utf-8")
+        match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', version_text)
+        return match.group(1).strip() if match else ""
+    except Exception:
+        return ""
+
+
 def _apply_v18_rollback(base_dir: str) -> bool:
-    """把 active.app 切到指定 app slot（回滚只需改指针）。"""
+    """把 active.app 切到指定 app slot（回滚只需改指针）；严格校验版本。"""
     state_path = os.path.join(base_dir, "state", "update.json")
     update_state = _read_json(state_path)
-    target_version = str((update_state.get("target") or {}).get("version") or "")
+    target = update_state.get("target") if isinstance(update_state.get("target"), dict) else {}
+    target_version = str(target.get("version") or "").strip()
     if not _verify_staged_manifest(base_dir, update_state, expect_version=False):
         update_state.update({"phase": "failed", "error": "manifest signature verification failed"})
         _write_json_atomic(state_path, update_state)
@@ -1038,26 +1394,38 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     install_state = _read_json(install_path)
     app_root = Path(base_dir) / "app" / "versions"
     candidates = [p.name for p in app_root.iterdir() if p.is_dir()] if app_root.is_dir() else []
+    candidates.sort(key=lambda name: _semver_key(name.removeprefix("app-")), reverse=True)
     slot = ""
-    for name in candidates:
-        if target_version and name == f"app-{target_version}":
-            slot = name
-            break
-    if not slot and candidates:
-        # 不限版本：优先选择不是当前 active 的最新 slot
+    if target_version:
+        want_slot = f"app-{target_version}"
+        if want_slot in candidates:
+            slot = want_slot
+    else:
         current = str((install_state.get("active") or {}).get("app") or "")
-        slot = next((name for name in sorted(candidates, reverse=True)
-                     if name != current), "")
+        slot = next((name for name in candidates if name != current), "")
     if not slot:
-        LOG.error("V18 回滚失败：没有可用的 app slot")
+        LOG.error("V18 回滚失败：没有可用的 app slot（请求版本=%r）", target_version)
+        update_state.update({"phase": "failed", "error": "rollback slot not found"})
+        _write_json_atomic(state_path, update_state)
         return False
-    # 回滚后 install.json 的 app.version 必须跟实际运行的新 slot 一致；
-    # 否则下一次检查更新会误判当前版本，UI/更新横幅也会显示错误版本。
+    actual_version = _read_slot_version(app_root / slot)
+    if not actual_version:
+        LOG.error("V18 回滚失败：无法读取 slot 实际版本: %s", slot)
+        update_state.update({"phase": "failed", "error": "slot version unreadable"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    if target_version and actual_version != target_version:
+        LOG.error("V18 回滚失败：请求版本=%s 与实际 slot 版本=%s 不一致",
+                  target_version, actual_version)
+        update_state.update({"phase": "failed", "error": "slot version mismatch"})
+        _write_json_atomic(state_path, update_state)
+        return False
+    # 回滚后 install.json 的 app.version 必须读自目标 slot 实际版本，不能凭请求参数猜测。
     import re
     app_state = install_state.setdefault("app", {})
     app_state["id"] = slot
     app_state["slot"] = slot
-    app_state["version"] = target_version or slot.removeprefix("app-")
+    app_state["version"] = actual_version
     try:
         build_info = (app_root / slot / "_build_info.py").read_text(encoding="utf-8")
         commit = re.search(r'__commit__\s*=\s*["\']([^"\']+)["\']', build_info)
@@ -1070,7 +1438,7 @@ def _apply_v18_rollback(base_dir: str) -> bool:
     update_state.update({"phase": "done", "error": "",
                          "message": f"已回滚到 {slot}"})
     _write_json_atomic(state_path, update_state)
-    LOG.info("V18 已回滚到 app slot=%s", slot)
+    LOG.info("V18 已回滚到 app slot=%s (version=%s)", slot, actual_version)
     return True
 
 
@@ -1291,10 +1659,11 @@ def _run_scheduled_wake(entry_id: str) -> int:
                      | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                      | getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
-            proc = subprocess.Popen(
+            proc = xp.popen_hidden(
                 cmd, cwd=base_dir, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                close_fds=True, creationflags=flags)
+                close_fds=True,
+                creationflags=flags & ~getattr(subprocess, "CREATE_NO_WINDOW", 0))
             LOG.info("已唤起正常 Xuan 实例（pid=%s，config=%s，entry=%s），"
                      "本进程退出；由新实例加载预约并触发", proc.pid, config_id, eid)
         except Exception as e:
@@ -1328,11 +1697,10 @@ def _start_qt_ui(base_dir: str, py_exe: str, internal: str, port: int,
     if tray:
         cmd.append("--tray")
     try:
-        # Qt UI 是 console 子进程；不隐藏会留下一个空白命令行窗口。
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, creationflags=flags,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+        # Qt UI 是 console 子进程；xp.popen_hidden 统一注入 CREATE_NO_WINDOW。
+        proc = xp.popen_hidden(cmd, cwd=cwd, env=env,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
     except Exception as e:
         LOG.error("启动 Qt UI 失败: %s", e)
         return None
@@ -1398,7 +1766,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         return _finish(1, "启动失败：无法启动后端进程")
 
     # 等待端口就绪（后端进程提前退出时立即失败，避免干等满超时）
-    if not wait_ready(used_port, timeout=BACKEND_TIMEOUT, proc=proc):
+    readiness = wait_ready(used_port, timeout=BACKEND_TIMEOUT, proc=proc)
+    if not readiness.get("responsive"):
         LOG.error("后端在 %s 秒内未能就绪 (端口 %d)，请查看 %s 获取详细错误",
                   BACKEND_TIMEOUT, used_port,
                   os.path.join(_day_log_dir(log_dir), "backend.log"))
@@ -1408,11 +1777,30 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         except subprocess.TimeoutExpired:
             proc.kill()
         log_file.close()
+        _remove_backend_record(base_dir, getattr(proc, "pid", None))
         _remove_pid_file(base_dir)
         return _finish(1, f"启动失败：后端在 {BACKEND_TIMEOUT} 秒内未就绪（端口 {used_port}）")
 
+    pending_health = bool(_load_install_state(base_dir).get("pending_health"))
+    if not _update_health_gate_ok(readiness, pending_health):
+        LOG.error(
+            "更新后健康检查未通过（status=%s, db_ok=%s, failed_modules=%s）："
+            "本次不标记健康、不立即回滚；下次启动将自动切回上一版本",
+            readiness.get("status"), readiness.get("db_ok"),
+            readiness.get("failed_modules"))
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_file.close()
+        _remove_backend_record(base_dir, getattr(proc, "pid", None))
+        _remove_pid_file(base_dir)
+        return _finish(
+            1, "启动失败：更新后健康检查未通过（degraded）；下次启动将自动回滚")
+
     LOG.info("后端已就绪 http://127.0.0.1:%d", used_port)
-    _mark_v18_healthy(base_dir)
+    _mark_v18_healthy(base_dir, healthy=bool(readiness.get("healthy")))
     # 配置加载成功后才清理旧程序文件；未初始化 V18 app slot 时不清理
     install_state = _load_install_state(base_dir)
     _run_legacy_cleanup_after_ready(base_dir, install_state)
@@ -1424,6 +1812,7 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         except subprocess.TimeoutExpired:
             proc.kill()
         log_file.close()
+        _remove_backend_record(base_dir, getattr(proc, "pid", None))
         _remove_pid_file(base_dir)
         # 自检也可能触发 adb server 启动（如 /serial-list），退出前统一清理
         stop_adb_server()
@@ -1443,6 +1832,7 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         except subprocess.TimeoutExpired:
             proc.kill()
         log_file.close()
+        _remove_backend_record(base_dir, getattr(proc, "pid", None))
         _remove_pid_file(base_dir)
         return _finish(1, "启动失败：Qt UI 子进程未能启动")
 
@@ -1454,7 +1844,8 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
     LOG.info("Qt UI 已退出 (exit=%s)", exit_code)
 
     # 窗口关闭后清理后端：优先走 /api/admin/shutdown，让 lifespan 释放设备/DB/adb
-    _graceful_stop_backend(proc, used_port, shutdown_token, log_file)
+    _graceful_stop_backend(proc, used_port, shutdown_token, log_file,
+                           base_dir=base_dir)
     _remove_pid_file(base_dir)
 
     # 程序退出时清理 adb server（issue #4：避免退出后残留 adb 进程）
@@ -1466,14 +1857,21 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
         _remove_restart_request(base_dir)
         if mode == "hot":
             LOG.info("热更新完成，自动重启程序 ...")
-            subprocess.Popen(_relaunch_cmd(base_dir))
+            xp.popen_hidden(_relaunch_cmd(base_dir))
         elif mode == "full":
-            installer = pending_restart.get("installer")
+            installer = str(pending_restart.get("installer") or "")
             if pending_restart.get("source") == "v18":
-                if not _verify_staged_manifest(
-                        base_dir, pending_restart.get("update_state") or {}):
-                    LOG.error("V18 安装包 manifest 验签失败，拒绝启动安装器")
-                    installer = ""
+                ustate = dict(pending_restart.get("update_state") or {})
+                info = _verify_staged_manifest_info(base_dir, ustate)
+                installer = _validated_installer_path(base_dir, ustate, info) if info else ""
+                if not installer:
+                    LOG.error("V18 安装包最终校验失败，拒绝启动安装器")
+                    failed_state = dict(ustate)
+                    failed_state.update({"phase": "failed",
+                                         "error": "installer final verification failed"})
+                    _write_json_atomic(
+                        os.path.join(base_dir, "state", "update.json"), failed_state)
+                    return _finish(1, "大更新校验失败，拒绝启动安装器")
             if installer and os.path.exists(installer):
                 if pending_restart.get("source") == "v18":
                     ustate = dict(pending_restart.get("update_state") or {})
@@ -1484,16 +1882,16 @@ def _run(show_window: bool, autoclose: int = 0, force_restart: bool = False) -> 
                 LOG.info("大更新：启动安装器静默安装并重启：%s", installer)
                 # Inno Setup 静默参数（替代 NSIS /S）：/VERYSILENT 无界面、/SUPPRESSMSGBOXES
                 # 抑制对话框、/NORESTART 不重启；/AUTOSTART 为自定义参数，安装完成后自动启动 Xuan
-                subprocess.Popen([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART"])
+                xp.popen_hidden([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/AUTOSTART"])
             else:
                 LOG.error("大更新安装包缺失，跳过自动重启（%s）", installer)
         elif mode == "v18-update":
             ok = _apply_staged_v18_update(base_dir)
             LOG.info("V18 更新应用%s，自动重启程序", "成功" if ok else "失败")
-            subprocess.Popen(_relaunch_cmd(base_dir))
+            xp.popen_hidden(_relaunch_cmd(base_dir))
         elif mode == "v18-rollback":
             _apply_v18_rollback(base_dir)
-            subprocess.Popen(_relaunch_cmd(base_dir))
+            xp.popen_hidden(_relaunch_cmd(base_dir))
     LOG.info("已退出")
     if mode == "hot":
         return _finish(0, "热更新完成，自动重启程序")

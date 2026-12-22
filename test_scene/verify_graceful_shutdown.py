@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,13 +45,16 @@ class BackendTokenInjectionTest(unittest.TestCase):
     def test_start_backend_injects_shutdown_token_env(self):
         import launcher
 
-        with patch.object(launcher, "find_available_port", return_value=4199), \
-                patch.object(launcher.subprocess, "Popen") as popen, \
-                patch("builtins.open", return_value=io.StringIO()):
-            launcher.start_backend("base", "python", "", "log", shutdown_token="tok-123")
-        env = popen.call_args.kwargs["env"]
-        self.assertEqual(env.get("XUAN_SHUTDOWN_TOKEN"), "tok-123",
-                         "token 没注入后端子进程，/api/admin/shutdown 必 403")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            with patch.object(launcher, "find_available_port", return_value=4199), \
+                    patch.object(launcher.subprocess, "Popen") as popen, \
+                    patch("builtins.open", return_value=io.StringIO()):
+                launcher.start_backend(str(base), "python", "", str(base / "log"),
+                                       shutdown_token="tok-123")
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env.get("XUAN_SHUTDOWN_TOKEN"), "tok-123",
+                             "token 没注入后端子进程，/api/admin/shutdown 必 403")
 
 
 class LauncherGracefulStopTest(unittest.TestCase):

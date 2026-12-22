@@ -24,7 +24,7 @@ import logging
 import os
 import ssl
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -96,6 +96,18 @@ def _do_get(url: str, *, verify: Any, timeout: Any, stream: bool,
     return requests.get(url, verify=verify, timeout=timeout, stream=stream, **kwargs)
 
 
+_REDIRECT_STATUS = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 5
+
+
+def _validate_https_url(url: str) -> None:
+    parsed = urlparse(str(url))
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"仅允许 HTTPS URL: {url!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("更新下载 URL 不允许包含凭据")
+
+
 def _candidate_verifications() -> list[tuple[str, Any, bool]]:
     """返回 [(标签, verify 参数, 是否允许因证书错误继续下一项)]。
 
@@ -126,41 +138,74 @@ def get(url: str, *, timeout: Any = 60.0, stream: bool = False,
     - 全部信任源都失败时抛 ``TLSVerificationError``，包含主机名、脱敏诊断与原始错误。
     """
     log = logger_ or logger
-    parsed = urlparse(str(url))
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ValueError(f"仅允许 HTTPS URL: {url!r}")
-    host = parsed.hostname or parsed.netloc
+    _validate_https_url(str(url))
+    current_url = str(url)
+    host = urlparse(current_url).hostname or urlparse(current_url).netloc
     attempts: list[str] = []
     last_cert_error: Optional[BaseException] = None
     candidates = _candidate_verifications()
-    for idx, (label, verify_mode, can_fallback) in enumerate(candidates):
-        try:
-            return _do_get(str(url), verify=verify_mode, timeout=timeout,
-                           stream=stream, **kwargs)
-        except Exception as exc:
-            cert_error = _is_certificate_verify_error(exc)
-            # 自定义 CA 路径异常（如文件不可读）也允许回退到默认 CA
-            custom_path_error = (
-                label.startswith("自定义 CA")
-                and isinstance(exc, (OSError, requests.exceptions.RequestException))
-                and not cert_error)
-            if not cert_error and not custom_path_error:
-                raise
-            attempts.append(f"{label}: {type(exc).__name__}: {exc}")
-            if cert_error:
-                last_cert_error = exc
-            has_next = idx < len(candidates) - 1
-            if not has_next or not can_fallback:
+    response = None
+    for hop in range(MAX_REDIRECTS + 1):
+        _validate_https_url(current_url)
+        host = urlparse(current_url).hostname or urlparse(current_url).netloc
+        response = None
+        for idx, (label, verify_mode, can_fallback) in enumerate(candidates):
+            try:
+                response = _do_get(
+                    current_url, verify=verify_mode, timeout=timeout,
+                    stream=stream, allow_redirects=False, **kwargs)
                 break
-            if cert_error:
-                log.warning(
-                    "HTTPS %s 证书校验失败（%s），改用%s重试（仍开启证书校验）",
-                    host, label, candidates[idx + 1][0])
-            else:
-                log.warning(
-                    "HTTPS %s 自定义 CA 不可用（%s），改用%s重试",
-                    host, exc, candidates[idx + 1][0])
+            except Exception as exc:
+                cert_error = _is_certificate_verify_error(exc)
+                # 自定义 CA 路径异常（如文件不可读）也允许回退到默认 CA
+                custom_path_error = (
+                    label.startswith("自定义 CA")
+                    and isinstance(exc, (OSError, requests.exceptions.RequestException))
+                    and not cert_error)
+                if not cert_error and not custom_path_error:
+                    raise
+                attempts.append(f"{label}: {type(exc).__name__}: {exc}")
+                if cert_error:
+                    last_cert_error = exc
+                has_next = idx < len(candidates) - 1
+                if not has_next or not can_fallback:
+                    break
+                if cert_error:
+                    log.warning(
+                        "HTTPS %s 证书校验失败（%s），改用%s重试（仍开启证书校验）",
+                        host, label, candidates[idx + 1][0])
+                else:
+                    log.warning(
+                        "HTTPS %s 自定义 CA 不可用（%s），改用%s重试",
+                        host, exc, candidates[idx + 1][0])
+                continue
+        if response is None:
+            break
+        status = getattr(response, "status_code", 0)
+        if status in _REDIRECT_STATUS:
+            headers = getattr(response, "headers", None) or {}
+            location = str(headers.get("Location") or headers.get("location") or "").strip()
+            if not location:
+                raise ValueError(f"HTTPS 重定向缺少 Location: {status}")
+            next_url = urljoin(current_url, location)
+            _validate_https_url(next_url)
+            close = getattr(response, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            if hop >= MAX_REDIRECTS:
+                raise ValueError(f"HTTPS 重定向次数超过上限（{MAX_REDIRECTS}）")
+            current_url = next_url
             continue
+        final_url = str(getattr(response, "url", "") or "")
+        if final_url:
+            _validate_https_url(final_url)
+        return response
+    if response is not None:
+        # 极端情况：response 非重定向但循环异常退出不应发生；按正常响应返回。
+        return response
     detail = "；".join(attempts[-3:])
     diag = tls_diagnostics()
     message = (

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,39 @@ class ManifestError(ValueError):
 def canonical_json(payload: dict) -> bytes:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")
+
+
+def envelope_digest(envelope: dict) -> str:
+    """已接收 envelope 的稳定摘要；用于把验签输入与 update.json 绑定。"""
+    return hashlib.sha256(canonical_json(envelope)).hexdigest()
+
+
+def verified_summary(data: dict) -> dict:
+    """返回验签通过后 launcher 需要的规范化摘要（不含 URL 等无关字段）。"""
+    artifacts = {}
+    for kind, item in (data.get("artifacts") or {}).items():
+        artifacts[str(kind)] = {
+            "id": str(item.get("id") or ""),
+            "sha256": str(item.get("sha256") or ""),
+            "size": int(item.get("size") or 0),
+        }
+    installer = data.get("installer")
+    clean_inst = None
+    if isinstance(installer, dict):
+        clean_inst = {
+            "sha256": str(installer.get("sha256") or ""),
+            "version": str(installer.get("version") or ""),
+        }
+        if installer.get("size") is not None:
+            clean_inst["size"] = int(installer.get("size") or 0)
+    release = data.get("release") or {}
+    return {
+        "version": str(release.get("version") or ""),
+        "channel": str(data.get("channel") or ""),
+        "commit": str(release.get("commit") or ""),
+        "artifacts": artifacts,
+        "installer": clean_inst,
+    }
 
 
 def _b64decode(value: str) -> bytes:
@@ -220,6 +254,17 @@ def _version_tuple(value: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def version_sort_key(value: str) -> tuple:
+    """版本号语义排序键（数字分段 + 稳定字符串兜底；不按字典序）。"""
+    text = str(value or "").strip().lstrip("vV")
+    parts = []
+    for part in text.replace("-", ".").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    # 数字段逐位比较，避免 ("0","18","10") 与 ("0","18","9") 字典序错乱
+    return (tuple(parts), text)
+
+
 def build_update_plan(install_state: dict, manifest: dict) -> dict:
     """根据当前安装状态生成更新计划；不做 schema 之外的状态猜测。"""
     release = manifest.get("release") or {}
@@ -294,6 +339,7 @@ def public_keys_from_env() -> dict[str, str]:
 
 __all__ = [
     "ManifestError", "SCHEMA_VERSION", "canonical_json", "verify_ed25519",
+    "envelope_digest", "verified_summary", "version_sort_key",
     "validate_payload", "load_envelope", "load_manifest_from_text",
     "build_update_plan", "artifact_is_current", "public_keys_from_env",
     "_version_tuple",

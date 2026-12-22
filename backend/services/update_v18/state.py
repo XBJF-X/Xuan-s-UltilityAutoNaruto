@@ -104,25 +104,53 @@ def new_txn_id() -> str:
     return uuid.uuid4().hex[:16]
 
 
-def reset_update_state() -> dict:
-    state = {
+def _blank_state(*, txn: str = "", phase: str = "idle") -> dict:
+    return {
         "schema": 1,
-        "txn": "",
-        "phase": "idle",
+        "txn": str(txn or ""),
+        "phase": str(phase or "idle"),
+        "mode": "",
         "target": {},
         "staged_dir": "",
         "installer": None,
+        "manifest_envelope": {},
         "manifest_sha256": "",
+        "manifest_url": "",
+        "percent": 0,
+        "downloaded": 0,
+        "total": 0,
+        "message": "",
         "error": "",
         "created_at": now_iso(),
         "updated_at": now_iso(),
     }
+
+
+def reset_update_state() -> dict:
+    state = _blank_state()
+    save_update_state(state)
+    return state
+
+
+def begin_update_transaction(mode: str, phase: str = "checking",
+                             *, txn: str = "", **fields: Any) -> dict:
+    """开启全新更新事务：显式写入完整字段，禁止继承上一事务的任何残留。
+
+    特别是 ``installer``/``target``/``staged_dir``/``manifest_*`` 必须由本次
+    事务重新提供；app-only 暂存不会带上旧完整包的 installer，launcher 也不会
+    因历史字段把 app 更新误判成完整安装包。
+    """
+    state = _blank_state(txn=txn or new_txn_id(), phase=phase)
+    state["mode"] = str(mode or "").strip()
+    state.update(fields)
     save_update_state(state)
     return state
 
 
 def update_phase(phase: str, **fields: Any) -> dict:
     state = load_update_state() or reset_update_state()
+    if not state:
+        state = reset_update_state()
     state["phase"] = str(phase or "idle")
     state.update(fields)
     save_update_state(state)
@@ -133,5 +161,6 @@ __all__ = [
     "now_iso", "install_state_path", "update_state_path",
     "migration_state_path", "load_install_state", "save_install_state",
     "ensure_install_state", "load_update_state", "save_update_state",
-    "new_txn_id", "reset_update_state", "update_phase",
+    "new_txn_id", "reset_update_state", "begin_update_transaction",
+    "update_phase",
 ]

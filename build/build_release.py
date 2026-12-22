@@ -730,6 +730,7 @@ def step_assemble():
         if src.exists():
             shutil.copy2(src, src_dir / name)
     shutil.copy2(ROOT / "_version.py", app_dir / "_version.py")
+    shutil.copy2(ROOT / "xuan_process.py", app_dir / "xuan_process.py")
     (app_dir / "_build_info.py").write_text(
         "# 由 build_release.py 自动生成，请勿手动修改\n"
         f'__build_time__ = "{build_time}"\n'
