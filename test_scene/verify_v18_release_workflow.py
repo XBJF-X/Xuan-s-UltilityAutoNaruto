@@ -84,9 +84,9 @@ class ReleaseWorkflowStagingTest(unittest.TestCase):
                       str(steps[install_idx].get("run", "")))
 
     def test_min_launcher_has_stable_fallback_for_tag_pushes(self):
-        """tag push 没有 inputs：0.18.5 起 launcher 变更，必须默认到 0.18.5 走完整包。"""
+        """tag push 没有 inputs：本轮 launcher 安全/验签变更，默认必须等于发布版本。"""
         self.assertEqual((self.data.get("env") or {}).get("V18_MIN_LAUNCHER"),
-                         "0.18.5")
+                         "0.18.10")
         self.assertIn("--scheduled-wake", self.text)
         self.assertIn("inputs.min_launcher || env.V18_MIN_LAUNCHER", self.text)
 
