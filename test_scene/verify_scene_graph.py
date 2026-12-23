@@ -449,6 +449,28 @@ class SceneGraphCanvasTest(unittest.TestCase):
         canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
         self.assertIsNone(canvas._dragging)
 
+    def test_focus_mode_highlight_disabled_for_select_hover_and_path(self):
+        canvas = self._edges_for_focus()
+        edge_ab, edge_bc = canvas.edges()
+        normal_ab, normal_bc = canvas.edge_style(edge_ab), canvas.edge_style(edge_bc)
+        canvas.set_data(canvas.nodes(), canvas.edges(),
+                        center_id="a", highlight=False)
+        canvas.set_selected("a")
+        canvas._hovered = "b"
+        self.assertEqual(canvas.focus_id(), "")
+        self.assertEqual(canvas.edge_style(edge_ab), normal_ab)
+        self.assertEqual(canvas.edge_style(edge_bc), normal_bc)
+        canvas.set_path_highlight(["a", "b"], [("a", "b")])
+        self.assertEqual(canvas._path_nodes, set(),
+                         "焦点导航不启用最短路径/关联高亮")
+        self.assertEqual(canvas._path_edges, set())
+        self.assertEqual(canvas.edge_style(edge_ab), normal_ab)
+        # 全局总览仍保留原有高亮
+        canvas.set_data(canvas.nodes(), canvas.edges())
+        canvas.set_selected("a")
+        self.assertEqual(canvas.focus_id(), "a")
+        self.assertNotEqual(canvas.edge_style(edge_ab), normal_ab)
+
     def test_focus_only_changes_edge_color_not_width(self):
         """悬停/选中：关联边只变色，不加粗；非关联边线宽同样不变。"""
         from ui.widgets.scene_graph_canvas import (
@@ -1504,6 +1526,8 @@ class SceneGraphViewModesPageTest(unittest.TestCase):
         self.assertEqual(page._focus_id, "m")
         self.assertEqual(set(page.canvas.nodes()), {
             "m", "d_home", "w", "r", "set", "t", "d_duel"})
+        self.assertFalse(page.canvas._highlight_enabled,
+                         "焦点导航不启用任何高亮")
         self.assertFalse([sid for sid in page.canvas.nodes()
                           if sid.startswith("group:")])
         texts = [item["text"] for item in page.canvas._annotations]
@@ -1589,15 +1613,16 @@ class SceneGraphViewModesPageTest(unittest.TestCase):
         self.assertEqual(page.detail_name.text(), "未选中节点",
                          "全局视图取消选中后明细应清空")
 
-    def test_shortest_path_direct_stays_focus_and_global_for_deep(self):
+    def test_shortest_path_always_highlights_in_global_overview(self):
         from ui.widgets.scene_graph_canvas import EDGE_COLORS
 
         page, _ = self._loaded()
         page.locate_edit.setText("忍界指引")
         page.path_btn.click()
         self.app.processEvents()
-        self.assertEqual(page._view_mode, "focus")
-        self.assertEqual(page.view_box.currentData(), "focus")
+        self.assertEqual(page._view_mode, "global",
+                         "焦点导航不做高亮，最短路径自动切全局总览显示")
+        self.assertEqual(page.view_box.currentData(), "global")
         self.assertEqual(page._path_node_ids, ["m", "r"])
         self.assertEqual(page._path_edge_keys, {("m", "r")})
         self.assertIn("最短路径（1 跳）", page.hint.text())
@@ -1641,7 +1666,8 @@ class SceneGraphViewModesPageTest(unittest.TestCase):
         page.locate_edit.setText("主场景")
         page._on_path_requested()
         self.assertEqual(page._path_node_ids, ["m"])
-        self.assertEqual(page._view_mode, "focus")
+        self.assertEqual(page._view_mode, "global")
+        self.assertTrue(page.canvas._highlight_enabled)
         self.assertIn("已在目标场景", page.hint.text())
         self.assertEqual(page.canvas._path_nodes, {"m"})
         page._on_clear_path()
@@ -1660,7 +1686,7 @@ class SceneGraphViewModesPageTest(unittest.TestCase):
         self.assertEqual(page._filter_text, "")
         self.assertEqual(page.search_edit.text(), "")
         self.assertEqual(page._path_node_ids, ["m", "w"])
-        self.assertEqual(page._view_mode, "focus")
+        self.assertEqual(page._view_mode, "global")
         self.assertIn("最短路径（1 跳）", page.hint.text())
 
     def test_focus_filter_is_reversible(self):

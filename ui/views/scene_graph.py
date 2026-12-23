@@ -45,7 +45,7 @@ ROUTE_TRANSITIONS = "/api/resource/transitions"
 
 HINT_TEXT = ("焦点导航：中心左侧=可进入、右侧=可前往、上侧=双向互达；"
              "单击邻居重定中心 · 双击进编辑器 · 右键菜单 · 可切换「全局总览」；"
-             "搜索框定位、最短路高亮")
+             "搜索框定位；焦点导航不做高亮，最短路高亮在全局总览显示")
 
 VIEW_MODES = (("焦点导航", "focus"), ("全局总览", "global"))
 
@@ -216,7 +216,9 @@ class SceneGraphPage(QWidget):
         self.locate_btn.clicked.connect(self._on_locate_requested)
         nav.addWidget(self.locate_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.path_btn = compact_button("最短路")
-        self.path_btn.setToolTip("从当前焦点（全局视图为选中节点，否则主场景）到定位框场景的最短有向路径")
+        self.path_btn.setToolTip(
+            "从当前焦点（全局视图为选中节点，否则主场景）到定位框场景的最短有向路径；"
+            "高亮在全局总览显示")
         self.path_btn.clicked.connect(self._on_path_requested)
         nav.addWidget(self.path_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.clear_path_btn = compact_button("清除高亮")
@@ -680,7 +682,8 @@ class SceneGraphPage(QWidget):
             self.canvas.set_data(view["nodes"], view["edges"],
                                  center_id=self._focus_id,
                                  annotations=view["annotations"],
-                                 fit_zoom_factor=1.0, fit_anchor="content")
+                                 fit_zoom_factor=1.0, fit_anchor="content",
+                                 highlight=False)
         else:
             self._focus_view = None
             self._ensure_layout(force=force_layout)
@@ -864,23 +867,14 @@ class SceneGraphPage(QWidget):
             self._reset_filters()
         self._path_node_ids = list(path)
         self._path_edge_keys = {(path[i], path[i + 1]) for i in range(len(path) - 1)}
-        stay_focus = (
-            self._view_mode == "focus" and source == self._focus_id and len(path) <= 2)
-        if not stay_focus and self._view_mode != "global":
+        # 焦点导航不做任何高亮：路径结果统一在全局总览高亮显示。
+        if self._view_mode != "global":
             self._view_mode = "global"
             self._selected_id = ""
             self._detail_scene_id = target
         self._selected_id = ""
         self._render_current_view(force_layout=False)
-        if stay_focus and len(path) == 2 and (
-                target not in self.canvas.nodes()
-                or (path[0], path[1]) not in self.canvas._path_edges):
-            stay_focus = False
-            self._view_mode = "global"
-            self._selected_id = ""
-            self._detail_scene_id = target
-            self._render_current_view(force_layout=False)
-        if not stay_focus and len(path) > 1:
+        if len(path) > 1:
             # 完整适配路径包围盒（必要时缩小到 0.55，名称仍绘制）；不只居中中段节点
             self.canvas.fit_nodes(path, padding=60.0, min_scale=0.55,
                                   max_scale=min(self.canvas.view_scale, 1.2))

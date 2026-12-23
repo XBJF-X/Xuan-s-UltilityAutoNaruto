@@ -84,6 +84,8 @@ class SceneGraphCanvas(QWidget):
         self._dragging_offset = QPointF()
         self._panning = False
         self._pan_last = QPointF()
+        #: 是否启用选中/悬停关联高亮与最短路径高亮（焦点导航关闭）。
+        self._highlight_enabled = True
         self.view_scale = 1.0
         self.view_tx = 0.0
         self.view_ty = 0.0
@@ -119,7 +121,8 @@ class SceneGraphCanvas(QWidget):
                  center_id: str = "", boxes: list[dict] | None = None,
                  annotations: list[dict] | None = None,
                  fit_zoom_factor: float | None = None,
-                 fit_anchor: str = "center") -> None:
+                 fit_anchor: str = "center",
+                 highlight: bool = True) -> None:
         """替换画布数据；``center_id`` 指定初始居中节点（焦点导航图用）。"""
         self._nodes = nodes
         self._order = list(nodes.keys())
@@ -132,6 +135,7 @@ class SceneGraphCanvas(QWidget):
         self._fit_zoom_factor = (INITIAL_ZOOM_FACTOR if fit_zoom_factor is None
                                  else float(fit_zoom_factor))
         self._fit_anchor = "content" if fit_anchor == "content" else "center"
+        self._highlight_enabled = bool(highlight)
         self._selected = ""
         self._hovered = ""
         self._dragging = None
@@ -163,6 +167,8 @@ class SceneGraphCanvas(QWidget):
 
     def focus_id(self) -> str:
         """当前聚焦节点：选中优先，其次悬停（用于连线淡显/局部高亮）。"""
+        if not self._highlight_enabled:
+            return ""
         return self._selected or self._hovered
 
     def edge_alpha(self, edge: dict, focus: str | None = None) -> int:
@@ -253,6 +259,8 @@ class SceneGraphCanvas(QWidget):
 
     def set_path_highlight(self, node_ids=(), edge_keys=()) -> None:
         """最短路径高亮：路径节点/边用橙色且加亮，其余边压暗；传空清除。"""
+        if not self._highlight_enabled:
+            node_ids, edge_keys = (), ()
         self._path_nodes = {str(item) for item in node_ids}
         self._path_edges = {
             (str(item[0]), str(item[1])) for item in edge_keys if item
@@ -473,12 +481,12 @@ class SceneGraphCanvas(QWidget):
         on_path = scene_id in self._path_nodes
         focus = self.focus_id()
         linked = bool(focus) and scene_id in self._adjacency.get(focus, set())
-        highlighted = is_selected or linked
-        if on_path:
+        highlighted = self._highlight_enabled and (is_selected or linked)
+        if on_path and self._highlight_enabled:
             fill = QColor(NODE_COLORS["path"])
         elif highlighted:
             fill = QColor(NODE_COLORS["highlight"])
-        elif is_hovered:
+        elif is_hovered and self._highlight_enabled:
             fill = QColor(NODE_COLORS["drag"])
         elif self._dragging == scene_id:
             fill = QColor(NODE_COLORS["drag"])
@@ -487,10 +495,11 @@ class SceneGraphCanvas(QWidget):
         else:
             fill = QColor(NODE_COLORS["normal"])
         painter.setBrush(fill)
-        painter.setPen(QPen(QColor(COLORS["danger"] if is_selected else COLORS["node_border"]),
-                            2.5 if is_selected else 1.2))
+        selected_visible = bool(self._highlight_enabled and is_selected)
+        painter.setPen(QPen(QColor(COLORS["danger"] if selected_visible else COLORS["node_border"]),
+                            2.5 if selected_visible else 1.2))
         painter.drawRoundedRect(rect, NODE_RADIUS, NODE_RADIUS)
-        if highlighted or on_path:
+        if highlighted or (on_path and self._highlight_enabled):
             text_color = NODE_COLORS["selected_text"]
         elif not node.get("hasBaseImage"):
             text_color = NODE_COLORS["no_base_text"]
@@ -661,13 +670,15 @@ class SceneGraphCanvas(QWidget):
         hovered = scene_id or ""
         if hovered != self._hovered:
             self._hovered = hovered
-            self.update()               # 悬停切换时重绘：只点亮该节点的连线
+            if self._highlight_enabled:
+                self.update()           # 悬停切换时重绘：只点亮该节点的连线
 
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         if self._hovered:
             self._hovered = ""
-            self.update()
+            if self._highlight_enabled:
+                self.update()
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 接口
