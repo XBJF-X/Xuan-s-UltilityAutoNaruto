@@ -347,6 +347,37 @@ class SceneEditorLoadTest(unittest.TestCase):
         self.assertEqual(puts[0][1], "/api/resource/elements/el-2")
         self.assertEqual(puts[0][2]["name"], "改名元素")
 
+    def test_save_button_click_puts_edited_properties(self):
+        """真实按钮 clicked(bool) 不能被当成元素快照：修改后点保存必须发 PUT。"""
+        page, http = self._loaded()
+        page.tree.setCurrentItem(page.tree.topLevelItem(0).child(1))
+        page.el_name_edit.setText("按钮保存元素")
+        page.el_threshold_spin.setValue(0.91)
+        page.el_match_box.setCurrentIndex(page.el_match_box.findData(1))
+        page.save_element_btn.click()
+        puts = _writes(http, "PUT")
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][1], "/api/resource/elements/el-2")
+        payload = puts[0][2]
+        self.assertEqual(payload["name"], "按钮保存元素")
+        self.assertAlmostEqual(payload["threshold"], 0.91, places=3)
+        self.assertEqual(payload["match_type"], 1)
+        self.assertIn("正在保存", page.hint.text())
+        # 后端保存回执 → 重新加载元素列表 → 表单/Tree 显示新值
+        http.emit_json("/api/resource/elements/el-2", {"ok": True})
+        self.assertTrue(any(call[0] == "GET"
+                            and call[1].endswith("/scenes/scene-a/elements")
+                            for call in http.calls))
+        updated = [dict(item) for item in ELEMENTS]
+        updated[1].update({"name": "按钮保存元素", "threshold": 0.91,
+                           "match_type": 1})
+        http.emit_json("/api/resource/scenes/scene-a/elements",
+                       {"scene_id": "scene-a", "elements": updated})
+        self.assertEqual(page.el_name_edit.text(), "按钮保存元素")
+        self.assertAlmostEqual(float(page.el_threshold_spin.value()), 0.91, places=3)
+        self.assertEqual(int(page.el_match_box.currentData()), 1)
+        self.assertEqual(page.tree.topLevelItem(0).child(1).text(0), "按钮保存元素")
+
     def test_save_element_rejects_empty_name(self):
         page, http = self._loaded()
         page.tree.setCurrentItem(page.tree.topLevelItem(0).child(0))

@@ -67,7 +67,7 @@ class SceneGraphCanvas(QWidget):
     """力导向场景图画布。"""
 
     node_selected = Signal(str)             # "" 表示取消选中
-    node_clicked = Signal(str)              # 左键点击且未拖拽（用于重定焦点/展开分组）
+    node_clicked = Signal(str)              # 左键点击且未拖拽（用于焦点视图重定中心）
     open_editor_requested = Signal(str)     # 双击节点
     context_menu_requested = Signal(str, QPoint)  # 右键节点（全局坐标）
 
@@ -101,7 +101,7 @@ class SceneGraphCanvas(QWidget):
         self._annotation_font = QFont()
         self._annotation_font.setPixelSize(12)
         self._label_cache: dict[tuple[str, int], str] = {}
-        #: 焦点/分组视图：初始居中节点、分类底框、分区标注、最短路径高亮
+        #: 焦点视图：初始居中节点、分区标注、最短路径高亮
         self._center_id = ""
         self._boxes: list[dict] = []
         self._annotations: list[dict] = []
@@ -381,7 +381,7 @@ class SceneGraphCanvas(QWidget):
             painter.translate(self.view_tx, self.view_ty)
             painter.scale(self.view_scale, self.view_scale)
             focus = self.focus_id()
-            # 分类底框在最底层（分组总览展开后的业务组范围）
+            # 可选底框（语义分区范围）绘制在最底层
             for box in self._boxes:
                 self._draw_box(painter, box)
             # 先画暗边，再画焦点关联边（保证高亮线在最上层）
@@ -553,7 +553,7 @@ class SceneGraphCanvas(QWidget):
                               half_w=self.node_display_width(target) / 2)
         if start is None or end is None:
             return
-        # 互为反向的聚合边（分组总览）沿法线错开，避免两条线/标签重叠
+        # 带 offset 的互反向边沿法线错开，避免两条线/标签重叠
         offset = float(edge.get("offset") or 0.0)
         if offset:
             dx = end[0] - start[0]

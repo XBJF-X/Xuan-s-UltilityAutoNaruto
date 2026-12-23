@@ -372,7 +372,8 @@ class SceneEditorPage(QWidget):
         self.delete_element_btn.clicked.connect(self._on_delete_element)
         footer.addWidget(self.delete_element_btn)
         self.save_element_btn = compact_button("保存修改", "CheckCircleOutlined", accent=True)
-        self.save_element_btn.clicked.connect(self._on_save_element)
+        # clicked(bool) 会传选中态；显式丢弃，避免被当成元素快照（保存无反应）。
+        self.save_element_btn.clicked.connect(lambda _checked=False: self._on_save_element())
         footer.addWidget(self.save_element_btn)
         footer.addStretch(1)
         layout.addLayout(footer)
@@ -958,6 +959,8 @@ class SceneEditorPage(QWidget):
     def _on_save_element(self, element_snapshot: dict | None = None) -> None:
         if not self._require_http():
             return
+        if isinstance(element_snapshot, bool):
+            element_snapshot = None
         snapshot = dict(element_snapshot) if element_snapshot is not None else (
             dict(self._element) if self._element else None)
         if not snapshot:

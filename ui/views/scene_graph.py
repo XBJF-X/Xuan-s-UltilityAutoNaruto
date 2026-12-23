@@ -30,8 +30,7 @@ from ui.widgets.controls import NoWheelComboBox, make_dense
 from ui.widgets.force_layout import node_height, node_width, run_force_layout
 from ui.widgets.scene_graph_canvas import SceneGraphCanvas
 from ui.widgets.scene_graph_views import (
-    CLUSTER_GROUP_PREFIX, FOCUS_GROUP_PREFIX, build_cluster_view,
-    build_focus_view, find_scene_id, neighbor_stats, scene_category, shortest_path,
+    build_focus_view, find_scene_id, neighbor_stats, shortest_path,
 )
 from ui.views.demo_data import demo_resource_edges, demo_resource_payload
 
@@ -44,10 +43,11 @@ ROUTE_FULL = "/api/resource/full"
 ROUTE_EDGES = "/api/resource/edges"
 ROUTE_TRANSITIONS = "/api/resource/transitions"
 
-HINT_TEXT = ("焦点导航：单击邻居重定中心 · 点击分组节点展开/汇总 · 双击进编辑器 · 右键菜单 · "
-             "可切换「分组总览 / 全局总览」；搜索框定位、最短路高亮")
+HINT_TEXT = ("焦点导航：中心左侧=可进入、右侧=可前往、上侧=双向互达；"
+             "单击邻居重定中心 · 双击进编辑器 · 右键菜单 · 可切换「全局总览」；"
+             "搜索框定位、最短路高亮")
 
-VIEW_MODES = (("焦点导航", "focus"), ("分组总览", "clusters"), ("全局总览", "global"))
+VIEW_MODES = (("焦点导航", "focus"), ("全局总览", "global"))
 
 
 def _demo_data() -> tuple[dict, list[dict]]:
@@ -116,18 +116,14 @@ class SceneGraphPage(QWidget):
         #: 节点筛选：combo 数据值 + 名称搜索（空=不过滤）
         self._filter_mode = "all"
         self._filter_text = ""
-        #: 视图：focus=主场景焦点导航（默认），clusters=业务分类聚合，global=原力导向全图
+        #: 视图：focus=主场景焦点导航（默认），global=原力导向全图
         self._view_mode = "focus"
         self._focus_id = ""
         self._focus_history: list[str] = []
-        #: None=默认展开策略（出向/双向展开，入向折叠）；集合=显式展开的 sector:category
-        self._focus_expanded: set[str] | None = None
-        self._cluster_expanded: set[str] = set()
         self._detail_scene_id = ""
         self._path_node_ids: list[str] = []
         self._path_edge_keys: set[tuple[str, str]] = set()
         self._focus_view: dict | None = None
-        self._cluster_view: dict | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(px(16), px(10), px(16), px(8))
@@ -192,7 +188,7 @@ class SceneGraphPage(QWidget):
         for label, value in VIEW_MODES:
             self.view_box.addItem(label, value)
         self.view_box.setFixedWidth(px(104))
-        self.view_box.setToolTip("切换视图：焦点导航（默认）/ 分组总览 / 全局总览")
+        self.view_box.setToolTip("切换视图：焦点导航（默认）/ 全局总览")
         make_dense(self.view_box)
         self.view_box.currentIndexChanged.connect(self._on_view_changed)
         nav.addWidget(self.view_box, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -200,10 +196,6 @@ class SceneGraphPage(QWidget):
         self.home_btn.setToolTip("回到「主场景」焦点导航（清空面包屑路径）")
         self.home_btn.clicked.connect(self._go_home)
         nav.addWidget(self.home_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.fold_btn = compact_button("折叠分组")
-        self.fold_btn.setToolTip("折叠焦点视图的全部邻居分组（点击分组节点可再次展开）")
-        self.fold_btn.clicked.connect(self._fold_focus_groups)
-        nav.addWidget(self.fold_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.breadcrumb_label = QLabel("主场景")
         self.breadcrumb_label.setProperty("role", "secondary")
         self.breadcrumb_label.setMinimumWidth(0)
@@ -505,7 +497,7 @@ class SceneGraphPage(QWidget):
         widget.setMinimumHeight(px(68))
         widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         widget.setWordWrap(True)
-        widget.setToolTip("点击邻居：焦点视图重定中心；全局/分组视图选中并定位")
+        widget.setToolTip("点击邻居：焦点视图重定中心；全局视图选中并定位")
         widget.itemClicked.connect(self._on_detail_item_clicked)
         return widget
 
@@ -640,7 +632,6 @@ class SceneGraphPage(QWidget):
         if self._focus_id not in self._nodes:
             self._focus_id = self._default_focus_id()
             self._focus_history = [self._focus_id] if self._focus_id else []
-            self._focus_expanded = None
         self._focus_history = [sid for sid in self._focus_history
                                if sid in self._nodes]
         if not self._focus_history or self._focus_history[-1] != self._focus_id:
@@ -669,41 +660,29 @@ class SceneGraphPage(QWidget):
     def _reset_view_state_for_new_data(self) -> None:
         self._focus_id = ""
         self._focus_history = []
-        self._focus_expanded = None
-        self._cluster_expanded = set()
         self._detail_scene_id = ""
         self._selected_id = ""
         self._clear_path()
 
     def _render_current_view(self, force_layout: bool = False) -> None:
-        """按当前视图模式生成画布数据（焦点/分组/全局），并应用筛选与路径高亮。"""
+        """按当前视图模式生成画布数据（焦点/全局），并应用筛选与路径高亮。"""
         self._rebuild_node_edges()
         self._ensure_focus_state()
         allowed = self._visible_scene_ids() if self._filter_active() else None
         if not self._nodes:
             self._focus_view = None
-            self._cluster_view = None
             self.canvas.set_data({}, [])
             return
         if self._view_mode == "focus":
             view = build_focus_view(self._nodes, self._edges, self._focus_id,
-                                    expanded=self._focus_expanded, allowed=allowed)
+                                    allowed=allowed)
             self._focus_view = view
-            self._cluster_view = None
             self.canvas.set_data(view["nodes"], view["edges"],
                                  center_id=self._focus_id,
                                  annotations=view["annotations"],
                                  fit_zoom_factor=1.0, fit_anchor="content")
-        elif self._view_mode == "clusters":
-            view = build_cluster_view(self._nodes, self._edges,
-                                      expanded=self._cluster_expanded, allowed=allowed)
-            self._cluster_view = view
-            self._focus_view = None
-            self.canvas.set_data(view["nodes"], view["edges"], boxes=view["boxes"],
-                                 fit_zoom_factor=1.0, fit_anchor="content")
         else:
             self._focus_view = None
-            self._cluster_view = None
             self._ensure_layout(force=force_layout)
             self.canvas.set_data(self._nodes, self._edges)
             self.canvas.set_filter(allowed)
@@ -738,8 +717,6 @@ class SceneGraphPage(QWidget):
             widget.setEnabled(has_nodes)
         self.clear_path_btn.setEnabled(has_nodes and bool(self._path_node_ids))
         self.home_btn.setEnabled(has_nodes)
-        self.fold_btn.setVisible(focus_mode)
-        self.fold_btn.setEnabled(focus_mode and has_nodes)
         self.breadcrumb_label.setVisible(True)
         if focus_mode and has_nodes:
             names = [self._scene_name(sid) for sid in self._focus_history
@@ -750,11 +727,6 @@ class SceneGraphPage(QWidget):
                 full, Qt.TextElideMode.ElideMiddle, available)
             self.breadcrumb_label.setText(shown)
             self.breadcrumb_label.setToolTip(f"当前焦点路径：{full}")
-        elif self._view_mode == "clusters" and has_nodes:
-            count = len((self._cluster_view or {}).get("categories") or [])
-            text = f"分组总览 · {count} 个业务组 / {len(self._nodes)} 个场景"
-            self.breadcrumb_label.setText(text)
-            self.breadcrumb_label.setToolTip(text)
         elif has_nodes:
             text = f"全局总览 · {len(self._nodes)} 个场景 / {len(self._edges)} 条边"
             self.breadcrumb_label.setText(text)
@@ -778,12 +750,8 @@ class SceneGraphPage(QWidget):
         if mode == "focus":
             name = self._scene_name(self._focus_id) if self._focus_id else "（无场景）"
             self.hint.setText(
-                f"焦点导航：{name}（点击邻居重定中心；点击分组节点展开；"
-                "可用“折叠分组”收回）")
-        elif mode == "clusters":
-            self.hint.setText(
-                "分组总览：点击业务组节点展开成员；展开后点头部节点可收起；"
-                "边标签为组间连接数")
+                f"焦点导航：{name}（左=可进入，右=可前往，上=双向互达；"
+                "点击邻居重定中心）")
         else:
             self.hint.setText(
                 "全局总览：力导向全图；单击节点查看连接明细，双击进编辑器，"
@@ -804,7 +772,6 @@ class SceneGraphPage(QWidget):
                 self._focus_history.append(scene_id)
                 self._focus_history = self._focus_history[-16:]
             self._focus_id = scene_id
-            self._focus_expanded = None
         self._clear_path()
         self._selected_id = ""
         self._detail_scene_id = scene_id
@@ -820,72 +787,14 @@ class SceneGraphPage(QWidget):
         self._view_mode = "focus"
         self._focus_id = focus_id
         self._focus_history = [focus_id]
-        self._focus_expanded = None
         self._clear_path()
         self._selected_id = ""
         self._detail_scene_id = focus_id
         self._render(force_layout=False)
         self.hint.setText(f"已回到主场景「{self._scene_name(focus_id)}」焦点导航")
 
-    def _fold_focus_groups(self) -> None:
-        if self._view_mode != "focus":
-            return
-        self._focus_expanded = set()
-        self._clear_path()
-        self._selected_id = ""
-        self._detail_scene_id = self._focus_id
-        self._render_current_view(force_layout=False)
-        self._update_detail_panel(self._focus_id)
-        self._sync_nav_controls()
-        self.hint.setText("已折叠焦点视图全部分组（点击分组节点可再次展开）")
-
-    def _toggle_focus_group(self, group_id: str) -> None:
-        view = self._focus_view or {}
-        node = (view.get("nodes") or {}).get(group_id) or {}
-        key = str(node.get("group_key") or "")
-        if not key:
-            return
-        actual = set(view.get("expanded") or self._focus_expanded or set())
-        if key in actual:
-            actual.discard(key)
-        else:
-            actual.add(key)
-        self._focus_expanded = actual
-        self._clear_path()
-        self._selected_id = ""
-        self._detail_scene_id = self._focus_id
-        self._render_current_view(force_layout=False)
-        self._update_detail_panel(self._focus_id)
-        self._sync_nav_controls()
-        verb = "展开" if key in actual else "折叠"
-        self.hint.setText(
-            f"已{verb}分组「{node.get('category', '')}」"
-            f"（{node.get('count', 0)} 个场景）")
-
-    def _toggle_cluster_group(self, group_id: str) -> None:
-        view = self._cluster_view or {}
-        node = (view.get("nodes") or {}).get(group_id) or {}
-        category = str(node.get("category") or "")
-        if not category:
-            return
-        if category in self._cluster_expanded:
-            self._cluster_expanded.discard(category)
-            verb = "收起"
-        else:
-            # 一次只展开一个业务组，避免多个成员网格同时撑开/连线穿框
-            self._cluster_expanded = {category}
-            verb = "展开"
-        self._clear_path()
-        self._selected_id = ""
-        self._detail_scene_id = ""
-        self._render_current_view(force_layout=False)
-        self._update_detail_panel()
-        self._sync_nav_controls()
-        self.hint.setText(
-            f"已{verb}业务分组「{category}」（{node.get('count', 0)} 个场景）")
-
     def _navigate_to_scene(self, scene_id: str) -> None:
-        """定位场景：焦点视图重定中心；全局选中居中；分组视图展开并选中。"""
+        """定位场景：焦点视图重定中心；全局选中居中。"""
         if scene_id not in self._nodes:
             return
         name = self._scene_name(scene_id)
@@ -899,27 +808,8 @@ class SceneGraphPage(QWidget):
             return
         if self._path_node_ids:
             self._clear_path()
-        filters_reset = False
         if self._filter_active() and scene_id not in self._visible_scene_ids():
             self._reset_filters()
-            filters_reset = True
-        if self._view_mode == "clusters":
-            category = scene_category(name)
-            if category not in self._cluster_expanded or filters_reset:
-                self._cluster_expanded = {category}
-                self._clear_path()
-                self._selected_id = ""
-                self._detail_scene_id = ""
-                self._render_current_view(force_layout=False)
-            if scene_id in self.canvas.nodes():
-                self.canvas.set_selected(scene_id)
-                self.canvas.center_on_node(scene_id)
-                self._selected_id = scene_id
-                self._detail_scene_id = scene_id
-                self._update_detail_panel(scene_id)
-                self._sync_nav_controls()
-                self.hint.setText(f"已定位场景「{name}」（已展开业务组并选中）")
-            return
         if scene_id not in self.canvas.nodes():
             self._reset_filters()
             self._render_current_view(force_layout=False)
@@ -982,15 +872,14 @@ class SceneGraphPage(QWidget):
             self._detail_scene_id = target
         self._selected_id = ""
         self._render_current_view(force_layout=False)
-        if stay_focus and len(path) == 2:
-            # 目标所在分组被手动折叠时焦点视图里没有该节点/边 → 退回全局总览高亮
-            if (target not in self.canvas.nodes()
-                    or (path[0], path[1]) not in self.canvas._path_edges):
-                stay_focus = False
-                self._view_mode = "global"
-                self._selected_id = ""
-                self._detail_scene_id = target
-                self._render_current_view(force_layout=False)
+        if stay_focus and len(path) == 2 and (
+                target not in self.canvas.nodes()
+                or (path[0], path[1]) not in self.canvas._path_edges):
+            stay_focus = False
+            self._view_mode = "global"
+            self._selected_id = ""
+            self._detail_scene_id = target
+            self._render_current_view(force_layout=False)
         if not stay_focus and len(path) > 1:
             # 完整适配路径包围盒（必要时缩小到 0.55，名称仍绘制）；不只居中中段节点
             self.canvas.fit_nodes(path, padding=60.0, min_scale=0.55,
@@ -1021,7 +910,7 @@ class SceneGraphPage(QWidget):
         self._apply_filter()
 
     def _apply_filter(self) -> None:
-        """按分类 + 名称搜索计算可见节点；全局图走画布过滤，焦点/分组视图重建视图。"""
+        """按属性 + 名称搜索计算可见节点；全局图走画布过滤，焦点视图重建视图。"""
         if self._view_mode == "global":
             visible = self._visible_scene_ids()
             self.canvas.set_filter(visible if self._filter_active() else None)
@@ -1050,20 +939,13 @@ class SceneGraphPage(QWidget):
             self.hint.setText(f"已选中场景「{node.get('name', scene_id)}」"
                               "（单击空白取消 · 双击进编辑器）")
         elif scene_id:
-            # 分组超节点/头部节点：点击回执在 node_clicked 中展开/收起，不显示场景明细
             self._detail_scene_id = ""
             self._update_detail_panel("")
 
     def _on_node_clicked(self, scene_id: str) -> None:
-        if self._view_mode == "focus":
-            if scene_id.startswith(FOCUS_GROUP_PREFIX):
-                self._toggle_focus_group(scene_id)
-                return
-            if scene_id in self._nodes and scene_id != self._focus_id:
-                self._set_focus_scene(scene_id)
-            return
-        if self._view_mode == "clusters" and scene_id.startswith(CLUSTER_GROUP_PREFIX):
-            self._toggle_cluster_group(scene_id)
+        if (self._view_mode == "focus" and scene_id in self._nodes
+                and scene_id != self._focus_id):
+            self._set_focus_scene(scene_id)
 
     def _on_open_editor(self, scene_id: str) -> None:
         if scene_id not in self._nodes:
@@ -1216,7 +1098,6 @@ class SceneGraphPage(QWidget):
                                    if sid != scene_id]
             if self._focus_id == scene_id:
                 self._focus_id = ""
-                self._focus_expanded = None
             if self._detail_scene_id == scene_id:
                 self._detail_scene_id = ""
             self._clear_path()
