@@ -7,7 +7,6 @@ from backend.core.legacy.Screen.DroidCastRaw import DroidCastRaw
 from backend.core.legacy.Screen.LD import LD
 from backend.core.legacy.Screen.MuMu import MuMu
 from backend.core.legacy.Screen.U2 import U2
-from backend.core.legacy.Screen.WindowCapture import WindowCapture
 
 
 @dataclass(frozen=True)
@@ -86,8 +85,6 @@ class ScreenManager:
             screen = MuMu(self.config, self.logger)
         elif mode == ScreenMode.LD:
             screen = LD(self.config, self.logger)
-        elif mode == ScreenMode.WindowCapture:
-            screen = WindowCapture(self.config, self.logger)
         elif mode == ScreenMode.U2:
             screen = U2(self.config, self.logger, serial=self.serial)
         else:

@@ -37,6 +37,12 @@ class ConfigSchemaContractTest(unittest.TestCase):
             cs.normalize_config_value("配置类型", "动态")
         with self.assertRaises(ValueError):
             cs.normalize_config_value("截图模式", "x")
+        for mode in (0, 2, 3, 4):
+            self.assertEqual(cs.normalize_config_value("截图模式", mode), mode)
+        with self.assertRaises(ValueError):
+            cs.normalize_config_value("截图模式", 1)
+        with self.assertRaises(ValueError):
+            cs.normalize_config_value("截图模式", 99)
         self.assertEqual(cs.normalize_config_value("串口", 123), "123")
 
     def test_secret_and_unknown(self):

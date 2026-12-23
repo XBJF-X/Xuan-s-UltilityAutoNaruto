@@ -64,7 +64,7 @@ class DetectKindTest(unittest.TestCase):
         self.assertEqual(
             emulator_env.detect_emulator_kind(_FakeConfig(**{"截图模式": 4})),
             emulator_env.KIND_LD)
-        for mode in (0, 1, 2):
+        for mode in (0, 2):
             with self.subTest(mode=mode):
                 self.assertEqual(
                     emulator_env.detect_emulator_kind(_FakeConfig(**{"截图模式": mode})),
@@ -211,7 +211,7 @@ class LdControlTest(unittest.TestCase):
 
 
 class _OtherScreen(Screen):
-    """其它模拟器（截图模式 0/1/2）的最小实现：只有 adb reboot 兜底。"""
+    """其它模拟器（截图模式 0/2）的最小实现：只有 adb reboot 兜底。"""
 
     def init(self):
         pass

@@ -465,6 +465,7 @@ class Config:
         # 旧版本/手工写入的隐藏键（如「启动就绪等待秒」「自动更新」「错误自动截图」）
         # 一律从内存和下一次写盘中清除，代码不得再读到未注册参数。
         self._prune_unregistered_keys(default_config)
+        self._normalize_screen_mode_fields()
         self.logger.debug("配置合并完成")
 
     def _prune_unregistered_keys(self, default_config: dict) -> None:
@@ -476,6 +477,34 @@ class Config:
         if removed:
             self.logger.warning(
                 "已移除未在 DefaultConfig.json 声明的配置项：%s", "、".join(removed))
+
+    def _normalize_screen_mode_fields(self) -> None:
+        """归一旧截图模式 / 其他手动串口的不合法截图模式。
+
+        - WindowCapture（1）方案已移除：旧配置回退 DroidCastRaw（0）并写回；
+        - 其他（手动串口，类型 3）不允许 LD(4)/MuMu(3) 截图模式：回退 0。
+        """
+        raw_mode = self.setting_dics.get("截图模式", 4)
+        try:
+            mode = int(float(raw_mode))
+        except (TypeError, ValueError):
+            mode = -1
+        try:
+            emulator_type = int(float(self.setting_dics.get("模拟器类型", 0) or 0))
+        except (TypeError, ValueError):
+            emulator_type = 0
+        if mode not in (0, 2, 3, 4):
+            reason = ("WindowCapture 截图方案已移除" if mode == 1
+                      else f"截图模式 {raw_mode!r} 不受支持")
+            self.setting_dics["截图模式"] = 0
+            self.logger.warning("配置 %s %s，已回退 DroidCastRaw（0）",
+                                reason, self.config_path)
+            mode = 0
+        if emulator_type == 3 and mode in (3, 4):
+            self.setting_dics["截图模式"] = 0
+            self.logger.warning(
+                "配置 %s 为其他（手动串口），不支持截图模式 %s，已回退 DroidCastRaw（0）",
+                self.config_path, "LD" if mode == 4 else "MuMu")
 
     def _restore_from_backup(self, default_config: dict) -> bool:
         """尝试从 ``Config_N.json.bak`` 恢复；有效返回 True。"""

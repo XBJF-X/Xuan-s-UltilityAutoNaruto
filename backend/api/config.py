@@ -151,6 +151,17 @@ async def update_setting(config_id: str, req: UpdateConfigRequest):
         value = validate_config_setting(req.key, req.value)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    if req.key == "截图模式" and int(value) in (3, 4):
+        cfg = config_service.get_config(config_id)
+        try:
+            emulator_type = int(cfg.get_config("模拟器类型", 0) or 0) if cfg is not None else 0
+        except (TypeError, ValueError):
+            emulator_type = 0
+        if emulator_type == 3:
+            raise HTTPException(
+                status_code=400,
+                detail="其他（手动串口）不允许选择 LD/MuMu 截图模式，"
+                       "请选择 DroidCastRaw 或 U2")
     ok = config_service.set_config_value(config_id, req.key, value)
     if not ok:
         raise HTTPException(status_code=500, detail="更新失败（写入未成功，已回滚）")

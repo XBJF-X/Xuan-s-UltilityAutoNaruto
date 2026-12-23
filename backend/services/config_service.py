@@ -438,6 +438,18 @@ class ConfigService:
             value = validate_config_setting(key, value)
         except ValueError:
             return False
+        if key == "模拟器类型":
+            def _apply_type(data: dict) -> None:
+                data["模拟器类型"] = value
+                if int(value) == 3:
+                    try:
+                        mode = int(data.get("截图模式", 0) or 0)
+                    except (TypeError, ValueError):
+                        mode = 0
+                    if mode in (3, 4):
+                        # 其他（手动串口）没有实例索引，不允许 LD/MuMu 截图模式。
+                        data["截图模式"] = 0
+            return bool(cfg.mutate(_apply_type))
         return bool(cfg.set_config(key, value))
 
     def set_keymap(self, config_id: str, keymap: Any) -> Optional[List[List[int]]]:

@@ -40,7 +40,7 @@ from ui.serial_format import (
     SERIAL_RE, normalize_serial as normalize_serial_value,
     serial_error,
 )
-SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
+SCREEN_MODES = [("DroidCastRaw", 0), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
 #: 模拟器定位方式：雷电/MuMu 只按“实例索引 → 运行进程实际监听端口”解析，
 #: 不需要/不接受手填串口；其他（手动串口）必须填写串口。
@@ -452,6 +452,33 @@ class ConfigSettingsPage(QWidget):
         except (TypeError, ValueError, AttributeError):
             return 0
 
+    def _sync_screen_mode_options(self) -> None:
+        """其他（手动串口）无实例索引：截图模式只保留 DroidCastRaw / U2。"""
+        if not hasattr(self, "screen_mode"):
+            return
+        if self._emulator_type_value() == EMULATOR_TYPE_OTHER:
+            options = [(label, value) for label, value in SCREEN_MODES
+                       if value not in (MODE_MUMU, MODE_LD)]
+        else:
+            options = list(SCREEN_MODES)
+        current = [(self.screen_mode.itemText(i), self.screen_mode.itemData(i))
+                   for i in range(self.screen_mode.count())]
+        if current == options:
+            return
+        keep = self._screen_mode_value()
+        values = [value for _label, value in options]
+        if keep not in values:
+            keep = 0
+        self.screen_mode.blockSignals(True)
+        try:
+            self.screen_mode.clear()
+            for label, value in options:
+                self.screen_mode.addItem(label, value)
+            index = self.screen_mode.findData(keep)
+            self.screen_mode.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.screen_mode.blockSignals(False)
+
     @staticmethod
     def _family_of(type_value: int, mode_value: int) -> str:
         """按类型/截图模式推断 family（与后端 detect_emulator_kind 口径一致）。"""
@@ -503,6 +530,7 @@ class ConfigSettingsPage(QWidget):
         self._apply_mode_visibility()
 
     def _apply_mode_visibility(self, *_args) -> None:
+        self._sync_screen_mode_options()
         # 显式类型对应的截图模式必须一致；初始化/重载时也做一次无信号同步，
         # 避免界面显示“雷电 + MuMu 截图”的混合状态。
         value = self._emulator_type_value()
@@ -580,6 +608,10 @@ class ConfigSettingsPage(QWidget):
         if hasattr(self, "mode_hint"):
             if show_ld or show_mumu:
                 self.mode_hint.setText("只需填写实例索引；实际串口由目标实例进程的监听端口自动确认")
+            elif self._emulator_type_value() == EMULATOR_TYPE_OTHER:
+                self.mode_hint.setText(
+                    "其他（手动串口）：请手动填写串口，并确认模拟器已启动；"
+                    "截图模式仅可选 DroidCastRaw 或 U2")
             else:
                 self.mode_hint.setText("其他/自动模式：请手动填写串口，并确认模拟器已启动")
 

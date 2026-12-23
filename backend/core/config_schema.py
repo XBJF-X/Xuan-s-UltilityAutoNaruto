@@ -217,7 +217,8 @@ CONFIG_FIELDS: tuple[ConfigField, ...] = (
     ConfigField("调试模式", KIND_INT, 0, minimum=0, maximum=1),
     ConfigField("控制模式", KIND_INT, 0, minimum=0, maximum=1),
     ConfigField("串口", KIND_TEXT, "", allow_empty=True),
-    ConfigField("截图模式", KIND_INT, 4, minimum=0, maximum=4),
+    ConfigField("截图模式", KIND_INT, 4, choices=(0, 2, 3, 4),
+                minimum=0, maximum=4),
     ConfigField("模拟器类型", KIND_INT, 1, minimum=0, maximum=3),
     ConfigField("模拟器分辨率", KIND_INT, 2, minimum=0, maximum=10),
     ConfigField("窗口类名", KIND_LIST, (), writable=False),
@@ -289,6 +290,9 @@ def normalize_config_value(key: str, value: Any) -> Any:
             number = int(float(value))
         except (TypeError, ValueError):
             raise ValueError(f"{key} 必须是整数") from None
+        if field.choices and number not in field.choices:
+            allowed = "/".join(str(item) for item in field.choices)
+            raise ValueError(f"{key} 取值非法：{number}（可选：{allowed}）")
         if field.minimum is not None:
             number = max(int(field.minimum), number)
         if field.maximum is not None:

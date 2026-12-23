@@ -65,7 +65,7 @@ from backend.services.screenshot_quota import (
 
 # ===== 配置模式名称映射（用于调度器启动横幅，便于反馈定位） =====
 _CONTROL_MODE_NAMES = {0: "MiniTouch", 1: "U2"}
-_SCREEN_MODE_NAMES = {0: "DroidCastRaw", 1: "WindowCapture", 2: "U2", 3: "MuMu", 4: "LD"}
+_SCREEN_MODE_NAMES = {0: "DroidCastRaw", 2: "U2", 3: "MuMu", 4: "LD"}
 
 # ===== 账号配置模式“告一段落”判定 =====
 # 阈值常量的唯一实现已移至 services/scheduler/constants.py（阶段 4.3：避免

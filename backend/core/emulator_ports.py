@@ -512,6 +512,13 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         all_bindings=list(facts))
 
     if family == KIND_OTHER:
+        other_type = _as_int(_cfg_get(config, "模拟器类型", 0))
+        other_mode = _as_int(_cfg_get(config, "截图模式", 0))
+        if other_type == 3 and other_mode in (3, 4):
+            target.conflict = (
+                "其他（手动串口）不允许选择 LD/MuMu 截图模式；"
+                "请选择 DroidCastRaw 或 U2")
+            return target
         target.manual = bool(configured)
         target.actual_serial = configured
         target.serial_source = SERIAL_SOURCE_MANUAL if configured else ""

@@ -446,6 +446,48 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
+    def test_other_type_disallows_ld_mumu_screen_modes(self):
+        """其他（手动串口）无实例索引：不允许选 LD/MuMu 截图模式。"""
+        payload = dict(_PAYLOAD)
+        payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
+                                       **{"模拟器类型": 3, "截图模式": 4})
+        page = self._make(payload)
+        try:
+            values = [page.screen_mode.itemData(i)
+                      for i in range(page.screen_mode.count())]
+            self.assertEqual(values, [0, 2])
+            self.assertEqual(page.screen_mode.currentData(), 0,
+                             "其他模式加载旧 LD 截图配置应回退 DroidCastRaw")
+            self.assertEqual(page.screen_mode.findData(3), -1)
+            self.assertEqual(page.screen_mode.findData(4), -1)
+            # 切回自动类型后 LD/MuMu 选项恢复，改选 MuMu 使索引重新出现
+            page.emulator_type.setCurrentIndex(page.emulator_type.findData(0))
+            self.assertEqual(
+                [page.screen_mode.itemData(i)
+                 for i in range(page.screen_mode.count())], [0, 2, 3, 4])
+            page.screen_mode.setCurrentIndex(page.screen_mode.findData(3))
+            self.assertTrue(page.mumu_index.isVisibleTo(page))
+            # 再切回其他类型：不允许保留 MuMu，自动回退并移除选项
+            page.emulator_type.setCurrentIndex(page.emulator_type.findData(3))
+            self.assertEqual(
+                [page.screen_mode.itemData(i)
+                 for i in range(page.screen_mode.count())], [0, 2])
+            self.assertEqual(page.screen_mode.currentData(), 0)
+            self.assertFalse(page.mumu_index.isVisibleTo(page))
+        finally:
+            page.deleteLater()
+
+    def test_window_capture_removed_from_screen_mode_choices(self):
+        page = self._make()
+        try:
+            labels = [page.screen_mode.itemText(i)
+                      for i in range(page.screen_mode.count())]
+            self.assertEqual(labels, ["DroidCastRaw", "U2", "MuMu", "LD"])
+            self.assertNotIn("WindowCapture", labels)
+            self.assertEqual(page.screen_mode.findData(1), -1)
+        finally:
+            page.deleteLater()
+
     def test_auto_ld_type_ignores_legacy_manual_serial(self):
         page = self._make()
         try:

@@ -8,7 +8,6 @@ from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
 
 class ScreenMode(Enum):
     DroidCastRaw = 0
-    WindowCapture = 1
     U2 = 2
     MuMu = 3
     LD = 4
@@ -47,7 +46,7 @@ class Screen(abc.ABC):
     def restart_emulator(self):
         """
         重启模拟器（子类按需重载）。
-        基类默认实现：通过 adb 命令重启（适用于普通模拟器截图模式 0/1/2）。
+        基类默认实现：通过 adb 命令重启（适用于普通模拟器截图模式 0/2）。
         返回 True 表示重启指令已发出。
         """
         serial = str(getattr(self, "_effective_serial", "")
