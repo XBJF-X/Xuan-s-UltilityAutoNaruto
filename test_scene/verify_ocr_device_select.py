@@ -330,12 +330,20 @@ class EndpointAndDefaultsTest(unittest.TestCase):
         # 开了低内存模式），用例不能依赖它，否则用户一改设置这里就红。
         settings = {gpu.KEY_ENABLED: "True", gpu.KEY_DEVICE: "auto",
                     gpu.KEY_LOW_MEMORY: "False"}
+        isolated = mock.MagicMock(side_effect=lambda idx: idx == 1)
+        # 隔离探测（A3）不依赖真实显卡/用户缓存；CI runner 无独显时
+        # 也必须得到与离线规则一致的推荐结果，且不能写盘污染后续用例。
         with mock.patch.object(gpu, "_read_settings", lambda: settings), \
                 mock.patch.object(gpu, "list_adapters", lambda: adapters), \
-                mock.patch.object(gpu, "probe_dml", lambda idx, model_path=None: idx == 1), \
+                mock.patch.object(gpu, "probe_dml_isolated", isolated), \
+                mock.patch.object(gpu, "_load_probe_map", lambda fp: {}), \
+                mock.patch.object(gpu, "_save_probe_map",
+                                  lambda fp, probes: None), \
+                mock.patch.dict(gpu._probe_mem, {}, clear=True), \
                 mock.patch.object(gpu, "_load_cache", lambda fp: None), \
                 mock.patch.object(gpu, "_save_cache", lambda fp, ch: None):
             info = gpu.inspect_adapters(probe=True)
+        isolated.assert_called_once_with(1)
         self.assertEqual(info["recommended"], 1)
         self.assertEqual(len(info["adapters"]), 2)
         by_index = {a["index"]: a for a in info["adapters"]}
