@@ -2,7 +2,7 @@
 """阶段 3.5 回归：BaseTask 收敛（内置场景处理函数外移 + 清理钩子合并）
 
 覆盖：
-1. 26 个内置"公共弹窗/独立场景"处理函数仍全部注册（场景名集合与
+1. 27 个内置"公共弹窗/独立场景"处理函数仍全部注册（场景名集合与
    `DefaultTransitionHandlers.transition_func` 逐一对应，且是同一个函数对象），
    注册方式是 `@TransitionOn("场景名")` + `def _`（类创建时由描述符写入字典，
    不再维护手写映射表 / install 函数）；
@@ -36,8 +36,9 @@ class DefaultHandlersTest(unittest.TestCase):
 
     def test_all_default_handlers_registered(self):
         registry = DefaultTransitionHandlers.transition_func
-        # 24 → 26：新增「恭喜获得新称号」「团队挑战邀请」两个默认弹窗（2026-12-16）
-        self.assertEqual(len(registry), 26)
+        # 24 → 26：新增「恭喜获得新称号」「团队挑战邀请」（2026-12-16）
+        # 26 → 27：新增「切磋邀请」弹窗（2026-12-23 用户提交 404d63b2）
+        self.assertEqual(len(registry), 27)
         for scene, func in registry.items():
             with self.subTest(scene=scene):
                 self.assertIs(BaseTask.transition_func.get(scene), func,
@@ -50,7 +51,7 @@ class DefaultHandlersTest(unittest.TestCase):
             "网络不畅通", "登录授权过期", "版本更新1", "版本更新2", "是否隐藏气泡",
             "网络连接失败", "聊天频道", "网络异常重连失败", "退出游戏",
             "恭喜获得新徽章", "恭喜获得新称号", "没有响应", "团队挑战邀请",
-            "未知含X场景", "未知场景", "未注册场景",
+            "切磋邀请", "未知含X场景", "未知场景", "未注册场景",
         }
         self.assertEqual(set(DefaultTransitionHandlers.transition_func), expected)
 
@@ -143,9 +144,9 @@ class BaseTaskSourceTest(unittest.TestCase):
     def test_default_handlers_registered_by_decorator(self):
         """注册方式必须是 `@TransitionOn("场景名")` + `def _`，不再是普通函数 + 手写表"""
         self.assertIn("class DefaultTransitionHandlers", self.default_src)
-        self.assertEqual(len(re.findall(r"\n    @TransitionOn\(", self.default_src)), 26,
-                         "26 个默认处理函数都应逐个用 @TransitionOn 注册")
-        self.assertEqual(len(re.findall(r"\n    def _\(self\):", self.default_src)), 26)
+        self.assertEqual(len(re.findall(r"\n    @TransitionOn\(", self.default_src)), 27,
+                         "27 个默认处理函数都应逐个用 @TransitionOn 注册")
+        self.assertEqual(len(re.findall(r"\n    def _\(self\):", self.default_src)), 27)
         self.assertNotIn("DEFAULT_TRANSITION_HANDLERS", self.default_src,
                          "手写映射表已废弃（新增/查询都走 @TransitionOn）")
         self.assertNotIn("install_default_handlers", self.default_src)
