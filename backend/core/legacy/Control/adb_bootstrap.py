@@ -247,12 +247,42 @@ def adb_device_states() -> dict:
     return {info.serial: info.state for info in adb.list()}
 
 
+def _connect_adb_endpoint(adb, addr: str, log, *,
+                          timeout: float = CONNECT_TIMEOUT) -> str:
+    """连接明确的 ip:port；若 ADB 残留 offline "already connected" transport，
+    先断开再重连一次。返回成功文本；失败/未受理返回空串。
+
+    逆向启动顺序（MuMu 先运行、LD 后启动）实测：LD 刚监听时首轮 connect 可能
+    留下 offline transport，之后 ``adb connect`` 只回 "already connected to"，
+    即使 LD Android 已就绪也一直是 offline。仅在 ADB 明确回 already connected
+    时做一次针对该端点的 disconnect→connect；失败只记 debug，不抛异常。
+    """
+    def _connect_once() -> str:
+        try:
+            result = adb.connect(addr, timeout=timeout)
+        except Exception as e:
+            log.debug("adb connect 端点 %s 失败: %s", addr, e)
+            return ""
+        return str(result or "").strip()
+
+    text = _connect_once()
+    if "already connected to" in text.lower():
+        try:
+            adb.disconnect(addr)
+        except Exception as e:
+            log.debug("adb disconnect 失效端点 %s 失败: %s", addr, e)
+        text = _connect_once()
+    low = text.lower()
+    if "connected to" in low and "failed to connect" not in low:
+        return text
+    if text:
+        log.debug("adb connect 端点 %s 未连接: %s", addr, text)
+    return ""
+
+
 def _try_connect(adb, serial: str, log) -> None:
-    """对 ip:port 串口主动 adb connect（幂等；失败只记 debug，不中断等待）。"""
-    try:
-        adb.connect(serial, timeout=CONNECT_TIMEOUT)
-    except Exception as e:
-        log.debug(f"adb connect {serial} 未成功: {e}")
+    """对 ip:port 串口主动 adb connect（含 offline 残留 transport 重连）。"""
+    _connect_adb_endpoint(adb, serial, log, timeout=CONNECT_TIMEOUT)
 
 
 def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
@@ -265,18 +295,10 @@ def _try_connect_candidates(adb, serial: str, log, attempted: set[str]) -> None:
         if candidate in attempted or not _IP_PORT_RE.match(candidate):
             continue
         attempted.add(candidate)
-        try:
-            result = adb.connect(candidate, timeout=CONNECT_TIMEOUT)
-            text = str(result or "").strip()
-            # adbutils 的 connect 失败时返回字符串而不抛异常；不能见到返回就
-            # 当成功，否则日志会反复显示“尝试 connect”，实际端口并未恢复。
-            if "connected to" in text.lower():
-                log.info("adb connect 恢复候选串口成功: %s", candidate)
-            else:
-                log.debug("adb connect 候选串口 %s 未连接: %s", candidate,
-                          text or "无返回")
-        except Exception as e:
-            log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
+        text = _connect_adb_endpoint(adb, candidate, log,
+                                     timeout=CONNECT_TIMEOUT)
+        if text:
+            log.info("adb connect 恢复候选串口成功: %s", candidate)
 
 
 def adb_local_connect_candidates(serial="", *, port: int = 0) -> list[str]:
@@ -359,17 +381,11 @@ def connect_adb_candidates(candidates, logger=None, timeout: float = CONNECT_TIM
     except (TypeError, ValueError):
         wait_timeout = CONNECT_TIMEOUT
     for candidate in values:
-        try:
-            result = adb.connect(candidate, timeout=wait_timeout)
-            text = str(result or "").strip()
-            if "connected to" in text.lower():
-                log.info("adb connect 已连接候选串口: %s", candidate)
-                connected.append(candidate)
-            else:
-                log.debug("adb connect 候选串口 %s 未连接: %s", candidate,
-                          text or "无返回")
-        except Exception as e:
-            log.debug("adb connect 候选串口 %s 失败: %s", candidate, e)
+        text = _connect_adb_endpoint(adb, candidate, log,
+                                     timeout=wait_timeout)
+        if text:
+            log.info("adb connect 已连接候选串口: %s", candidate)
+            connected.append(candidate)
     return connected
 
 

@@ -92,6 +92,43 @@ class AdbCandidateTest(unittest.TestCase):
                          ["127.0.0.1:5559", "127.0.0.1:5560"])
         self.assertEqual(calls[0][1], 0.2)
 
+    def test_already_connected_offline_transport_is_disconnected_and_retried(self):
+        calls = []
+        state = {"fresh": False}
+
+        class _FakeAdb:
+            def connect(self, addr, timeout=None):
+                calls.append(("connect", addr, timeout))
+                if state["fresh"]:
+                    return "connected to " + addr
+                return "already connected to " + addr
+
+            def disconnect(self, addr):
+                calls.append(("disconnect", addr, None))
+                state["fresh"] = True
+                return "disconnected " + addr
+
+        fake_mod = types.SimpleNamespace(adb=_FakeAdb())
+        old = sys.modules.get("adbutils")
+        sys.modules["adbutils"] = fake_mod
+        try:
+            with mock.patch("backend.runtime.adb_env.ensure_bundled_adb",
+                            lambda: None):
+                got = adb_bootstrap.connect_adb_candidates(
+                    ["127.0.0.2:5561"],
+                    logger=logging.getLogger("test.mumu.stale"), timeout=0.2)
+        finally:
+            if old is not None:
+                sys.modules["adbutils"] = old
+            else:
+                sys.modules.pop("adbutils", None)
+        self.assertEqual(got, ["127.0.0.2:5561"])
+        self.assertEqual(calls, [
+            ("connect", "127.0.0.2:5561", 0.2),
+            ("disconnect", "127.0.0.2:5561", None),
+            ("connect", "127.0.0.2:5561", 0.2),
+        ])
+
     def test_foreign_owner_port_candidate_is_not_connected(self):
         from backend.api import device as device_api
         bindings = [
