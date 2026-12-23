@@ -37,7 +37,7 @@ from ui.widgets.common import (
 from ui.widgets.controls import NoWheelComboBox, dense_form
 from ui.widgets.spin import NoWheelSpinBox
 from ui.serial_format import (
-    SERIAL_RE, normalize_serial as normalize_serial_value,
+    SERIAL_PLACEHOLDER, SERIAL_RE, normalize_serial as normalize_serial_value,
     serial_error,
 )
 SCREEN_MODES = [("DroidCastRaw", 0), ("U2", 2), ("MuMu", 3), ("LD", 4)]
@@ -52,7 +52,6 @@ EMULATOR_TYPES = [
     ("手动串口", 3),
 ]
 EMULATOR_TYPE_LD, EMULATOR_TYPE_MUMU, EMULATOR_TYPE_OTHER = 1, 2, 3
-SERIAL_PLACEHOLDER = "接受emulator-xxxx 或 127.0.0.1:xxxxx格式"
 #: 配置级“结束后执行”：只影响本配置；关闭模拟器包含关闭调度器。
 FINISH_ACTIONS = [
     ("无", "none"),

@@ -15,6 +15,7 @@ import re
 EMULATOR_RE = re.compile(r"^emulator-\d+$", re.IGNORECASE)
 LOOPBACK_RE = re.compile(r"^127\.0\.0\.1:(\d{1,5})$")
 SERIAL_RE = re.compile(r"^(?:emulator-\d+|127\.0\.0\.1:\d+)$", re.IGNORECASE)
+SERIAL_PLACEHOLDER = "接受emulator-xxxx 或 127.0.0.1:xxxxx格式"
 
 
 def normalize_serial(value) -> str:
@@ -48,5 +49,5 @@ def is_valid_serial(value) -> bool:
 
 __all__ = [
     "EMULATOR_RE", "LOOPBACK_RE", "SERIAL_RE", "normalize_serial",
-    "serial_error", "is_valid_serial",
+    "SERIAL_PLACEHOLDER", "serial_error", "is_valid_serial",
 ]

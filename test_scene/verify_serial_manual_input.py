@@ -155,6 +155,8 @@ class SerialDialogManualInputTest(unittest.TestCase):
     def test_manual_input_is_selected_when_list_empty(self):
         dialog = self._dialog()
         try:
+            self.assertEqual(dialog.manual.placeholderText(),
+                             "接受emulator-xxxx 或 127.0.0.1:xxxxx格式")
             dialog.manual.setText("127.0.0.1：16384")
             self.assertEqual(dialog.selected(), "127.0.0.1:16384")
             self.assertTrue(dialog.ok_btn.isEnabled())

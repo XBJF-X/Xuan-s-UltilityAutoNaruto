@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.resources.theme import px
-from ui.serial_format import normalize_serial, serial_error
+from ui.serial_format import SERIAL_PLACEHOLDER, normalize_serial, serial_error
 from ui.widgets.common import text_button
 from ui.widgets.controls import DenseDialog
 
@@ -49,8 +49,7 @@ class SerialListDialog(DenseDialog):
         root.addWidget(hint)
 
         self.manual = QLineEdit()
-        self.manual.setPlaceholderText(
-            "手动输入：emulator-5560 或 127.0.0.1:16384")
+        self.manual.setPlaceholderText(SERIAL_PLACEHOLDER)
         self.manual.textChanged.connect(self._on_manual_changed)
         self.manual.returnPressed.connect(self._confirm)
         root.addWidget(self.manual)
