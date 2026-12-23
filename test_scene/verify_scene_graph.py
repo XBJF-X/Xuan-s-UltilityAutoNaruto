@@ -416,13 +416,38 @@ class SceneGraphCanvasTest(unittest.TestCase):
             self.assertEqual(canvas.node_display_width(node), 240.0,
                              f"缩放 {scale} 时不应压缩节点宽度")
 
-    def test_drag_fast_path_sets_and_clears_interacting(self):
+    def test_node_drag_draws_all_edges_and_arrows_without_fast_hide(self):
+        from PySide6.QtCore import QEvent
+
         canvas = self._edges_for_focus()
+        self.assertFalse(hasattr(canvas, "_interacting"),
+                         "拖拽快速绘制/隐藏边特性应已移除")
         sx, sy = self._screen_of(canvas, "a")
         canvas.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, sx, sy))
-        self.assertTrue(canvas._interacting, "拖拽期间走快速绘制（边/抗锯齿精简，名称仍绘制）")
+        self.assertEqual(canvas._dragging, "a")
+        self.assertEqual(canvas.selected_id(), "a", "拖拽时焦点在 a，b-c 是非焦点边")
+        drawn: list[tuple[str, str]] = []
+        arrows: list[int] = []
+        original_edge = canvas._draw_edge
+        original_arrow = canvas.arrow_polygon
+
+        def spy_edge(painter, source, target, edge):
+            drawn.append((str(source["id"]), str(target["id"])))
+            return original_edge(painter, source, target, edge)
+
+        def spy_arrow(start, end):
+            arrows.append(1)
+            return original_arrow(start, end)
+
+        canvas._draw_edge = spy_edge
+        canvas.arrow_polygon = spy_arrow
+        canvas.view_scale = 1.0
+        canvas.grab()
+        self.assertEqual(set(drawn), {("a", "b"), ("b", "c")},
+                         "拖拽期间焦点边与非焦点边都必须绘制")
+        self.assertEqual(len(arrows), 2, "拖拽期间边箭头也不得消失")
         canvas.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, sx, sy))
-        self.assertFalse(canvas._interacting)
+        self.assertIsNone(canvas._dragging)
 
     def test_focus_only_changes_edge_color_not_width(self):
         """悬停/选中：关联边只变色，不加粗；非关联边线宽同样不变。"""
@@ -649,16 +674,14 @@ class SceneGraphCanvasTest(unittest.TestCase):
         node = {"id": "x", "name": "主场景", "x": 0.0, "y": 0.0,
                 "width": 240.0, "height": 22.0, "hasBaseImage": True}
         canvas.view_scale = 0.2
-        canvas._interacting = True
         painter = _RecordingPainter(canvas._label_font)
         canvas._draw_node(painter, node)
         self.assertTrue(painter.texts,
                         "低缩放/拖拽中节点名称仍必须绘制")
         self.assertIn("主场景", painter.texts[0])
 
-        # 拖拽快速路径（_interacting=True）也必须逐节点绘制名称
+        # 绘制路径必须逐节点绘制名称（不再有拖拽快速跳过）
         canvas.view_scale = 0.2
-        canvas._interacting = True
         drawn = []
         original = canvas._draw_node
 

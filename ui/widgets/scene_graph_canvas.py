@@ -87,8 +87,6 @@ class SceneGraphCanvas(QWidget):
         self.view_scale = 1.0
         self.view_tx = 0.0
         self.view_ty = 0.0
-        #: 拖拽/平移期间走快速绘制（精简边/箭头/抗锯齿，但节点名称始终绘制）
-        self._interacting = False
         #: 筛选后可见节点（None = 全部）
         self._visible: set[str] | None = None
         #: 邻接表：聚焦时 O(1) 判断邻居，避免每个节点扫全部边
@@ -139,7 +137,6 @@ class SceneGraphCanvas(QWidget):
         self._dragging = None
         self._press_node = ""
         self._drag_moved = False
-        self._interacting = False
         self._visible = None
         self._adjacency = {}
         for edge in edges:
@@ -371,10 +368,8 @@ class SceneGraphCanvas(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 接口
         painter = QPainter(self)
         try:
-            fast = self._interacting
-            # 拖拽/平移期间关闭抗锯齿（500+ 图元时这是最大开销之一）；
-            # 2026-12-08 用户反馈"箭头线条有锯齿"：静止时保持抗锯齿。
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, not fast)
+            # 静止/拖拽/平移统一完整绘制：不隐藏边/箭头/标签，也不关闭抗锯齿。
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             painter.fillRect(self.rect(), QColor(COLORS["canvas_bg"]))
             painter.save()
@@ -394,12 +389,10 @@ class SceneGraphCanvas(QWidget):
                     continue
                 if not self.is_visible(str(edge.get("target_scene_id", ""))):
                     continue
-                if fast:
-                    continue                # 拖拽中只保留焦点关联边，减少每帧图元
                 if focus and (str(edge.get("source_scene_id", "")) == focus
                               or str(edge.get("target_scene_id", "")) == focus):
                     continue
-                self._draw_edge(painter, source, target, edge, fast=fast)
+                self._draw_edge(painter, source, target, edge)
             if focus:
                 for edge in self._edges:
                     source = self._nodes.get(str(edge.get("source_scene_id", "")))
@@ -412,7 +405,7 @@ class SceneGraphCanvas(QWidget):
                         continue
                     if (str(edge.get("source_scene_id", "")) == focus
                             or str(edge.get("target_scene_id", "")) == focus):
-                        self._draw_edge(painter, source, target, edge, fast=fast)
+                        self._draw_edge(painter, source, target, edge)
             for scene_id in self._order:
                 node = self._nodes.get(scene_id)
                 if node is not None and self.is_visible(scene_id):
@@ -544,7 +537,7 @@ class SceneGraphCanvas(QWidget):
         return color, alpha, EDGE_WIDTH
 
     def _draw_edge(self, painter: QPainter, source: dict, target: dict,
-                   edge: dict, fast: bool = False) -> None:
+                   edge: dict) -> None:
         start = _intersect_rect(source, source["x"], source["y"],
                                 target["x"], target["y"],
                                 half_w=self.node_display_width(source) / 2)
@@ -575,14 +568,13 @@ class SceneGraphCanvas(QWidget):
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.drawLine(QPointF(*start), QPointF(*end))
-        # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示；
-        # 拖拽/平移期间跳过箭头，减少每帧绘制成本
+        # 箭头：缩放过小时只画线不画箭头（4px 小箭头反而是噪点），放大后再显示。
         focused = bool(self.focus_id()) and alpha >= 200
         bidirectional = bool(edge.get("bidirectional"))
         path_edge = bool(self._path_edges) and (
             (str(edge.get("source_scene_id", "")),
              str(edge.get("target_scene_id", ""))) in self._path_edges)
-        if not fast and (self.view_scale >= 0.5 or focused or bidirectional or path_edge):
+        if self.view_scale >= 0.5 or focused or bidirectional or path_edge:
             arrow_color = QColor(color)
             arrow_color.setAlpha(alpha)
             painter.setBrush(arrow_color)
@@ -593,7 +585,7 @@ class SceneGraphCanvas(QWidget):
                 painter.drawPolygon(self.arrow_polygon(end, start))
             painter.setBrush(Qt.BrushStyle.NoBrush)
         label = str(edge.get("label") or "")
-        if label and not fast:
+        if label:
             middle = ((start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0)
             self._draw_edge_label(painter, middle, label, color)
 
@@ -635,7 +627,6 @@ class SceneGraphCanvas(QWidget):
             self._dragging_offset = QPointF(world.x() - float(node["x"]),
                                             world.y() - float(node["y"]))
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self._interacting = True
             self.update()
         else:
             if self._selected:
@@ -643,7 +634,6 @@ class SceneGraphCanvas(QWidget):
             self._panning = True
             self._pan_last = position
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self._interacting = True
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 接口
         position = event.position()
@@ -689,7 +679,6 @@ class SceneGraphCanvas(QWidget):
         self._drag_moved = False
         self._dragging = None
         self._panning = False
-        self._interacting = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.update()               # 松手后完整重绘（文字/箭头恢复）
         if clicked and not moved and clicked in self._nodes:
