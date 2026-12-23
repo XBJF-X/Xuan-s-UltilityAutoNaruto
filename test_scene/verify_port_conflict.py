@@ -53,6 +53,23 @@ class ActualListenerConflictTest(unittest.TestCase):
         self.assertEqual((mumu.actual_serial, mumu.conflict), ("emulator-5561", ""))
         self.assertIn("已忽略", mumu.note)
 
+    def test_same_index_ld_wildcard_and_mumu_dynamic_endpoints_do_not_conflict(self):
+        """实机方案：LD `0.0.0.0:5561` 走独立 127.0.0.2:5561；同索引 MuMu
+        `127.0.0.1:16480` 走自身动态 ADB 端口，两配置可同时工作。"""
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "127.0.0.2:5561", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "127.0.0.1:16480", pid=200, port=16480),
+        ]
+        states = {"127.0.0.2:5561": "device",
+                  "127.0.0.1:16480": "device",
+                  "emulator-5560": "device"}
+        ld = resolve_target_from_facts(_ld3(), bindings, states)
+        mumu = resolve_target_from_facts(_mumu3(), bindings, states)
+        self.assertEqual((ld.conflict, ld.actual_serial, ld.online_serial),
+                         ("", "127.0.0.2:5561", "127.0.0.2:5561"))
+        self.assertEqual((mumu.conflict, mumu.actual_serial, mumu.online_serial),
+                         ("", "127.0.0.1:16480", "127.0.0.1:16480"))
+
     def test_same_real_port_with_loopback_wildcard_overlap_is_conflict(self):
         # 实机观察：LD 绑 0.0.0.0:5561，MuMu绑 127.0.0.1:5561，二者可同时 LISTEN，
         # ADB serial 无法唯一归属，必须作为真实端口冲突阻断。

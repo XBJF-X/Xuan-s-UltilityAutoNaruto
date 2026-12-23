@@ -118,6 +118,12 @@ class MumuInstanceInfo:
 
     running: bool = False
     resolution: Optional[tuple[int, int]] = None
+    #: 新版 MuMu（如 Android 15 引擎）由 NAT 单独映射的真实 ADB 入口；
+    #: 仅作为定位监听端口的提示，仍需进程实际 LISTEN 该端口才成为绑定。
+    adb_host_ip: str = ""
+    adb_port: int = 0
+    #: 管理器输出是否声明了 adb_port 字段（含运行前 adb_port 缺失/为 0 的情况）。
+    adb_endpoint_declared: bool = False
 
     @property
     def is_16_9(self) -> Optional[bool]:
@@ -165,6 +171,12 @@ def parse_mumu_info(output: str) -> MumuInstanceInfo:
             height = data.get("ScreenHeight") or data.get("screen_height")
             if width and height:
                 info.resolution = (int(width), int(height))
+            info.adb_endpoint_declared = "adb_port" in data
+            info.adb_host_ip = str(data.get("adb_host_ip") or "").strip()
+            try:
+                info.adb_port = int(data.get("adb_port") or 0)
+            except (TypeError, ValueError):
+                info.adb_port = 0
             return info
     except Exception:
         pass

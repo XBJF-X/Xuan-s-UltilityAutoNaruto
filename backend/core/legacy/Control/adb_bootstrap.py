@@ -76,7 +76,7 @@ def describe_serial_problem(serial, states: dict | None = None) -> str:
                 f"请确认模拟器已允许 USB 调试/已授权后重试")
     online = "、".join(f"{s}({st})" for s, st in states.items()) or "无"
     return (f"串口 {text} 格式正确，但设备不存在（当前 adb 设备：{online}）；"
-            f"请确认模拟器已启动、端口填写正确（MuMu 端口被占时可尝试 +1）")
+            f"请确认目标实例已启动且实际监听端口正确")
 
 DEFAULT_TIMEOUT = 15.0
 DEFAULT_POLL_INTERVAL = 0.5
@@ -290,9 +290,21 @@ def adb_local_connect_candidates(serial="", *, port: int = 0) -> list[str]:
         bound_port = int(port or 0)
     except (TypeError, ValueError):
         bound_port = 0
+    text = normalize_serial(serial)
+    # 已确认的实际端点优先原样使用：LD 通配监听用 127.0.0.2:<port> 避开
+    # 同端口 127.0.0.1 上的其它模拟器；MuMu 动态 NAT 端口则原样连 127.0.0.1:<port>。
+    if text and _IP_PORT_RE.match(text):
+        host, port_text = text.rsplit(":", 1)
+        try:
+            port_num = int(port_text)
+        except ValueError:
+            port_num = 0
+        if host.startswith("127.") and 0 < port_num <= 65535:
+            if bound_port and bound_port != port_num:
+                return []
+            return [text]
     if 0 < bound_port <= 65535:
         return [f"127.0.0.1:{bound_port}"]
-    text = normalize_serial(serial)
     if not text:
         return []
     out: list[str] = []

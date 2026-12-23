@@ -52,7 +52,6 @@ class ProcessFactsTest(unittest.TestCase):
         ]
         conns = [
             _Conn(100, 5562, ip="127.0.0.1"),
-            _Conn(100, 16480, ip="127.0.0.1"),  # 非标准端口范围：不参与
             _Conn(200, 2222),                  # 播放器非 ADB 端口：不生成绑定
         ]
         bindings = _process_bindings(procs, conns)
@@ -62,6 +61,17 @@ class ProcessFactsTest(unittest.TestCase):
                           binding.pid, binding.port, binding.source),
                          (KIND_MUMU, 3, "emulator-5561", 100, 5562, "process"))
         self.assertTrue(binding.confirmed_serial)
+
+    def test_mumu_with_dynamic_ports_but_missing_manager_hint_waits_not_legacy(self):
+        """新版 MuMu 同时有动态服务端口时，管理器提示未就绪不能回退 legacy 5561。"""
+        procs = [{"pid": 100, "name": "MuMuNxDevice.exe",
+                  "cmdline": ["MuMuNxDevice.exe", "-v", "3", "--vm",
+                              "MuMuPlayer-15.0", "-3"]}]
+        conns = [_Conn(100, 5561, ip="127.0.0.1"),
+                 _Conn(100, 16480, ip="127.0.0.1")]
+        self.assertEqual(_process_bindings(procs, conns), [])
+        # 管理器已声明 adb_port 但仍为 0：同样坚持等待，不采用 legacy
+        self.assertEqual(_process_bindings(procs, conns, {3: ("", 0)}), [])
 
     def test_no_listener_produces_no_binding_not_expected_serial(self):
         procs = [
@@ -83,7 +93,32 @@ class ProcessFactsTest(unittest.TestCase):
         bindings = _process_bindings(procs, [_Conn(101, 5561, ip="0.0.0.0"),
                                              _Conn(101, 2222, ip="0.0.0.0")])
         self.assertEqual([(b.family, b.index, b.serial, b.port) for b in bindings],
-                         [(KIND_LD, 3, "emulator-5560", 5561)])
+                         [(KIND_LD, 3, "127.0.0.2:5561", 5561)])
+
+    def test_mumu_dynamic_adb_port_from_manager_hint_and_real_listener(self):
+        """MuMu 12 Android15：manager 报 adb_port=16480 且进程真实 LISTEN 时
+        只绑定 127.0.0.1:16480，不把 legacy 5561 当 MuMu 的 ADB 入口。"""
+        procs = [{"pid": 100, "name": "MuMuNxDevice.exe",
+                  "cmdline": ["MuMuNxDevice.exe", "-v", "3", "--vm",
+                              "MuMuPlayer-15.0", "-3"]}]
+        conns = [_Conn(100, 5561, ip="127.0.0.1"),
+                 _Conn(100, 7555, ip="127.0.0.1"),
+                 _Conn(100, 16480, ip="127.0.0.1")]
+        bindings = _process_bindings(procs, conns, {3: ("127.0.0.1", 16480)})
+        self.assertEqual(
+            [(b.family, b.index, b.serial, b.port) for b in bindings],
+            [(KIND_MUMU, 3, "127.0.0.1:16480", 16480)])
+        # 管理器说有 16480 但进程没有真实 LISTEN 它：不能生成合成绑定
+        self.assertEqual(
+            _process_bindings(procs, [_Conn(100, 5561, ip="127.0.0.1")],
+                              {3: ("127.0.0.1", 16480)}), [])
+
+    def test_ld_specific_loopback_still_maps_emulator_serial(self):
+        procs = [{"pid": 101, "name": "Ld9BoxHeadless.exe",
+                  "cmdline": ["Ld9BoxHeadless.exe", "--comment", "leidian3"]}]
+        bindings = _process_bindings(procs, [_Conn(101, 5561, ip="127.0.0.1")])
+        self.assertEqual([(b.serial, b.port) for b in bindings],
+                         [("emulator-5560", 5561)])
 
     def test_non_listen_connection_is_ignored(self):
         procs = [{"pid": 100, "name": "MuMuNxDevice.exe",
@@ -150,6 +185,28 @@ class ResolveTargetTest(unittest.TestCase):
         self.assertFalse(target.adb_online)
         self.assertIn("尚未发现", target.note)
         self.assertIn("已忽略", target.note)
+
+    def test_ld_and_mumu_same_index_distinct_real_endpoints_coexist(self):
+        """同实例索引 LD3 + MuMu3：LD 127.0.0.2:5561、MuMu 127.0.0.1:16480 无冲突。"""
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "127.0.0.2:5561", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "127.0.0.1:16480", pid=200, port=16480),
+        ]
+        ld = self._target(
+            _Cfg(模拟器类型=1, 截图模式=4, 雷电实例索引=3, 串口=""),
+            bindings, {"127.0.0.2:5561": "device",
+                       "127.0.0.1:16480": "device",
+                       "emulator-5560": "device"})
+        mumu = self._target(
+            _Cfg(模拟器类型=2, 截图模式=3, MuMu实例索引=3, 串口=""),
+            bindings, {"127.0.0.2:5561": "device",
+                       "127.0.0.1:16480": "device",
+                       "emulator-5560": "device"})
+        self.assertEqual((ld.conflict, ld.actual_serial, ld.online_serial),
+                         ("", "127.0.0.2:5561", "127.0.0.2:5561"))
+        self.assertEqual((mumu.conflict, mumu.actual_serial, mumu.online_serial),
+                         ("", "127.0.0.1:16480", "127.0.0.1:16480"))
+        self.assertNotEqual(ld.online_serial, mumu.online_serial)
 
     def test_portless_or_manager_bindings_are_not_facts(self):
         cfg = _Cfg(模拟器类型=2, 截图模式=3, MuMu实例索引=3, 串口="")

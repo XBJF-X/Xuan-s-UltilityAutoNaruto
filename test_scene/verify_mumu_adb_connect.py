@@ -114,6 +114,18 @@ class AdbCandidateTest(unittest.TestCase):
         self.assertEqual(device_api._target_adb_connect_candidates(target),
                          ["127.0.0.1:5559"])
 
+    def test_confirmed_loopback_endpoints_use_exact_transport_only(self):
+        self.assertEqual(
+            adb_bootstrap.adb_local_connect_candidates("127.0.0.2:5561", port=5561),
+            ["127.0.0.2:5561"],
+            "LD wildcard 独立端点不能被改成 127.0.0.1（会被 MuMu legacy 抢占）")
+        self.assertEqual(
+            adb_bootstrap.adb_local_connect_candidates("127.0.0.1:16480", port=16480),
+            ["127.0.0.1:16480"])
+        self.assertEqual(
+            adb_bootstrap.adb_local_connect_candidates("127.0.0.2:5561", port=5562),
+            [], "端点与确认端口不一致时不主动连接")
+
 
 class RuntimeStateActiveConnectTest(unittest.TestCase):
     def setUp(self):
@@ -440,6 +452,72 @@ class LaunchChainActualListenerTest(unittest.TestCase):
         self.assertEqual(snap["phase"], "error")
         self.assertIn("同时被", snap["message"])
         self.assertEqual(launched, [], "真实监听端口冲突后不得启动游戏/发送控制")
+
+    def test_same_index_ld_and_mumu_dynamic_endpoints_coexist(self):
+        """LD3 已在运行，再启动同索引 MuMu3：LD 127.0.0.2:5561，
+        MuMu 127.0.0.1:16480；即使 ADB 自动出现 emulator-5560 也不得串线。"""
+        from backend.core.emulator_env import KIND_LD
+
+        cfg = _cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 3, "串口": ""})
+        ld_binding = EmulatorBinding(KIND_LD, 3, "127.0.0.2:5561",
+                                     pid=100, port=5561)
+        mumu_binding = EmulatorBinding(KIND_MUMU, 3, "127.0.0.1:16480",
+                                       pid=200, port=16480)
+        before = resolve_target_from_facts(
+            cfg, [ld_binding],
+            {"127.0.0.2:5561": "device", "emulator-5560": "offline"})
+        self.assertEqual(before.conflict, "")
+        self.assertFalse(before.running)
+        states = {
+            "127.0.0.2:5561": "device",
+            "127.0.0.1:16480": "device",
+            "emulator-5560": "device",  # ADB 可能把 MuMu legacy 识别为此别名
+        }
+        after = resolve_target_from_facts(cfg, [ld_binding, mumu_binding], states)
+        self.assertEqual(after.conflict, "")
+        self.assertEqual(after.actual_serial, "127.0.0.1:16480")
+        self.assertEqual(after.online_serial, "127.0.0.1:16480")
+        self.assertTrue(after.adb_online)
+        # LD 目标仍只解析到自己的稳定端点，不会误用同名 emulator-5560
+        ld_target = resolve_target_from_facts(
+            _cfg(**{"模拟器类型": 1, "截图模式": 4, "雷电实例索引": 3, "串口": ""}),
+            [ld_binding, mumu_binding], states)
+        self.assertEqual(ld_target.actual_serial, "127.0.0.2:5561")
+        self.assertEqual(ld_target.online_serial, "127.0.0.2:5561")
+        self.assertEqual(ld_target.conflict, "")
+
+        state = {"started": False}
+        launched = []
+
+        class _Controller:
+            def describe(self):
+                return "mumu 实例 3"
+
+            def start(self):
+                state["started"] = True
+                return True, "已启动"
+
+        def fake_game(_c, serial=""):
+            launched.append(serial)
+            return True, "已启动火影"
+
+        with mock.patch.object(self.api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(self.api, "_resolved_target",
+                                  side_effect=lambda _c: (
+                                      after if state["started"] else before)), \
+                mock.patch.object(self.api, "_launch_game", side_effect=fake_game), \
+                mock.patch("backend.services.emulator_control."
+                           "EmulatorController.from_config",
+                           return_value=_Controller()), \
+                mock.patch.object(self.api, "_invalidate_authority"), \
+                mock.patch.object(self.api, "LAUNCH_WAIT_DEVICE_SECONDS", 1.0):
+            self.api._run_launch_chain("Config_4")
+        snap = self.api._launch_snapshot("Config_4")
+        self.assertEqual(snap["phase"], "done", snap)
+        self.assertEqual(launched, ["127.0.0.1:16480"],
+                         "同索引运行时火影必须通过 MuMu 自己的动态 ADB 端点启动")
 
 
 if __name__ == "__main__":

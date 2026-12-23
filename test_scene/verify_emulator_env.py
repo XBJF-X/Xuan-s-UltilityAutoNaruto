@@ -40,6 +40,16 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(env.parse_mumu_info("状态=运行").running)
         self.assertFalse(env.parse_mumu_info("state=Stopped").running)
         self.assertIsNone(env.parse_mumu_info("").resolution)
+        running = env.parse_mumu_info(
+            '{"is_android_started": true, "is_process_started": true, '
+            '"adb_host_ip": "127.0.0.1", "adb_port": 16480, '
+            '"index": "3", "android_version": "15.0"}')
+        self.assertTrue(running.running)
+        self.assertEqual((running.adb_host_ip, running.adb_port),
+                         ("127.0.0.1", 16480))
+        stopped = env.parse_mumu_info('{"is_android_started": false}')
+        self.assertFalse(stopped.running)
+        self.assertEqual(stopped.adb_port, 0)
 
     def test_ld_list2_parsing(self):
         output = ("0,雷电模拟器1,1,1,1,0,0,1600,900\n"

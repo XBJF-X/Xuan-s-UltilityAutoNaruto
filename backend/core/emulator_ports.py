@@ -5,8 +5,13 @@
 
 - 雷电 / MuMu 配置只需“模拟器类型 + 实例索引”；
 - 实际串口只来自**运行中实例 VM 进程的真实 TCP LISTEN 端口**：
-  ``adb serial = emulator-(监听端口 - 1)``；
-- MuMu 被占用后会自动 +1，实际端口由监听事实决定，不按索引推算；
+  * LD 常规通配监听（``0.0.0.0:<port>``）使用独立本机端点
+    ``127.0.0.2:<port>``，避免同索引 MuMu 的 ``127.0.0.1:<port>`` 回环
+    legacy 监听抢占同一地址/端口；
+  * MuMu 新版（Android 15 NAT 等）实际 ADB 端点来自管理器报告的
+    ``adb_host_ip:adb_port``，且必须由该实例进程真实 LISTEN 该端口确认；
+    未报告时才回退标准 emulator 端口；
+- MuMu 端口变化由真实监听事实决定，不按索引推算；
 - 管理器报告的“运行中”、没有监听端口的进程、实例索引公式都**不能**
   伪造成串口归属，也不参与冲突判断；
 - 启动模拟器前不检查其它实例的端口/串口；启动完成后由真实监听端口
@@ -20,7 +25,9 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from backend.core.emulator_env import KIND_LD, KIND_MUMU, KIND_OTHER
@@ -31,6 +38,12 @@ logger = logging.getLogger("EmulatorPorts")
 #: 常规模拟器多开 ADB 监听端口范围（只用于识别 VM 的 ADB TCP 口）
 EMULATOR_PORT_MIN = 5554
 EMULATOR_PORT_MAX = 5600
+#: LD 通配监听（0.0.0.0）的独立本机回环地址：与 MuMu legacy 的
+#: 127.0.0.1 监听互不抢占，保证同实例索引的 LD/MuMu 可同时工作。
+LD_WILDCARD_LOOPBACK = "127.0.0.2"
+
+_MUMU_HINT_TTL = 2.0
+_MUMU_HINT_CACHE: dict[str, tuple[float, dict[int, tuple[str, int]]]] = {}
 
 _FAMILY_LABEL = {KIND_LD: "雷电", KIND_MUMU: "MuMu", KIND_OTHER: "其它"}
 _INDEX_KEYS = {KIND_LD: "雷电实例索引", KIND_MUMU: "MuMu实例索引"}
@@ -190,6 +203,117 @@ def _is_emulator_listen_port(port: int) -> bool:
     return EMULATOR_PORT_MIN <= int(port) <= EMULATOR_PORT_MAX
 
 
+def _is_wildcard_ip(ip: str) -> bool:
+    return str(ip or "").strip() in ("", "0.0.0.0", "::")
+
+
+def _serial_for_listener(family: str, port: int, listen_ip: str = "") -> str:
+    """实际 LISTEN 端口 → 可唯一访问该监听者的 ADB serial/端点。
+
+    * LD 绑定通配地址时使用 ``127.0.0.2:<port>``：LD 的 wildcard 监听可由
+      任意本机回环地址访问，而 MuMu 常同时占用 ``127.0.0.1:<同端口>``；
+      用 .2 可稳定区分同实例索引的两个实例。
+    * LD 绑定明确回环 127.0.0.1 时沿用 emulator 串口。
+    * MuMu 动态 ADB 端点由 ``_mumu_endpoint_serial`` 处理；无动态信息回退
+      标准 emulator 串口。
+    """
+    if family == KIND_LD and _is_wildcard_ip(listen_ip):
+        return f"{LD_WILDCARD_LOOPBACK}:{int(port)}"
+    return _adb_serial_from_port(port)
+
+
+def _endpoint_serial(host: str, port: int) -> str:
+    """管理器报告的 ADB 主机/端口 → ``adb connect`` 使用的物理端点串口。"""
+    text = str(host or "").strip()
+    if text.lower() == "localhost":
+        text = "127.0.0.1"
+    if _is_wildcard_ip(text):
+        text = "127.0.0.1"
+    if not text or int(port) <= 0:
+        return ""
+    return f"{text}:{int(port)}"
+
+
+def _mumu_manager_from_process(proc: dict) -> str:
+    """从 MuMu VM/设备进程位置向上找到 MuMuManager.exe（不依赖用户配置）。"""
+    from backend.core.emulator_env import find_mumu_manager
+
+    raw = str(proc.get("exe") or "").strip()
+    if not raw:
+        argv = proc.get("cmdline") or []
+        if isinstance(argv, (list, tuple)) and argv:
+            raw = str(argv[0] or "").strip().strip('"')
+        else:
+            raw = str(argv or "").strip().strip('"').split(" ", 1)[0]
+    if not raw:
+        return ""
+    path = Path(raw)
+    parents = list(path.parents)
+    for parent in parents[:5]:
+        manager = find_mumu_manager(str(parent))
+        if manager is not None:
+            return str(manager)
+    return ""
+
+
+def _mumu_adb_hints(processes: list[dict]) -> dict[int, tuple[str, int]]:
+    """读取运行中 MuMu 实例的真实 ADB 入口（``adb_host_ip`` / ``adb_port``）。
+
+    管理器输出只用于指出该实例多个监听端口中哪一个是 NAT 转发的真实 ADB 口；
+    仍必须由该实例进程实际 LISTEN 该端口才生成绑定，不把管理器“运行中”当归属。
+    """
+    from backend.core.emulator_env import probe_mumu_instances
+
+    managers: set[str] = set()
+    for proc in processes or []:
+        try:
+            name = str(proc.get("name") or "")
+            argv = proc.get("cmdline") or []
+            cmdline = (" ".join(argv) if isinstance(argv, (list, tuple))
+                       else str(argv or ""))
+            family, index = _cmdline_index(name, cmdline)
+            if family != KIND_MUMU or index < 0:
+                continue
+            manager = _mumu_manager_from_process(proc)
+            if manager:
+                managers.add(manager)
+        except Exception:
+            continue
+    hints: dict[int, tuple[str, int]] = {}
+    if not managers:
+        return hints
+    now = time.monotonic()
+    for manager in sorted(managers):
+        cached = _MUMU_HINT_CACHE.get(manager)
+        if cached is not None and now - cached[0] < _MUMU_HINT_TTL:
+            infos = cached[1]
+        else:
+            try:
+                raw_infos = probe_mumu_instances(manager, timeout=8)
+            except Exception as e:
+                logger.debug("读取 MuMu 实例 ADB 入口失败（%s）: %s", manager, e)
+                raw_infos = {}
+            infos = {}
+            for index, info in (raw_infos or {}).items():
+                try:
+                    port = int(getattr(info, "adb_port", 0) or 0)
+                    host = str(getattr(info, "adb_host_ip", "") or "").strip()
+                    declared = bool(getattr(info, "adb_endpoint_declared", False))
+                    if port > 0 and host:
+                        infos[int(index)] = (host, port)
+                    elif declared:
+                        # 新版管理器已声明 adb_port 字段但尚未上报正值：
+                        # 该实例存在动态端点，不能用 legacy 端口兜底。
+                        infos[int(index)] = ("", 0)
+                except (TypeError, ValueError):
+                    continue
+            # 只缓存有明确端点/声明信息的结果；启动瞬间的空输出下次轮询重试。
+            if infos:
+                _MUMU_HINT_CACHE[manager] = (now, infos)
+        hints.update(infos)
+    return hints
+
+
 def _list_emulator_processes() -> list[dict]:
     try:
         import psutil
@@ -197,7 +321,7 @@ def _list_emulator_processes() -> list[dict]:
         logger.debug("psutil 不可用，无法枚举模拟器进程: %s", e)
         return []
     rows: list[dict] = []
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "name", "cmdline", "exe"]):
         try:
             info = proc.info
             cmdline = " ".join(info.get("cmdline") or [])
@@ -218,13 +342,24 @@ def _list_tcp_connections() -> list[Any]:
 
 
 def _process_bindings(processes: list[dict],
-                      connections: list[Any]) -> list[EmulatorBinding]:
+                      connections: list[Any],
+                      mumu_adb_hints: dict[int, tuple[str, int]] | None = None,
+                      ) -> list[EmulatorBinding]:
     """只返回“已识别实例进程 + 实际 LISTEN 端口”的确认绑定。
 
     没有监听端口的进程、端口不在常规范围的连接一律不生成绑定；不再用
     实例索引推算 expected serial，也不产生任何合成所有权。
     """
-    pid_ports: dict[int, list[int]] = {}
+    hints: dict[int, tuple[str, int]] = {}
+    for key, value in (mumu_adb_hints or {}).items():
+        try:
+            host, port = value
+            if int(port) > 0 and str(host or "").strip():
+                hints[int(key)] = (str(host).strip(), int(port))
+        except (TypeError, ValueError):
+            continue
+    # 每个进程的全部 TCP LISTEN (port, ip)：动态 ADB 端口可能不在标准范围。
+    pid_listens: dict[int, list[tuple[int, str]]] = {}
     for conn in connections or []:
         try:
             laddr = getattr(conn, "laddr", None)
@@ -232,8 +367,9 @@ def _process_bindings(processes: list[dict],
                 continue
             pid = _as_int(getattr(conn, "pid", 0))
             port = _as_int(getattr(laddr, "port", 0))
-            if pid and _is_emulator_listen_port(port):
-                pid_ports.setdefault(pid, []).append(port)
+            if pid and 0 < port <= 65535:
+                ip = str(getattr(laddr, "ip", "") or "")
+                pid_listens.setdefault(pid, []).append((port, ip))
         except Exception:
             continue
     bindings: list[EmulatorBinding] = []
@@ -245,8 +381,34 @@ def _process_bindings(processes: list[dict],
         if not family or index < 0:
             continue
         pid = _as_int(proc.get("pid"))
-        for port in sorted(set(pid_ports.get(pid, []))):
-            serial = _adb_serial_from_port(port)
+        raw_listens = pid_listens.get(pid, [])
+        ports = sorted({port for port, _ip in raw_listens})
+        # MuMu 新版：管理器报告的 NAT ADB 端口由该进程实际 LISTEN 时，它是
+        # 该实例真正的 ADB 入口；legacy 同索引端口（如 5561）不参与绑定，
+        # 否则会与同索引 LD 的 wildcard 监听误判成冲突/串线。
+        hint = hints.get(index) if family == KIND_MUMU else None
+        if hint is not None:
+            hint_host, hint_port = hint
+            if hint_port > 0 and hint_port in ports:
+                serial = _endpoint_serial(hint_host, hint_port)
+                if serial:
+                    bindings.append(EmulatorBinding(
+                        family=family, index=index, serial=serial, pid=pid,
+                        port=hint_port, source="process", running=True))
+            # 新版 MuMu 只认管理器声明的动态 ADB 端口（仍须进程真实 LISTEN）；
+            # 声明尚未就绪/端口不匹配时宁可不绑定，也不回退 legacy 串口。
+            continue
+        if (family == KIND_MUMU
+                and any(not _is_emulator_listen_port(port) for port in ports)):
+            # 看到动态/服务端口但管理器提示尚未就绪：不把 legacy 同索引口
+            # 当成真实 ADB 归属，避免与同索引 LD 串线。
+            continue
+        for port in ports:
+            if not _is_emulator_listen_port(port):
+                continue
+            listen_ips = [ip for p, ip in raw_listens if p == port]
+            listen_ip = next((ip for ip in listen_ips if ip), "")
+            serial = _serial_for_listener(family, port, listen_ip)
             if serial:
                 bindings.append(EmulatorBinding(
                     family=family, index=index, serial=serial, pid=pid,
@@ -256,13 +418,22 @@ def _process_bindings(processes: list[dict],
 
 def discover_process_bindings(processes: list[dict] | None = None,
                               connections: list[Any] | None = None,
+                              mumu_adb_hints: dict[int, tuple[str, int]] | None = None,
                               ) -> list[EmulatorBinding]:
-    """采集真实进程 + 实际监听端口绑定（不调用任何模拟器管理器）。"""
+    """采集真实进程 + 实际监听端口绑定。
+
+    真实扫描时只向 MuMu 管理器读取 ``adb_host_ip/adb_port`` 作为“多个监听端口中
+    哪个是 ADB 入口”的定位提示；该端口必须由实例进程真实 LISTEN 才生成绑定。
+    管理器“运行中”状态、无监听进程的实例绝不生成绑定。
+    """
+    real_scan = processes is None
     if processes is None:
         processes = _list_emulator_processes()
     if connections is None:
         connections = _list_tcp_connections()
-    return _process_bindings(processes, connections)
+    if mumu_adb_hints is None:
+        mumu_adb_hints = _mumu_adb_hints(processes) if real_scan else {}
+    return _process_bindings(processes, connections, mumu_adb_hints)
 
 
 def _confirmed_bindings(bindings: Iterable[EmulatorBinding] | None
@@ -390,13 +561,14 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         return target
 
     binding = candidates[0]
-    # 真实监听端口别名重叠（不同进程声称同一端口）才是物理级冲突；
-    # 正常情况下一个端口只能有一个 LISTEN 进程，这里做防御性兜底。
+    # 只有实际 ADB 端点/串口别名重叠（真会串线到同一 endpoint）才冲突。
+    # LD wildcard 用独立 127.0.0.2、MuMu 动态 NAT 用其真实端口时，同端口号
+    # 但不同本机端点并不冲突。
     aliases = serial_aliases(binding.serial)
     foreign = [
         b for b in facts
         if (b.family, b.index) != (family, index)
-        and (b.port == binding.port or aliases & serial_aliases(b.serial))
+        and (aliases & serial_aliases(b.serial))
     ]
     if foreign:
         owner = foreign[0]
@@ -406,7 +578,7 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         target.running = True
         target.running_source = SERIAL_SOURCE_PROCESS
         target.conflict = (
-            f"实际监听端口 {binding.port}（{binding.serial}）同时被"
+            f"实际 ADB 端点 {binding.serial}（监听端口 {binding.port}）同时被"
             f"{target.family_label}实例 {index} 与{owner.family_label}实例 "
             f"{owner.index}（pid={owner.pid}）监听，无法确定归属；"
             "请关闭重复实例后重试")
