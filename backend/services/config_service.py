@@ -447,7 +447,7 @@ class ConfigService:
                     except (TypeError, ValueError):
                         mode = 0
                     if mode in (3, 4):
-                        # 其他（手动串口）没有实例索引，不允许 LD/MuMu 截图模式。
+                        # 手动串口没有实例索引，不允许 LD/MuMu 截图模式。
                         data["截图模式"] = 0
             return bool(cfg.mutate(_apply_type))
         return bool(cfg.set_config(key, value))

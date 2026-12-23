@@ -503,7 +503,7 @@ class Config:
         if emulator_type == 3 and mode in (3, 4):
             self.setting_dics["截图模式"] = 0
             self.logger.warning(
-                "配置 %s 为其他（手动串口），不支持截图模式 %s，已回退 DroidCastRaw（0）",
+                "配置 %s 为手动串口，不支持截图模式 %s，已回退 DroidCastRaw（0）",
                 self.config_path, "LD" if mode == 4 else "MuMu")
 
     def _restore_from_backup(self, default_config: dict) -> bool:

@@ -10,12 +10,12 @@
 
     ┌ 连接 ────────────────────────────┐
     │ 串口        [ 其他/手动模式必填，可从串口列表选择 ▾ ] │  ← 仅其他显示
-    │ 控制模式    MiniTouch（只读）        │
+    │ 控制模式    MiniTouch                 │
     ├ 截图 ────────────────────────────┤
     │ 截图模式    [ LD ▾ ]                │
-    │ 雷电实例索引 [ 3 ] 实际监听串口状态  ← 仅 LD 时显示    │
-    │ MuMu实例索引 [ 1 ] 实际监听串口状态  ← 仅 MuMu 时显示  │
-    │ 请确认实例索引与多开器内显示一致      │
+    │ 雷电实例索引 [ 3 ]                    ← 仅 LD 时显示    │
+    │ MuMu实例索引 [ 1 ]                    ← 仅 MuMu 时显示  │
+    │ 实例索引即…多开器中模拟器左上角的序号 │
     ├ 运行 / 账号 / 键位 / 诊断 ──────────┤
     └──────────────────────────────────┘
 """
@@ -43,15 +43,16 @@ from ui.serial_format import (
 SCREEN_MODES = [("DroidCastRaw", 0), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
 #: 模拟器定位方式：雷电/MuMu 只按“实例索引 → 运行进程实际监听端口”解析，
-#: 不需要/不接受手填串口；其他（手动串口）必须填写串口。
+#: 不需要/不接受手填串口；手动串口必须填写串口。
 #: 0 仅用于兼容旧配置（按截图模式推断），新建配置默认由 DefaultConfig 给出明确类型。
 EMULATOR_TYPES = [
     ("自动（按截图模式，旧配置）", 0),
     ("雷电", 1),
     ("MuMu", 2),
-    ("其他（手动串口）", 3),
+    ("手动串口", 3),
 ]
 EMULATOR_TYPE_LD, EMULATOR_TYPE_MUMU, EMULATOR_TYPE_OTHER = 1, 2, 3
+SERIAL_PLACEHOLDER = "接受emulator-xxxx 或 127.0.0.1:xxxxx格式"
 #: 配置级“结束后执行”：只影响本配置；关闭模拟器包含关闭调度器。
 FINISH_ACTIONS = [
     ("无", "none"),
@@ -185,7 +186,6 @@ class ConfigSettingsPage(QWidget):
         self._keymap_dialog = None
         if self._http is not None:
             self._wire_http_signals(self._http)
-            self._request_target()
         self._apply_invalid_state()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -222,7 +222,7 @@ class ConfigSettingsPage(QWidget):
         self.serial = NoWheelComboBox()
         self.serial.setEditable(True)
         self.serial.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.serial.lineEdit().setPlaceholderText("必填：emulator-5560 或 127.0.0.1:5557")
+        self.serial.lineEdit().setPlaceholderText(SERIAL_PLACEHOLDER)
         fit_combo(self.serial)
         current = normalize_serial_value(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
@@ -244,7 +244,7 @@ class ConfigSettingsPage(QWidget):
         form.addRow(self.serial_error)
         self.serial.currentTextChanged.connect(self._on_serial_text_changed)
 
-        control = QLabel("MiniTouch（唯一可用）")
+        control = QLabel("MiniTouch")
         form.addRow(QLabel("控制模式"), control)
         return panel
 
@@ -272,40 +272,18 @@ class ConfigSettingsPage(QWidget):
 
         self.ld_index = self._int_spin(self.fields.get("雷电实例索引"), 0, 9999)
         self.ld_index.valueChanged.connect(self._on_emulator_index_changed)
-        self.ld_serial_auto = self._index_status_label()
-        self.ld_index_row = self._make_index_row(self.ld_index, self.ld_serial_auto)
         self.ld_row_label = QLabel("雷电实例索引")
-        form.addRow(self.ld_row_label, self.ld_index_row)
+        form.addRow(self.ld_row_label, self.ld_index)
 
         self.mumu_index = self._int_spin(self.fields.get("MuMu实例索引"), 0, 99)
         self.mumu_index.valueChanged.connect(self._on_emulator_index_changed)
-        self.mumu_serial_auto = self._index_status_label()
-        self.mumu_index_row = self._make_index_row(self.mumu_index, self.mumu_serial_auto)
         self.mumu_row_label = QLabel("MuMu 实例索引")
-        form.addRow(self.mumu_row_label, self.mumu_index_row)
+        form.addRow(self.mumu_row_label, self.mumu_index)
 
         self.mode_hint = hint_label("")
         self.mode_hint.setProperty("role", "tertiary")
         form.addRow(self.mode_hint)
         return panel
-
-    @staticmethod
-    def _index_status_label() -> QLabel:
-        """实例索引右侧的串口解析状态：紧凑单行，完整冲突放 tooltip。"""
-        label = QLabel("")
-        label.setProperty("role", "tertiary")
-        label.setWordWrap(False)
-        return label
-
-    @staticmethod
-    def _make_index_row(spin: NoWheelSpinBox, status: QLabel) -> QWidget:
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(px(6))
-        layout.addWidget(spin)
-        layout.addWidget(status, 1)
-        return row
 
     def _build_runtime(self) -> QFrame:
         panel, form = _panel("运行")
@@ -412,7 +390,7 @@ class ConfigSettingsPage(QWidget):
         self.keymap_busy.setFixedHeight(px(4))
         self.keymap_busy.setVisible(False)
         form.addRow(self.keymap_busy)
-        form.addRow(hint_label("需要模拟器已启动并打开到训练场的键位编辑页（用截图当背景拖动 1~10）"))
+        form.addRow(hint_label("启动模拟器和游戏，进入训练场键位编辑后点击“打开键位配置”按钮"))
         return panel
 
     def _build_diagnostics(self) -> QFrame:
@@ -426,7 +404,7 @@ class ConfigSettingsPage(QWidget):
         row_layout.addWidget(self.clean_btn)
         row_layout.addStretch(1)
         form.addRow(QLabel("触摸"), row)
-        form.addRow(hint_label("连点过程中设备端进程被杀会导致触点一直按着，用这个清一下"))
+        form.addRow(hint_label("如果出现触控异常可以点击按钮清理"))
         return panel
 
     @staticmethod
@@ -453,7 +431,7 @@ class ConfigSettingsPage(QWidget):
             return 0
 
     def _sync_screen_mode_options(self) -> None:
-        """其他（手动串口）无实例索引：截图模式只保留 DroidCastRaw / U2。"""
+        """手动串口无实例索引：截图模式只保留 DroidCastRaw / U2。"""
         if not hasattr(self, "screen_mode"):
             return
         if self._emulator_type_value() == EMULATOR_TYPE_OTHER:
@@ -500,22 +478,14 @@ class ConfigSettingsPage(QWidget):
         return self._emulator_family() == "other"
 
     def _serial_required(self) -> bool:
-        """只有「其他（手动串口）」必须填写；雷电/MuMu 留空表示自动。"""
+        """只有「手动串口」必须填写；雷电/MuMu 留空表示自动。"""
         return self._emulator_family() == "other"
 
-    @property
-    def serial_auto(self) -> QLabel:
-        """当前可见实例索引右侧的串口解析状态（兼容按 family 取活动标签）。"""
-        return (self.mumu_serial_auto if self._emulator_family() == "mumu"
-                else self.ld_serial_auto)
-
     def _on_emulator_index_changed(self, *_args) -> None:
-        self._target_payload = {}
         self._apply_mode_visibility()
 
     def _on_emulator_type_changed(self, *_args) -> None:
         """类型是主定位入口：LD/MuMu 时同步截图模式，避免类型/截图互相矛盾。"""
-        self._target_payload = {}
         value = self._emulator_type_value()
         desired = {EMULATOR_TYPE_LD: MODE_LD,
                    EMULATOR_TYPE_MUMU: MODE_MUMU}.get(value)
@@ -551,9 +521,9 @@ class ConfigSettingsPage(QWidget):
         editable = family == "other"
         if hasattr(self, "ld_row_label"):
             self.ld_row_label.setVisible(show_ld)
-            self.ld_index_row.setVisible(show_ld)
+            self.ld_index.setVisible(show_ld)
             self.mumu_row_label.setVisible(show_mumu)
-            self.mumu_index_row.setVisible(show_mumu)
+            self.mumu_index.setVisible(show_mumu)
         if hasattr(self, "screen_mode"):
             # 显式 LD/MuMu 类型固定截图模式；旧自动/其他才允许改截图模式。
             self.screen_mode.setEnabled(self._emulator_type_value() in (0, EMULATOR_TYPE_OTHER))
@@ -574,46 +544,18 @@ class ConfigSettingsPage(QWidget):
             self.serial_label.setText("串口")
             line = self.serial.lineEdit()
             if line is not None:
-                line.setPlaceholderText("必填：emulator-5560 或 127.0.0.1:5557")
+                line.setPlaceholderText(SERIAL_PLACEHOLDER)
                 self._fit_serial_width()
-            target = getattr(self, "_target_payload", None) or {}
-            conflict = str(target.get("conflict") or "")
-            actual = str(target.get("actual_serial") or "")
-            online_serial = str(target.get("online_serial") or "")
-            adb_online = bool(target.get("adb_online"))
-            note = str(target.get("note") or "")
-            status_text, status_tip = "", ""
-            if family in ("ld", "mumu"):
-                if conflict:
-                    status_text = "⚠ 实例目标冲突"
-                    status_tip = conflict
-                elif actual:
-                    if adb_online and online_serial and online_serial != actual:
-                        status_text = f"实际串口 {actual}（ADB 在线别名 {online_serial}）"
-                    elif adb_online:
-                        status_text = f"实际串口 {actual}（ADB 在线）"
-                    else:
-                        status_text = f"实际串口 {actual}（实例运行，ADB 未在线）"
-                    status_tip = note
-                elif target:
-                    status_text = "实例未运行或监听端口未确认"
-                    status_tip = note or status_text
-                else:
-                    status_text = "启动后按实例监听端口自动确认实际串口"
-                    status_tip = status_text
-                self._validate_serial_inline()
-            for label in (self.ld_serial_auto, self.mumu_serial_auto):
-                label.setText(status_text)
-                label.setToolTip(status_tip)
         if hasattr(self, "mode_hint"):
-            if show_ld or show_mumu:
-                self.mode_hint.setText("只需填写实例索引；实际串口由目标实例进程的监听端口自动确认")
-            elif self._emulator_type_value() == EMULATOR_TYPE_OTHER:
-                self.mode_hint.setText(
-                    "其他（手动串口）：请手动填写串口，并确认模拟器已启动；"
-                    "截图模式仅可选 DroidCastRaw 或 U2")
+            if show_ld:
+                self.mode_hint.setText("实例索引即雷电多开器中模拟器左上角的序号")
+                self.mode_hint.setVisible(True)
+            elif show_mumu:
+                self.mode_hint.setText("实例索引即MuMu多开器中模拟器左上角的序号")
+                self.mode_hint.setVisible(True)
             else:
-                self.mode_hint.setText("其他/自动模式：请手动填写串口，并确认模拟器已启动")
+                self.mode_hint.setText("")
+                self.mode_hint.setVisible(False)
 
     # ---------------------------------------------------------------- 动作
     def _fill_serials(self, serials: list[str]) -> None:
@@ -652,8 +594,6 @@ class ConfigSettingsPage(QWidget):
                     line.setCursorPosition(max(0, pos + len(fixed) - len(text)))
                 finally:
                     self.serial.blockSignals(False)
-        # 手输/清空串口后旧的解析/冲突结果不再对应当前输入；刷新提示，保存后再向后端确认。
-        self._target_payload = {}
         self._apply_mode_visibility()
 
     def _validate_serial_inline(self, text: str | None = None) -> bool:
@@ -844,7 +784,6 @@ class ConfigSettingsPage(QWidget):
         if "load_error" in raw:
             self.load_error = str(raw.get("load_error") or "")
         self._original = dict(self.fields)
-        self._target_payload = {}
         self._serials = []
         if hasattr(self, "title_label"):
             self.title_label.setText(f"{self.username} · 配置设置")
@@ -943,10 +882,6 @@ class ConfigSettingsPage(QWidget):
             # 「显示」按钮的单键响应（含 ?reveal=true 的明文）
             self.set_revealed_value("二级密码", str(data.get("value") or ""))
             return
-        if route.endswith("/emulator-target") and isinstance(data, dict):
-            self._target_payload = dict(data)
-            self._apply_mode_visibility()
-            return
         if route.endswith("/clean-stale-contacts"):
             had = bool((data or {}).get("had_stale"))
             self.hint.setText("已清理残留触点" if had else "未检测到残留触点，已清理一次")
@@ -976,12 +911,6 @@ class ConfigSettingsPage(QWidget):
             self._set_keymap_busy(False, "画面已获取，正在打开键位配置…")
             self._show_keymap_dialog(prefetched=data)
 
-    def _request_target(self) -> None:
-        """刷新后端解析结果；旧测试/演示模式的 http 可以没有 get。"""
-        getter = getattr(self._http, "get", None) if self._http is not None else None
-        if callable(getter):
-            getter(f"/api/device/{self.config_id}/emulator-target")
-
     def _on_save(self) -> None:
         if self._http is None:
             return
@@ -995,7 +924,7 @@ class ConfigSettingsPage(QWidget):
             self.hint.setText("重新载入失败，请先成功重新载入后再保存")
             return
         if self._serial_required() and not normalize_serial_value(self.serial.currentText()):
-            self.hint.setText("当前为其他/手动模式：必须填写串口")
+            self.hint.setText("当前为手动串口：必须填写串口")
             return
         if self._serial_editable() and not self._validate_serial_inline():
             self.hint.setText(serial_error(self.serial.currentText()))
@@ -1016,7 +945,6 @@ class ConfigSettingsPage(QWidget):
         self.fields.update(dict(changes))
         self._original.update(dict(changes))
         self.hint.setText(f"已保存 {len(changes)} 项")
-        self._request_target()
         self.saved.emit(self.config_id)
 
     # ---------------------------------------------------------------- 校验

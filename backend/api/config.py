@@ -160,7 +160,7 @@ async def update_setting(config_id: str, req: UpdateConfigRequest):
         if emulator_type == 3:
             raise HTTPException(
                 status_code=400,
-                detail="其他（手动串口）不允许选择 LD/MuMu 截图模式，"
+                detail="手动串口不允许选择 LD/MuMu 截图模式，"
                        "请选择 DroidCastRaw 或 U2")
     ok = config_service.set_config_value(config_id, req.key, value)
     if not ok:
