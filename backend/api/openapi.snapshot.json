@@ -1738,6 +1738,7 @@
     },
     "/api/device/{config_id}/emulator/stop": {
       "post": {
+        "description": "先停止并收尾该配置的调度器，再关闭模拟器（调度器依赖模拟器）。",
         "operationId": "stop_emulator_api_device__config_id__emulator_stop_post",
         "parameters": [
           {

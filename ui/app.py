@@ -837,7 +837,10 @@ class MainWindow(QMainWindow):
         if path is None:
             self._status(f"{card_id}：未知操作 {action}")
             return
-        self._status(f"{card_id}：{ACTION_LABEL.get(action, action)}…")
+        if action == "emu_stop":
+            self._status(f"{card_id}：正在停止调度器并关闭模拟器…")
+        else:
+            self._status(f"{card_id}：{ACTION_LABEL.get(action, action)}…")
         if action == "launch_chain":
             self._prepare_launch_attempt(card_id)
         if action in ("emu_start", "emu_stop", "game_start", "launch_chain"):

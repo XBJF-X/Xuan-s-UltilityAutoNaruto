@@ -659,23 +659,39 @@ def start_emulator(config_id: str):
 
 @router.post("/{config_id}/emulator/stop")
 def stop_emulator(config_id: str):
+    """先停止并收尾该配置的调度器，再关闭模拟器（调度器依赖模拟器）。"""
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
-    target = _resolved_target(cfg)
-    if target.conflict:
-        raise HTTPException(status_code=409, detail=target.conflict)
-    # LD/MuMu 停止命令按“家族 + 实例索引”幂等执行（实例可能刚启动、监听端口
-    # 尚未出现）；其他/手动模式无实例控制器时保持跳过。
-    if (str(getattr(target, "family", "") or "") == "other"
-            and not getattr(target, "adb_online", False)):
+    from backend.services.scheduler_manager import get_scheduler_manager
+
+    manager = get_scheduler_manager()
+    # 与调度器启动共用配置锁：整个“先停调度器并收尾，再关模拟器”期间，
+    # 该配置的新调度器启动不会插入；模拟器真正关闭后才释放锁。
+    with manager.config_lock(config_id):
+        stopped, error = manager.stop_instance_and_finalize(
+            config_id, "关闭模拟器前停止调度器", timeout=20.0)
+        if not stopped:
+            raise HTTPException(
+                status_code=500,
+                detail=f"关闭模拟器前停止调度器失败，已取消关闭模拟器：{error}")
+        target = _resolved_target(cfg)
+        if target.conflict:
+            raise HTTPException(status_code=409, detail=target.conflict)
+        # LD/MuMu 停止命令按“家族 + 实例索引”幂等执行（实例可能刚启动、监听端口
+        # 尚未出现）；其他/手动模式无实例控制器时保持跳过。
+        if (str(getattr(target, "family", "") or "") == "other"
+                and not getattr(target, "adb_online", False)):
+            _invalidate_authority("API /emulator/stop 关闭模拟器（调度器已停止）")
+            return {"ok": True, "action": "emulator.stop",
+                    "scheduler_stopped": True,
+                    "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
+        ok, message = _emulator(config_id, target).stop()
+        if not ok:
+            raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
+        _invalidate_authority("API /emulator/stop 关闭模拟器")
         return {"ok": True, "action": "emulator.stop",
-                "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
-    ok, message = _emulator(config_id, target).stop()
-    if not ok:
-        raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
-    _invalidate_authority("API /emulator/stop 关闭模拟器")
-    return {"ok": True, "action": "emulator.stop", "message": message}
+                "scheduler_stopped": True, "message": message}
 
 
 def _config_serial(cfg) -> str:
