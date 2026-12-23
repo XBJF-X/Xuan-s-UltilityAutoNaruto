@@ -68,8 +68,11 @@ def _config_username(config_id: str) -> str:
 def collect_options(config_id: str = "", date: str = "") -> dict:
     """根据 V18 新结构生成反馈选择项。
 
-    - Xuan.log：data/log/<日期>/<config_id>/（旧用户名目录仅唯一归属只读兼容）
-    - 截图：data/screenshots/<日期>/<config_id>/
+    - Xuan.log：log/<日期>/<config_id>/（旧用户名目录仅唯一归属只读兼容）
+    - 第一类截图：log/<日期>/<config_id>/screenshot/<任务名>/*；
+      旧 v0.18–v0.20 的 screenshots/<日期>/<config_id>/<任务名>/* 仅作历史只读兼容；
+      用户手动截图（screenshot/用户截图/）不计入反馈任务选项
+    - 每日分享战力截图 screen_shot/<用户名>/战力截图/ 不参与反馈
     - 程序日志：data/log/<日期>/Main.log 等
     """
     _flush_logs()
@@ -81,7 +84,7 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
         logger.warning("反馈选项请求配置不存在（config_id=%s），无法定位日志目录", config_id)
         return {"ok": False, "message": "配置不存在，无法定位日志目录"}
     log_root = Path(app_paths.log_root())
-    screens_root = Path(app_paths.screenshots_root())
+    legacy_screens_root = Path(app_paths.screenshots_root())
     username = safe_component(username, fallback="unknown")
     from backend.runtime.log_paths import (
         is_day_name, readonly_config_dir, USER_SCREENSHOT_DIR,
@@ -92,7 +95,7 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
     date_dirs: dict[str, str] = {}
     latest_user_dir = ""
     date_names: set[str] = set()
-    for base in (log_root, screens_root):
+    for base in (log_root, legacy_screens_root):
         try:
             date_names.update(p.name for p in base.iterdir()
                               if p.is_dir() and is_day_name(p.name))
@@ -100,19 +103,25 @@ def collect_options(config_id: str = "", date: str = "") -> dict:
             pass
     for date_name in sorted(date_names, reverse=True):
         log_user = readonly_config_dir(config_id, date_name, root=log_root)
-        shot_user = readonly_config_dir(config_id, date_name, root=screens_root)
-        if log_user is None and shot_user is None:
+        legacy_shot_user = readonly_config_dir(
+            config_id, date_name, root=legacy_screens_root)
+        if log_user is None and legacy_shot_user is None:
             continue
-        selected_dir = log_user if log_user is not None else shot_user
+        selected_dir = log_user if log_user is not None else legacy_shot_user
         latest_user_dir = str(selected_dir.resolve())
-        task_names: list[str] = []
-        if shot_user is not None and shot_user.is_dir():
-            task_names = sorted(
-                (d.name for d in shot_user.iterdir()
-                 if d.is_dir() and not d.name.startswith(".")
-                 and d.name not in ("_deleted", USER_SCREENSHOT_DIR)),
-                key=str,
+        task_set: set[str] = set()
+        task_bases: list[Path] = []
+        if log_user is not None and (log_user / "screenshot").is_dir():
+            task_bases.append(log_user / "screenshot")
+        if legacy_shot_user is not None and legacy_shot_user.is_dir():
+            task_bases.append(legacy_shot_user)
+        for task_base in task_bases:
+            task_set.update(
+                d.name for d in task_base.iterdir()
+                if d.is_dir() and not d.name.startswith(".")
+                and d.name not in ("_deleted", USER_SCREENSHOT_DIR)
             )
+        task_names = sorted(task_set, key=str)
         screenshots[date_name] = task_names
         date_dirs[date_name] = str(selected_dir.resolve())
         dates.append({
@@ -135,7 +144,10 @@ def start_package(config_id: str, date: str, task_names: list[str], save_path: s
     """启动后台打包（原 `POST /feedback/package` 的逻辑）
 
     打包内容：log/<日期>/Main.log* + launcher.log* + backend.log* +
-    log/<日期>/<config_id>/Xuan.log* + screenshots/<日期>/<config_id>/<任务名>/*；
+    log/<日期>/<config_id>/Xuan.log* +
+    log/<日期>/<config_id>/screenshot/<任务名>/*（历史只读兼容
+    screenshots/<日期>/<config_id>/<任务名>/*）；不包含用户手动截图与
+    screen_shot/<用户名>/战力截图/*；
     ``include_system_log=True`` 时额外包含日期根层的 System.log*
     （含进程名与内存占用，需用户显式勾选并二次确认）。
     输出：XuanFeedBook_{用户名}_{YYYYMMDD}.zip
@@ -170,7 +182,7 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
 
         username = _config_username(config_id)
         log_root = Path(app_paths.log_root())
-        screens_root = Path(app_paths.screenshots_root())
+        legacy_screens_root = Path(app_paths.screenshots_root())
         username = safe_component(username, fallback="unknown")
         safe_config_id = safe_component(config_id, fallback="unknown")
         date = safe_component(date, fallback="")
@@ -181,8 +193,9 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
         day_dir = log_root / date
         from backend.runtime.log_paths import readonly_config_dir
         log_user_dir = readonly_config_dir(config_id, date, root=log_root)
-        shot_root = readonly_config_dir(config_id, date, root=screens_root)
-        if log_user_dir is None and shot_root is None:
+        legacy_shot_root = readonly_config_dir(
+            config_id, date, root=legacy_screens_root)
+        if log_user_dir is None and legacy_shot_root is None:
             set_status(phase="error", percent=0, running=False,
                        message=f"该日期没有该配置的日志/截图目录: {date}/{safe_config_id}",
                        error="no_user_dir")
@@ -206,25 +219,38 @@ def run_package(config_id: str, date: str, task_names: list[str], save_path: str
                 if fp.is_file():
                     files.append((fp, f"{safe_config_id}/{fp.name}"))
 
-        # 3. data/screenshots/<date>/<user>/<任务名>/*
-        if shot_root is not None and shot_root.is_dir():
-            existing_tasks = {d.name for d in shot_root.iterdir() if d.is_dir()}
-            for raw_name in task_names:
-                task_name = safe_component(raw_name, fallback="")
-                if (not task_name or task_name in ("_deleted", "用户截图")
-                        or task_name not in existing_tasks):
-                    continue
-                task_dir = shot_root / task_name
-                if not is_within(shot_root, task_dir):
+        # 3. 第一类截图：log/<date>/<config_id>/screenshot/<任务名>/*
+        #    （旧 v0.18–v0.20 的 screenshots/<date>/<config_id>/<任务名>/* 仅作历史兼容）
+        task_bases: list[tuple[Path, Path]] = []
+        if log_user_dir is not None:
+            new_shot_base = log_user_dir / "screenshot"
+            if new_shot_base.is_dir():
+                task_bases.append((new_shot_base, log_root))
+        if legacy_shot_root is not None and legacy_shot_root.is_dir():
+            task_bases.append((legacy_shot_root, legacy_screens_root))
+        seen_arcnames: set[str] = set()
+        for raw_name in task_names:
+            task_name = safe_component(raw_name, fallback="")
+            if not task_name or task_name in ("_deleted", "用户截图"):
+                continue
+            for shot_base, allowed_root in task_bases:
+                task_dir = shot_base / task_name
+                if not task_dir.is_dir() or not is_within(allowed_root, task_dir):
                     continue
                 for fp in sorted(task_dir.rglob("*")):
-                    if fp.is_file() and is_within(shot_root, fp):
-                        rel = fp.relative_to(shot_root).as_posix()
-                        files.append((fp, f"{safe_config_id}/screenshot/{rel}"))
+                    if not fp.is_file() or not is_within(allowed_root, fp):
+                        continue
+                    rel = fp.relative_to(shot_base).as_posix()
+                    arcname = f"{safe_config_id}/screenshot/{rel}"
+                    if arcname in seen_arcnames:
+                        continue
+                    seen_arcnames.add(arcname)
+                    files.append((fp, arcname))
 
-        # 3-1. 兜底断言：日志文件必须位于 log/，截图必须位于 screenshots/
+        # 3-1. 兜底断言：日志/第一类截图必须位于 log/ 或旧 screenshots/ 兼容根；
+        #      screen_shot/<用户名>/战力截图/ 不在允许根内，永不进反馈包。
         files = [(fp, arc) for fp, arc in files
-                 if is_within(log_root, fp) or is_within(screens_root, fp)]
+                 if is_within(log_root, fp) or is_within(legacy_screens_root, fp)]
 
         if not files:
             set_status(phase="error", percent=0, running=False,

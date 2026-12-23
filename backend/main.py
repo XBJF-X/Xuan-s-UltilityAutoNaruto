@@ -434,10 +434,11 @@ async def _api_unhandled_exception_handler(request: Request, exc: Exception):
 
 
 def _clean_old_logs():
-    """清理日志：删除过期日期目录 + 删除旧结构日志（不做迁移）。
+    """清理日志及第一类截图：删除过期日期目录（含配置目录内 screenshot/）+ 删除旧结构日志。
 
     新结构只认 log/<YYYY-MM-DD>/；旧结构（log/<用户名>/<日期>/）直接视为不存在，
     启动时删除。旧根目录 Main.log / launcher.log / backend.log 等也一并删除。
+    ``screen_shot/<用户名>/战力截图/`` 不在此清理范围。
     """
     import shutil
 

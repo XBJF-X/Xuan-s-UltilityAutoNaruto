@@ -5,7 +5,7 @@
 热路径上的容器都是有界的（日志缓存 3000/配置、WS 批次 200、截图配额索引会裁剪、
 连点引擎按串口回收），但有两处**只增不减**的小账：
 
-1. `log_setup._config_file_handler_cache`：按 ``log/<用户名>/<日期>/Xuan.log`` 缓存
+1. `log_setup._config_file_handler_cache`：按 ``log/<日期>/<config_id>/Xuan.log`` 缓存
    `RotatingFileHandler`，用户改名/跨天后旧键再也不用到，却一直被缓存持有
    （每项 ≈ 一个文件句柄 + 8KB 缓冲）。
 2. `SystemMonitor._writers`：以 config_id 为键注册 System.log 写入目标，

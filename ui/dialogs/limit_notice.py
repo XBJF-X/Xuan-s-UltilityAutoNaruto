@@ -54,7 +54,7 @@ class ScreenshotLimitDialog(DenseDialog):
 
         info = QLabel(
             f"配置：{config_label or self.config_id}\n"
-            f"今日自动截图：{alert.get('today_count', 0)} / {limit} 张")
+            f"今日截图总数（含手动截图）：{alert.get('today_count', 0)} / {limit} 张")
         info.setProperty("role", "secondary")
         info.setWordWrap(True)
         root.addWidget(info)

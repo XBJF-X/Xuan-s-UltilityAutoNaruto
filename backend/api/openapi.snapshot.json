@@ -1940,7 +1940,7 @@
     },
     "/api/device/{config_id}/save-screenshot": {
       "post": {
-        "description": "截图并保存到 data/screenshots/<日期>/<config_id>/用户截图/<时间戳>.png（同步路由）",
+        "description": "截图并保存到 log/<日期>/<config_id>/screenshot/用户截图/<时间戳>.png（同步路由）",
         "operationId": "save_screenshot_api_device__config_id__save_screenshot_post",
         "parameters": [
           {

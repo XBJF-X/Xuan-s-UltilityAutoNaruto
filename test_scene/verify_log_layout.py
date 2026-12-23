@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""日志新结构回归（v0.19）：日期根目录 + 程序级日志 + 用户目录 + 旧结构清理。
+"""日志新结构回归（v0.20）：日期根目录 + 程序级日志 + config_id 目录 + 旧结构清理。
 
 覆盖：
-1. log/<日期>/Main|System|launcher|backend + log/<日期>/<用户名>/Xuan.log|screenshot；
+1. log/<日期>/Main|System|launcher|backend + log/<日期>/<config_id>/Xuan.log 与
+   screenshot/<任务>|用户截图（第一类截图）；
 2. System.log 程序级唯一（不再按配置创建）；
 3. [MEM] 写程序级 System.log；
-4. 旧结构不读取，并在清理时删除；
+4. 旧结构不读取，并在清理时删除；过期日期目录中的 screenshot 随 log 一并清理；
 5. 反馈选项每个日期带 tasks（当天截图任务可勾选），打包路径正确。
 """
 from __future__ import annotations
@@ -45,15 +46,15 @@ class LogPathsTest(unittest.TestCase):
     def test_paths_match_new_layout(self):
         with tempfile.TemporaryDirectory() as td, \
                 mock.patch.object(log_paths, "log_root",
-                                  return_value=Path(td) / "log"), \
-                mock.patch.object(log_paths, "screenshot_root",
-                                  return_value=Path(td) / "screenshots" / DATE / "玄不救非"):
+                                  return_value=Path(td) / "log"):
             self.assertEqual(log_paths.program_log_path("Main.log", DATE),
                              Path(td) / "log" / DATE / "Main.log")
-            self.assertEqual(log_paths.user_log_path("玄不救非", DATE),
-                             Path(td) / "log" / DATE / "玄不救非" / "Xuan.log")
-            self.assertEqual(log_paths.task_screenshot_dir("玄不救非", "任务A", DATE),
-                             Path(td) / "screenshots" / DATE / "玄不救非" / "任务A")
+            self.assertEqual(log_paths.user_log_path("Config_1", DATE),
+                             Path(td) / "log" / DATE / "Config_1" / "Xuan.log")
+            self.assertEqual(log_paths.task_screenshot_dir("Config_1", "任务A", DATE),
+                             Path(td) / "log" / DATE / "Config_1" / "screenshot" / "任务A")
+            self.assertEqual(log_paths.user_screenshot_dir("Config_1", DATE),
+                             Path(td) / "log" / DATE / "Config_1" / "screenshot" / "用户截图")
 
 
 class ProgramLogHandlerTest(unittest.TestCase):
@@ -134,25 +135,34 @@ class LegacyCleanupTest(unittest.TestCase):
             (old_user / "screenshot" / "任务A").mkdir(parents=True)
             (old_user / "Xuan.log").write_text("old", encoding="utf-8")
             (old_user / "screenshot" / "任务A" / "a.png").write_bytes(b"png")
+            old_day = root / "2024-01-02" / "Config_1"
+            (old_day / "screenshot" / "任务A").mkdir(parents=True)
+            (old_day / "Xuan.log").write_text("old-log", encoding="utf-8")
+            (old_day / "screenshot" / "任务A" / "old.png").write_bytes(b"png")
             (root / "Main.log").write_text("old main", encoding="utf-8")
             (root / "launcher.log").write_text("old launcher", encoding="utf-8")
             (root / "backend.log").write_text("old backend", encoding="utf-8")
 
             today = log_paths.today_str()
-            keep_dir = root / today / "当前用户"
-            keep_dir.mkdir(parents=True)
+            keep_dir = root / today / "Config_1"
+            (keep_dir / "screenshot" / "任务A").mkdir(parents=True)
             (keep_dir / "Xuan.log").write_text("new", encoding="utf-8")
+            (keep_dir / "screenshot" / "任务A" / "keep.png").write_bytes(b"png")
             (root / today / "Main.log").write_text("new main", encoding="utf-8")
 
             with mock.patch.object(log_paths, "log_root", return_value=root):
                 main_module._clean_old_logs()
 
             self.assertFalse((root / "旧用户").exists())
+            self.assertFalse((root / "2024-01-02").exists(),
+                             "过期日期目录应连同第一类截图一起清理")
             self.assertFalse((root / "Main.log").exists())
             self.assertFalse((root / "launcher.log").exists())
             self.assertFalse((root / "backend.log").exists())
             self.assertTrue((root / today / "Main.log").exists())
-            self.assertTrue((root / today / "当前用户" / "Xuan.log").exists())
+            self.assertTrue((root / today / "Config_1" / "Xuan.log").exists())
+            self.assertTrue(
+                (root / today / "Config_1" / "screenshot" / "任务A" / "keep.png").exists())
 
 
 class FeedbackNewLayoutTest(unittest.TestCase):
@@ -165,11 +175,15 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         user.mkdir(parents=True)
         (user / "Xuan.log").write_text("xuan\n", encoding="utf-8")
         self.screens_root = self.root / "data" / "screenshots"
-        shot_user = self.screens_root / DATE / "Config_1"
+        self.screens_root.mkdir(parents=True)
+        shot_user = user / "screenshot"
         (shot_user / "任务A").mkdir(parents=True)
         (shot_user / "任务A" / "a.png").write_bytes(b"png")
         (shot_user / "用户截图").mkdir()
         (shot_user / "用户截图" / "u.png").write_bytes(b"png")
+        power_dir = self.root / "screen_shot" / "验证用户" / "战力截图"
+        power_dir.mkdir(parents=True)
+        (power_dir / "power.png").write_bytes(b"power")
         (date_root / "Main.log").write_text("main\n", encoding="utf-8")
         (date_root / "System.log").write_text("sys\n", encoding="utf-8")
         (date_root / "launcher.log").write_text("launcher\n", encoding="utf-8")
@@ -195,6 +209,8 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         self.assertIn("任务A", data["screenshots"][DATE])
         self.assertEqual(data["tasks"] if "tasks" in data else item["tasks"],
                           ["任务A"], "用户截图不是任务，不应列为反馈任务选项")
+        self.assertNotIn("战力截图", item["tasks"],
+                         "每日分享战力截图不在反馈截图任务范围内")
 
     def test_package_uses_new_paths(self):
         save_dir = self.root / "out"
@@ -216,6 +232,46 @@ class FeedbackNewLayoutTest(unittest.TestCase):
         self.assertIn("System.log", names)
         self.assertIn("Config_1/Xuan.log", names)
         self.assertIn("Config_1/screenshot/任务A/a.png", names)
+        self.assertFalse(any("用户截图" in n for n in names),
+                         "用户手动截图不参与反馈打包")
+        self.assertFalse(any("战力截图" in n for n in names),
+                         "每日分享战力截图不参与反馈打包")
+
+
+class FeedbackLegacyScreenshotsTest(unittest.TestCase):
+    """旧 v0.18–v0.20 screenshots/<date>/<config_id>/ 历史截图保持只读可打包。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.log_root = self.root / "log"
+        date_root = self.log_root / DATE
+        user = date_root / "Config_1"
+        user.mkdir(parents=True)
+        (user / "Xuan.log").write_text("xuan\n", encoding="utf-8")
+        self.screens_root = self.root / "screenshots"
+        old_task = self.screens_root / DATE / "Config_1" / "旧任务"
+        old_task.mkdir(parents=True)
+        (old_task / "old.png").write_bytes(b"old")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_legacy_screenshot_still_listed_and_packaged(self):
+        save_dir = self.root / "out"
+        with mock.patch("backend.runtime.app_paths.log_root",
+                        return_value=self.log_root), \
+                mock.patch("backend.runtime.app_paths.screenshots_root",
+                           return_value=self.screens_root), \
+                mock.patch.object(fs, "_config_username", return_value="验证用户"), \
+                mock.patch.object(fs, "_flush_logs", lambda: None):
+            opts = fs.collect_options("Config_1")
+            self.assertIn("旧任务", opts["screenshots"][DATE])
+            fs.run_package("Config_1", DATE, ["旧任务"], str(save_dir))
+        zip_path = save_dir / "XuanFeedBook_验证用户_20261022.zip"
+        self.assertTrue(zip_path.exists(), fs.FEEDBACK_STATUS)
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertIn("Config_1/screenshot/旧任务/old.png", zf.namelist())
 
 
 if __name__ == "__main__":

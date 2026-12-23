@@ -258,6 +258,52 @@ class TaskBehaviourTest(unittest.TestCase):
         self.assertIn("click:发给好友", order)
         self.assertIn("close_share_app", order)
 
+    def test_power_shot_exempt_from_quota_log_cleanup_and_archive(self):
+        import backend.main as main_module
+        from backend.runtime import log_paths
+        from backend.services.config_service import ConfigService
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+
+        root = Path(tempfile.mkdtemp(prefix="xuan_power_shot_exempt_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        log_root = root / "log"
+        screens_root = root / "screenshots"
+        power_root = root / "screen_shot"
+        screens_root.mkdir(parents=True)
+        with patch.object(power_shot, "power_shot_root", lambda: power_root):
+            saved = save_power_screenshot(_frame(), "玄不救非")
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved,
+                         power_root / "玄不救非" / "战力截图" /
+                         saved.name)
+        old_day = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
+        old_log = log_root / old_day / "Config_1" / "screenshot" / "任务A"
+        old_log.mkdir(parents=True)
+        (old_log / "old.png").write_bytes(b"old")
+        config_dir = root / "config"
+        svc = ConfigService(config_dir=str(config_dir))
+        cid = svc.create_config("玄不救非")
+        self.assertEqual(cid, "Config_1")
+        with patch.object(log_paths, "log_root", return_value=log_root), \
+                patch("backend.runtime.app_paths.screenshots_root",
+                      return_value=screens_root), \
+                patch.object(power_shot, "power_shot_root", lambda: power_root):
+            self.assertTrue(svc.delete_config(cid))
+            self.assertTrue(saved.is_file(), "删除配置不得归档战力截图")
+            cleanup_day = (datetime.now() - timedelta(days=11)).strftime("%Y-%m-%d")
+            cleanup_shots = log_root / cleanup_day / "Config_1" / "screenshot" / "任务A"
+            cleanup_shots.mkdir(parents=True)
+            (cleanup_shots / "old.png").write_bytes(b"old")
+            main_module._clean_old_logs()
+            self.assertTrue(saved.is_file(), "3 天日志清理不得删除战力截图")
+            self.assertFalse((log_root / old_day / "Config_1").exists(),
+                             "删除配置时日志与第一类截图归档")
+            self.assertFalse((log_root / cleanup_day).exists(),
+                             "第一类截图仍随 log 日期目录清理")
+        from backend.log_setup import close_config_log_handler
+        close_config_log_handler("Config_1")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

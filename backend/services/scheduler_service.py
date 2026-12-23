@@ -6,7 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Callable, List, Dict, TYPE_CHECKING
+from typing import Optional, Callable, List, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import cv2
@@ -56,7 +56,7 @@ from backend.services.scheduler.failure_store import TaskFailureStore
 from backend.services.scheduler.screenshot_guard import ScreenshotGuard
 # 每日截图配额（内存索引 + 批量删最早，见 services/screenshot_quota.py）
 from backend.services.screenshot_quota import (
-    ScreenshotQuota,
+    get_shared_quota,
     normalize_daily_limit,
 )
 # 说明：`STOP_REASON_STUCK` / `STOP_REASON_FROZEN` / `Stop` 的使用点已随卡死处理搬到
@@ -242,9 +242,6 @@ class SchedulerService:
         self.screenshot_guard = ScreenshotGuard(
             config.config_path.stem, self.logger,
             alert_callback=on_screenshot_limit)
-        # 每日截图配额缓存：key=(用户名, 日期) -> ScreenshotQuota（内存索引，跨天自动切换）
-        self._quota_lock = threading.Lock()
-        self._quota_cache: Dict[tuple, ScreenshotQuota] = {}
         # 每日截图上限告警去重（设置值非法时只提示一次，避免每张截图刷屏）
         self._limit_warned = ""
         # 调度器启动时间 / 停止原因（供停止横幅与问题定位）
@@ -394,13 +391,13 @@ class SchedulerService:
         抽成方法以便单测直接构造并调用真实实现（回归脚本无需拉起真实设备）。
         """
         def _save_screenshot(task_name: str, reason: str = ""):
-            """保存当前设备截图到 data/screenshots/<日期>/<config_id>/<任务名>/ 目录。
+            """保存当前设备截图到 log/<日期>/<config_id>/screenshot/<任务名>/ 目录。
             reason 非空表示错误/超时/卡死自动截图，**始终保存**（用户不可关闭）；
             与"保存截图"开关独立。
 
             保存成功后会：
-            - 按 [助手设置] 每日截图上限 清理当天最早的自动截图（用户手动截图不参与，见
-              services/screenshot_quota.py）；
+            - 按 [助手设置] 每日截图上限 清理当天最早的截图（任务自动/错误及用户手动截图
+              均计入，见 services/screenshot_quota.py）；
             - 累计"本次运行"张数，超过上限时广播一次提醒（提示关闭日志面板右上角截图开关）；
             - 跳过与上一张**完全相同**的画面（默认截图路径），减少静止画面期间的磁盘写入。
             """
@@ -555,22 +552,12 @@ class SchedulerService:
     # 每日截图配额与运行计数（R6：尽量少读写，且不影响截图主流程）
     # ================================================================
 
-    def _quota_for(self, screenshot_root: str) -> ScreenshotQuota:
-        """取（并按需新建）某个 screenshot 根目录的配额实例。
+    def _quota_for(self, screenshot_root: str):
+        """取某个 screenshot 根目录的共享配额实例（与手动截图 API 共用同一索引）。
 
-        按 ``(config_id, 日期)`` 复用实例，使内存索引得以跨保存复用；跨天自动新建；
-        旧实例按插入序淘汰（正常配置最多 2 个：今天与昨天）。
+        跨天目录变化会创建新根实例；旧根按共享缓存上限淘汰。
         """
-        key = (str(screenshot_root), )
-        with self._quota_lock:
-            quota = self._quota_cache.get(key)
-            if quota is None:
-                quota = ScreenshotQuota(screenshot_root, self.logger)
-                self._quota_cache[key] = quota
-                if len(self._quota_cache) > 2:
-                    for stale_key in list(self._quota_cache)[:-2]:
-                        self._quota_cache.pop(stale_key, None)
-            return quota
+        return get_shared_quota(screenshot_root, self.logger)
 
     def _daily_screenshot_limit(self) -> int:
         """读取每日截图上限：非数字/越界值会被夹取或回退默认值（只提示一次，避免刷屏）"""
@@ -614,7 +601,7 @@ class SchedulerService:
         limit = self._daily_screenshot_limit()
         result = quota.prune(filepath, limit)
         if result.skipped:
-            # 不在本实例管辖范围（例如用户手动截图目录）：不计数、不提醒
+            # 不在本配额根管辖范围（目录外文件）：不计数、不提醒
             return {"deleted": 0, "total": result.total, "run_count": self.screenshot_guard.run_count,
                     "limit": limit, "alerted": False}
         stats = self.screenshot_guard.note_saved()

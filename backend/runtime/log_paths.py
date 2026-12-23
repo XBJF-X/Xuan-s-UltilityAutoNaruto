@@ -11,11 +11,18 @@
         ocr_worker.stderr.log
         <config_id>/
             Xuan.log
+            screenshot/
+                <任务名>/
+                用户截图/
 
-截图单独存放于 data/screenshots/<日期>/<config_id>/：
+第一类截图（普通自动 / 错误、超时、卡死 / 用户手动）统一放在
+``log/<日期>/<config_id>/screenshot/`` 下，与日志一并受每日配额和 3 天清理管理。
 
-    <任务名>/
-    用户截图/
+每日分享可选战力截图不在本模块：``screen_shot/<用户名>/战力截图/``，
+不受配额/日志清理影响，不参与反馈打包和删除配置归档。
+
+旧 v0.18–v0.20 的独立 ``data/screenshots/<日期>/<用户名或config_id>/`` 仅作
+历史只读兼容与旧目录归档，新截图不再写入。
 
 用户名只用于展示和反馈 zip 名，不参与新路径。历史 ``<用户名>/`` 目录只在
 当前配置是该用户名唯一归属者时作为只读兼容回退，不搬迁/重命名/删除。
@@ -95,10 +102,8 @@ def user_log_path(config_id: str, date: str | None = None) -> Path:
 
 
 def screenshot_root(config_id: str, date: str | None = None) -> Path:
-    """任务/用户截图根：data/screenshots/<date>/<config_id>。"""
-    from backend.runtime import app_paths
-    safe_name = safe_component(config_id, fallback="unknown")
-    path = app_paths.screenshots_root() / (date or today_str()) / safe_name
+    """任务/用户截图根：log/<date>/<config_id>/screenshot。"""
+    path = config_log_dir(config_id, date) / "screenshot"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -183,7 +188,11 @@ def readonly_config_dir(config_id: str, date: str | None = None, *,
 
 
 def archive_config_storage(config_id: str, timestamp: str | None = None) -> dict:
-    """删除配置时归档其所有日期的 config_id 日志/截图目录（失败保持原状可重试）。"""
+    """删除配置时归档其所有日期的 config_id 日志（含第一类截图）与旧 screenshots 历史目录。
+
+    不触碰 ``screen_shot/<用户名>/战力截图/``（每日分享战力截图不随配置删除归档）。
+    失败保持原状可重试。
+    """
     from backend.runtime import app_paths
     cid = safe_component(config_id, fallback="")
     if not cid:
@@ -193,7 +202,7 @@ def archive_config_storage(config_id: str, timestamp: str | None = None) -> dict
     errors: list[str] = []
     with _ARCHIVE_LOCK:
         for label, base in (("log", log_root()),
-                            ("screenshots", Path(app_paths.screenshots_root()))):
+                            ("legacy_screenshots", Path(app_paths.screenshots_root()))):
             for day in iter_day_dirs(base):
                 src = day / cid
                 if not src.is_dir():

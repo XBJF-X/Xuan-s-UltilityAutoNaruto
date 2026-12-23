@@ -222,7 +222,7 @@ def get_screenshot(config_id: str):
 
 @router.post("/{config_id}/save-screenshot")
 def save_screenshot(config_id: str):
-    """截图并保存到 data/screenshots/<日期>/<config_id>/用户截图/<时间戳>.png（同步路由）"""
+    """截图并保存到 log/<日期>/<config_id>/screenshot/用户截图/<时间戳>.png（同步路由）"""
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
@@ -238,9 +238,11 @@ def save_screenshot(config_id: str):
         from datetime import datetime
         import os
 
-        from backend.runtime.log_paths import user_screenshot_dir
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        save_dir = str(user_screenshot_dir(config_id))
+        from backend.runtime.log_paths import screenshot_root, user_screenshot_dir
+        now = datetime.now()
+        date = now.strftime("%Y-%m-%d")
+        ts = now.strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        save_dir = str(user_screenshot_dir(config_id, date))
         os.makedirs(save_dir, exist_ok=True)
         filepath = os.path.join(save_dir, f"{ts}.png")
         import cv2
@@ -249,6 +251,14 @@ def save_screenshot(config_id: str):
         if not ok:
             raise HTTPException(status_code=500, detail="截图编码失败")
         buf.tofile(filepath)
+        # 手动截图与自动/错误截图共用同一当日配额根，计入上限并可被清理。
+        try:
+            from backend.services.screenshot_quota import get_daily_limit, get_shared_quota
+            quota_root = str(screenshot_root(config_id, date))
+            get_shared_quota(quota_root, cfg_logger).prune(filepath, get_daily_limit())
+        except Exception as quota_error:
+            cfg_logger.warning(
+                f"截图配额处理失败（截图已保存）: {type(quota_error).__name__}: {quota_error}")
         cfg_logger.info(f"保存截图为 {filepath}")
         return {"ok": True, "path": filepath}
     except HTTPException as e:

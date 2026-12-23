@@ -1321,7 +1321,7 @@ class BaseTask(DefaultTransitionHandlers):
         self._cleanup("error")
 
     def _auto_screenshot(self, reason: str) -> bool:
-        """错误/超时/异常场景自动截图一次，保存到 data/screenshots/<日期>/<config_id>/<任务名>/，
+        """错误/超时/异常场景自动截图一次，保存到 log/<日期>/<config_id>/screenshot/<任务名>/，
         便于用户打包反馈后开发者排查。错误截图**始终保存**，用户不可关闭；任何异常不阻断任务流程。
 
         ``reason``（取 ``SCREENSHOT_REASON_*`` 常量）必须透传给配置的截图回调，

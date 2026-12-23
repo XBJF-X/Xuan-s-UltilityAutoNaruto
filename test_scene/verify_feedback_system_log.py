@@ -28,19 +28,23 @@ DATE = "2026-01-02"
 
 
 class _TempLogTree:
-    """构造 log/<用户>/<日期>/{Xuan.log,System.log,screenshot}。"""
+    """构造 log/<日期>/{Main.log,System.log} + log/<日期>/<config_id>/{Xuan.log,screenshot}。"""
 
     def __init__(self, root: Path, username: str = "verify_user"):
         self.root = root
         self.username = username
         self.log_root = root / "log"
-        self.date_dir = self.log_root / username / DATE
-        (self.date_dir / "screenshot" / "任务A").mkdir(parents=True, exist_ok=True)
-        (self.date_dir / "Xuan.log").write_text("xuan log\n", encoding="utf-8")
+        self.date_dir = self.log_root / DATE
+        self.config_dir = self.date_dir / "Config_1"
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        (self.date_dir / "Main.log").write_text("main\n", encoding="utf-8")
         (self.date_dir / "System.log").write_text("system log\n", encoding="utf-8")
         (self.date_dir / "System.log.1").write_text("system log old\n", encoding="utf-8")
-        (self.date_dir / "screenshot" / "任务A" / "a.png").write_bytes(b"png")
-        (self.log_root / "Main.log").write_text("main\n", encoding="utf-8")
+        (self.config_dir / "Xuan.log").write_text("xuan log\n", encoding="utf-8")
+        (self.config_dir / "screenshot" / "任务A").mkdir(parents=True, exist_ok=True)
+        (self.config_dir / "screenshot" / "任务A" / "a.png").write_bytes(b"png")
+        self.legacy_screens_root = root / "screenshots"
+        self.legacy_screens_root.mkdir(parents=True, exist_ok=True)
 
 
 class RunPackageTest(unittest.TestCase):
@@ -56,7 +60,10 @@ class RunPackageTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run(self, include_system_log: bool):
-        with mock.patch.object(fs, "get_real_path", return_value=str(self.tree.log_root)), \
+        with mock.patch("backend.runtime.app_paths.log_root",
+                        return_value=self.tree.log_root), \
+                mock.patch("backend.runtime.app_paths.screenshots_root",
+                           return_value=self.tree.legacy_screens_root), \
                 mock.patch.object(fs, "_config_username", return_value=self.tree.username), \
                 mock.patch.object(fs, "_flush_logs", lambda: None):
             fs.run_package("Config_1", DATE, ["任务A"], str(self.save_dir),
@@ -71,14 +78,14 @@ class RunPackageTest(unittest.TestCase):
         self.assertTrue(any(name.endswith("Xuan.log") for name in names))
         self.assertFalse(any("System.log" in name for name in names),
                          f"默认不得包含 System.log：{names}")
-        self.assertTrue(any("screenshot/任务A/a.png" in name for name in names))
+        self.assertIn("Config_1/screenshot/任务A/a.png", names)
 
     def test_include_system_log_adds_all_rotated_files(self):
         names = self._run(True)
         system = [name for name in names if "System.log" in name]
         self.assertEqual(len(system), 2, f"System.log 与 .1 都应打包：{names}")
-        self.assertIn(f"{self.tree.username}/{DATE}/System.log", names)
-        self.assertIn(f"{self.tree.username}/{DATE}/System.log.1", names)
+        self.assertIn("System.log", names)
+        self.assertIn("System.log.1", names)
 
     def test_no_system_log_file_is_not_an_error(self):
         (self.tree.date_dir / "System.log").unlink()
@@ -183,7 +190,7 @@ if not _FRONTEND_DIR.is_dir():
             _source = _inspect_skip.getsource(_obj).lower()
         except (OSError, TypeError):
             _source = ""
-        if _all_legacy or "frontend" in _source:
+        if "frontend" in _source:
             globals()[_name] = _unittest_skip.skipUnless(
                 False, "frontend/ 已停止跟踪（v18 Qt-only）")(_obj)
 

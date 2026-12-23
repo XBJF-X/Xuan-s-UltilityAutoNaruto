@@ -16,6 +16,8 @@ class MeiRiFenXiang(BaseTask):
     def _save_power_shot_if_enabled(self) -> None:
         """分享跳转前保存当前画面（战力分享页）——参数关闭时零开销。
 
+        产物在 screen_shot/<用户名>/战力截图/，按用户名独立保存：不计入截图配额/清理，
+        不发反馈包，也不随删除配置归档。
         任何失败都只记警告、**不阻断分享任务**（截图属附赠产物）。
         """
         try:

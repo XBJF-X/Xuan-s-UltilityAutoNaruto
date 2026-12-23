@@ -2,8 +2,8 @@
 """验证「每日截图上限」：配额清理、重复画面跳过、超限提醒与前端弹窗接线。
 
 需求（2026-09-17，用户确认方案 A + C，见 memory-bank/activeContext.md）：
-- R1/R2：每个配置**当天**日志文件夹 ``log/<用户名>/<日期>/screenshot`` 内最多保留 X 张
-  自动截图，超出删除最早的（保留最新 X 张）；
+- R1/R2：每个配置**当天** ``log/<日期>/<配置>/screenshot`` 内最多保留 X 张截图，
+  超出删除最早的（保留最新 X 张）；
 - R3/R4：本次运行截图超过 X 张 → 弹窗提醒关闭日志面板右上角「截图」开关，弹窗只能手动关闭；
 - R5：X 放全局设置 ``[助手设置] 每日截图上限``，默认 100、最小 100；
 - R6：忘关截图时尽量少读写（内存索引 + 批量删除 + 完全相同画面跳过），但不得影响截图主流程。
@@ -11,7 +11,7 @@
 覆盖：
 1. `normalize_daily_limit` / `get_daily_limit`：默认值、最小值夹取、非法值回退；
 2. `ScreenshotQuota`：删最早保留最新、批量一次删完、只扫一次目录、跨天重建、
-   用户手动截图不统计不删除、删除失败容错、目录外文件跳过、并发无重复删除；
+   用户手动截图同样计入并可被删除、删除失败容错、目录外文件跳过、并发无重复删除；
 3. `ScreenshotGuard`：完全相同画面跳过写盘、不同画面照常保存、错误截图永不跳过、
    本次运行计数、超限只提醒一次、`reset_run` 复位；
 4. `SchedulerService` 接线：真实 `_save_screenshot` 端到端（配额 + 计数 + 提醒 + 跳过）；
@@ -27,6 +27,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,7 +40,9 @@ from backend.services.screenshot_quota import (  # noqa: E402
     MIN_DAILY_LIMIT,
     ScreenshotQuota,
     get_daily_limit,
+    get_shared_quota,
     normalize_daily_limit,
+    reset_shared_quotas,
 )
 from backend.services.scheduler.screenshot_guard import (  # noqa: E402
     ScreenshotGuard,
@@ -134,12 +137,12 @@ class QuotaTest(unittest.TestCase):
 
     # ---- 索引 ----
 
-    def test_index_excludes_user_screenshots_and_non_png(self):
+    def test_index_includes_user_screenshots_and_ignores_non_png(self):
         _write_shot(self.root / "任务A", "a1.png")
         _write_shot(self.root / "用户截图", "manual.png")
         (self.root / "任务A" / "note.txt").write_text("x", encoding="utf-8")
-        self.assertEqual(self.quota.build_index(), 1, "只应索引自动截图 *.png")
-        self.assertEqual(self.quota.count(), 1)
+        self.assertEqual(self.quota.build_index(), 2, "用户截图与任务截图都计入配额")
+        self.assertEqual(self.quota.count(), 2)
 
     def test_index_scanned_only_once(self):
         _write_shot(self.root / "任务A", "a1.png")
@@ -167,7 +170,7 @@ class QuotaTest(unittest.TestCase):
 
     def test_prune_keeps_newest_limit_files(self):
         names = [f"20240101_00000{i}.png" for i in range(4)]
-        paths = [_write_shot(self.root / "任务A", n, value=i, mtime_ns=self.base + i)
+        [_write_shot(self.root / "任务A", n, value=i, mtime_ns=self.base + i)
                  for i, n in enumerate(names)]
         # 模拟"刚写入的新图"：全新路径 + 最新 mtime（生产路径必然如此）
         newest = _write_shot(self.root / "任务A", "20240101_000009.png", value=9,
@@ -205,7 +208,7 @@ class QuotaTest(unittest.TestCase):
     def test_prune_batches_in_single_call(self):
         """一次 prune 把所有超出项删完，且返回删除数（不是每保存一张删一张）"""
         names = [f"20240101_0001{i:02d}.png" for i in range(12)]
-        paths = [_write_shot(self.root / "任务A", n, value=i, mtime_ns=self.base + i)
+        [_write_shot(self.root / "任务A", n, value=i, mtime_ns=self.base + i)
                  for i, n in enumerate(names)]
         newest = _write_shot(self.root / "任务A", "20240101_000199.png", value=99,
                              mtime_ns=self.base + 1000)
@@ -218,28 +221,34 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(left, names[-4:] + [newest.name])
         self.assertEqual(self.quota.prune_calls, 1)
 
-    def test_user_screenshots_never_counted_or_deleted(self):
+    def test_user_screenshots_counted_and_deleted_as_oldest(self):
         (self.root / "用户截图").mkdir(parents=True)
         manual = []
         for i in range(3):
             p = self.root / "用户截图" / f"manual{i}.png"
             p.write_bytes(b"not-a-real-png")
-            os.utime(p, ns=(self.base + i, self.base + i))
+            stamp = self.base + i * 1_000_000
+            os.utime(p, ns=(stamp, stamp))
             manual.append(p)
         auto = [_write_shot(self.root / "任务A", f"a{i}.png", value=i,
-                            mtime_ns=self.base + i) for i in range(2)]
+                            mtime_ns=self.base + (10 + i) * 1_000_000) for i in range(2)]
         self.quota.build_index()
-        self.assertEqual(self.quota.count(), 2, "用户手动截图不计入配额")
-        result = self.quota.prune(auto[1], 100)
-        self.assertEqual(result.deleted, 0)
-        self.assertTrue(all(p.exists() for p in manual), "用户手动截图不得被删除")
+        self.assertEqual(self.quota.count(), 5, "用户手动截图必须计入配额")
+        result = self.quota._prune_locked(auto[1].resolve(), 3)
+        self.assertEqual(result.deleted, 2, "5 张超限至 3 张，删最早的 2 张手动截图")
+        self.assertFalse(manual[0].exists())
+        self.assertFalse(manual[1].exists())
+        self.assertTrue(manual[2].exists(), "较新的手动截图保留")
+        self.assertTrue(all(p.exists() for p in auto))
+        self.assertEqual(result.total, 3)
 
-    def test_prune_skips_user_dir_and_out_of_scope(self):
+    def test_prune_includes_user_dir_and_skips_only_out_of_scope(self):
         (self.root / "用户截图").mkdir(parents=True)
         manual = self.root / "用户截图" / "m.png"
         manual.write_bytes(b"x")
         res = self.quota.prune(manual, 100)
-        self.assertTrue(res.skipped)
+        self.assertFalse(res.skipped, "用户截图属于配额范围，不能再被跳过")
+        self.assertEqual(res.total, 1)
         outside = Path(self.tmp.name) / "other" / "任务A" / "a.png"
         outside.parent.mkdir(parents=True)
         outside.write_bytes(b"x")
@@ -448,12 +457,12 @@ class ServiceIntegrationTest(unittest.TestCase):
         ss_mod.SettingsService._get_setting = lambda self: self.setting
 
         # 日志根目录指向临时目录：所有脚本自动截图落在临时目录内（不污染真实 log/）
-        import backend.utils as utils_mod
-        self._orig_real_path = utils_mod.get_real_path
-        utils_mod.get_real_path = lambda *parts: str(self.dir.joinpath(*parts))
-        import backend.services.scheduler_service as sched_mod
-        self._sched_get_real_path = sched_mod.get_real_path
-        sched_mod.get_real_path = lambda *parts: str(self.dir.joinpath(*parts))
+        from backend.runtime import log_paths
+        self._log_paths = log_paths
+        self._orig_log_root = log_paths.log_root
+        self._log_root = self.dir / "log"
+        log_paths.log_root = lambda: self._log_root
+        reset_shared_quotas()
 
         cfg_path = self.dir / "Config_Test.json"
         cfg_path.write_text(json.dumps({
@@ -469,23 +478,18 @@ class ServiceIntegrationTest(unittest.TestCase):
                                       on_screenshot_limit=self.alerts.append)
         # 直接构造真实保存回调（生产路径由 _lazy_init 注入；这里跳过设备初始化）
         self.sched._save_screenshot = self.sched._build_save_screenshot_callback()
-        self.screenshot_root = self.dir / "log" / "verify_user" / \
-            datetime.now().strftime("%Y-%m-%d") / "screenshot"
+        self.screenshot_root = self._log_root / datetime.now().strftime("%Y-%m-%d") / \
+            "Config_Test" / "screenshot"
 
     def tearDown(self):
         self._ss_mod.SettingsService._get_setting = self._orig_get_setting
-        import backend.utils as utils_mod
-        utils_mod.get_real_path = self._orig_real_path
-        import backend.services.scheduler_service as sched_mod
-        sched_mod.get_real_path = self._sched_get_real_path
+        self._log_paths.log_root = self._orig_log_root
+        reset_shared_quotas()
         # Windows 上日志文件仍被 handler 持有 → 不摘除会 PermissionError 导致临时目录清理失败
         # v0.18：Xuan.log 与 System.log 成对创建，两者都要关闭
         try:
-            from backend.log_setup import get_config_log_handlers
-            for handler in get_config_log_handlers("verify_user"):
-                handler.close()
-                self.sched.logger.removeHandler(handler)
-                self.sched.config.logger.removeHandler(handler)
+            from backend.log_setup import close_config_log_handler
+            close_config_log_handler("Config_Test")
             # clear 缓存：避免后续用例拿到已 close 的 handler
             from backend import log_setup as _log_setup
             _log_setup._config_file_handler_cache.clear()
@@ -553,10 +557,15 @@ class ServiceIntegrationTest(unittest.TestCase):
         q = self.sched._quota_for(str(self.screenshot_root))
         self.assertIs(q, self.sched._quota_for(str(self.screenshot_root)),
                       "同目录应复用配额实例（内存索引得以复用）")
-        other1 = self.sched._quota_for(str(self.dir / "log" / "u1" / "d1" / "screenshot"))
-        other2 = self.sched._quota_for(str(self.dir / "log" / "u2" / "d2" / "screenshot"))
+        other1 = self.sched._quota_for(str(self.div_root("u1")))
+        other2 = self.sched._quota_for(str(self.div_root("u2")))
         self.assertIsNot(q, other1)
-        self.assertLessEqual(len(self.sched._quota_cache), 2, "缓存只保留最近的两个目录")
+        self.assertIsNot(other1, other2)
+        self.assertIs(q, get_shared_quota(str(self.screenshot_root)),
+                      "调度器与手动截图 API 共用共享配额实例")
+
+    def div_root(self, name: str) -> Path:
+        return self._log_root / "2026-12-23" / name / "screenshot"
 
     def test_save_disabled_switch_blocks_saving(self):
         self.sched.config.set_config("保存截图", 0)
@@ -598,6 +607,62 @@ class ServiceIntegrationTest(unittest.TestCase):
                    "scheduler.py").read_text(encoding="utf-8")
         self.assertIn("on_screenshot_limit=sync_on_screenshot_limit", api_src)
         self.assertIn('"screenshot.limit"', api_src)
+
+
+class ManualScreenshotQuotaTest(unittest.TestCase):
+    """顶栏手动截图：落盘到 log/<date>/<config_id>/screenshot/用户截图，并计入同一每日配额。"""
+
+    def setUp(self):
+        import backend.services.settings_service as ss_mod
+        from backend.core.setting_model import Setting
+
+        self.tmp = tempfile.TemporaryDirectory(prefix="xuan_manual_shots_")
+        self.dir = Path(self.tmp.name).resolve()
+        self.log_root = self.dir / "log"
+        ini = self.dir / "setting.ini"
+        ini.write_text("[助手设置]\r\n每日截图上限 = 100\r\n", encoding="utf-8")
+        self.setting = Setting(parent_logger=logger, setting_path=ini)
+        self._ss_mod = ss_mod
+        self._orig_get = ss_mod.SettingsService._get_setting
+        ss_mod.SettingsService._get_setting = lambda self: self.setting
+        from backend.runtime import log_paths
+        self._lp = log_paths
+        self._orig_log_root = log_paths.log_root
+        log_paths.log_root = lambda: self.log_root
+        reset_shared_quotas()
+
+    def tearDown(self):
+        self._lp.log_root = self._orig_log_root
+        self._ss_mod.SettingsService._get_setting = self._orig_get
+        reset_shared_quotas()
+        self.tmp.cleanup()
+
+    def test_manual_screenshot_uses_log_tree_and_prunes_oldest(self):
+        from backend.api import device as device_api
+        date = datetime.now().strftime("%Y-%m-%d")
+        shot_root = self._lp.screenshot_root("Config_1", date)
+        task_dir = shot_root / "任务A"
+        base = 1_700_000_000_000_000_000
+        for i in range(100):
+            p = task_dir / f"old{i:03d}.png"
+            task_dir.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"old")
+            os.utime(p, ns=(base + i, base + i))
+        cfg = SimpleNamespace(logger=logger)
+        fake_service = SimpleNamespace(get_config=lambda cid: cfg)
+        with mock.patch.object(device_api, "config_service", fake_service), \
+                mock.patch.object(device_api, "_capture_frame", return_value=_img(9)):
+            result = device_api.save_screenshot("Config_1")
+        self.assertTrue(result["ok"], result)
+        saved = Path(result["path"]).resolve()
+        self.assertEqual(saved.parent, (shot_root / "用户截图").resolve())
+        self.assertTrue(saved.is_file())
+        self.assertFalse((task_dir / "old000.png").exists(),
+                         "手动截图计入配额后，应触发清理当天最早的截图")
+        self.assertTrue((task_dir / "old001.png").exists())
+        quota = get_shared_quota(str(shot_root))
+        self.assertEqual(quota.count(), 100, "手动截图与任务截图共用同一配额索引")
+        self.assertIn(saved, quota._index)
 
 
 # --------------------------------------------------------------------------- #
@@ -660,19 +725,6 @@ if not _FRONTEND_DIR.is_dir():
     import inspect as _inspect_skip
     import unittest as _unittest_skip
 
-    def _module_reads_frontend() -> bool:
-        """模块级常量是否指向 frontend/（这类脚本在 setUpClass 就会读文件）。"""
-        for _key, _value in globals().items():
-            if _key.startswith("_"):
-                continue
-            if isinstance(_value, Path):
-                if "frontend" in _value.parts:
-                    return True
-            elif isinstance(_value, str) and "frontend" in _value.lower():
-                return True
-        return False
-
-    _all_legacy = _module_reads_frontend()
     for _name, _obj in list(globals().items()):
         if not (isinstance(_obj, type) and issubclass(_obj, _unittest_skip.TestCase)):
             continue
@@ -680,7 +732,7 @@ if not _FRONTEND_DIR.is_dir():
             _source = _inspect_skip.getsource(_obj).lower()
         except (OSError, TypeError):
             _source = ""
-        if _all_legacy or "frontend" in _source:
+        if "frontend" in _source:
             globals()[_name] = _unittest_skip.skipUnless(
                 False, "frontend/ 已停止跟踪（v18 Qt-only）")(_obj)
 

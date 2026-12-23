@@ -335,7 +335,8 @@ class StorageIdentityTest(_IsolatedCase):
         self.assertEqual(log_paths.user_log_path(cid, date),
                          self.log_root / date / "Config_1" / "Xuan.log")
         shot = log_paths.task_screenshot_dir(cid, "任务A", date)
-        self.assertEqual(shot, self.shots_root / date / "Config_1" / "任务A")
+        self.assertEqual(
+            shot, self.log_root / date / "Config_1" / "screenshot" / "任务A")
         cfg = svc.get_config(cid)
         # 真实写入日志确认 handler 按 config_id 落盘
         from backend.log_setup import close_config_log_handler
@@ -348,6 +349,10 @@ class StorageIdentityTest(_IsolatedCase):
         log_dir.mkdir(parents=True, exist_ok=True)
         (log_dir / "extra.log").write_text("x", encoding="utf-8")
         self.assertFalse((self.log_root / date / "Alice").exists())
+        # 旧 v0.18–v0.20 独立 screenshots 目录里的历史文件仍随配置删除归档
+        legacy_shot = self.shots_root / date / "Config_1" / "旧任务"
+        legacy_shot.mkdir(parents=True, exist_ok=True)
+        (legacy_shot / "old.png").write_bytes(b"old")
         # 重命名只改展示名，不移动/重命名日志或截图目录
         self.assertTrue(svc.rename_config(cid, "Bob"))
         self.assertTrue((log_paths.config_log_dir(cid, date)).is_dir())
@@ -355,7 +360,12 @@ class StorageIdentityTest(_IsolatedCase):
         self.assertFalse((self.log_root / date / "Bob").exists())
         self.assertFalse((self.shots_root / date / "Bob").exists())
         # 删除归档所有日期目录并释放 id；新配置不得继承旧文件
+        from backend.services.screenshot_quota import get_shared_quota
+        quota_root = str(log_paths.screenshot_root(cid, date))
+        q_before = get_shared_quota(quota_root)
         self.assertTrue(svc.delete_config(cid))
+        self.assertIsNot(get_shared_quota(quota_root), q_before,
+                         "删除配置后共享截图配额索引必须失效")
         self.assertFalse((self.log_root / date / "Config_1").exists())
         self.assertFalse((self.shots_root / date / "Config_1").exists())
         archived = list((self.log_root / date / "_deleted").glob("Config_1__*"))
@@ -364,7 +374,8 @@ class StorageIdentityTest(_IsolatedCase):
         self.assertEqual(len(archived_shots), 1)
         self.assertTrue((archived[0] / "Xuan.log").is_file())
         self.assertTrue((archived[0] / "extra.log").is_file())
-        self.assertTrue((archived_shots[0] / "任务A" / "a.png").is_file())
+        self.assertTrue((archived[0] / "screenshot" / "任务A" / "a.png").is_file())
+        self.assertTrue((archived_shots[0] / "旧任务" / "old.png").is_file())
         new_id = svc.create_config("Carol")
         self.assertEqual(new_id, "Config_1", "最小空闲 id 可复用但旧目录已归档")
         new_cfg = svc.get_config(new_id)
@@ -375,6 +386,23 @@ class StorageIdentityTest(_IsolatedCase):
             self.assertNotIn("hello-config-id",
                              (new_log_dir / "Xuan.log").read_text(encoding="utf-8"))
         self.assertFalse((new_log_dir / "extra.log").exists())
+
+    def test_delete_config_does_not_archive_power_shot(self):
+        from backend.services.config_service import ConfigService
+        from backend.core.legacy.Task import power_shot
+
+        app_slot = self.root / "app_slot"
+        power_dir = app_slot / "screen_shot" / "Alice" / "战力截图"
+        power_dir.mkdir(parents=True)
+        shot = power_dir / "2026-12-23_12-00-00.png"
+        shot.write_bytes(b"power")
+        svc = ConfigService(config_dir=str(self.config_dir))
+        cid = svc.create_config("Alice")
+        self.close_log_handlers()
+        with mock.patch("backend.runtime.app_paths.app_root", return_value=app_slot):
+            self.assertEqual(power_shot.power_shot_root(), app_slot / "screen_shot")
+            self.assertTrue(svc.delete_config(cid))
+        self.assertTrue(shot.is_file(), "删除配置不得归档/删除 screen_shot/<用户名>/战力截图")
 
     def test_archive_failure_keeps_config_and_does_not_release_id(self):
         from backend.services.config_service import ConfigService
@@ -430,12 +458,15 @@ class StorageIdentityTest(_IsolatedCase):
         archive.mkdir(parents=True)
         (archive / "Xuan.log").write_text("keep archived", encoding="utf-8")
         normal = day / "Config_1"
-        normal.mkdir()
+        (normal / "screenshot" / "任务A").mkdir(parents=True)
         (normal / "Xuan.log").write_text("expired", encoding="utf-8")
+        (normal / "screenshot" / "任务A" / "a.png").write_bytes(b"expired-shot")
         main_module._clean_old_logs()
         self.assertTrue((archive / "Xuan.log").is_file(),
                         "_deleted 归档不能被日志过期清理删除")
         self.assertFalse(normal.exists())
+        self.assertFalse((day / "Config_1" / "screenshot").exists(),
+                         "第一类截图应随 log 日期目录一并清理")
 
 
 if __name__ == "__main__":

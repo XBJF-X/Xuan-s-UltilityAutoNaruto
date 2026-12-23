@@ -697,6 +697,13 @@ class ConfigService:
             self.logger.error("删除配置文件失败（配置保留）: %s", e)
             return False
         self._instances.pop(config_id, None)
+        # 配置删除把 screenshot 根目录移走；共享配额内存索引必须失效，防止同一
+        # Config_N 被复用后把旧归档文件当成新配置当天的截图计数。
+        try:
+            from backend.services.screenshot_quota import reset_shared_quotas
+            reset_shared_quotas()
+        except Exception as e:
+            self.logger.warning("重置截图配额缓存失败（不影响配置删除）: %s", e)
         if archived.get("moved"):
             self.logger.info("配置 %s 已删除，历史日志/截图归档到 %s",
                              config_id, "；".join(archived["moved"]))

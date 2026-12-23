@@ -15,7 +15,7 @@
         setting.ini
         database.db
         log/
-        screenshots/
+        screenshots/   # v0.18–v0.20 旧截图目录（只读兼容/旧数据归档；新截图在 log/<日期>/<config_id>/screenshot/）
       state/
       cache/
 
@@ -154,6 +154,7 @@ def log_root() -> Path:
 
 
 def screenshots_root() -> Path:
+    """v0.18–v0.20 独立截图根（仅历史只读兼容/旧目录归档；新截图不再写此目录）。"""
     return _env_path("XUAN_SCREENSHOTS_ROOT") or data_root() / "screenshots"
 
 
