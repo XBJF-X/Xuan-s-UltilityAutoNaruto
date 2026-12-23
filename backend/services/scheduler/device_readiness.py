@@ -148,14 +148,17 @@ class DeviceReadiness:
                           elapsed=0.0, deadline=deadline, error=conflict)
                 return None
             serial = str(getattr(target, "actual_serial", "") or "")
-            if not serial:
+            family = str(getattr(target, "family", "") or "")
+            if not serial and family in ("ld", "mumu"):
                 note = str(getattr(target, "note", "") or "")
-                if note:
-                    self.logger.error("设备就绪失败：%s", note)
-                    self._set(DeviceReadinessState.FAILED, stage="serial",
-                              message="串口配置不正确", attempt=0,
-                              elapsed=0.0, deadline=deadline, error=note)
-                    return None
+                if not note:
+                    note = (f"尚未确认目标实例的实际监听串口（{family} 实例 "
+                            f"{getattr(target, 'index', '?')} 未运行或监听端口未就绪）")
+                self.logger.error("设备就绪失败：%s", note)
+                self._set(DeviceReadinessState.FAILED, stage="serial",
+                          message="实例监听串口未确认", attempt=0,
+                          elapsed=0.0, deadline=deadline, error=note)
+                return None
         if not serial and config is not None:
             try:
                 serial = str(config.get_config("串口", "") or "")

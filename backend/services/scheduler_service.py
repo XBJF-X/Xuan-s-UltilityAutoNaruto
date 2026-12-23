@@ -626,11 +626,16 @@ class SchedulerService:
         control_mode = _to_int(cfg.get_config("控制模式", 0))
         screen_mode = _to_int(cfg.get_config("截图模式", 0))
         target = self.start_target
-        serial_text = cfg.get_config("串口", "")
+        serial_text = ""
         if target is not None:
-            serial_text = (getattr(target, "actual_serial", "")
-                           or getattr(target, "configured_serial", "")
-                           or serial_text)
+            serial_text = str(getattr(target, "actual_serial", "") or "")
+        if not serial_text:
+            try:
+                from backend.core.emulator_env import detect_emulator_kind
+                if detect_emulator_kind(cfg) not in ("ld", "mumu"):
+                    serial_text = str(cfg.get_config("串口", "") or "")
+            except Exception:
+                serial_text = str(cfg.get_config("串口", "") or "")
         width = 56
         lines = [
             "=" * width,

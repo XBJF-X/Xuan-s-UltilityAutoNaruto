@@ -9,12 +9,12 @@
 布局（左侧任务树保持可见，和旧版体验一致）：
 
     ┌ 连接 ────────────────────────────┐
-    │ 串口        [ 留空自动解析，可手动填写 ▾ ] [串口列表] │
+    │ 串口        [ 其他/手动模式必填，可从串口列表选择 ▾ ] │  ← 仅其他显示
     │ 控制模式    MiniTouch（只读）        │
     ├ 截图 ────────────────────────────┤
     │ 截图模式    [ LD ▾ ]                │
-    │ 雷电实例索引 [ 3 ] 预期/实际串口状态  ← 仅 LD 时显示    │
-    │ MuMu实例索引 [ 1 ] 预期/实际串口状态  ← 仅 MuMu 时显示  │
+    │ 雷电实例索引 [ 3 ] 实际监听串口状态  ← 仅 LD 时显示    │
+    │ MuMu实例索引 [ 1 ] 实际监听串口状态  ← 仅 MuMu 时显示  │
     │ 请确认实例索引与多开器内显示一致      │
     ├ 运行 / 账号 / 键位 / 诊断 ──────────┤
     └──────────────────────────────────┘
@@ -42,8 +42,8 @@ from ui.serial_format import (
 )
 SCREEN_MODES = [("DroidCastRaw", 0), ("WindowCapture", 1), ("U2", 2), ("MuMu", 3), ("LD", 4)]
 MODE_MUMU, MODE_LD = 3, 4
-#: 模拟器定位方式：雷电/MuMu 按实例索引自动解析，同时允许手动填写串口（留空=自动，
-#: 非空=手动兜底优先）；其他（手动串口）必须填写串口。
+#: 模拟器定位方式：雷电/MuMu 只按“实例索引 → 运行进程实际监听端口”解析，
+#: 不需要/不接受手填串口；其他（手动串口）必须填写串口。
 #: 0 仅用于兼容旧配置（按截图模式推断），新建配置默认由 DefaultConfig 给出明确类型。
 EMULATOR_TYPES = [
     ("自动（按截图模式，旧配置）", 0),
@@ -222,12 +222,13 @@ class ConfigSettingsPage(QWidget):
         self.serial = NoWheelComboBox()
         self.serial.setEditable(True)
         self.serial.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.serial.lineEdit().setPlaceholderText("留空自动解析，可手动填写")
+        self.serial.lineEdit().setPlaceholderText("必填：emulator-5560 或 127.0.0.1:5557")
         fit_combo(self.serial)
         current = normalize_serial_value(self.fields.get("串口") or "")
         self._fill_serials([current] if current else [])
         self._fit_serial_width()
         serial_row = QWidget()
+        self.serial_row = serial_row
         serial_layout = QHBoxLayout(serial_row)
         serial_layout.setContentsMargins(0, 0, 0, 0)
         serial_layout.setSpacing(px(6))
@@ -468,8 +469,8 @@ class ConfigSettingsPage(QWidget):
                                self._screen_mode_value())
 
     def _serial_editable(self) -> bool:
-        """LD/MuMu 均支持“留空自动 / 手动兜底优先”；其他（手动串口）也可编辑。"""
-        return self._emulator_family() in ("ld", "mumu", "other")
+        """只有其他/手动模式允许编辑串口；LD/MuMu 由实际监听端口确定。"""
+        return self._emulator_family() == "other"
 
     def _serial_required(self) -> bool:
         """只有「其他（手动串口）」必须填写；雷电/MuMu 留空表示自动。"""
@@ -480,18 +481,6 @@ class ConfigSettingsPage(QWidget):
         """当前可见实例索引右侧的串口解析状态（兼容按 family 取活动标签）。"""
         return (self.mumu_serial_auto if self._emulator_family() == "mumu"
                 else self.ld_serial_auto)
-
-    def _expected_serial_for_index(self) -> str:
-        family = self._emulator_family()
-        if family == "ld":
-            index = self.ld_index.value() if hasattr(self, "ld_index") else 0
-        elif family == "mumu":
-            index = self.mumu_index.value() if hasattr(self, "mumu_index") else 0
-        else:
-            return ""
-        # 与后端 expected_serial 对齐：仅普通索引范围内给预期提示，超出不伪造串口。
-        port = 5554 + 2 * max(0, int(index))
-        return f"emulator-{port}" if port <= 5600 else ""
 
     def _on_emulator_index_changed(self, *_args) -> None:
         self._target_payload = {}
@@ -528,20 +517,10 @@ class ConfigSettingsPage(QWidget):
                 finally:
                     self.screen_mode.blockSignals(False)
         family = self._emulator_family()
-        # 切换家族（含类型或旧自动模式的截图模式变化）时清空旧手动串口，避免跨类型
-        # 残留被新版本当成手动兜底值；清空后仍可在新家族里重新填写。
-        prev_family = getattr(self, "_last_emulator_family", None)
-        if (prev_family is not None and prev_family != family
-                and hasattr(self, "serial") and self.serial.currentText()):
-            self.serial.blockSignals(True)
-            try:
-                self.serial.setCurrentText("")
-            finally:
-                self.serial.blockSignals(False)
         self._last_emulator_family = family
         show_ld = family == "ld"
         show_mumu = family == "mumu"
-        editable = family in ("ld", "mumu", "other")
+        editable = family == "other"
         if hasattr(self, "ld_row_label"):
             self.ld_row_label.setVisible(show_ld)
             self.ld_index_row.setVisible(show_ld)
@@ -552,56 +531,55 @@ class ConfigSettingsPage(QWidget):
             self.screen_mode.setEnabled(self._emulator_type_value() in (0, EMULATOR_TYPE_OTHER))
         if hasattr(self, "serial"):
             self.serial.setEnabled(editable)
+            self.serial_label.setVisible(editable)
+            self.serial_row.setVisible(editable)
             self.serial_pick.setVisible(editable)
+            self.serial.setVisible(editable)
+            if not editable:
+                self.serial.blockSignals(True)
+                try:
+                    self.serial.setCurrentText("")
+                finally:
+                    self.serial.blockSignals(False)
+                self.serial_error.setText("")
+                self.serial_error.setVisible(False)
             self.serial_label.setText("串口")
             line = self.serial.lineEdit()
             if line is not None:
-                line.setPlaceholderText(
-                    "留空自动解析，可手动填写" if family in ("ld", "mumu")
-                    else "必填：emulator-5560 或 127.0.0.1:16384")
+                line.setPlaceholderText("必填：emulator-5560 或 127.0.0.1:5557")
                 self._fit_serial_width()
             target = getattr(self, "_target_payload", None) or {}
             conflict = str(target.get("conflict") or "")
             actual = str(target.get("actual_serial") or "")
-            expected = (str(target.get("expected_serial") or "")
-                        or self._expected_serial_for_index())
-            serial_text = normalize_serial_value(self.serial.currentText())
+            online_serial = str(target.get("online_serial") or "")
+            adb_online = bool(target.get("adb_online"))
+            note = str(target.get("note") or "")
             status_text, status_tip = "", ""
             if family in ("ld", "mumu"):
-                source = str(target.get("serial_source") or "")
-                running = bool(target.get("running"))
-                verified = bool(target.get("verified"))
                 if conflict:
-                    status_text = "⚠ 串口冲突"
+                    status_text = "⚠ 实例目标冲突"
                     status_tip = conflict
-                elif serial_text:
-                    status_text = f"手动输入优先：{serial_text}"
                 elif actual:
-                    if target:
-                        if verified:
-                            detail = "已确认"
-                        elif running:
-                            detail = {
-                                "manager": "管理器运行中",
-                                "adb": "adb 弱确认",
-                                "process": "进程已识别，端口未确认",
-                            }.get(source, "运行中，端口未确认")
-                        else:
-                            detail = "尚未确认运行/端口"
-                        status_text = f"实际串口 {actual}（{detail}）"
+                    if adb_online and online_serial and online_serial != actual:
+                        status_text = f"实际串口 {actual}（ADB 在线别名 {online_serial}）"
+                    elif adb_online:
+                        status_text = f"实际串口 {actual}（ADB 在线）"
                     else:
-                        status_text = f"实际串口 {actual}"
-                elif expected:
-                    status_text = f"预期串口 {expected}"
+                        status_text = f"实际串口 {actual}（实例运行，ADB 未在线）"
+                    status_tip = note
+                elif target:
+                    status_text = "实例未运行或监听端口未确认"
+                    status_tip = note or status_text
                 else:
-                    status_text = "当前索引未推算到固定串口，以运行时实际解析为准"
+                    status_text = "启动后按实例监听端口自动确认实际串口"
+                    status_tip = status_text
                 self._validate_serial_inline()
             for label in (self.ld_serial_auto, self.mumu_serial_auto):
                 label.setText(status_text)
                 label.setToolTip(status_tip)
         if hasattr(self, "mode_hint"):
             if show_ld or show_mumu:
-                self.mode_hint.setText("请确认实例索引与多开器内显示一致")
+                self.mode_hint.setText("只需填写实例索引；实际串口由目标实例进程的监听端口自动确认")
             else:
                 self.mode_hint.setText("其他/自动模式：请手动填写串口，并确认模拟器已启动")
 
@@ -661,7 +639,7 @@ class ConfigSettingsPage(QWidget):
 
     def _open_serial_list(self) -> None:
         if not self._serial_editable():
-            self.hint.setText("当前模式不支持手动串口；请检查模拟器类型")
+            self.hint.setText("LD/MuMu 的串口由实例监听端口自动确认，无需也不支持手填")
             return
         if self._http is None:
             self.hint.setText("未连接后端，无法获取串口列表")
@@ -1031,17 +1009,11 @@ class ConfigSettingsPage(QWidget):
             if value != int(self._original.get("MuMu实例索引") or 0):
                 out.append(("MuMu实例索引", value))
 
-        # LD/MuMu/其他统一：串口留空=自动，非空=手动兜底优先；清空旧手动值也要提交。
-        # 切换 family（含切换到 MuMu）时若串口仍是旧值、用户未重新输入，则清空残留。
+        # 只有其他/手动模式提交串口；LD/MuMu 的旧串口值保留为历史数据但不参与解析，
+        # 页面也不显示/不提交它，避免旧值看起来仍会影响实际串口。
         if self._serial_editable():
             serial_text = normalize_serial_value(self.serial.currentText())
             original_serial = normalize_serial_value(self._original.get("串口") or "")
-            original_family = self._family_of(
-                original_type, int(self._original.get("截图模式") or 0))
-            if (family == "mumu" and type_value != original_type
-                    and original_family != "mumu"
-                    and serial_text == original_serial):
-                serial_text = ""
             if serial_text != original_serial:
                 out.append(("串口", serial_text))
 

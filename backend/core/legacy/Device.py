@@ -51,17 +51,22 @@ class Device:
                 self.target = self._authority.resolve_target(config)
             except Exception as e:
                 self.logger.debug("Device 初始串口快照解析失败（继续按配置串口）: %s", e)
-        # 串口：输入通道健康总线按它分桶（多配置并行时互不干扰）；使用快照的有效串口。
+        # 串口：输入通道健康总线按它分桶（多配置并行时互不干扰）。
+        # LD/MuMu 只接受 SerialAuthority 从实例实际监听端口得到的 actual_serial，
+        # 无监听事实时保持空串（不回落旧手动串口/实例索引推算）。
         effective = ""
         if self.target is not None:
+            family = str(getattr(self.target, "family", "") or "")
             effective = str(getattr(self.target, "actual_serial", "") or "")
-            if not effective:
+            if not effective and family not in ("ld", "mumu"):
                 effective = str(getattr(self.target, "configured_serial", "") or "")
-        if not effective:
+        elif not effective:
             effective = str(serial or "")
         if not effective:
             try:
-                effective = str(config.get_config("串口", "") or "")
+                from backend.core.emulator_env import detect_emulator_kind
+                if detect_emulator_kind(config) not in ("ld", "mumu"):
+                    effective = str(config.get_config("串口", "") or "")
             except Exception as e:
                 self.logger.debug("读取配置串口失败（按空处理）: %s", e)
         self.serial = effective.strip().replace("：", ":")

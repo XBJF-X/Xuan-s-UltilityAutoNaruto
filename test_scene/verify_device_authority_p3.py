@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 from _factories import bare_new  # noqa: E402
 
 from backend.core.emulator_env import KIND_LD, KIND_MUMU, MumuInstanceInfo  # noqa: E402
-from backend.core.emulator_ports import EmulatorBinding, manager_instances  # noqa: E402
+from backend.core.emulator_ports import EmulatorBinding  # noqa: E402
 from backend.core.serial_authority import (  # noqa: E402
     SerialAuthority, reset_serial_authority,
 )
@@ -34,85 +34,43 @@ class _Cfg:
         return self._d.get(key, default)
 
 
-class RuntimePlusOneAuthorityTest(unittest.TestCase):
+class RuntimeNoGuessAuthorityTest(unittest.TestCase):
     def tearDown(self):
         reset_serial_authority()
 
     def _authority(self, states, bindings=None):
         return SerialAuthority(
             process_probe=lambda: list(bindings or []),
-            manager_probe=lambda: [],
             adb_probe=lambda: dict(states),
         )
 
-    def _mini_serial(self, authority, cfg, current):
-        from backend.core.legacy.Control.MiniTouch import MiniTouch
-        obj = bare_new(MiniTouch)
-        obj.config = cfg
-        obj.serial = current
-        obj._authority = authority
-        obj.logger = logging.getLogger("verify.p3.minitouch")
-        return obj._current_online_serial()
-
-    def test_plus_one_self_heal_shared_by_authority_minitouch_residue(self):
+    def test_no_listener_never_guesses_plus_one_or_uses_other_instance_binding(self):
         from backend.core.legacy.Control import touch_residue
         cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 1,
                       "串口": "127.0.0.1:16384"})
-        authority = self._authority({"127.0.0.1:16385": "device"})
+        other = [EmulatorBinding(KIND_MUMU, 0, "emulator-16384",
+                                 pid=1, port=16385, source="process")]
+        authority = self._authority({"127.0.0.1:16385": "device"}, other)
         reset_serial_authority(authority)
         res = authority.resolve_runtime(cfg, "127.0.0.1:16384")
-        self.assertEqual(res.serial, "127.0.0.1:16385")
-        self.assertTrue(res.changed)
-        self.assertIn("自动修正", res.note)
-        self.assertIn("MuMu", res.note)
-        self.assertEqual(
-            touch_residue._resolve_active_serial("127.0.0.1:16384", config=cfg),
-            "127.0.0.1:16385")
-        self.assertEqual(
-            self._mini_serial(authority, cfg, "127.0.0.1:16384"),
-            "127.0.0.1:16385")
-
-    def test_plus_one_candidate_owned_by_other_instance_is_rejected(self):
-        from backend.core.legacy.Control import touch_residue
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 1,
-                      "串口": "127.0.0.1:16384"})
-        bindings = [EmulatorBinding(KIND_MUMU, 0, "127.0.0.1:16385",
-                                    pid=1, port=16384, source="process")]
-        authority = self._authority({"127.0.0.1:16385": "device"}, bindings)
-        reset_serial_authority(authority)
-        res = authority.resolve_runtime(cfg, "127.0.0.1:16384")
-        self.assertEqual(res.serial, "127.0.0.1:16384",
-                         "属于其他实例的 +1 候选绝不能采用")
+        self.assertEqual(res.serial, "127.0.0.1:16384")
         self.assertFalse(res.changed)
-        self.assertIn("拒绝", res.note)
+        self.assertIn("尚未发现", res.note)
         self.assertEqual(
             touch_residue._resolve_active_serial("127.0.0.1:16384", config=cfg),
             "127.0.0.1:16384")
-        self.assertEqual(
-            self._mini_serial(authority, cfg, "127.0.0.1:16384"),
-            "127.0.0.1:16384")
 
-    def test_plus_one_candidate_must_match_target_binding_device(self):
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 1, "串口": ""})
-        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5560",
-                                    pid=2, port=5560, source="process")]
-        authority = self._authority({"127.0.0.1:16385": "device"}, bindings)
-        reset_serial_authority(authority)
-        res = authority.resolve_runtime(cfg, "127.0.0.1:16384")
-        self.assertNotEqual(res.serial, "127.0.0.1:16385",
-                            "已有实例绑定时候选必须与绑定串口同设备")
-
-    def test_current_online_kept_and_ld_note_does_not_claim_mumu(self):
+    def test_runtime_follows_actual_listener_and_online_alias(self):
         cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4, "雷电实例索引": 1,
-                      "串口": "127.0.0.1:16384"})
-        authority = self._authority({"127.0.0.1:16385": "device"})
+                      "串口": "emulator-5556"})
+        binding = EmulatorBinding(KIND_LD, 1, "emulator-5560",
+                                  pid=2, port=5561, source="process")
+        authority = self._authority({"127.0.0.1:5561": "device"}, [binding])
         reset_serial_authority(authority)
-        res = authority.resolve_runtime(cfg, "127.0.0.1:16385")
-        self.assertEqual(res.serial, "127.0.0.1:16385", "当前在线不来回切换")
-        self.assertFalse(res.changed)
-        res2 = authority.resolve_runtime(cfg, "127.0.0.1:16384")
-        self.assertEqual(res2.serial, "127.0.0.1:16385")
-        self.assertNotIn("MuMu", res2.note, "雷电的自动修正文案不得误报 MuMu")
+        res = authority.resolve_runtime(cfg, "emulator-5556")
+        self.assertEqual(res.serial, "127.0.0.1:5561")
+        self.assertTrue(res.changed)
+        self.assertNotIn("MuMu", res.note)
 
 
 class StableControlIdentityTest(unittest.TestCase):
@@ -296,7 +254,7 @@ class DroidCastAndProcessHelperTest(unittest.TestCase):
         from backend.core.legacy.Screen.DroidCastRaw import DroidCastRaw
         screen = self._screen(serial="")
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
+            process_probe=lambda: [],
             adb_probe=lambda: {"emulator-5560": "device"})
         reset_serial_authority(authority)
         self.addCleanup(reset_serial_authority)
@@ -306,12 +264,12 @@ class DroidCastAndProcessHelperTest(unittest.TestCase):
         self.assertEqual(screen.serial, "emulator-5560")
         screen.serial = ""
         reset_serial_authority(SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
+            process_probe=lambda: [],
             adb_probe=lambda: {"emulator-5560": "device", "emulator-5556": "device"}))
         with self.assertRaises(DroidCastRaw.DeviceConnect):
             screen._identify_device()
         reset_serial_authority(SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [], adb_probe=lambda: {}))
+            process_probe=lambda: [], adb_probe=lambda: {}))
         with self.assertRaises(DroidCastRaw.DeviceConnect):
             screen._identify_device()
 
@@ -454,7 +412,7 @@ class ControllerRecoveryAndMumuParseTest(unittest.TestCase):
         self.assertIn("失败", detail)
         self.assertFalse(machine._limited_adb_reboot("")[0])
 
-    def test_legacy_mumu_text_and_manager_fallback_without_repeat_all(self):
+    def test_legacy_mumu_text_parsing(self):
         from backend.core.emulator_env import parse_mumu_instances_output
         old_text = ("0:\nstate=Running\nScreenWidth=1600\nScreenHeight=900\n"
                     "1:\nstate=Ready\nScreenWidth=1920\nScreenHeight=1080\n")
@@ -470,26 +428,6 @@ class ControllerRecoveryAndMumuParseTest(unittest.TestCase):
         parsed_json = parse_mumu_instances_output(json_text)
         self.assertTrue(parsed_json[1].running)
         self.assertFalse(parsed_json[0].running)
-
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            manager = root / "MuMuPlayer" / "shell" / "MuMuManager.exe"
-            manager.parent.mkdir(parents=True)
-            manager.write_bytes(b"")
-            (root / "MuMuPlayer" / "vms" / "3").mkdir(parents=True)
-            info = MumuInstanceInfo(running=True, resolution=(1600, 900))
-            with mock.patch("backend.core.emulator_env.find_mumu_manager",
-                            return_value=manager), \
-                    mock.patch("backend.core.emulator_env.probe_mumu_instances",
-                               return_value={}) as all_probe, \
-                    mock.patch("backend.core.emulator_env.probe_mumu_instance",
-                               return_value=info) as one_probe, \
-                    mock.patch("backend.core.emulator_ports.discover_process_bindings",
-                               return_value=[]):
-                mumu, _ld = manager_instances()
-            self.assertEqual(mumu, {3: info})
-            all_probe.assert_called_once()
-            one_probe.assert_called_once_with(manager, 3)
 
     def test_screen_mumu_state_uses_shared_probe_parser(self):
         from backend.core.legacy.Screen.MuMu import MuMu

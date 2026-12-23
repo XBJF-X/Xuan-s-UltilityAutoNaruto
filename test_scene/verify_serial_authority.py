@@ -1,12 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Phase A/B/C 回归：串口权威解析、来源优先级/缓存、单轨透传、MuMu 手动兜底与迁移。"""
+"""串口权威层回归（2026-12-23：仅确认的进程监听端口 + ADB 在线状态）。
+
+旧的 expected serial / manager running 归属 / 手动兜底优先级测试已整体移除，
+改为验证：
+- 进程监听事实缓存/强制刷新/失效，不再有 manager 缓存；
+- 未发现监听端口时 actual_serial 为空、不 running、不冲突、不回退 ADB/旧串口；
+- 运行时重解析只跟实际监听端口及其在线别名，不再 +1 猜测；
+- 快照/Device/Readiness/Manager 透传使用真实串口；
+- 实际监听端口重复/歧义/配置不一致才阻断。
+"""
 from __future__ import annotations
 
-import json
 import logging
-import os
 import sys
-import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -17,14 +23,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.core.emulator_env import KIND_LD, KIND_MUMU, probe_mumu_instances  # noqa: E402
+from backend.core.emulator_env import KIND_LD, KIND_MUMU  # noqa: E402
 from backend.core.emulator_ports import (  # noqa: E402
     EmulatorBinding,
     EmulatorTarget,
-    resolve_target,
 )
 from backend.core.serial_authority import (  # noqa: E402
-    RuntimeResolution,
     SerialAuthority,
     target_snapshot_dict,
 )
@@ -62,26 +66,27 @@ class _Logger:
         self._add("DEBUG", msg, *args)
 
 
+def _binding(family=KIND_MUMU, index=1, port=5562, pid=100):
+    return EmulatorBinding(family, index, f"emulator-{port - 1}",
+                           pid=pid, port=port, source="process", running=True)
+
+
 def _target(**kw):
     base = dict(family=KIND_MUMU, index=1, configured_serial="",
-                expected_serial="emulator-5556", actual_serial="emulator-5556",
+                actual_serial="emulator-5558",
                 running=True, verified=True, conflict="", note="",
                 manual=False, serial_source="process", running_source="process")
     base.update(kw)
     return EmulatorTarget(**base)
 
 
-class AuthorityCacheAndSourceTest(unittest.TestCase):
-    def test_launch_loop_reuses_manager_cache_and_invalidate_force(self):
+class AuthorityCacheTest(unittest.TestCase):
+    def test_process_and_adb_cache_ttl_invalidate_force(self):
         now = [100.0]
-        calls = {"process": 0, "manager": 0, "adb": 0}
+        calls = {"process": 0, "adb": 0}
 
         def process_probe():
             calls["process"] += 1
-            return []
-
-        def manager_probe():
-            calls["manager"] += 1
             return []
 
         def adb_probe():
@@ -89,222 +94,206 @@ class AuthorityCacheAndSourceTest(unittest.TestCase):
             return {}
 
         authority = SerialAuthority(
-            process_probe=process_probe, manager_probe=manager_probe,
-            adb_probe=adb_probe, clock=lambda: now[0],
-            process_ttl=1.0, manager_ttl=5.0, adb_ttl=0.75)
+            process_probe=process_probe, adb_probe=adb_probe,
+            clock=lambda: now[0], process_ttl=1.0, adb_ttl=0.75)
         cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
                       "雷电实例索引": 0, "串口": ""})
-        for _ in range(6):
-            now[0] += 0.2
+        for _ in range(4):
+            now[0] += 0.1
             authority.resolve_target(cfg)
-        self.assertEqual(calls["manager"], 1,
-                         "launch-chain 连续解析不能每秒启动 MuMuManager")
         self.assertLessEqual(calls["process"], 2)
-        self.assertGreaterEqual(calls["adb"], 2)
+        self.assertLessEqual(calls["adb"], 2)
 
-        now[0] += 6.0
+        before_p, before_a = calls["process"], calls["adb"]
+        now[0] += 2.0
         authority.resolve_target(cfg)
-        self.assertEqual(calls["manager"], 2, "超过 manager TTL 应重新探测一次")
+        self.assertEqual(calls["process"], before_p + 1)
+        self.assertEqual(calls["adb"], before_a + 1)
+
         authority.invalidate("all", reason="test")
         authority.resolve_target(cfg)
-        self.assertEqual(calls["manager"], 3, "invalidate 后应强制重新探测")
-        authority.resolve_target(cfg, force=True)
-        self.assertEqual(calls["manager"], 4, "force=True 应绕过缓存")
-        authority.invalidate("manager")
-        now[0] += 0.1
-        authority.resolve_target(cfg)
-        self.assertEqual(calls["manager"], 5)
+        self.assertEqual(calls["process"], before_p + 2)
+        self.assertEqual(calls["adb"], before_a + 2)
 
-    def test_other_family_short_circuits_probes(self):
+        authority.resolve_target(cfg, force=True)
+        self.assertEqual(calls["process"], before_p + 3)
+        self.assertEqual(calls["adb"], before_a + 3)
+
+    def test_other_family_short_circuits_process_probe(self):
         calls = []
 
-        def probe():
-            calls.append(1)
+        def process_probe():
+            calls.append("process")
             return []
 
-        authority = SerialAuthority(
-            process_probe=probe, manager_probe=probe,
-            adb_probe=lambda: calls.append(1) or {})
+        def adb_probe():
+            calls.append("adb")
+            return {"127.0.0.1:5555": "device"}
+
+        authority = SerialAuthority(process_probe=process_probe, adb_probe=adb_probe)
         target = authority.resolve_target(
             _Cfg(**{"模拟器类型": 3, "截图模式": 0, "串口": "127.0.0.1:5555"}))
-        self.assertEqual(calls, [1], "其他/手动模式只查 ADB 在线事实，不探测进程/管理器")
+        self.assertEqual(calls, ["adb"])
         self.assertEqual(target.actual_serial, "127.0.0.1:5555")
         self.assertEqual(target.serial_source, "manual")
+        self.assertTrue(target.manual)
+        self.assertTrue(target.adb_online)
+        self.assertFalse(target.running)
 
-    def test_process_source_wins_over_manager_and_manager_cache_used(self):
-        process_bindings = [EmulatorBinding(KIND_LD, 0, "emulator-5554",
-                                            source="process", port=5554)]
-        manager_bindings = [EmulatorBinding(KIND_LD, 0, "emulator-5556",
-                                            source="manager")]
+    def test_manager_probe_keyword_is_gone(self):
+        with self.assertRaises(TypeError):
+            SerialAuthority(manager_probe=lambda: [])
+
+    def test_process_listener_is_only_actual_serial_source(self):
         authority = SerialAuthority(
-            process_probe=lambda: process_bindings,
-            manager_probe=lambda: manager_bindings,
-            adb_probe=lambda: {})
-        target = authority.resolve_target(
-            _Cfg(**{"模拟器类型": 1, "截图模式": 4,
-                    "雷电实例索引": 0, "串口": ""}))
-        self.assertEqual(target.actual_serial, "emulator-5554")
+            process_probe=lambda: [_binding(KIND_LD, 0, 5561, 100)],
+            adb_probe=lambda: {"emulator-5560": "offline",
+                               "127.0.0.1:5561": "device"})
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 0, "串口": "emulator-5554"})
+        target = authority.resolve_target(cfg)
+        self.assertEqual(target.actual_serial, "emulator-5560")
+        self.assertEqual(target.online_serial, "127.0.0.1:5561")
+        self.assertTrue(target.running)
+        self.assertTrue(target.verified)
+        self.assertTrue(target.adb_online)
         self.assertEqual(target.serial_source, "process")
         self.assertEqual(target.running_source, "process")
-        self.assertTrue(target.running and target.verified)
-
-    def test_manager_only_running_snapshot_and_state(self):
-        manager_bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5556",
-                                            source="manager")]
-        authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: manager_bindings,
-            adb_probe=lambda: {})
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
-                      "MuMu实例索引": 1, "串口": ""})
-        target = authority.resolve_target(cfg)
-        self.assertTrue(target.running)
-        self.assertFalse(target.verified)
-        self.assertEqual(target.serial_source, "manager")
-        self.assertEqual(target.running_source, "manager")
-        self.assertEqual(target.actual_serial, "emulator-5556")
-        state = authority.emulator_state(cfg)
-        self.assertFalse(state["emulator"],
-                         "ae: M-03 管理器强运行但 ADB 离线 → emulator(可操作) False")
-        self.assertTrue(state["instance_running"])
-        self.assertEqual(state["serial_source"], "manager")
-        self.assertTrue(state["snapshot_id"])
-        self.assertGreater(state["observed_at"], 0.0)
+        self.assertFalse(target.manual)
+        self.assertIn("emulator-5554", target.note)
         data = target_snapshot_dict(target)
-        self.assertEqual(data["serial_source"], "manager")
-        self.assertIn("aliases", data)
-        self.assertEqual(data["expected_serial"], "emulator-5556")
-
-    def test_manual_emulator_serial_uses_online_tcp_alias_snapshot(self):
-        """MuMu 手动 emulator-5558 + 绑定 emulator-5558，只有 TCP 别名在线。"""
-        bindings = [EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
-                                    pid=7428, port=5559, source="process")]
-        authority = SerialAuthority(
-            process_probe=lambda: bindings,
-            manager_probe=lambda: [],
-            adb_probe=lambda: {"127.0.0.1:5559": "device"})
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
-                      "MuMu实例索引": 2, "串口": "emulator-5558"})
-        target = authority.resolve_target(cfg)
-        self.assertFalse(target.conflict)
-        self.assertEqual(target.actual_serial, "127.0.0.1:5559")
-        self.assertEqual(target.online_serial, "127.0.0.1:5559")
-        self.assertTrue(target.running)
-        self.assertTrue(target.adb_online)
-        self.assertTrue(target.verified)
-        self.assertIn("别名", target.note)
-        data = target_snapshot_dict(target)
-        self.assertTrue(data["adb_online"])
+        self.assertNotIn("expected_serial", data)
+        self.assertEqual(data["actual_serial"], "emulator-5560")
         self.assertTrue(data["adb_ready"])
-        self.assertEqual(data["online_serial"], "127.0.0.1:5559")
         state = authority.emulator_state(cfg)
         self.assertTrue(state["emulator"])
         self.assertTrue(state["emulator_online"])
-        self.assertTrue(state["adb_online"])
-        self.assertEqual(state["online_serial"], "127.0.0.1:5559")
+        self.assertTrue(state["instance_running"])
+        self.assertTrue(state["snapshot_id"])
 
-    def test_adb_weak_source_only(self):
+    def test_no_listener_never_uses_expected_or_adb_as_actual(self):
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
-            adb_probe=lambda: {"emulator-5556": "device"})
-        target = authority.resolve_target(
-            _Cfg(**{"模拟器类型": 1, "截图模式": 4,
-                    "雷电实例索引": 1, "串口": ""}))
-        self.assertEqual(target.actual_serial, "emulator-5556")
-        self.assertFalse(target.running,
-                         "M-03：纯弱 ADB 在线不再把实例标记为 running")
-        self.assertEqual(target.running_source, "")
-        self.assertFalse(target.verified)
-        self.assertEqual(target.serial_source, "adb")
-        self.assertEqual(target.online_serial, "emulator-5556")
-        self.assertIn("未能确认", target.note)
-        state = authority.emulator_state(_Cfg(**{"模拟器类型": 1, "截图模式": 4,
-                                                 "雷电实例索引": 1, "串口": ""}))
-        self.assertTrue(state["emulator"], "弱 ADB 在线仍表示 ADB 可操作就绪")
+            process_probe=lambda: [],
+            adb_probe=lambda: {"emulator-5556": "device",
+                               "127.0.0.1:5557": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 1, "串口": "emulator-5556"})
+        target = authority.resolve_target(cfg)
+        self.assertEqual(target.actual_serial, "")
+        self.assertEqual(target.online_serial, "")
+        self.assertFalse(target.running)
+        self.assertFalse(target.adb_online)
+        self.assertEqual(target.conflict, "")
+        self.assertEqual(target.usable_serial, "")
+        self.assertIn("尚未发现", target.note)
+        self.assertIn("已忽略", target.note)
+        state = authority.emulator_state(cfg)
+        self.assertFalse(state["emulator"])
+        self.assertFalse(state["adb_online"])
         self.assertFalse(state["instance_running"])
+        self.assertFalse(state["adb_ready"])
+        self.assertEqual(state["serial"], "")
 
-    def test_list_adb_serials_and_emulator_states(self):
+    def test_ambiguous_listener_snapshot_blocks(self):
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
-            adb_probe=lambda: {"emulator-5556": "device", "emulator-5554": "offline"})
-        self.assertEqual(authority.list_adb_serials(wait_seconds=0),
-                         ["emulator-5556"])
-        self.assertEqual(authority.adb_device_states(),
-                         {"emulator-5556": "device", "emulator-5554": "offline"})
+            process_probe=lambda: [
+                _binding(KIND_MUMU, 3, 5561, 100),
+                _binding(KIND_MUMU, 3, 5562, 200)],
+            adb_probe=lambda: {"emulator-5561": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 3, "串口": ""})
+        target = authority.resolve_target(cfg)
+        self.assertIn("多个实际监听端口", target.conflict)
+        self.assertEqual(target.usable_serial, "")
+        state = authority.emulator_state(cfg)
+        self.assertFalse(state["ok"])
+        self.assertFalse(state["adb_ready"])
 
 
 class RuntimeResolutionTest(unittest.TestCase):
-    def test_runtime_keeps_online_alias_and_handles_conflict(self):
+    def test_runtime_uses_actual_listener_and_online_alias(self):
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [], adb_probe=lambda: {})
-        target = SimpleNamespace(conflict="", actual_serial="emulator-5556")
-        with mock.patch("backend.core.emulator_ports.resolve_target",
-                        return_value=target), \
-                mock.patch("backend.core.legacy.Control.adb_bootstrap.adb_device_states",
-                           return_value={"127.0.0.1:5557": "device"}):
-            res = authority.resolve_runtime(_Cfg(), "127.0.0.1:5557")
-        self.assertEqual(res.serial, "127.0.0.1:5557")
-        self.assertFalse(res.changed)
-        self.assertEqual(res.conflict, "")
+            process_probe=lambda: [_binding(KIND_MUMU, 3, 5562, 200)],
+            adb_probe=lambda: {"emulator-5561": "device",
+                               "127.0.0.1:5562": "offline"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3, "串口": ""})
+        resolved = authority.resolve_runtime(cfg, "emulator-5560")
+        self.assertEqual(resolved.serial, "emulator-5561")
+        self.assertTrue(resolved.changed)
+        self.assertFalse(resolved.conflict)
+        self.assertIn("5562", resolved.note)
+        self.assertEqual(resolved.target.actual_serial, "emulator-5561")
 
-        conflict_target = SimpleNamespace(conflict="串口归属冲突", actual_serial="")
-        with mock.patch("backend.core.emulator_ports.resolve_target",
-                        return_value=conflict_target), \
-                mock.patch("backend.core.legacy.Control.adb_bootstrap.adb_device_states",
-                           return_value={}):
-            res = authority.resolve_runtime(_Cfg(), "emulator-5556")
-        self.assertEqual(res.conflict, "串口归属冲突")
-        self.assertEqual(res.serial, "emulator-5556")
+    def test_runtime_prefers_online_alias_of_actual_serial(self):
+        authority = SerialAuthority(
+            process_probe=lambda: [_binding(KIND_MUMU, 3, 5562, 200)],
+            adb_probe=lambda: {"emulator-5561": "offline",
+                               "127.0.0.1:5562": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3, "串口": ""})
+        resolved = authority.resolve_runtime(cfg, "emulator-5561")
+        self.assertEqual(resolved.serial, "127.0.0.1:5562")
+        self.assertTrue(resolved.changed)
+        self.assertEqual(resolved.target.actual_serial, "emulator-5561")
 
+    def test_runtime_never_guesses_expected_or_plus_one_without_listener(self):
+        authority = SerialAuthority(
+            process_probe=lambda: [],
+            adb_probe=lambda: {"emulator-5560": "device",
+                               "emulator-5561": "device",
+                               "127.0.0.1:5562": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3, "串口": ""})
+        resolved = authority.resolve_runtime(cfg, "emulator-5560")
+        self.assertEqual(resolved.serial, "emulator-5560")
+        self.assertFalse(resolved.changed)
+        self.assertFalse(resolved.conflict)
+        self.assertIn("尚未发现", resolved.note)
 
-class ManagerProbeTest(unittest.TestCase):
-    def test_probe_mumu_instances_single_all_call(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            manager = Path(tmp) / "MuMuManager.exe"
-            manager.write_bytes(b"")
-            payload = {
-                "0": {"is_android_started": False, "is_process_started": False},
-                "1": {"is_android_started": True, "is_process_started": True,
-                      "ScreenWidth": 1600, "ScreenHeight": 900},
-            }
-            with mock.patch("backend.core.emulator_env._run",
-                            return_value=json.dumps(payload)) as run:
-                result = probe_mumu_instances(manager)
-            self.assertEqual(run.call_count, 1, "应只调用一次 info -v all")
-            self.assertEqual(list(result), [0, 1])
-            self.assertTrue(result[1].running)
-            self.assertEqual(result[1].resolution, (1600, 900))
-            self.assertFalse(result[0].running)
+    def test_runtime_reports_actual_duplicate_conflict_without_switching(self):
+        authority = SerialAuthority(
+            process_probe=lambda: [
+                _binding(KIND_LD, 3, 5561, 100),
+                _binding(KIND_MUMU, 3, 5561, 200)],
+            adb_probe=lambda: {"emulator-5560": "device"})
+        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3, "串口": ""})
+        resolved = authority.resolve_runtime(cfg, "emulator-5560")
+        self.assertEqual(resolved.serial, "emulator-5560")
+        self.assertFalse(resolved.changed)
+        self.assertTrue(resolved.conflict)
+        self.assertIn("同时被", resolved.conflict)
+
+    def test_runtime_other_manual_uses_online_alias(self):
+        authority = SerialAuthority(
+            process_probe=lambda: [],
+            adb_probe=lambda: {"127.0.0.1:5555": "offline",
+                               "emulator-5554": "device"})
+        cfg = _Cfg(**{"模拟器类型": 3, "截图模式": 0, "串口": "127.0.0.1:5555"})
+        resolved = authority.resolve_runtime(cfg, "127.0.0.1:5555")
+        self.assertEqual(resolved.serial, "emulator-5554")
+        self.assertTrue(resolved.changed)
+        self.assertFalse(resolved.conflict)
 
 
 class PropagationTest(unittest.TestCase):
-    def test_scheduler_manager_injects_snapshot(self):
+    def test_scheduler_manager_injects_snapshot_and_reserves_actual_serial(self):
         from backend.services.scheduler_manager import SchedulerManager
         from backend.services.scheduler_service import StartOutcome
 
         class _FakeSched:
-            def __init__(self, config_id):
-                self.config_id = config_id
+            def __init__(self, cid):
+                self.config_id = cid
                 self.config = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
-                                      "MuMu实例索引": 1, "串口": ""})
+                                      "MuMu实例索引": 3, "串口": "emulator-5554"})
+                self.injected = None
+                self.start_calls = 0
                 self.running = False
                 self.status = "idle"
-                self.device = None
-                self._start_thread = None
-                self._stop_thread = None
-                self.start_calls = 0
-                self.injected = None
-
-            def configured_serial(self):
-                return ""
-
-            def active_serial(self):
-                return ""
 
             def set_start_target(self, target):
                 self.injected = target
 
             def get_status(self):
-                return {"status": self.status, "running": self.running}
+                return {"status": self.status, "running": self.running,
+                        "starting": False, "stopping": False}
 
             def start_async(self):
                 self.start_calls += 1
@@ -321,17 +310,46 @@ class PropagationTest(unittest.TestCase):
 
         fakes = {}
         manager = SchedulerManager(lambda cid: fakes.setdefault(cid, _FakeSched(cid)))
-        snapshot = _target(family=KIND_MUMU, index=1,
-                           actual_serial="emulator-5558",
-                           expected_serial="emulator-5556")
+        snapshot = _target(family=KIND_MUMU, index=3,
+                           actual_serial="emulator-5561")
         with mock.patch("backend.core.emulator_ports.resolve_target",
                         return_value=snapshot):
-            outcome = manager.start_scheduler("Config_1")
+            outcome = manager.start_scheduler("Config_4")
         self.assertTrue(outcome.ok)
-        fake = fakes["Config_1"]
-        self.assertIs(fake.injected, snapshot, "启动边界快照必须注入调度器")
+        fake = fakes["Config_4"]
+        self.assertIs(fake.injected, snapshot)
         self.assertEqual(fake.start_calls, 1)
-        self.assertEqual(manager.serial_leases()["Config_1"]["serial"], "emulator-5558")
+        self.assertEqual(manager.serial_leases()["Config_4"]["serial"],
+                         "emulator-5561")
+
+    def test_scheduler_manager_rejects_missing_actual_listener(self):
+        from backend.services.scheduler_manager import SchedulerManager
+        from backend.services.scheduler_service import (
+            StartOutcome, START_CODE_SERIAL_MISSING,
+        )
+
+        class _FakeSched:
+            def __init__(self, cid):
+                self.config = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                                      "MuMu实例索引": 3, "串口": "emulator-5554"})
+                self.start_calls = 0
+
+            def start_async(self):
+                self.start_calls += 1
+                return StartOutcome(ok=True)
+
+        fake = _FakeSched("Config_4")
+        manager = SchedulerManager(lambda _cid: fake)
+        snapshot = _target(family=KIND_MUMU, index=3, actual_serial="",
+                           running=False, verified=False, serial_source="",
+                           running_source="", note="尚未发现 MuMu实例 3 的进程 ADB 监听端口")
+        with mock.patch("backend.core.emulator_ports.resolve_target",
+                        return_value=snapshot):
+            outcome = manager.start_scheduler("Config_4")
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.code, START_CODE_SERIAL_MISSING)
+        self.assertIn("尚未发现", outcome.detail)
+        self.assertEqual(fake.start_calls, 0)
 
     def test_scheduler_service_target_methods(self):
         from _factories import bare_new
@@ -344,7 +362,7 @@ class PropagationTest(unittest.TestCase):
         svc._start_target = None
         svc._active_target = None
         snapshot = _target(family=KIND_LD, index=1,
-                           actual_serial="emulator-5556", expected_serial="emulator-5556")
+                           actual_serial="emulator-5556")
         svc.set_start_target(snapshot)
         self.assertIs(svc.start_target, snapshot)
         svc._consume_start_target()
@@ -359,7 +377,7 @@ class PropagationTest(unittest.TestCase):
             self.assertEqual(resolve.call_count, 1)
         self.assertIs(svc._active_target, snapshot)
 
-    def test_readiness_uses_passed_target_without_resolving(self):
+    def test_readiness_uses_passed_actual_target_without_resolving(self):
         from backend.services.scheduler.device_readiness import DeviceReadiness
 
         class _Device:
@@ -387,7 +405,7 @@ class PropagationTest(unittest.TestCase):
             def _release_device(self):
                 self.device = None
 
-        snapshot = _target()
+        snapshot = _target(actual_serial="emulator-5561")
         service = _Service(snapshot)
         with mock.patch("backend.core.emulator_ports.resolve_target",
                         side_effect=AssertionError("readiness 不应重复解析")):
@@ -396,16 +414,43 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual(service.lazy_calls, 1)
         self.assertEqual(readiness.snapshot()["error"], "")
 
-        conflict = _target(conflict="归属冲突", actual_serial="")
+        conflict = _target(conflict="实际监听端口 5561 同时被多个实例监听",
+                           actual_serial="")
         service2 = _Service(conflict)
         with mock.patch("backend.core.emulator_ports.resolve_target",
                         side_effect=AssertionError("readiness 不应重复解析")):
             readiness2 = DeviceReadiness(service2)
             self.assertIsNone(readiness2.ensure_ready())
         self.assertEqual(service2.lazy_calls, 0)
-        self.assertIn("归属冲突", readiness2.snapshot()["error"])
+        self.assertIn("同时被多个实例", readiness2.snapshot()["error"])
 
-    def test_device_passes_snapshot_to_children(self):
+    def test_readiness_rejects_missing_listener_without_config_fallback(self):
+        from backend.services.scheduler.device_readiness import DeviceReadiness
+
+        class _Service:
+            def __init__(self, target):
+                self.logger = _Logger()
+                self.config = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
+                                      "MuMu实例索引": 3, "串口": "emulator-5560"})
+                self.start_target = target
+                self.lazy_calls = 0
+
+            def _lazy_init(self):
+                self.lazy_calls += 1
+                return ()
+
+        snapshot = _target(family=KIND_MUMU, index=3, actual_serial="",
+                           running=False, verified=False, serial_source="",
+                           running_source="", note="尚未发现 MuMu实例 3 的进程 ADB 监听端口；旧串口已忽略")
+        service = _Service(snapshot)
+        readiness = DeviceReadiness(service)
+        self.assertIsNone(readiness.ensure_ready(target=snapshot))
+        self.assertEqual(service.lazy_calls, 0)
+        snap = readiness.snapshot()
+        self.assertEqual(snap["stage"], "serial")
+        self.assertIn("尚未发现", snap["error"])
+
+    def test_device_passes_actual_target_to_children_and_uses_actual_serial(self):
         from backend.core.legacy import Device as device_module
 
         calls = {}
@@ -418,218 +463,45 @@ class PropagationTest(unittest.TestCase):
             def __init__(self, config, logger, *, serial=""):
                 calls["sm"] = serial
 
-        snapshot = _target(actual_serial="emulator-5556")
+        snapshot = _target(family=KIND_LD, index=3,
+                           actual_serial="emulator-5560")
         fake_authority = object()
         with mock.patch.object(device_module, "ControlManager", _CM), \
                 mock.patch.object(device_module, "ScreenManager", _SM):
             dev = device_module.Device(
-                _Cfg(**{"模拟器类型": 2, "截图模式": 3, "串口": ""}),
+                _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                        "雷电实例索引": 3, "串口": "emulator-5558"}),
                 logging.getLogger("test.device"), target=snapshot,
                 authority=fake_authority)
         self.assertIs(calls["cm"][0], snapshot)
         self.assertIs(calls["cm"][1], fake_authority)
-        self.assertEqual(calls["sm"], "emulator-5556")
-        self.assertEqual(dev.serial, "emulator-5556")
+        self.assertEqual(calls["sm"], "emulator-5560")
+        self.assertEqual(dev.serial, "emulator-5560")
 
-    def test_preview_passes_snapshot_to_temp_device(self):
-        from backend.api import device as device_api
-        from backend.services.scheduler_manager import get_scheduler_manager
+    def test_device_without_confirmed_listener_does_not_use_legacy_manual_serial(self):
+        from backend.core.legacy import Device as device_module
 
-        class _IdleSched:
-            status = {"running": False, "starting": False, "stopping": False}
-            device = None
-            running = False
+        class _CM:
+            def __init__(self, config, logger, *, target=None, authority=None):
+                pass
 
-            def get_status(self):
-                return dict(self.status)
+        class _SM:
+            def __init__(self, config, logger, *, serial=""):
+                self.serial = serial
 
-        captured = {}
-
-        class _Temp:
-            def __init__(self, cfg, logger, *, target=None):
-                captured["target"] = target
-                self.screen_manager = SimpleNamespace(
-                    screencap=lambda: "temp-frame", release=lambda: None)
-                self.control_manager = SimpleNamespace(release=lambda: None)
-
-        snapshot = _target()
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3, "串口": ""})
-        with mock.patch.object(get_scheduler_manager(), "peek",
-                               return_value=_IdleSched()), \
-                mock.patch.object(device_api, "_resolved_target",
-                                  return_value=snapshot), \
-                mock.patch("backend.core.legacy.Device.Device", _Temp):
-            frame = device_api._capture_frame("Config_1", cfg)
-        self.assertEqual(frame, "temp-frame")
-        self.assertIs(captured["target"], snapshot)
-
-    def test_minitouch_blank_auto_uses_snapshot_without_raw_error(self):
-        from backend.core.legacy.Control import MiniTouch as mt_module
-        from verify_adb_bootstrap import _FakeAdbDevice, _FakeCore
-
-        class _FakeAuthority:
-            def resolve_target(self, config):
-                raise AssertionError("已有启动快照时不应重新解析目标")
-
-            def resolve_runtime(self, config, current_serial=""):
-                return RuntimeResolution(serial=current_serial or "emulator-5556")
-
-        snapshot = _target(actual_serial="emulator-5556")
-        cfg = _Cfg(**{"模拟器类型": 2, "截图模式": 3,
-                      "MuMu实例索引": 1, "串口": ""})
-        logger = logging.getLogger("test.minitouch.snapshot")
-        calls = []
-
-        def fake_ensure(serial, logger=None, timeout=None, poll_interval=None):
-            calls.append(serial)
-            return True
-
-        saved = (mt_module.MiniTouchCore, mt_module.adb,
-                 mt_module.ensure_adb_device, mt_module._INIT_WAIT_TIMEOUTS,
-                 mt_module._INIT_RETRY_INTERVAL)
-        try:
-            mt_module.MiniTouchCore = _FakeCore
-            mt_module.adb = SimpleNamespace(device=lambda serial: _FakeAdbDevice())
-            mt_module.ensure_adb_device = fake_ensure
-            mt_module._INIT_WAIT_TIMEOUTS = (0.05, 0.05, 0.05)
-            mt_module._INIT_RETRY_INTERVAL = 0.01
-            ctrl = mt_module.MiniTouch(
-                cfg, logger, target=snapshot, authority=_FakeAuthority())
-            self.assertEqual(ctrl.serial, "emulator-5556")
-            self.assertTrue(calls and all(s == "emulator-5556" for s in calls))
-            ctrl.release()
-        finally:
-            (mt_module.MiniTouchCore, mt_module.adb,
-             mt_module.ensure_adb_device, mt_module._INIT_WAIT_TIMEOUTS,
-             mt_module._INIT_RETRY_INTERVAL) = saved
-
-    def test_minitouch_conflict_snapshot_fails_before_device_init(self):
-        from backend.core.legacy.Control import MiniTouch as mt_module
-
-        class _FakeAuthority:
-            def resolve_target(self, config):
-                raise AssertionError("不应重新解析")
-
-            def resolve_runtime(self, config, current_serial=""):
-                return RuntimeResolution(serial=current_serial)
-
-        snapshot = _target(conflict="手动串口与实例绑定冲突",
-                           actual_serial="emulator-5556")
-        called = []
-        saved = mt_module.ensure_adb_device
-        try:
-            mt_module.ensure_adb_device = lambda *a, **k: called.append(1) or True
-            with self.assertRaises(mt_module.MiniTouchInitError) as ctx:
-                mt_module.MiniTouch(
-                    _Cfg(**{"模拟器类型": 2, "截图模式": 3, "串口": ""}),
-                    logging.getLogger("test.minitouch.conflict"),
-                    target=snapshot, authority=_FakeAuthority())
-            self.assertIn("手动串口与实例绑定冲突", str(ctx.exception))
-            self.assertEqual(called, [])
-        finally:
-            mt_module.ensure_adb_device = saved
-
-    def test_resolver_alias_ownership_unit(self):
-        bindings = [EmulatorBinding(KIND_MUMU, 1, "emulator-5556",
-                                    source="process", port=5556)]
-        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
-                      "雷电实例索引": 0, "串口": "127.0.0.1:5557"})
-        target = resolve_target(cfg, bindings=bindings,
-                                states={"127.0.0.1:5557": "device"})
-        self.assertTrue(target.conflict)
-        self.assertIn("MuMu", target.conflict)
-
-
-class MigrationTest(unittest.TestCase):
-    def _write(self, path: Path, data: dict):
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=4),
-                        encoding="utf-8")
-
-    def test_clear_legacy_mumu_serials_only_targets_mumu(self):
-        from backend.services.config_service import clear_legacy_mumu_serials
-
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            self._write(folder / "Config_mumu.json",
-                        {"模拟器类型": 2, "截图模式": 3, "串口": "emulator-5556"})
-            self._write(folder / "Config_old_auto_mumu.json",
-                        {"模拟器类型": 0, "截图模式": 3, "串口": "emulator-5558"})
-            self._write(folder / "Config_ld.json",
-                        {"模拟器类型": 1, "截图模式": 4, "串口": "emulator-5560"})
-            self._write(folder / "Config_other.json",
-                        {"模拟器类型": 3, "截图模式": 0, "串口": "127.0.0.1:5555"})
-            self._write(folder / "Config_blank.json",
-                        {"模拟器类型": 2, "截图模式": 3, "串口": ""})
-            self._write(folder / "Config_bad.json", {"模拟器类型": 2, "串口": "x"})
-            (folder / "Config_broken.json").write_text("{not-json", encoding="utf-8")
-            migrated = clear_legacy_mumu_serials(folder)
-            self.assertEqual(sorted(migrated),
-                             ["Config_bad", "Config_mumu", "Config_old_auto_mumu"])
-            for name in ("Config_mumu", "Config_old_auto_mumu", "Config_bad"):
-                data = json.loads((folder / f"{name}.json").read_text(encoding="utf-8"))
-                self.assertEqual(data.get("串口"), "")
-            ld = json.loads((folder / "Config_ld.json").read_text(encoding="utf-8"))
-            self.assertEqual(ld["串口"], "emulator-5560")
-            other = json.loads((folder / "Config_other.json").read_text(encoding="utf-8"))
-            self.assertEqual(other["串口"], "127.0.0.1:5555")
-            self.assertIn("Config_broken.json", {p.name for p in folder.iterdir()})
-
-    def test_migration_marker_once_and_new_manual_mumu_preserved(self):
-        from backend.services import config_service as cs
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            config_dir = root / "config"
-            log_dir = root / "log"
-            config_dir.mkdir(parents=True)
-            target_file = config_dir / "Config_2.json"
-            self._write(target_file,
-                        {"模拟器类型": 2, "截图模式": 3, "串口": "emulator-5556"})
-
-            def fake_real(rel):
-                return str(root / rel)
-
-            records = []
-
-            class _Handler(logging.Handler):
-                def emit(self, record):
-                    records.append(record.getMessage())
-
-            handler = _Handler()
-            logger = logging.getLogger("ConfigService")
-            logger.addHandler(handler)
-            old_level = logger.level
-            logger.setLevel(logging.INFO)
-            try:
-                with mock.patch.dict(os.environ, {"XUAN_STATE_DIR": str(root / "state")}), \
-                        mock.patch("backend.utils.get_real_path", side_effect=fake_real), \
-                        mock.patch.object(cs, "get_real_path", side_effect=fake_real):
-                    cs.ConfigService(config_dir=str(config_dir))
-                    data = json.loads(target_file.read_text(encoding="utf-8"))
-                    self.assertEqual(data.get("串口"), "")
-                    state_file = root / "state" / "migration.json"
-                    self.assertTrue(state_file.is_file(), "一次性迁移应写 state/migration.json")
-                    from backend.runtime.legacy_migration import load_config_migrations
-                    migration_records = load_config_migrations(config_dir)
-                    rec = migration_records[cs.ConfigService._MIGRATION_MUMU_KEY]["configs"]["Config_2"]
-                    self.assertEqual(rec["version"], 1)
-                    self.assertFalse((log_dir / cs.ConfigService._MUMU_SERIAL_AUTO_MARKER).exists(),
-                                     "新写入不再使用旧日志根 marker")
-                    self.assertTrue(any("清空旧 MuMu" in m and "Config_2" in m
-                                        for m in records), records)
-
-                    # 用户升级后手动填写的 MuMu 兜底串口，不应被第二次启动清掉
-                    self._write(target_file,
-                                {"模拟器类型": 2, "截图模式": 3,
-                                 "串口": "emulator-5558"})
-                    cs.ConfigService(config_dir=str(config_dir))
-                    data = json.loads(target_file.read_text(encoding="utf-8"))
-                    self.assertEqual(data.get("串口"), "emulator-5558",
-                                     "一次性迁移后新手动 MuMu 串口必须保留")
-            finally:
-                logger.removeHandler(handler)
-                logger.setLevel(old_level)
+        snapshot = _target(family=KIND_LD, index=3, actual_serial="",
+                           running=False, verified=False, serial_source="",
+                           running_source="", note="尚未发现监听端口")
+        with mock.patch.object(device_module, "ControlManager", _CM), \
+                mock.patch.object(device_module, "ScreenManager", _SM):
+            dev = device_module.Device(
+                _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                        "雷电实例索引": 3, "串口": "emulator-5560"}),
+                logging.getLogger("test.device"), target=snapshot,
+                serial="emulator-5560")
+        self.assertEqual(dev.serial, "")
+        self.assertEqual(dev.screen_manager.serial, "")
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main(verbosity=1)

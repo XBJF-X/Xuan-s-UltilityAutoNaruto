@@ -380,7 +380,6 @@ class LaunchChainTest(unittest.TestCase):
             note = ""
             family_label = "ld"
             index = 0
-            expected_serial = "127.0.0.1:5555"
             actual_serial = "127.0.0.1:5555"
             @property
             def adb_online(self):
@@ -436,11 +435,10 @@ class LaunchChainTest(unittest.TestCase):
         calls = self._stub(["127.0.0.1:5555"])
 
         class _ConflictTarget:
-            conflict = "串口 5556 属于 MuMu 实例 1，但配置要求雷电实例 1"
+            conflict = "实际监听端口 5561 同时被雷电实例 1 与 MuMu 实例 1 监听"
             note = ""
             family_label = "雷电"
             index = 1
-            expected_serial = "emulator-5556"
             actual_serial = "emulator-5556"
             running = False
             usable_serial = ""
@@ -555,6 +553,8 @@ class RuntimeStateAliasTest(unittest.TestCase):
         target = resolve_target_from_facts(cfg, [
             EmulatorBinding(KIND_MUMU, 2, "emulator-5558",
                             pid=7428, port=5559, source="process"),
+            EmulatorBinding(KIND_MUMU, 2, "emulator-5560",
+                            pid=7429, port=5561, source="process"),
         ], {"127.0.0.1:5559": "device"})
         self.assertTrue(target.conflict)
         with mock.patch.object(device_api.config_service, "get_config",

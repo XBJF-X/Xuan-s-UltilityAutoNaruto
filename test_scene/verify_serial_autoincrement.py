@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
-"""回归：MuMu 端口自增的自动 +1 重试（Todo「偶数端口连接失败自动+1」，统一待办 T5）。
+"""回归：不再按偶数端口/索引猜测 +1（2026-12-23 实际监听端口重构）。
 
-现象：MuMu 多开实例的 adb 端口被占时会自动 +1，但用户配置里留的仍是旧端口，
-于是 `adb devices` 里只有奇数端口 → 启动/门禁一律判定"串口不在线"。
-
-规则：
-* 只有**本机回环 + 偶数端口**才尝试 ``port+1``（MuMu 的自增方向）；
-* 原端口在线 → 什么都不改；
-* 都不在线 → 保持原值，交既有"等待就绪/报错"路径；
-* 自动修正只发生在进程内（不改用户配置），并打一条明确警告建议改配置。
+旧实现把“配置回环偶数端口 → 自动尝试 port+1”当作 MuMu 自增兜底；新模型
+只信任 SerialAuthority 从目标实例进程真实 LISTEN 端口解析出的实际串口。
+保留本文件验证：
+* 串口候选/别名只包含同设备写法，不再猜相邻端口；
+* 预检在目标实际监听端口缺失/在线/别名在线时的行为；
+* 健康总线按实际控制串口分桶。
 """
 
 from __future__ import annotations
@@ -27,9 +25,9 @@ from backend.core.legacy.Control.adb_bootstrap import (  # noqa: E402
 
 
 class SerialCandidatesTest(unittest.TestCase):
-    def test_even_loopback_port_gets_plus_one(self):
+    def test_even_loopback_port_does_not_guess_plus_one(self):
         self.assertEqual(serial_candidates("127.0.0.1:16384"),
-                         ["127.0.0.1:16384", "127.0.0.1:16385"])
+                         ["127.0.0.1:16384"])
 
     def test_odd_port_has_no_candidate(self):
         self.assertEqual(serial_candidates("127.0.0.1:16385"), ["127.0.0.1:16385"])
@@ -49,7 +47,7 @@ class SerialCandidatesTest(unittest.TestCase):
     def test_fullwidth_colon_normalized(self):
         self.assertEqual(normalize_serial("127.0.0.1：16384"), "127.0.0.1:16384")
         self.assertEqual(serial_candidates("127.0.0.1：16384"),
-                         ["127.0.0.1:16384", "127.0.0.1:16385"])
+                         ["127.0.0.1:16384"])
 
     def test_lan_ip_is_not_shifted(self):
         """局域网真机端口不该被"自增"猜走（只有本机回环才适用）。"""
@@ -67,12 +65,11 @@ class ResolveSerialTest(unittest.TestCase):
         self.assertEqual(resolved, "127.0.0.1:16384")
         self.assertEqual(note, "")
 
-    def test_shifted_serial_is_used(self):
+    def test_shifted_serial_is_not_guessed(self):
         resolved, note = resolve_serial("127.0.0.1:16384",
                                         {"127.0.0.1:16385": "device"})
-        self.assertEqual(resolved, "127.0.0.1:16385")
-        self.assertIn("16385", note)
-        self.assertIn("MuMu", note)
+        self.assertEqual(resolved, "127.0.0.1:16384")
+        self.assertEqual(note, "")
 
     def test_offline_state_is_not_usable(self):
         """offline/unauthorized 不算在线（不能把设备接到坏连接上）。"""
@@ -132,10 +129,10 @@ class WatchdogSerialBucketTest(unittest.TestCase):
         self.assertEqual(wd._control_serial(), "emulator-5560")
 
 
-class PrecheckWarningTest(unittest.TestCase):
-    """预检：检测到 +1 在线时给**警告**（放行启动）而不是错误。"""
+class PrecheckActualListenerTest(unittest.TestCase):
+    """预检只看目标实例真实监听端口；旧串口/ADB 弱在线/expected 不再兜底。"""
 
-    def _precheck(self, serial_in_config, serials):
+    def _precheck(self, cfg, *, bindings=None, states=None):
         from unittest.mock import patch
         from backend.core.serial_authority import (
             SerialAuthority, reset_serial_authority,
@@ -143,10 +140,9 @@ class PrecheckWarningTest(unittest.TestCase):
 
         from backend.api import scheduler as sched_api
 
-        cfg = _FakeConfig(serial_in_config)
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
-            adb_probe=lambda: {s: "device" for s in serials})
+            process_probe=lambda: list(bindings or []),
+            adb_probe=lambda: dict(states or {}))
         reset_serial_authority(authority)
         self.addCleanup(reset_serial_authority)
         try:
@@ -157,25 +153,62 @@ class PrecheckWarningTest(unittest.TestCase):
         finally:
             reset_serial_authority()
 
-    def test_shifted_serial_is_warning_not_error(self):
-        errors, warnings = self._precheck("127.0.0.1:16384", ["127.0.0.1:16385"])
-        self.assertEqual(errors, [], "自动+1 可用时不能拦启动")
-        joined = "；".join(warnings)
-        self.assertIn("16385", joined)
-        self.assertIn("自动", joined)
+    def test_actual_listener_plus_online_alias_passes_without_warning(self):
+        from backend.core.emulator_ports import EmulatorBinding
+        from backend.core.emulator_env import KIND_MUMU
 
-    def test_no_shift_candidate_keeps_original_behaviour(self):
-        errors, warnings = self._precheck("127.0.0.1:16384",
-                                          ["emulator-5560"])
-        self.assertTrue(errors or warnings, "既没+1候选也不在线，必须给用户提示")
+        cfg = _FakeConfig("", {"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3})
+        errors, warnings = self._precheck(
+            cfg,
+            bindings=[EmulatorBinding(KIND_MUMU, 3, "emulator-5561",
+                                      pid=200, port=5562)],
+            states={"127.0.0.1:5562": "device"})
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_actual_listener_without_adb_online_is_coldstart_warning_not_conflict(self):
+        from backend.core.emulator_ports import EmulatorBinding
+        from backend.core.emulator_env import KIND_LD
+
+        cfg = _FakeConfig("emulator-5556", {"模拟器类型": 1, "截图模式": 4,
+                                            "雷电实例索引": 3})
+        errors, warnings = self._precheck(
+            cfg,
+            bindings=[EmulatorBinding(KIND_LD, 3, "emulator-5560",
+                                      pid=100, port=5561)],
+            states={"emulator-5556": "device"})
+        self.assertEqual(errors, [])
+        joined = "；".join(warnings)
+        self.assertIn("emulator-5560", joined)
+        self.assertIn("实际监听端口", joined)
+        self.assertNotIn("属于", joined)
+
+    def test_missing_actual_listener_is_error_even_if_old_serial_is_online(self):
+        cfg = _FakeConfig("emulator-5556", {"模拟器类型": 1, "截图模式": 4,
+                                            "雷电实例索引": 3})
+        errors, warnings = self._precheck(
+            cfg, bindings=[], states={"emulator-5556": "device"})
+        self.assertTrue(errors)
+        joined = "；".join(errors)
+        self.assertIn("尚未发现", joined)
+        self.assertIn("已忽略", joined)
+        self.assertNotIn("属于", joined)
+
+    def test_other_manual_mode_still_checks_configured_serial_online(self):
+        cfg = _FakeConfig("127.0.0.1:16384", {"模拟器类型": 3, "截图模式": 0})
+        errors, warnings = self._precheck(
+            cfg, bindings=[], states={"127.0.0.1:16384": "device"})
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
 
 
 class _FakeConfig:
     class _Path:
         stem = "Config_1"
 
-    def __init__(self, serial):
+    def __init__(self, serial, extra=None):
         self._d = {"串口": serial, "截图模式": 2}
+        self._d.update(extra or {})
         self.config_path = self._Path()
 
     def get_config(self, key, default=None):

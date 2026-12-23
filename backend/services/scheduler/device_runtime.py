@@ -34,7 +34,8 @@ class DeviceRuntime:
         """当前实际串口（供残留触点自检/清理、连点引擎分桶使用）。
 
         顺序：活动设备控制实例的真实串口（端口漂移/别名后仍正确）→ ``device.serial``
-        → 启动边界快照 → 原始配置（仅兼容旧测试/未初始化路径）。
+        → 启动边界快照的实际监听串口 → 原始配置（仅其他/手动模式兼容）。
+        LD/MuMu 不再回退配置里的旧手动串口或实例索引推算值。
         """
         serial = ""
         device = self.device
@@ -51,11 +52,12 @@ class DeviceRuntime:
             target = (getattr(self.service, "start_target", None)
                       or getattr(self.service, "active_target", None))
             if target is not None:
-                serial = str(getattr(target, "actual_serial", "")
-                             or getattr(target, "configured_serial", "") or "")
+                serial = str(getattr(target, "actual_serial", "") or "")
         if not serial:
             try:
-                serial = self.config.get_config("串口", "") or ""
+                from backend.core.emulator_env import detect_emulator_kind
+                if detect_emulator_kind(self.config) not in ("ld", "mumu"):
+                    serial = self.config.get_config("串口", "") or ""
             except Exception as e:
                 self.logger.debug(f"读取串口配置失败（按空串处理）: {e}")
                 serial = ""

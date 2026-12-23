@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""回归：adb 端口占用诊断（Todo「雷电和 MuMu 同时运行 / 同端口被占」，统一待办 T4）。
+"""实际监听端口冲突回归（2026-12-23 取代旧 port_inspector 归属模型）。
 
-场景：MuMu 的 adb 端口被雷电（或另一个实例）占住时，用户只会看到"串口连不上"，
-不知道是谁占的。本模块把"端口 → 进程 → 模拟器家族"查出来，与配置里选的
-模拟器类型比对，给出可执行提示；**纯诊断，不阻断启动**（占用也可能是同家族实例）。
+只以真实进程 LISTEN 端口为准：
+- 不同实际端口（如 LD3:5561 / MuMu3:5562）绝不因实例索引/旧串口互判冲突；
+- 两个真实实例同时监听同一 ADB 端口（含 127.0.0.1 与 0.0.0.0 重叠）才阻断；
+- 目标实例未启动/未发现监听端口时不能被“该索引的预期端口属于别的实例”拦截，
+  只在调度器启动时提示尚未确认实际监听端口。
 """
-
 from __future__ import annotations
 
 import sys
@@ -16,161 +17,127 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.services import port_inspector as pi  # noqa: E402
-
-
-class _Conn:
-    """psutil 连接对象的替身（多带一个 process_name 便于注入）。"""
-
-    def __init__(self, port, pid=0, status="LISTEN", process_name=""):
-        class _Addr:
-            pass
-
-        addr = _Addr()
-        addr.port = port
-        self.laddr = addr
-        self.pid = pid
-        self.status = status
-        self.process_name = process_name
-
-
-class ParseTest(unittest.TestCase):
-    def test_loopback_ports(self):
-        self.assertEqual(pi.parse_loopback_port("127.0.0.1:16384"), 16384)
-        self.assertEqual(pi.parse_loopback_port("localhost:5555"), 5555)
-        self.assertEqual(pi.parse_loopback_port("127.0.0.1：16385"), 16385, "全角冒号")
-
-    def test_non_loopback_ignored(self):
-        self.assertEqual(pi.parse_loopback_port("emulator-5560"), 0)
-        self.assertEqual(pi.parse_loopback_port("192.168.1.5:16384"), 0, "局域网真机不查")
-        self.assertEqual(pi.parse_loopback_port(""), 0)
-
-
-class FamilyTest(unittest.TestCase):
-    def test_known_processes(self):
-        self.assertEqual(pi.family_of_process("Ld9BoxHeadless.exe"), "ld")
-        self.assertEqual(pi.family_of_process("MuMuVMMHeadless.exe"), "mumu")
-        self.assertEqual(pi.family_of_process("MUMUPLAYERGLOBAL.EXE"), "mumu", "大小写无关")
-
-    def test_unknown_process(self):
-        self.assertEqual(pi.family_of_process("chrome.exe"), "")
-
-
-class FindListenerTest(unittest.TestCase):
-    def test_finds_listening_process(self):
-        found = pi.find_listener(16384, [_Conn(16384, 111, process_name="Ld9BoxHeadless.exe")])
-        self.assertEqual(found["pid"], 111)
-        self.assertEqual(found["family"], "ld")
-
-    def test_ignores_non_listen_and_other_ports(self):
-        conns = [
-            _Conn(16384, 0, status="ESTABLISHED", process_name="dnplayer.exe"),
-            _Conn(16385, 222, process_name="MuMuPlayer.exe"),
-        ]
-        self.assertEqual(pi.find_listener(16384, conns), {})
-
-    def test_empty_connections_safe(self):
-        self.assertEqual(pi.find_listener(16384, []), {})
-        self.assertEqual(pi.find_listener(0, []), {}, "端口 0 直接跳过")
-
-
-class InspectSerialTest(unittest.TestCase):
-    def test_mumu_port_held_by_ld_is_conflict(self):
-        result = pi.inspect_serial("127.0.0.1:16384", "mumu",
-                                   [_Conn(16384, 111, process_name="Ld9BoxHeadless.exe")])
-        self.assertTrue(result["conflict"])
-        self.assertIn("雷电", result["message"])
-        self.assertIn("16384", result["message"])
-        self.assertIn("关闭", result["message"], "要告诉用户怎么处置")
-
-    def test_same_family_is_not_conflict(self):
-        result = pi.inspect_serial("127.0.0.1:16384", "mumu",
-                                   [_Conn(16384, 111, process_name="MuMuPlayer.exe")])
-        self.assertFalse(result["conflict"])
-        self.assertEqual(result["family"], "mumu")
-
-    def test_unknown_expected_skips_compare(self):
-        result = pi.inspect_serial("127.0.0.1:16384", "",
-                                   [_Conn(16384, 111, process_name="Ld9BoxHeadless.exe")])
-        self.assertFalse(result["conflict"], "不知道预期家族就不下结论")
-
-    def test_not_listening_is_not_conflict(self):
-        result = pi.inspect_serial("127.0.0.1:16384", "mumu", [])
-        self.assertFalse(result["conflict"])
-        self.assertEqual(result["port"], 16384)
-        self.assertEqual(result["process"], "")
-
-    def test_non_loopback_short_circuits(self):
-        result = pi.inspect_serial("emulator-5560", "ld", [])
-        self.assertEqual(result["port"], 0)
-        self.assertFalse(result["conflict"])
+from backend.core.emulator_env import KIND_LD, KIND_MUMU  # noqa: E402
+from backend.core.emulator_ports import (  # noqa: E402
+    EmulatorBinding, resolve_target_from_facts,
+)
 
 
 class _Cfg:
-    def __init__(self, serial="127.0.0.1:16384", kind=2, screen_mode=3):
-        self._d = {"串口": serial, "模拟器类型": kind, "截图模式": screen_mode}
+    def __init__(self, **values):
+        self.values = values
 
     def get_config(self, key, default=None):
-        return self._d.get(key, default)
+        return self.values.get(key, default)
 
 
-class CheckPortConflictTest(unittest.TestCase):
-    def test_returns_message_on_conflict(self):
+def _ld3(**extra):
+    return _Cfg(**{"模拟器类型": 1, "截图模式": 4, "雷电实例索引": 3, **extra})
+
+
+def _mumu3(**extra):
+    return _Cfg(**{"模拟器类型": 2, "截图模式": 3, "MuMu实例索引": 3, **extra})
+
+
+class ActualListenerConflictTest(unittest.TestCase):
+    def test_distinct_actual_listeners_never_conflict_even_with_legacy_serials(self):
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5561", pid=200, port=5562),
+        ]
+        ld = resolve_target_from_facts(
+            _ld3(串口="emulator-5556"), bindings, {"emulator-5560": "device"})
+        mumu = resolve_target_from_facts(
+            _mumu3(串口="emulator-5560"), bindings, {"emulator-5561": "device"})
+        self.assertEqual((ld.actual_serial, ld.conflict), ("emulator-5560", ""))
+        self.assertEqual((mumu.actual_serial, mumu.conflict), ("emulator-5561", ""))
+        self.assertIn("已忽略", mumu.note)
+
+    def test_same_real_port_with_loopback_wildcard_overlap_is_conflict(self):
+        # 实机观察：LD 绑 0.0.0.0:5561，MuMu绑 127.0.0.1:5561，二者可同时 LISTEN，
+        # ADB serial 无法唯一归属，必须作为真实端口冲突阻断。
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5560", pid=200, port=5561),
+        ]
+        for cfg in (_ld3(), _mumu3()):
+            target = resolve_target_from_facts(
+                cfg, bindings, {"emulator-5560": "device"})
+            self.assertIn("同时被", target.conflict)
+            self.assertEqual(target.usable_serial, "")
+
+    def test_unstarted_target_expected_port_owned_elsewhere_is_not_conflict(self):
+        # 只有 LD3 在跑（端口 5561），MuMu3 未启动：不能因为实例索引的“预期”串口
+        # 同为 5560 就提前判 MuMu3 冲突；它启动后可能自动 +1。
+        bindings = [EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561)]
+        target = resolve_target_from_facts(
+            _mumu3(串口="emulator-5560"), bindings, {"emulator-5560": "device"})
+        self.assertEqual(target.actual_serial, "")
+        self.assertEqual(target.conflict, "")
+        self.assertFalse(target.running)
+        self.assertIn("尚未发现", target.note)
+
+    def test_same_instance_multiple_real_ports_is_ambiguous(self):
+        bindings = [
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5558", pid=199, port=5559),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5561", pid=200, port=5562),
+        ]
+        target = resolve_target_from_facts(_mumu3(), bindings, {})
+        self.assertIn("多个实际监听端口", target.conflict)
+
+    def test_old_port_inspector_module_removed(self):
+        with self.assertRaises(ModuleNotFoundError):
+            __import__("backend.services.port_inspector")
+
+
+class PrecheckActualListenerTest(unittest.TestCase):
+    def _precheck(self, cfg, bindings, states):
         from unittest.mock import patch
-
-        with patch.object(pi, "find_listener",
-                          return_value={"pid": 1, "process": "Ld9BoxHeadless.exe",
-                                        "family": "ld"}):
-            message = pi.check_port_conflict(_Cfg(serial="127.0.0.1:16384", kind=2))
-        self.assertIn("雷电", message)
-        self.assertIn("关闭", message)
-
-    def test_returns_empty_when_no_conflict(self):
-        from unittest.mock import patch
-
-        with patch.object(pi, "find_listener", return_value={}):
-            self.assertEqual(pi.check_port_conflict(_Cfg()), "")
-
-    def test_other_kind_is_skipped(self):
-        """模拟器类型=其他（无法判断家族）时不做比对。"""
-        from unittest.mock import patch
-
-        cfg = _Cfg(kind=3, screen_mode=0)          # 3=其他 → detect 返回 other
-        with patch.object(pi, "find_listener",
-                          return_value={"pid": 1, "process": "Ld9BoxHeadless.exe",
-                                        "family": "ld"}) as spy:
-            message = pi.check_port_conflict(cfg)
-        self.assertEqual(message, "")
-        self.assertFalse(spy.called, "其它类型连查都不该查")
-
-
-class PrecheckWiringTest(unittest.TestCase):
-    """预检把冲突当**警告**（放行启动），不拦用户。"""
-
-    def test_conflict_becomes_warning(self):
-        from unittest.mock import patch
-
+        from backend.core.serial_authority import (
+            SerialAuthority, reset_serial_authority,
+        )
         from backend.api import scheduler as sched_api
 
-        class _SchedCfg:
-            config_path = type("_P", (), {"stem": "Config_1"})()
-            _d = {"串口": "127.0.0.1:16384", "截图模式": 3, "模拟器类型": 2}
+        authority = SerialAuthority(
+            process_probe=lambda: list(bindings),
+            adb_probe=lambda: dict(states))
+        reset_serial_authority(authority)
+        self.addCleanup(reset_serial_authority)
+        try:
+            with patch.object(sched_api.scheduler_manager, "_instances", {}), \
+                    patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
+                          return_value=False):
+                return sched_api._precheck_serial(cfg)
+        finally:
+            reset_serial_authority()
 
-            def get_config(self, key, default=None):
-                return self._d.get(key, default)
+    def test_precheck_blocks_real_same_port_conflict(self):
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5560", pid=200, port=5561),
+        ]
+        errors, warnings = self._precheck(_mumu3(), bindings, {"emulator-5560": "device"})
+        self.assertTrue(errors)
+        self.assertIn("同时被", errors[0])
+        self.assertNotIn("预期", errors[0])
 
-        cfg = _SchedCfg()
-        with patch.object(sched_api.scheduler_manager, "_instances", {}), \
-                patch("backend.api.device.get_adb_serials",
-                      return_value=["127.0.0.1:16384"]), \
-                patch("backend.services.port_inspector.find_listener",
-                      return_value={"pid": 1, "process": "Ld9BoxHeadless.exe",
-                                    "family": "ld"}), \
-                patch("backend.core.legacy.Control.adb_bootstrap.ensure_adb_device",
-                      return_value=True):
-            errors, warnings = sched_api._precheck_serial(cfg)
-        self.assertEqual(errors, [], "端口被别的模拟器占着也不该直接拦启动")
-        self.assertTrue(any("雷电" in w for w in warnings), warnings)
+    def test_precheck_missing_target_listener_is_not_foreign_ownership(self):
+        bindings = [EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561)]
+        errors, warnings = self._precheck(
+            _mumu3(串口="emulator-5560"), bindings, {"emulator-5560": "device"})
+        self.assertTrue(errors)
+        self.assertIn("尚未发现", errors[0])
+        self.assertNotIn("属于", errors[0])
+
+    def test_precheck_accepts_shifted_actual_listener(self):
+        bindings = [
+            EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5561", pid=200, port=5562),
+        ]
+        errors, warnings = self._precheck(
+            _mumu3(), bindings, {"emulator-5561": "device"})
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
 
 
 if __name__ == "__main__":

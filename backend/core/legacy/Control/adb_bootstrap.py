@@ -91,8 +91,7 @@ def normalize_serial(serial) -> str:
     return str(serial or "").strip().replace("：", ":")
 
 
-#: MuMu 多开实例的 adb 端口：被占用时会自动 +1，所以配置里填的偶数端口
-#: 实际可能是奇数（Todo：「用户填写的端口号如果为偶数且连接失败，自动+1尝试」）。
+#: 本机回环 ip:port（用于解析 ADB 别名/连接目标）。
 _LOOPBACK_PORT_RE = re.compile(r"^(127\.0\.0\.1|localhost|::1):(\d{2,5})$")
 
 
@@ -104,26 +103,20 @@ _EMULATOR_SERIAL_RE = re.compile(r"^emulator-(\d{2,5})$")
 
 
 def serial_candidates(serial) -> list[str]:
-    """给出该串口的"可能实际值"候选（第一个永远是原值）。
+    """给出该串口的**同设备**在线写法（第一个永远是原值）。
 
-    1. **本机回环 + 偶数端口**追加 ``port+1``（MuMu 端口被占会自动自增）；
-    2. **``emulator-N``** 追加 ``127.0.0.1:(N+1)``：
+    * ``emulator-N`` 追加 ``127.0.0.1:(N+1)``：
        emulator-N 的 console 端口是 N，ADB TCP 端口是 N+1；adb server
-       重启/端口扫描丢失后，主动 connect 就能恢复同一设备，它的 serial
-       会变成 ``127.0.0.1:(N+1)``，由 ``resolve_serial`` 自动切换。
-       不能连 N：那是模拟器 console 端口，会触发 10054/协议错乱。
+      重启/端口扫描丢失后，主动 connect 就能恢复同一设备，它的 serial
+      会变成 ``127.0.0.1:(N+1)``，由 ``resolve_serial`` 自动切换。
+      不能连 N：那是模拟器 console 端口，会触发 10054/协议错乱。
+    不再对偶数回环端口猜测 ``port+1``：LD/MuMu 的实际端口由 SerialAuthority
+    从运行进程的真实 LISTEN 端口确认，不按配置端口/实例索引推算。
     """
     serial = normalize_serial(serial)
     if not serial:
         return []
     out = [serial]
-    match = _LOOPBACK_PORT_RE.match(serial)
-    if match:
-        host, port_text = match.group(1), match.group(2)
-        port = int(port_text)
-        if port % 2 == 0:
-            out.append(f"{host}:{port + 1}")
-        return out
     emu = _EMULATOR_SERIAL_RE.match(serial)
     if emu:
         # emulator-N 的 ADB TCP 端口是 N+1（console=N）
@@ -163,17 +156,14 @@ def serial_aliases(serial) -> set[str]:
 
 def resolve_serial(serial, states: dict | None = None,
                    logger=None) -> tuple[str, str]:
-    """把"配置里的串口"解析成"当前实际在线的串口"。
+    """把手动串口解析为当前在线的同设备写法（仅精确串口/同设备别名）。
 
     :param serial: 配置里的串口
     :param states: 当前 adb ``{serial: state}``；None 表示自己去查（查询失败视为空）
     :param logger: 可选 logger
     :return: ``(实际串口, 说明)`` —— 说明非空时表示**发生了自动修正**，调用方应记日志
 
-    行为：
-    1. 原串口在线 → 原样返回；
-    2. 本机偶数端口 + ``port+1`` 在线 → 返回 ``port+1``（MuMu 端口自增）；
-    3. 都不在线 → 原样返回（由调用方走"等待就绪/报错"的既有路径）。
+    不做 ``port+1`` 猜测；LD/MuMu 不走这个入口，实际串口由监听端口解析。
     """
     serial = normalize_serial(serial)
     if not serial:
@@ -190,7 +180,7 @@ def resolve_serial(serial, states: dict | None = None,
     for candidate in serial_candidates(serial)[1:]:
         if states.get(candidate) == "device":
             note = (f"串口 {serial} 不在线，检测到 {candidate} 在线"
-                    f"（MuMu 端口被占会自动 +1）→ 本次改用 {candidate}")
+                    f"（同设备 ADB 别名）→ 本次改用 {candidate}")
             log.warning(note)
             return candidate, note
     return serial, ""
@@ -293,8 +283,8 @@ def adb_local_connect_candidates(serial="", *, port: int = 0) -> list[str]:
     """生成主动 ``adb connect`` 的本地 TCP 候选（绝不把 console 端口 N 当候选）。
 
     - 已从实例进程/监听端口确认归属的 ``port`` 优先且只连该端口；
-    - 否则由 ``serial`` 推导：``emulator-N`` 只取 ``127.0.0.1:(N+1)``（ADB TCP），
-      显式本机 ``ip:port`` 保留原值（兼容旧 ``serial_candidates`` 的偶数 +1 规则）。
+    - 否则由 ``serial`` 推导：``emulator-N`` 只取 ``127.0.0.1:(N+1)``（ADB TCP 别名），
+      显式本机 ``ip:port`` 保留原值；不做偶数端口 +1 猜测。
     """
     try:
         bound_port = int(port or 0)

@@ -117,26 +117,26 @@ class ConfigSerialManualInputTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_ld_manual_serial_editable_with_serial_list(self):
+    def test_ld_serial_hidden_and_legacy_value_ignored(self):
         page = self._page(模拟器类型=1)
         try:
-            self.assertTrue(page.serial.isEnabled(), "雷电允许手动编辑串口")
-            self.assertTrue(page.serial_pick.isVisibleTo(page), "雷电应显示串口列表按钮")
+            self.assertFalse(page.serial.isEnabled(), "雷电由实例监听端口解析，不手填串口")
+            self.assertFalse(page.serial_row.isVisibleTo(page))
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
             page.serial.setEditText("127.0.0.1:5557")
-            self.assertEqual(dict(page.changes())["串口"], "127.0.0.1:5557")
-            self.assertEqual(page.serial_error.text(), "")
+            self.assertNotIn("串口", dict(page.changes()))
         finally:
             page.deleteLater()
 
-    def test_mumu_serial_manual_fallback_editable(self):
+    def test_mumu_serial_hidden_and_legacy_value_ignored(self):
         page = self._page(模拟器类型=2, 截图模式=3, 串口="")
         try:
-            self.assertTrue(page.serial.isEnabled(),
-                            "MuMu 支持手动兜底优先（留空=自动）")
-            self.assertTrue(page.serial_pick.isVisibleTo(page))
+            self.assertFalse(page.serial.isEnabled(),
+                             "MuMu 仅按实例索引对应的实际监听端口解析")
+            self.assertFalse(page.serial_row.isVisibleTo(page))
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
             page.serial.setEditText("emulator-5599")
-            self.assertEqual(dict(page.changes())["串口"], "emulator-5599")
-            self.assertEqual(page.serial_error.text(), "")
+            self.assertNotIn("串口", dict(page.changes()))
         finally:
             page.deleteLater()
 

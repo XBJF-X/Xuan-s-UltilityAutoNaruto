@@ -276,7 +276,7 @@ class PrecheckClassificationTest(unittest.TestCase):
             actual_serial = serial
         target = resolved if resolved is not None else _Target()
         authority = SerialAuthority(
-            process_probe=lambda: [], manager_probe=lambda: [],
+            process_probe=lambda: [],
             adb_probe=lambda: {s: "device" for s in serials})
         if resolved is not None:
             authority.resolve_target = lambda *a, **k: target
@@ -304,7 +304,7 @@ class PrecheckClassificationTest(unittest.TestCase):
     def test_empty_serial_is_fill_serial_error(self):
         errors, _ = self._precheck([], serial="")
         self.assertTrue(errors)
-        self.assertIn("未填写串口", errors[0])
+        self.assertIn("填写串口", errors[0])
 
     def test_auto_ld_empty_serial_uses_resolved_serial(self):
         from types import SimpleNamespace
@@ -331,11 +331,20 @@ class PrecheckClassificationTest(unittest.TestCase):
         self.assertNotIn("设备不存在", errors[0])
 
     def test_mumu_ld_mode_downgrades_to_warning(self):
+        from types import SimpleNamespace
         for mode in (3, 4):
             with self.subTest(mode=mode):
-                errors, warnings = self._precheck(["emulator-5556"], mode=mode)
-                self.assertEqual(errors, [], "MuMu/雷电 设备可能不出现在 adb devices 中")
+                target = SimpleNamespace(
+                    conflict="", note="", actual_serial="emulator-5560",
+                    family="mumu" if mode == 3 else "ld",
+                    adb_online=False, online_serial="", running=True)
+                errors, warnings = self._precheck(
+                    ["emulator-5556"], mode=mode, resolved=target)
+                self.assertEqual(
+                    errors, [],
+                    "已确认实际监听端口但 ADB 尚未在线：交由启动等待，不判串口归属冲突")
                 self.assertTrue(warnings)
+                self.assertTrue(any("实际监听端口" in w for w in warnings))
 
     def test_precheck_cache_only_stores_success(self):
         src = (_PROJECT_ROOT / "backend" / "api" / "scheduler.py").read_text(

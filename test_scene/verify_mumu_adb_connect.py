@@ -95,15 +95,15 @@ class AdbCandidateTest(unittest.TestCase):
     def test_foreign_owner_port_candidate_is_not_connected(self):
         from backend.api import device as device_api
         bindings = [
-            EmulatorBinding(KIND_MUMU, 2, "emulator-5558", pid=0, port=0,
-                            source="manager"),
-            EmulatorBinding(KIND_MUMU, 3, "emulator-5560", pid=777, port=5559,
+            EmulatorBinding(KIND_MUMU, 2, "emulator-5558", pid=41860, port=5559,
+                            source="process"),
+            EmulatorBinding(KIND_MUMU, 3, "emulator-5558", pid=777, port=5559,
                             source="process"),
         ]
         cfg = _cfg(**{"模拟器类型": 2, "截图模式": 3,
                       "MuMu实例索引": 2, "串口": ""})
         target = resolve_target_from_facts(cfg, bindings, {})
-        self.assertTrue(target.running)
+        self.assertTrue(target.conflict)
         self.assertEqual(device_api._target_adb_connect_candidates(target), [])
 
     def test_bound_target_generates_safe_port(self):
@@ -169,9 +169,11 @@ class RuntimeStateActiveConnectTest(unittest.TestCase):
 
     def test_conflict_never_connects(self):
         cfg = _cfg(**{"模拟器类型": 2, "截图模式": 3,
-                      "MuMu实例索引": 2, "串口": "emulator-5560"})
+                      "MuMu实例索引": 2, "串口": ""})
         target = resolve_target_from_facts(cfg, [
             EmulatorBinding(KIND_MUMU, 2, "emulator-5558", pid=7428, port=5559,
+                            source="process"),
+            EmulatorBinding(KIND_MUMU, 2, "emulator-5560", pid=7429, port=5561,
                             source="process"),
         ], {"127.0.0.1:5559": "device"})
         self.assertTrue(target.conflict)
@@ -330,6 +332,114 @@ class LaunchGameBootReadinessTest(unittest.TestCase):
         self.assertEqual(has.call_count, 2)
         self.assertEqual(launched,
                          [("127.0.0.1:5559", "com.tencent.KiHan", 25.0)])
+
+
+class LaunchChainActualListenerTest(unittest.TestCase):
+    def setUp(self):
+        from backend.api import device as device_api
+        self.api = device_api
+        self.api._LAUNCH_STATE.clear()
+        self.api._LAUNCH_THREADS.clear()
+
+    def tearDown(self):
+        self.api._LAUNCH_STATE.clear()
+        self.api._LAUNCH_THREADS.clear()
+
+    def test_stopped_target_starts_before_actual_listener_is_resolved(self):
+        """启动阶段不检查预期串口：LD3 占着 5560 时仍先启动 MuMu3，按实际 +1 端口解析。"""
+        from backend.core.emulator_env import KIND_LD
+
+        cfg = _cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 3, "串口": "emulator-5560"})
+        ld_binding = EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561)
+        before = resolve_target_from_facts(
+            cfg, [ld_binding], {"emulator-5560": "device"})
+        self.assertEqual(before.conflict, "")
+        self.assertFalse(before.running)
+        after = resolve_target_from_facts(
+            cfg,
+            [ld_binding, EmulatorBinding(KIND_MUMU, 3, "emulator-5561",
+                                         pid=200, port=5562)],
+            {"emulator-5561": "offline", "127.0.0.1:5562": "device"})
+        self.assertEqual(after.conflict, "")
+        self.assertEqual(after.actual_serial, "emulator-5561")
+
+        state = {"started": False}
+        launched = []
+
+        class _Controller:
+            def describe(self):
+                return "mumu 实例 3"
+
+            def start(self):
+                state["started"] = True
+                return True, "已启动"
+
+        def fake_game(_c, serial=""):
+            launched.append(serial)
+            return True, "已启动火影"
+
+        with mock.patch.object(self.api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(self.api, "_resolved_target",
+                                  side_effect=lambda _c: (
+                                      after if state["started"] else before)), \
+                mock.patch.object(self.api, "_launch_game", side_effect=fake_game), \
+                mock.patch("backend.services.emulator_control."
+                           "EmulatorController.from_config",
+                           return_value=_Controller()), \
+                mock.patch.object(self.api, "_invalidate_authority"), \
+                mock.patch.object(self.api, "LAUNCH_WAIT_DEVICE_SECONDS", 1.0):
+            self.api._run_launch_chain("Config_4")
+        snap = self.api._launch_snapshot("Config_4")
+        self.assertEqual(snap["phase"], "done", snap)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(launched, ["127.0.0.1:5562"],
+                         "启动火影应使用实际监听端口对应的在线 ADB 别名")
+
+    def test_real_same_port_conflict_after_start_blocks_game(self):
+        """两实例真实同时监听 5561（0.0.0.0 与 127.0.0.1 重叠）才在启动后阻断。"""
+        from backend.core.emulator_env import KIND_LD
+
+        cfg = _cfg(**{"模拟器类型": 2, "截图模式": 3,
+                      "MuMu实例索引": 3, "串口": ""})
+        ld_binding = EmulatorBinding(KIND_LD, 3, "emulator-5560", pid=100, port=5561)
+        before = resolve_target_from_facts(cfg, [ld_binding], {})
+        after = resolve_target_from_facts(
+            cfg,
+            [ld_binding, EmulatorBinding(KIND_MUMU, 3, "emulator-5560",
+                                         pid=200, port=5561)],
+            {"emulator-5560": "device"})
+        self.assertTrue(after.conflict)
+        state = {"started": False}
+        launched = []
+
+        class _Controller:
+            def describe(self):
+                return "mumu 实例 3"
+
+            def start(self):
+                state["started"] = True
+                return True, "已启动"
+
+        with mock.patch.object(self.api.config_service, "get_config",
+                               return_value=cfg), \
+                mock.patch.object(self.api, "_resolved_target",
+                                  side_effect=lambda _c: (
+                                      after if state["started"] else before)), \
+                mock.patch.object(self.api, "_launch_game",
+                                  side_effect=lambda *a, **k: (
+                                      launched.append(a) or (True, "ok"))), \
+                mock.patch("backend.services.emulator_control."
+                           "EmulatorController.from_config",
+                           return_value=_Controller()), \
+                mock.patch.object(self.api, "_invalidate_authority"), \
+                mock.patch.object(self.api, "LAUNCH_WAIT_DEVICE_SECONDS", 1.0):
+            self.api._run_launch_chain("Config_4")
+        snap = self.api._launch_snapshot("Config_4")
+        self.assertEqual(snap["phase"], "error")
+        self.assertIn("同时被", snap["message"])
+        self.assertEqual(launched, [], "真实监听端口冲突后不得启动游戏/发送控制")
 
 
 if __name__ == "__main__":

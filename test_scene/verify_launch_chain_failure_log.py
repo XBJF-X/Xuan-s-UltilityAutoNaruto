@@ -77,7 +77,6 @@ class _Target:
         self.family = family
         self.family_label = "MuMu"
         self.index = 3
-        self.expected_serial = "emulator-5560"
         self.actual_serial = "127.0.0.1:5561"
         self.usable_serial = "127.0.0.1:5561"
         self.running = running
@@ -347,7 +346,7 @@ class StandaloneStartLogTest(_BaseLogTest):
 
     def test_emulator_start_conflict_logs_error_and_keeps_409(self):
         cfg, handler = self._config_with_log()
-        target = _Target(conflict="串口 5560 属于 MuMu 实例 3")
+        target = _Target(conflict="实际监听端口 5561 同时被多个实例监听")
         with self._cfg_patch(cfg), \
                 mock.patch.object(device_api, "_resolved_target",
                                   return_value=target):
@@ -396,7 +395,7 @@ class StandaloneStartLogTest(_BaseLogTest):
         self.assertEqual(res["ok"], True)
         self.assertEqual(res["action"], "emulator.start")
         self.assertEqual(res["message"], "已启动")
-        self.assertEqual(res["expected_serial"], "emulator-5560")
+        self.assertEqual(res["actual_serial"], "127.0.0.1:5561")
         text = self._read(handler)
         self._assert_common_line(
             text, prefix="device-action", config_id="Config_1",

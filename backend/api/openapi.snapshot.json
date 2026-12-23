@@ -1899,7 +1899,7 @@
     },
     "/api/device/{config_id}/runtime-state": {
       "get": {
-        "description": "模拟器/游戏当前是否已经在跑（首页与详情启动入口共用的权威校验）。\n\n不再自行枚举 ``adb devices`` 或做原始串口字符串比较：\n* ``emulator`` = SerialAuthority 快照的 ``adb_online``（同设备在线别名已解析）；\n* 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan`` 得 ``game``。\n\n同步路由：内含 adb 子进程调用，不能跑在事件循环线程上。任何一步失败只影响\n对应字段（不会 500），前端统一在点击启动时消耗本次新鲜结果。",
+        "description": "模拟器/游戏当前是否已经在跑（首页与详情启动入口共用的权威校验）。\n\n串口由 SerialAuthority 根据目标实例进程的实际监听端口确认：\n* ``instance_running`` = 已确认的进程监听端口绑定；\n* ``emulator`` = 该实际串口或其同设备在线别名在 ADB 为 ``device``；\n* 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan``。\n\n同步路由：内含 adb 子进程调用，不能跑在事件循环线程上。任何一步失败只影响\n对应字段（不会 500），前端统一在点击启动时消耗本次新鲜结果。",
         "operationId": "get_runtime_state_api_device__config_id__runtime_state_get",
         "parameters": [
           {
@@ -3162,7 +3162,7 @@
     },
     "/api/scheduler/precheck/{config_id}": {
       "post": {
-        "description": "启动/键位配置前的快速预检：串口与 MuMu/LD 截图路径环境。\n\n目的：在进入耗时的设备连接前把常见参数问题暴露给用户，避免长时间阻塞界面。\n串口同一时刻只能被一个调度器连接（占用检查）。\n结果带 5s TTL 缓存（**只缓存通过的结果**，失败不缓存，便于用户立即重试）。\n\n只有\"确定的参数问题\"（串口格式/被占用/截图路径缺失/串口不在非空设备列表里）\n才进 ``errors`` 拦下启动；adb 冷启动导致的\"设备列表为空\"降级为警告，由\n``start()`` 的设备就绪等待兜底——这是\"第一次点启动必失败\"的根因。\n\n同步路由：内部有 `ensure_adb_device()` 与 `adb devices` 子进程调用，\n不能跑在事件循环线程上。",
+        "description": "启动/键位配置前的快速预检：实际监听串口与 MuMu/LD 截图路径环境。\n\n目的：在进入耗时的设备连接前把常见参数问题暴露给用户，避免长时间阻塞界面。\n串口同一时刻只能被一个调度器连接（占用检查）。\n结果带 5s TTL 缓存（**只缓存通过的结果**，失败不缓存，便于用户立即重试）。\n\n只有\"确定的参数问题\"（目标实例监听端口未确认/手动串口格式/被占用/截图路径缺失）\n才进 ``errors`` 拦下启动；adb 冷启动导致的\"设备列表为空\"降级为警告，由\n``start()`` 的设备就绪等待兜底——这是\"第一次点启动必失败\"的根因。\n\n同步路由：内部有 `ensure_adb_device()` 与 `adb devices` 子进程调用，\n不能跑在事件循环线程上。",
         "operationId": "precheck_scheduler_api_scheduler_precheck__config_id__post",
         "parameters": [
           {

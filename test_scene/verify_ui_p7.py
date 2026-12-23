@@ -675,11 +675,11 @@ class MainWindowTicketsP7Test(unittest.TestCase):
                       runtime_state_message({"emulator": False, "game": False,
                                              "instance_running": True,
                                              "adb_online": False}))
-        self.assertIn("未配置可用串口",
+        self.assertIn("尚未确认模拟器实例的实际监听串口",
                       runtime_state_message({"emulator": False, "game": False,
                                              "configured_serial": "",
                                              "detail": ""}))
-        self.assertIn("模拟器未启动",
+        self.assertIn("尚未确认模拟器实例的实际监听串口",
                       runtime_state_message({"emulator": False, "game": False}))
         win = self._window()
         fake = win._http

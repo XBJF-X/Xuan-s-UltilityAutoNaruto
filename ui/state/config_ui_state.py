@@ -46,17 +46,14 @@ def runtime_state_message(state: dict | None) -> str:
         return detail
     instance_running = bool(state.get("instance_running"))
     adb_online = bool(state.get("adb_online", state.get("emulator")))
-    serial = str(state.get("serial") or state.get("configured_serial") or "").strip()
+    serial = str(state.get("serial") or "").strip()
     if instance_running and not adb_online:
-        return (f"模拟器实例在运行，但串口 {serial or '未配置'} "
+        return (f"模拟器实例在运行（实际监听串口 {serial or '待确认'}），"
                 "尚未在 ADB 在线（等待连接/授权）")
     if not state.get("emulator"):
-        if "configured_serial" in state and not str(
-                state.get("configured_serial") or "").strip() and not serial:
-            return "未配置可用串口"
         if serial:
-            return f"模拟器未就绪（adb 里没有在线串口 {serial}）"
-        return "模拟器未启动：请先「启动模拟器」或直接「一键启动」"
+            return f"模拟器未就绪（实际监听串口 {serial} 尚未在 ADB 在线）"
+        return "尚未确认模拟器实例的实际监听串口：请先「启动模拟器」或直接「一键启动」"
     if not state.get("game"):
         return "火影忍者未启动：请先「启动火影」或直接「一键启动」"
     return ""

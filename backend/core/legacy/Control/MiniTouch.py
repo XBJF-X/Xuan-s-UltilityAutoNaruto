@@ -195,18 +195,31 @@ class MiniTouch(Control):
                 conflict = str(getattr(self._target, "conflict", "") or "")
                 if conflict:
                     raise MiniTouchInitError(
-                        "串口归属检查",
+                        "实例目标检查",
                         initial_serial or str(getattr(
                             self._target, "configured_serial", "") or ""),
                         RuntimeError(conflict))
                 resolved = str(getattr(self._target, "actual_serial", "") or "")
-                if not initial_serial and resolved:
+                family = str(getattr(self._target, "family", "") or "")
+                if family in ("ld", "mumu"):
+                    if not resolved:
+                        note = str(getattr(self._target, "note", "") or "") or (
+                            f"尚未发现{getattr(self._target, 'family_label', family)}实例 "
+                            f"{getattr(self._target, 'index', '?')} 的进程 ADB 监听端口")
+                        raise MiniTouchInitError(
+                            "实例监听串口检查",
+                            str(getattr(self._target, "configured_serial", "") or ""),
+                            RuntimeError(note))
+                    initial_serial = resolved
+                elif not initial_serial and resolved:
                     initial_serial = resolved
                 if not initial_serial:
                     initial_serial = str(getattr(
                         self._target, "configured_serial", "") or "")
             fallback = ""
-            if config is not None:
+            target_family = str(getattr(self._target, "family", "") or "") \
+                if self._target is not None else ""
+            if config is not None and target_family not in ("ld", "mumu"):
                 try:
                     fallback = str(config.get_config("串口") or "")
                 except Exception as e:
@@ -335,7 +348,7 @@ class MiniTouch(Control):
         首次启动串口由启动边界快照确定；这里仅用于初始化重试与重连。规则沿用
         2026-12-15 现场修复：``emulator-5556`` 掉线后连接了 ``127.0.0.1:5557`` 时
         只允许切到真实在线的候选，当前在线则不动，全部离线保持原串口交由等待/
-        报错路径；发现归属冲突时只记录错误、不静默切换到其他实例。
+        报错路径；发现实际监听串口歧义/重复时只记录错误、不静默切换。
         """
         try:
             from backend.core.serial_authority import get_serial_authority
@@ -347,7 +360,7 @@ class MiniTouch(Control):
             self.logger.debug("运行时串口解析失败，保持当前串口: %s", e)
             return
         if getattr(resolved, "conflict", ""):
-            self.logger.error("串口归属冲突：%s", resolved.conflict)
+            self.logger.error("实例实际串口解析冲突：%s", resolved.conflict)
             return
         chosen = str(getattr(resolved, "serial", "") or "")
         note = str(getattr(resolved, "note", "") or "")
@@ -772,7 +785,7 @@ class MiniTouch(Control):
             authority = self._authority or get_serial_authority()
             resolved = authority.resolve_runtime(self.config, self.serial)
             if getattr(resolved, "conflict", ""):
-                self.logger.error("串口归属冲突：%s", resolved.conflict)
+                self.logger.error("实际监听串口解析冲突：%s", resolved.conflict)
                 return self.serial
             active = str(getattr(resolved, "serial", "") or self.serial)
             active = active.strip().replace("：", ":")

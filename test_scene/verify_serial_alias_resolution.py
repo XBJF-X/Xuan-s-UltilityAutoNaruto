@@ -9,8 +9,6 @@ import logging
 import os
 import sys
 import unittest
-from types import SimpleNamespace
-from unittest import mock
 
 logging.basicConfig(level=logging.CRITICAL)
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -63,16 +61,26 @@ class MiniTouchResolveSerialTest(unittest.TestCase):
     """直接验证 `_resolve_serial_if_needed()` 的落点，而不是只测纯函数。"""
 
     def _resolve(self, serial, target_serial, states):
+        from backend.core.emulator_env import KIND_LD
+        from backend.core.emulator_ports import EmulatorBinding
+        from backend.core.serial_authority import SerialAuthority
+
+        class _Cfg:
+            def get_config(self, key, default=None):
+                return {"模拟器类型": 1, "截图模式": 4,
+                        "雷电实例索引": 1}.get(key, default)
+
+        port = int(target_serial.rsplit("-", 1)[1]) + 1
+        authority = SerialAuthority(
+            process_probe=lambda: [EmulatorBinding(
+                KIND_LD, 1, target_serial, pid=10, port=port)],
+            adb_probe=lambda: dict(states))
         mt = bare_new(mt_module.MiniTouch)
         mt.serial = serial
-        mt.config = SimpleNamespace()
+        mt.config = _Cfg()
         mt.logger = logging.getLogger("test.serial_alias")
-        target = SimpleNamespace(actual_serial=target_serial, conflict="", note="")
-        with mock.patch("backend.core.emulator_ports.resolve_target",
-                        return_value=target), \
-                mock.patch.object(adb_bootstrap, "adb_device_states",
-                                  return_value=states):
-            mt._resolve_serial_if_needed()
+        mt._authority = authority
+        mt._resolve_serial_if_needed()
         return mt.serial
 
     def test_does_not_ping_pong_when_only_alias_online(self):

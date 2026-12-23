@@ -340,7 +340,7 @@ class SchedulerManager:
                 or getattr(instance, "watchdog", None) is not None)
 
     def _instance_serial_text(self, instance: Any) -> str:
-        """实例当前用于冲突比较的串口（优先配置串口）。"""
+        """实例当前用于租约比较的实际串口；LD/MuMu 不回退旧手动配置。"""
         for attr in ("configured_serial", "_device_serial"):
             getter = getattr(instance, attr, None)
             if callable(getter):
@@ -358,7 +358,13 @@ class SchedulerManager:
         except Exception:
             pass
         try:
-            text = normalize_serial(instance.config.get_config("串口", ""))
+            from backend.core.emulator_env import detect_emulator_kind
+            config = getattr(instance, "config", None)
+            if (config is not None
+                    and detect_emulator_kind(config) not in ("ld", "mumu")):
+                text = normalize_serial(config.get_config("串口", ""))
+            else:
+                text = ""
             if text:
                 return text
         except Exception:
@@ -573,27 +579,38 @@ class SchedulerManager:
                         ok=False, code="global_action_pending",
                         detail="程序正在执行全局结束动作，已拒绝启动调度器")
             sched = self.ensure(key)
-            serial = self._instance_serial_text(sched)
+            serial = ""
             resolution_note = ""
             target = None
-            # 启动前按"模拟器实例 → 真实 adb 串口"解析；串口归属冲突必须拦在
-            # 这里，不能把控制信号发给另一台 MuMu/雷电实例。该快照会随启动请求
-            # 下传给 SchedulerService→Device→MiniTouch，执行层不再自行读空串。
+            # 启动前只接受目标实例的真实监听串口（LD/MuMu）；没有实际监听事实
+            # 就提示先启动实例，不再按预期串口/旧手动值放行或判冲突。
             try:
                 from backend.core.emulator_ports import resolve_target
 
                 target = resolve_target(getattr(sched, "config", None))
                 resolution_note = str(getattr(target, "note", "") or "")
                 if target.conflict:
-                    logger.warning("配置 %s 启动被串口归属冲突拦截：%s",
+                    logger.warning("配置 %s 启动被实际实例/配置不一致拦截：%s",
                                    key, target.conflict)
                     return StartOutcome(
                         ok=False, code=START_CODE_SERIAL_CONFLICT,
                         detail=target.conflict)
-                if target.actual_serial:
+                family = str(getattr(target, "family", "") or "")
+                if family in ("ld", "mumu"):
+                    if not target.actual_serial:
+                        detail = (str(getattr(target, "note", "") or "")
+                                  or "尚未确认模拟器实例的实际监听串口")
+                        logger.warning("配置 %s 启动被实例监听端口检查拦截：%s",
+                                       key, detail)
+                        return StartOutcome(
+                            ok=False, code=START_CODE_SERIAL_MISSING,
+                            detail=detail)
                     serial = target.actual_serial
+                else:
+                    serial = (str(target.actual_serial or "")
+                              or self._instance_serial_text(sched))
             except Exception as e:
-                logger.debug("串口归属解析跳过（按配置串口启动）: %s", e)
+                logger.debug("实际监听串口解析失败: %s", e)
             if not serial:
                 detail = "配置未填写串口，无法检查串口占用，已拒绝启动"
                 if resolution_note:

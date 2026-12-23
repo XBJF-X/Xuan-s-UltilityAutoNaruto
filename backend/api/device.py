@@ -365,8 +365,8 @@ def get_emulator_target(config_id: str):
     from backend.core.serial_authority import target_snapshot_dict
 
     data = target_snapshot_dict(target)
-    # 兼容旧字段名（instance_index 对外沿用）；新增 serial_source/manual/
-    # running_source/observed_at/snapshot_id/aliases 供配置页展示“预期 vs 已确认”。
+    # 兼容旧字段名（instance_index 对外沿用）；serial_source/running_source/
+    # observed_at/snapshot_id/aliases 供配置页展示“实际监听 → ADB 在线”。
     data["instance_index"] = data.get("instance_index", getattr(target, "index", 0))
     return data
 
@@ -375,9 +375,10 @@ def get_emulator_target(config_id: str):
 def get_runtime_state(config_id: str):
     """模拟器/游戏当前是否已经在跑（首页与详情启动入口共用的权威校验）。
 
-    不再自行枚举 ``adb devices`` 或做原始串口字符串比较：
-    * ``emulator`` = SerialAuthority 快照的 ``adb_online``（同设备在线别名已解析）；
-    * 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan`` 得 ``game``。
+    串口由 SerialAuthority 根据目标实例进程的实际监听端口确认：
+    * ``instance_running`` = 已确认的进程监听端口绑定；
+    * ``emulator`` = 该实际串口或其同设备在线别名在 ADB 为 ``device``；
+    * 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan``。
 
     同步路由：内含 adb 子进程调用，不能跑在事件循环线程上。任何一步失败只影响
     对应字段（不会 500），前端统一在点击启动时消耗本次新鲜结果。
@@ -412,7 +413,7 @@ def get_runtime_state(config_id: str):
     if target is not None and not conflict and getattr(target, "adb_online", False):
         online = str(getattr(target, "online_serial", "") or "")
     emulator = bool(online)
-    serial = online or actual or configured
+    serial = online or actual
     game = False
     detail = ""
     if conflict:
@@ -422,12 +423,16 @@ def get_runtime_state(config_id: str):
         detail = "模拟器状态解析失败，请稍后重试"
     elif not emulator:
         if instance_running:
-            detail = (f"模拟器实例在运行，但串口 {actual or configured or '未配置'} "
-                      f"尚未在 ADB 在线（等待连接/授权）")
+            detail = (f"模拟器实例在运行（实际监听串口 {actual}），"
+                      "尚未在 ADB 在线（等待连接/授权）")
+        elif family in ("ld", "mumu"):
+            target_note = str(getattr(target, "note", "") or "") if target is not None else ""
+            detail = target_note or "尚未发现目标实例的进程 ADB 监听端口（实例未运行或正在启动）"
         elif serial:
             detail = f"模拟器未就绪（adb 里没有在线串口 {serial}）"
         else:
-            detail = "未配置可用串口"
+            detail = (str(getattr(target, "note", "") or "") if target is not None
+                      else "") or "未配置可用串口"
     from backend.runtime.adb_env import build_adb_command
 
     def _adb(*args) -> tuple[bool, str]:
@@ -500,7 +505,7 @@ def clean_stale_contacts(config_id: str):
         raise HTTPException(status_code=409, detail=target.conflict)
     serial = target.usable_serial
     if not serial:
-        detail = target.note or "未配置串口，无法清理残留触点"
+        detail = target.note or "尚未确认目标实例的实际监听串口，无法清理残留触点"
         raise HTTPException(status_code=400, detail=detail)
 
     from backend.core.legacy.Control import touch_residue
@@ -649,7 +654,7 @@ def start_emulator(config_id: str):
         action="emulator.start", ok=True, step="emulator",
         message=message, started_monotonic=started)
     return {"ok": True, "action": "emulator.start", "message": message,
-            "expected_serial": target.expected_serial}
+            "actual_serial": target.actual_serial}
 
 
 @router.post("/{config_id}/emulator/stop")
@@ -660,9 +665,10 @@ def stop_emulator(config_id: str):
     target = _resolved_target(cfg)
     if target.conflict:
         raise HTTPException(status_code=409, detail=target.conflict)
-    # M-03：只有“无强实例证据且无 ADB 在线弱证据”才跳过停止；弱在线仍尝试
-    # 通过统一控制器关闭，避免把仅 ADB 可见的实例误报为未运行而跳过。
-    if not target.running and not getattr(target, "adb_online", False):
+    # LD/MuMu 停止命令按“家族 + 实例索引”幂等执行（实例可能刚启动、监听端口
+    # 尚未出现）；其他/手动模式无实例控制器时保持跳过。
+    if (str(getattr(target, "family", "") or "") == "other"
+            and not getattr(target, "adb_online", False)):
         return {"ok": True, "action": "emulator.stop",
                 "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
     ok, message = _emulator(config_id, target).stop()
@@ -677,18 +683,18 @@ def _config_serial(cfg) -> str:
 
 
 def _resolved_target(cfg):
-    """配置 → 模拟器实例解析（冲突/偏移都在这里统一处理）。"""
+    """配置 → 实际监听串口解析（仅真实歧义/配置不一致阻断）。"""
     from backend.core.emulator_ports import resolve_target
 
     return resolve_target(cfg)
 
 
 def _target_adb_connect_candidates(target) -> list[str]:
-    """M-03/M-04：只为有强运行证据的目标推导安全的本地 ADB TCP 连接候选。
+    """只为已确认实际监听端口的目标推导安全的本地 ADB TCP 连接候选。
 
-    归属校验优先：属于其它实例/族已登记的监听端口或串口别名不连接；MuMu 12
-    实例进程已在监听 ``127.0.0.1:5559`` 但 adb server 尚未登记该设备时，
-    仅由本函数生成的候选做幂等 connect，之后仍由 SerialAuthority 快照判定。
+    端口来自该实例监听事实；仍防御性过滤属于其它实例真实监听端口的候选。
+    MuMu 12 实例进程已监听但 adb server 尚未登记时，仅做幂等 connect，
+    之后仍由 SerialAuthority 根据实际监听端口判定。
     """
     if (target is None or getattr(target, "conflict", "")
             or getattr(target, "adb_online", False)
@@ -703,10 +709,9 @@ def _target_adb_connect_candidates(target) -> list[str]:
         bound_port = int(getattr(binding, "port", 0) or 0) if binding is not None else 0
     except (TypeError, ValueError):
         bound_port = 0
-    serial = str(
-        getattr(target, "actual_serial", "")
-        or getattr(target, "expected_serial", "")
-        or getattr(target, "configured_serial", "") or "")
+    serial = str(getattr(target, "actual_serial", "") or "")
+    if not serial or bound_port <= 0:
+        return []
     raw = adb_local_connect_candidates(serial, port=bound_port)
     if not raw:
         return []
@@ -811,9 +816,12 @@ def _launch_game(cfg, serial: str = "", *,
     target = _resolved_target(cfg)
     if target.conflict:
         return False, target.conflict
-    serial = serial or target.usable_serial or _config_serial(cfg)
+    serial = serial or target.usable_serial
+    if not serial and str(getattr(target, "family", "") or "") == "other":
+        serial = _config_serial(cfg)
     if not serial:
-        return False, "未解析到可用的模拟器串口"
+        return False, (str(getattr(target, "note", "") or "")
+                       or "尚未确认目标实例的实际监听串口（实例可能未运行或监听端口未就绪）")
     has_game = _serial_has_game(serial)
     # 一键启动刚拉起 MuMu/Android 时，adb 在线不代表系统包管理器已可用：
     # 启动链把同一个总 deadline 传入，短暂轮询到火影可被识别后再启动。
@@ -1068,12 +1076,13 @@ def _run_launch_chain(config_id: str) -> None:
             return str(getattr(t, "online_serial", "") or "")
 
         serial = (_online_serial(target)
-                  or str(getattr(target, "actual_serial", "") or "")
-                  or _config_serial(cfg))
+                  or str(getattr(target, "actual_serial", "") or ""))
+        if not serial and str(getattr(target, "family", "") or "") == "other":
+            serial = _config_serial(cfg)
 
         _launch_update(config_id, phase="emulator", ok=None,
                        message=f"检查模拟器连接…（{emulator.describe()}；"
-                               f"串口 {serial or target.expected_serial or '待解析'}）")
+                               f"串口 {serial or '待确认监听端口'}）")
         if not target.running:
             if _global_action_pending():
                 _launch_fail(config_id, cfg, step="preflight",
@@ -1096,14 +1105,16 @@ def _run_launch_chain(config_id: str) -> None:
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
         last_connect_at = 0.0
+        last_resolved = target
         while time.time() < deadline:
             if _global_action_pending():
                 _launch_fail(config_id, cfg, step="adb",
                              message="程序正在执行全局结束动作，已取消启动链",
                              started_monotonic=started)
                 return
-            # 每秒重解析实例归属/ADB 在线别名（含端口被占 +1 与别名等价）。
+            # 每秒重解析目标实例的真实监听端口/ADB 在线别名（实际端口可能变化）。
             resolved = _resolved_target(cfg)
+            last_resolved = resolved
             if resolved.conflict:
                 _launch_fail(config_id, cfg, step="adb",
                              message=resolved.conflict,
@@ -1140,8 +1151,11 @@ def _run_launch_chain(config_id: str) -> None:
             time.sleep(1.0)
         if not ready:
             if not serial:
-                detail = ("无法解析目标模拟器的串口；请确认实例索引与多开器一致、"
-                          "模拟器已启动，或在配置页手动填写串口 / 从串口列表选择")
+                detail = (str(getattr(last_resolved, "note", "") or "") or
+                          "尚未发现目标实例的进程 ADB 监听端口；"
+                          "请确认实例索引与多开器一致且模拟器已启动")
+                if str(getattr(last_resolved, "family", "") or "") == "other":
+                    detail = "其他/手动模式未配置串口；请在配置页填写串口"
             else:
                 detail = (f"串口 {serial or '未配置'} 尚未在 ADB 在线"
                           f"（未出现在 adb devices 里或仅为离线别名）")

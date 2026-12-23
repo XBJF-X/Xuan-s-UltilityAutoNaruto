@@ -59,10 +59,9 @@ def _family_from_config_dict(data: dict) -> str:
 def clear_legacy_mumu_serials(config_dir, *, skip_names=(), logger_=None) -> list[str]:
     """一次性清空旧 MuMu 配置的残留非空 ``串口``，返回被迁移的配置 id 列表。
 
-    背景：旧版本 MuMu 串口只读自动、UI 不开放手动填写，但历史配置可能残留旧
-    串口值。新版本 MuMu 支持“手动兜底优先”后，这些残留值会被当成用户手填值
-    压过自动解析；因此升级时（一次性）统一清空为自动。之后用户在新版本里手动
-    填写的 MuMu 串口不会再被迁移触碰（由调用方的一次性标记保证）。
+    历史兼容：旧版本 MuMu 串口只读自动，升级到曾支持手动兜底值的版本时一次性
+    清空残留。当前版本 LD/MuMu 已完全忽略手动串口（以实例进程实际监听端口为准），
+    这里保留旧配置清理/迁移记录兼容，避免回滚或旧状态留下误导性值。
     """
     out: list[str] = []
     skip = set(skip_names or ())
@@ -119,8 +118,7 @@ class ConfigService:
         self._default_config_path = Path(get_real_path("src/DefaultConfig.json"))
         # v18 日志优化：历史配置的「调试模式」一次性关闭（DEBUG 只落文件）
         self._migrate_debug_default_once()
-        # MuMu 支持手动兜底后：旧配置残留非空串口一次性清空为自动，避免历史值
-        # 被误当成用户新填的手动兜底值。
+        # 历史迁移：清空旧 MuMu 残留串口（现在 LD/MuMu 串口由实际监听端口确定）。
         self._migrate_mumu_serial_auto_once()
 
     def _clean_legacy_default_configs(self):
@@ -319,13 +317,12 @@ class ConfigService:
         except Exception as e:
             self.logger.warning("调试模式默认值迁移失败（不影响运行）: %s", e)
 
-    # MuMu 手动兜底上线：旧 MuMu 配置残留非空串口一次性清空为自动
+    # 历史迁移：旧 MuMu 残留串口一次性清理（当前 LD/MuMu 已不使用手动串口）
     def _migrate_mumu_serial_auto_once(self) -> None:
-        """旧 MuMu 配置残留串口 → 空（自动），按配置/版本记入 state/migration.json。
+        """历史 MuMu 残留串口 → 空，按配置/版本记入 state/migration.json。
 
-        MuMu 现支持“串口非空=手动兜底优先”；旧版本 MuMu 串口框只读，残留值
-        并非用户在当前语义下手动配置。升级首个进程启动时清空，避免残留值被
-        当成手动兜底值压过自动解析。之后用户手动填写的 MuMu 串口不会再被清。
+        旧版本曾在升级时清理 MuMu 串口框只读时期残留的值；当前版本已不再把
+        LD/MuMu 的手动串口用于解析，但保留一次性迁移状态与回滚兼容。
         """
         try:
             files = self._migration_files()
@@ -363,9 +360,9 @@ class ConfigService:
                 succeeded.append(path.stem)
             self._record_migrations(key, succeeded)
             if migrated:
-                self.logger.warning(
-                    "已按新版本规则清空旧 MuMu 配置的残留串口为自动解析（%s）："
-                    "MuMu 现支持手动兜底，如需手动串口请在配置页重新填写",
+                self.logger.info(
+                    "历史迁移：已清空旧 MuMu 配置残留串口（%s）；"
+                    "当前版本 LD/MuMu 串口均按实例实际监听端口解析",
                     "、".join(migrated))
             else:
                 self.logger.debug("旧 MuMu 配置无残留串口，已记录一次性迁移标记")

@@ -62,7 +62,9 @@ class ConfigPageTest(unittest.TestCase):
         page = self._make()
         try:
             self.assertEqual(page.username, "玄不救非")
-            self.assertEqual(page.serial.currentText(), "emulator-5560")
+            self.assertEqual(page.serial.currentText(), "",
+                             "LD/MuMu 配置里的旧串口不再显示为手动输入值")
+            self.assertFalse(page.serial_row.isVisibleTo(page))
             self.assertFalse(hasattr(page, "scan_interval"),
                              "旧「扫描间隔」配置项应已从配置页移除")
             self.assertFalse(hasattr(page, "serial_hint"),
@@ -162,59 +164,51 @@ class ConfigPageTest(unittest.TestCase):
         self.assertTrue(any(p.endswith("/preset-queue") for p in paths),
                         "任务预设队列专用接口应存在（/api/configs/{config_id}/preset-queue）")
 
-    def test_ld_serial_editable_with_list_and_index_limit(self):
+    def test_ld_serial_hidden_and_only_index_drives_target(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 1})
         page = self._make(payload)
         try:
-            self.assertTrue(page.serial.isEnabled(),
-                            "雷电应允许手动填写串口（留空=自动）")
-            self.assertTrue(page.serial_pick.isVisibleTo(page),
-                            "雷电应显示「串口列表」按钮")
-            self.assertEqual(page.serial_label.text(), "串口")
-            self.assertEqual(page.serial.lineEdit().placeholderText(),
-                             "留空自动解析，可手动填写")
+            self.assertFalse(page.serial.isEnabled())
+            self.assertFalse(page.serial_row.isVisibleTo(page),
+                             "雷电不需要/不支持手填串口")
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertEqual(page.serial.currentText(), "")
             self.assertEqual(page.ld_index.maximum(), 9999,
                              "雷电实例索引输入上限应为 9999")
             self.assertEqual(page.ld_index.value(), 3)
             self.assertEqual(page.ld_serial_auto.text(),
-                             "手动输入优先：emulator-5560")
+                             "启动后按实例监听端口自动确认实际串口")
             self.assertTrue(page.ld_serial_auto.isVisibleTo(page),
-                            "串口状态应显示在实例索引右侧")
+                             "串口状态应显示在实例索引右侧")
             self.assertFalse(page.mumu_serial_auto.isVisibleTo(page))
             self.assertIs(page.ld_serial_auto.parent(), page.ld_index_row)
             self.assertEqual(page.mode_hint.text(),
-                             "请确认实例索引与多开器内显示一致")
-            page.serial.setCurrentText("")
-            self.assertEqual(page.ld_serial_auto.text(), "预期串口 emulator-5560")
+                             "只需填写实例索引；实际串口由目标实例进程的监听端口自动确认")
             page.ld_index.setValue(9999)
             changes = dict(page.changes())
             self.assertEqual(changes.get("雷电实例索引"), 9999)
+            self.assertNotIn("串口", changes)
             self.assertEqual(page.ld_serial_auto.text(),
-                             "当前索引未推算到固定串口，以运行时实际解析为准")
+                             "启动后按实例监听端口自动确认实际串口")
             self.assertEqual(page.screen_mode.currentData(), 4)
             self.assertFalse(page.screen_mode.isEnabled(),
                              "显式雷电类型仍锁定 LD 截图")
         finally:
             page.deleteLater()
 
-    def test_ld_manual_serial_changes_and_clear_to_auto(self):
+    def test_ld_legacy_manual_serial_never_submitted_or_used_in_status(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 1})
         page = self._make(payload)
         try:
+            self.assertFalse(page._serial_editable())
             page.serial.setCurrentText("127.0.0.1:16384")
             changes = dict(page.changes())
-            self.assertEqual(changes.get("串口"), "127.0.0.1:16384")
-            self.assertEqual(page.serial_auto.text(),
-                             "手动输入优先：127.0.0.1:16384")
-            page.serial.setCurrentText("")
-            changes = dict(page.changes())
-            self.assertEqual(changes.get("串口"), "",
-                             "清空雷电串口应提交空值，让后端回到自动解析")
-            self.assertEqual(page.serial_auto.text(), "预期串口 emulator-5560")
+            self.assertNotIn("串口", changes)
+            self.assertNotIn("127.0.0.1:16384", page.ld_serial_auto.text())
         finally:
             page.deleteLater()
 
@@ -230,7 +224,7 @@ class ConfigPageTest(unittest.TestCase):
             page.show()
             self.app.processEvents()
             line = page.serial.lineEdit()
-            placeholder = "留空自动解析，可手动填写"
+            placeholder = "必填：emulator-5560 或 127.0.0.1:5557"
             self.assertEqual(line.placeholderText(), placeholder)
             adv = line.fontMetrics().horizontalAdvance(placeholder)
             self.assertGreaterEqual(
@@ -240,8 +234,7 @@ class ConfigPageTest(unittest.TestCase):
                 page.serial.width() - line.width(), 30,
                 "串口框还应保留下拉箭头/边框区域")
 
-            # 切到“其他（手动串口）”后 placeholder 更长：最小宽度需跟着增长
-            before = page.serial.minimumWidth()
+            # 切到“其他（手动串口）”后才显示可编辑串口，placeholder 应完整显示
             page.emulator_type.setCurrentIndex(page.emulator_type.findData(3))
             self.app.processEvents()
             other = line.placeholderText()
@@ -250,15 +243,14 @@ class ConfigPageTest(unittest.TestCase):
             self.assertGreaterEqual(
                 line.width(), adv_other + 4,
                 f"切换模式后长占位提示被截断：{line.width()}px < {adv_other}px")
-            self.assertGreater(page.serial.minimumWidth(), before)
         finally:
             page.hide()
             page.deleteLater()
 
-    def test_ld_empty_serial_saves_as_auto(self):
+    def test_ld_serial_has_no_save_operation(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
-                                       **{"模拟器类型": 1})
+                                       **{"模拟器类型": 1, "串口": ""})
         page = self._make(payload)
         puts = []
 
@@ -272,15 +264,13 @@ class ConfigPageTest(unittest.TestCase):
 
         try:
             page._http = _Http()
-            page.serial.setCurrentText("")
             page._on_save()
-            self.assertEqual([(d or {}).get("key") for _, d in puts], ["串口"])
-            self.assertEqual((puts[0][1] or {}).get("value"), "")
-            self.assertIn("已保存", page.hint.text())
+            keys = [(d or {}).get("key") for _, d in puts]
+            self.assertNotIn("串口", keys)
         finally:
             page.deleteLater()
 
-    def test_ld_invalid_serial_blocks_save(self):
+    def test_ld_disabled_serial_does_not_block_save(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 1})
@@ -299,36 +289,32 @@ class ConfigPageTest(unittest.TestCase):
             page._http = _Http()
             page.serial.setCurrentText("emulator-abc")
             page._on_save()
-            self.assertEqual(puts, [], "非法串口不应提交")
-            self.assertIn("格式", page.hint.text())
+            keys = [(d or {}).get("key") for _, d in puts]
+            self.assertNotIn("串口", keys, "LD 旧串口值不参与校验/提交")
         finally:
             page.deleteLater()
 
-    def test_mumu_manual_fallback_editable_and_switch_clears_serial(self):
+    def test_mumu_serial_hidden_and_old_value_ignored(self):
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 2, "截图模式": 3,
-                                          "串口": ""})
+                                          "串口": "emulator-5556"})
         page = self._make(payload)
         try:
-            self.assertTrue(page.serial.isEnabled(),
-                            "MuMu 支持手动兜底优先（留空=自动）")
-            self.assertTrue(page.serial_pick.isVisibleTo(page))
-            self.assertEqual(page.serial_label.text(), "串口")
-            self.assertEqual(page.serial.lineEdit().placeholderText(),
-                             "留空自动解析，可手动填写")
-            self.assertEqual(page.mumu_serial_auto.text(), "预期串口 emulator-5556")
+            self.assertFalse(page.serial.isEnabled())
+            self.assertFalse(page.serial_row.isVisibleTo(page))
+            self.assertFalse(page.serial_pick.isVisibleTo(page))
+            self.assertEqual(page.serial.currentText(), "")
+            self.assertEqual(page.mumu_serial_auto.text(),
+                             "启动后按实例监听端口自动确认实际串口")
             self.assertTrue(page.mumu_serial_auto.isVisibleTo(page))
             self.assertIs(page.mumu_serial_auto.parent(), page.mumu_index_row)
             self.assertEqual(page.mode_hint.text(),
-                             "请确认实例索引与多开器内显示一致")
-            page.serial.setCurrentText("emulator-5599")
-            self.assertEqual(dict(page.changes()).get("串口"), "emulator-5599",
-                             "MuMu 手动串口应作为兜底值保存")
-            self.assertEqual(page.serial_auto.text(),
-                             "手动输入优先：emulator-5599")
-            page.serial.setCurrentText("")
-            self.assertEqual(page.serial_auto.text(), "预期串口 emulator-5556")
+                             "只需填写实例索引；实际串口由目标实例进程的监听端口自动确认")
+            page.mumu_index.setValue(4)
+            changes = dict(page.changes())
+            self.assertEqual(changes.get("MuMu实例索引"), 4)
+            self.assertNotIn("串口", changes)
         finally:
             page.deleteLater()
 
@@ -341,16 +327,17 @@ class ConfigPageTest(unittest.TestCase):
             page.emulator_type.setCurrentIndex(
                 page.emulator_type.findData(2))   # 雷电 → MuMu
             changes = dict(page.changes())
-            self.assertEqual(changes.get("串口"), "",
-                             "切换家族到 MuMu 应清空旧手动串口（之后可重新填写兜底值）")
-            self.assertTrue(page.serial.isEnabled())
-            self.assertEqual(page.serial_auto.text(), "预期串口 emulator-5556")
+            self.assertNotIn("串口", changes)
+            self.assertFalse(page.serial.isEnabled())
+            self.assertFalse(page.serial_row.isVisibleTo(page))
+            self.assertEqual(page.serial_auto.text(),
+                             "启动后按实例监听端口自动确认实际串口")
             self.assertEqual(page.screen_mode.currentData(), 3)
         finally:
             page.deleteLater()
 
-    def test_mumu_target_payload_marks_manual_and_source(self):
-        """目标解析结果带 source/verified/running 时，配置页展示手动/自动来源。"""
+    def test_mumu_target_payload_only_shows_actual_listener_source(self):
+        """目标快照展示实际监听串口/在线别名；旧手动串口不影响状态。"""
         payload = dict(_PAYLOAD)
         payload["setting_dics"] = dict(_PAYLOAD["setting_dics"],
                                        **{"模拟器类型": 2, "截图模式": 3,
@@ -359,16 +346,18 @@ class ConfigPageTest(unittest.TestCase):
         try:
             page._http = None
             page._on_json("/api/device/Config_1/emulator-target", {
-                "family": "mumu", "instance_index": 1,
-                "actual_serial": "emulator-5599", "expected_serial": "emulator-5556",
-                "configured_serial": "emulator-5599", "manual": True,
-                "serial_source": "manual", "running": True,
-                "running_source": "adb", "verified": False, "conflict": "",
-                "note": "", "observed_at": 1.0, "snapshot_id": "1-1000",
+                "family": "mumu", "instance_index": 3,
+                "actual_serial": "emulator-5561",
+                "online_serial": "127.0.0.1:5562", "adb_online": True,
+                "configured_serial": "emulator-5599", "manual": False,
+                "serial_source": "process", "running": True,
+                "running_source": "process", "verified": True, "conflict": "",
+                "note": "配置串口 emulator-5599 已忽略", "observed_at": 1.0,
+                "snapshot_id": "1-1000",
             })
             self.assertEqual(page.serial_auto.text(),
-                             "手动输入优先：emulator-5599")
-            self.assertEqual(page.serial_auto.toolTip(), "")
+                             "实际串口 emulator-5561（ADB 在线别名 127.0.0.1:5562）")
+            self.assertIn("已忽略", page.serial_auto.toolTip())
         finally:
             page.deleteLater()
 
@@ -385,42 +374,43 @@ class ConfigPageTest(unittest.TestCase):
                 "family": "ld", "instance_index": 1,
                 "configured_serial": "", "manual": False,
                 "note": "", "observed_at": 1.0, "snapshot_id": "1-1000",
-                "expected_serial": "emulator-5556",
             }
             for data, expected in (
                 (dict(base, actual_serial="emulator-5556", running=True,
-                      verified=True, serial_source="process",
-                      running_source="process", conflict=""),
-                 "实际串口 emulator-5556（已确认）"),
+                      verified=True, serial_source="process", adb_online=False,
+                      online_serial="", running_source="process", conflict=""),
+                 "实际串口 emulator-5556（实例运行，ADB 未在线）"),
                 (dict(base, actual_serial="emulator-5556", running=True,
-                      verified=False, serial_source="manager",
-                      running_source="manager", conflict=""),
-                 "实际串口 emulator-5556（管理器运行中）"),
-                (dict(base, actual_serial="emulator-5556", running=True,
-                      verified=False, serial_source="adb",
-                      running_source="adb", conflict=""),
-                 "实际串口 emulator-5556（adb 弱确认）"),
-                (dict(base, actual_serial="emulator-5556", running=False,
-                      verified=False, serial_source="expected",
-                      running_source="", conflict=""),
-                 "实际串口 emulator-5556（尚未确认运行/端口）"),
+                      verified=True, serial_source="process", adb_online=True,
+                      online_serial="emulator-5556", running_source="process",
+                      conflict=""),
+                 "实际串口 emulator-5556（ADB 在线）"),
+                (dict(base, actual_serial="emulator-5560", running=True,
+                      verified=True, serial_source="process", adb_online=True,
+                      online_serial="127.0.0.1:5561", running_source="process",
+                      conflict=""),
+                 "实际串口 emulator-5560（ADB 在线别名 127.0.0.1:5561）"),
+                (dict(base, actual_serial="", running=False,
+                      verified=False, serial_source="",
+                      running_source="", conflict="",
+                      note="尚未发现雷电实例 1 的进程 ADB 监听端口"),
+                 "实例未运行或监听端口未确认"),
             ):
                 page._on_json("/api/device/Config_1/emulator-target", data)
                 self.assertEqual(page.ld_serial_auto.text(), expected)
-                self.assertEqual(page.ld_serial_auto.toolTip(), "")
-            full = ("手动串口 emulator-5556 与雷电实例 1 的实际串口 emulator-5554 "
-                    "不一致；请核对串口或实例索引")
+            full = ("实际监听端口 5561（emulator-5560）同时被雷电实例 1 与"
+                    "MuMu实例 1（pid=100）监听，无法确定归属")
             page._on_json("/api/device/Config_1/emulator-target",
                           dict(base, actual_serial="emulator-5554",
                                running=True, verified=False,
                                serial_source="process", running_source="process",
                                conflict=full))
-            self.assertEqual(page.ld_serial_auto.text(), "⚠ 串口冲突")
+            self.assertEqual(page.ld_serial_auto.text(), "⚠ 实例目标冲突")
             self.assertEqual(page.ld_serial_auto.toolTip(), full)
             # 下次解析无冲突时必须清掉旧 tooltip
             page._on_json("/api/device/Config_1/emulator-target",
                           dict(base, actual_serial="emulator-5556",
-                               running=True, verified=True,
+                               running=True, verified=True, adb_online=False,
                                serial_source="process", running_source="process",
                                conflict=""))
             self.assertEqual(page.ld_serial_auto.toolTip(), "")
@@ -439,7 +429,7 @@ class ConfigPageTest(unittest.TestCase):
             self.assertFalse(page.mumu_index.isVisibleTo(page))
             self.assertEqual(page.serial_label.text(), "串口")
             self.assertEqual(page.serial.lineEdit().placeholderText(),
-                             "必填：emulator-5560 或 127.0.0.1:16384")
+                             "必填：emulator-5560 或 127.0.0.1:5557")
             self.assertFalse(page.ld_serial_auto.isVisibleTo(page))
             self.assertFalse(page.mumu_serial_auto.isVisibleTo(page))
             class _Http:
@@ -456,14 +446,15 @@ class ConfigPageTest(unittest.TestCase):
         finally:
             page.deleteLater()
 
-    def test_auto_ld_type_allows_manual_serial_change(self):
+    def test_auto_ld_type_ignores_legacy_manual_serial(self):
         page = self._make()
         try:
-            # type=0 + 截图模式=4 → 兼容旧自动 LD，也应允许手动串口（留空=自动）
-            self.assertTrue(page.serial.isEnabled())
+            # type=0 + 截图模式=4 → 兼容旧自动 LD，仍只按监听端口解析
+            self.assertFalse(page.serial.isEnabled())
+            self.assertFalse(page.serial_row.isVisibleTo(page))
             page.serial.setCurrentText("emulator-5599")
             changes = dict(page.changes())
-            self.assertEqual(changes.get("串口"), "emulator-5599")
+            self.assertNotIn("串口", changes)
         finally:
             page.deleteLater()
 

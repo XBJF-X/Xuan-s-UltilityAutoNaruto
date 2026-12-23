@@ -172,15 +172,15 @@ class DeviceReadinessTest(unittest.TestCase):
 
         service = _Service(_Device(), config=_AutoLdConfig())
         target = SimpleNamespace(
-            conflict="", actual_serial="",
-            note="无法按雷电实例索引 1000 推算串口；请手动填写")
+            conflict="", actual_serial="", family="ld", running=False,
+            note="尚未发现雷电实例 1000 的进程 ADB 监听端口（实例可能未运行或仍在启动）")
         with mock.patch("backend.core.emulator_ports.resolve_target",
                         return_value=target):
             readiness = DeviceReadiness(service)
             self.assertIsNone(readiness.ensure_ready())
         self.assertIs(readiness.state, DeviceReadinessState.FAILED)
         self.assertEqual(service.lazy_calls, 0)
-        self.assertIn("无法按雷电实例索引", readiness.snapshot()["error"])
+        self.assertIn("尚未发现雷电实例 1000", readiness.snapshot()["error"])
 
     def test_auto_ld_conflict_fails_before_device_init(self):
         from unittest import mock

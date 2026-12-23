@@ -77,7 +77,7 @@ def fit_editable_combo_placeholder(combo, min_w: int | None = None) -> object:
 
     QComboBox 的 ``AdjustToContents`` 只按选项文本定宽，可编辑且尚无选项时
     不会把 lineEdit 的 placeholder 算进 sizeHint：串口框实测被压到 157px，
-    “留空自动解析，可手动填写”被截断。这里按当前字体量占位文本，并与
+    “其他/手动模式”的串口占位提示被截断。这里按当前字体量占位文本，并与
     QLineEdit.sizeHint() 取较大值，再补下拉箭头/边框区域；需在字体/样式
     生效后（``dense_form``）调用，且只增不减，避免切换模式时布局抖动。
     """
