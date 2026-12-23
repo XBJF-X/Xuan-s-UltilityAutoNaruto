@@ -64,6 +64,7 @@ ACTION_LABEL = {
     "emu_stop": "关闭模拟器",
     "game_start": "启动火影",
     "launch_chain": "一键启动",
+    "stop_launch_chain": "停止一键启动",
     "copy": "复制配置",
     "rename": "重命名",
     "delete": "删除",
@@ -439,6 +440,7 @@ class MainWindow(QMainWindow):
         # 卡片状态只由左上角角标表达。
         self.home = CardView()
         self.home.set_action_gate(self._card_action_gate)
+        self.home.set_launch_busy_checker(self._launch_busy)
         self.home.setModel(CardModel([], self.home))
         self.home.card_activated.connect(self._on_card_activated)
         self.home.card_action.connect(self._on_card_action)
@@ -790,6 +792,9 @@ class MainWindow(QMainWindow):
         if self._http is None:
             self._status(f"{card_id}：{action}（演示模式，不连后端）")
             return
+        if action == "stop_launch_chain":
+            self._stop_launch_chain(card_id)
+            return
         paths = {
             "start": f"/api/scheduler/start/{card_id}",
             "pause": f"/api/scheduler/stop/{card_id}",
@@ -873,10 +878,12 @@ class MainWindow(QMainWindow):
     #: 一键启动的终态。后端 phase 是 "error" 而不是 "failed"；若只把
     #: failed 当终态，一次启动失败会让 launch_phase 永远停在 error，
     #: 右键菜单所有启动项被判定为"一键启动进行中"而全部置灰。
-    _LAUNCH_TERMINAL_PHASES = {"done", "error", "failed", "timeout"}
+    _LAUNCH_TERMINAL_PHASES = {"done", "error", "failed", "timeout", "cancelled"}
 
     def _launch_busy(self, config_id: str) -> bool:
         """一键启动是否还在跑（进行中就禁止再点其它启动）。"""
+        if bool(self._ui_get(config_id, "launch_chain_active", False)):
+            return True
         phase = str(self._ui_get(config_id, "launch_phase", "") or "")
         return bool(phase) and phase not in self._LAUNCH_TERMINAL_PHASES
 
@@ -1229,6 +1236,8 @@ class MainWindow(QMainWindow):
                 self.home.update_card(card)
                 if self._detail_cid == config_id:
                     self.detail.set_card(card)
+            if self._launch_busy(config_id):
+                self._finish_launch_active(config_id)
             self._status(f"{config_id}：启动/停止等待超时，已停止等待（请查看日志）")
             return
         self._store.ui_state(config_id).lifecycle_polls = attempts + 1
@@ -1261,6 +1270,15 @@ class MainWindow(QMainWindow):
         if route == "/api/update/check":
             self._auto_update_pending = False
         if self._on_setting_failed(route, err):
+            return
+        if route.startswith("/api/device/") and route.endswith("/launch-chain/stop"):
+            cid = self._config_id_from(route)
+            if any(c.id == cid for c in self._all_cards):
+                self._ui_set(cid, "launch_stopping", False)
+                # 保留“停止一键启动”入口，用户可重试；若后端已落 error，
+                # 轮询会走终态收敛并恢复原按钮。
+                self._status(f"{cid}：停止一键启动失败 —— {err}")
+                self.toast(f"停止一键启动失败：{err}", "error", 6000)
             return
         if route.startswith("/api/device/") and route.endswith("/launch-chain"):
             cid = self._config_id_from(route)
@@ -1336,6 +1354,9 @@ class MainWindow(QMainWindow):
             return
         if "/scheduler/start" in route:
             cid = route.rstrip("/").rsplit("/", 1)[-1]
+            if (self._ui_get(cid, "launch_chain_active", False)
+                    and self._ui_get(cid, "launch_waiting_scheduler", False)):
+                self._finish_launch_active(cid, phase="error")
             self.toast(f"{cid}：启动失败 —— {err}", "error", 6000)
             self._status(f"{cid}：启动失败 —— {err}")
             return
@@ -1513,6 +1534,10 @@ class MainWindow(QMainWindow):
                 snap["config_id"] = cid
                 snap.setdefault("running", bool(data))
                 self._apply_snapshot(snap)
+            return
+        if path.endswith("/launch-chain/stop"):
+            cid = self._config_id_from(path)
+            self._on_launch_stopped(cid, data if isinstance(data, dict) else {})
             return
         if path.endswith("/launch-chain/status"):
             cid = path.strip("/").split("/")[2]
@@ -2332,6 +2357,22 @@ class MainWindow(QMainWindow):
                     self.toast(f"{cid}：{'已启动' if running else '已停止'}",
                                "success" if running else "info")
 
+        # 一键启动最后一环（前端发起调度器启动）：仅在调度器真正运行/失败或
+        # 生命周期轮询收敛后恢复“一键启动”按钮，启动中保持“停止一键启动”。
+        if (self._ui_get(cid, "launch_chain_active", False)
+                and self._ui_get(cid, "launch_phase", "") == "done"
+                and self._ui_get(cid, "launch_waiting_scheduler", False)
+                and not self._ui_get(cid, "launch_stopping", False)
+                and not starting and not stopping):
+            if card.state == "running":
+                self._finish_launch_active(cid)
+                self._status(f"{cid}：一键启动完成")
+            elif card.state == "error":
+                self._finish_launch_active(cid)
+            elif (card.state == "idle"
+                  and self._ui_get(cid, "lifecycle_polls", None) is None):
+                self._finish_launch_active(cid)
+
         # M-24：历史持久化条幅只进横幅；卡片失败统计/状态仅按本轮活跃失败。
         card.failed_count = len(failed_map)
         card.failed_label = str(next(iter(failed_map.values()), {}).get("label") or "") \
@@ -2526,7 +2567,7 @@ class MainWindow(QMainWindow):
             return
         if attempt > 90:
             self._status(f"{config_id}：一键启动超时")
-            self._store.ui_state(config_id).launch_phase = "timeout"
+            self._finish_launch_active(config_id, phase="timeout")
             return
         self._http.get(f"/api/device/{config_id}/launch-chain/status")
         QTimer.singleShot(800, lambda: self._launch_poll(config_id, attempt + 1))
@@ -2547,6 +2588,56 @@ class MainWindow(QMainWindow):
         cid = str(config_id or "")
         self._ui_set(cid, "launch_phase", "")
         self._ui_set(cid, "launch_await_new", True)
+        self._ui_set(cid, "launch_chain_active", True)
+        self._ui_set(cid, "launch_stopping", False)
+        self._ui_set(cid, "launch_waiting_scheduler", False)
+
+    def _finish_launch_active(self, config_id: str, *, phase: str | None = None) -> None:
+        """结束整轮一键启动占用：菜单按钮恢复“一键启动”，停止中状态清除。"""
+        cid = str(config_id or "")
+        if phase is not None:
+            self._ui_set(cid, "launch_phase", phase)
+        self._ui_set(cid, "launch_chain_active", False)
+        self._ui_set(cid, "launch_stopping", False)
+        self._ui_set(cid, "launch_waiting_scheduler", False)
+        self._ui_set(cid, "launch_await_new", False)
+
+    def _stop_launch_chain(self, config_id: str) -> None:
+        """点击“停止一键启动”：按当前阶段让后端取消并反向关调度器、模拟器。"""
+        if self._http is None:
+            self._status(f"{config_id}：演示模式，不连后端")
+            return
+        if not self._launch_busy(config_id):
+            self._finish_launch_active(config_id)
+            self._status(f"{config_id}：当前没有进行中的一键启动")
+            return
+        if bool(self._ui_get(config_id, "launch_stopping", False)):
+            self._status(f"{config_id}：正在停止一键启动…")
+            return
+        self._ui_set(config_id, "launch_stopping", True)
+        self._status(f"{config_id}：正在停止一键启动（先停调度器，再关模拟器）…")
+        self._http.post(f"/api/device/{config_id}/launch-chain/stop", timeout=60.0)
+
+    def _on_launch_stopped(self, config_id: str, data: dict) -> None:
+        cid = str(config_id or "")
+        if not any(c.id == cid for c in self._all_cards):
+            return
+        if data.get("stopping"):
+            self._ui_set(cid, "launch_stopping", True)
+            return
+        if not data.get("ok", False):
+            self._ui_set(cid, "launch_stopping", False)
+            message = str(data.get("message") or "停止一键启动失败")
+            self._status(f"{cid}：{message}")
+            self.toast(message, "error", 6000)
+            return
+        state = data.get("state") if isinstance(data.get("state"), dict) else {}
+        phase = str((state or {}).get("phase") or "cancelled")
+        self._finish_launch_active(cid, phase=phase)
+        message = str(data.get("message") or "已停止一键启动")
+        self._status(f"{cid}：{message}")
+        self.toast(f"{cid}：{message}", "info", 4000)
+        self._request_state(cid)
 
     def _on_launch_submit(self, config_id: str, data: dict) -> None:
         """处理 POST /api/device/{cid}/launch-chain 的受理/拒绝响应。"""
@@ -2555,8 +2646,8 @@ class MainWindow(QMainWindow):
             return
         if data.get("rejected") or data.get("ok") is False:
             self._ui_set(cid, "launch_await_new", False)
-            self._ui_set(cid, "launch_phase", "error")
             message = str(data.get("message") or "后端未受理一键启动")
+            self._finish_launch_active(cid, phase="error")
             self._status(f"{cid}：一键启动失败 —— {message}")
             self.toast(f"一键启动失败：{message}", "error", 6000)
             return
@@ -2564,6 +2655,7 @@ class MainWindow(QMainWindow):
         if data.get("already_running") and isinstance(state, dict) and state:
             # 后端明确该配置已有活动启动链（例如 UI 状态丢失后重试）：直接接续其状态
             self._ui_set(cid, "launch_await_new", False)
+            self._ui_set(cid, "launch_chain_active", True)
             self._on_launch_status(cid, state)
             return
         if data.get("accepted") and isinstance(state, dict) and state:
@@ -2588,27 +2680,46 @@ class MainWindow(QMainWindow):
             self._ui_set(cid, "launch_started_at", run_id)
         phase = str(state.get("phase") or "idle")
         message = str(state.get("message") or "")
+        if (self._ui_get(cid, "launch_stopping", False)
+                and phase in ("done", "error", "cancelled", "timeout")):
+            # 停止请求在飞：由 /launch-chain/stop 成功回执统一恢复按钮，
+            # 防止 worker 提前写终态让“停止一键启动”过早变回“一键启动”。
+            return
         previous = self._ui_get(config_id, "launch_phase", "")
         if phase != previous:
             self._status(f"{config_id}：{message}" if message else f"{config_id}：{phase}")
         self._store.ui_state(config_id).launch_phase = phase
+        if phase in ("starting", "emulator", "adb", "game"):
+            self._ui_set(cid, "launch_chain_active", True)
+            self._ui_set(cid, "launch_waiting_scheduler", False)
         # 终态只处理**一次**：轮询是 800ms 一次，之前在飞的响应会各触发一遍，
         # 于是 done 之后反复 POST /scheduler/start（日志里那串"设置 控制模式"就是它）。
-        if phase in ("done", "error") and previous == phase:
+        if phase in ("done", "error", "cancelled", "timeout") and previous == phase:
             return
         if phase == "done":
             self.detail.set_connection(True)
             snap = self._snapshots.get(config_id) or {}
             if snap.get("running"):
+                self._finish_launch_active(config_id)
+                self._status(f"{config_id}：一键启动完成")
                 return          # 已经在跑，不要再发 start（这正是 409 的来源）
             if self._http is not None:
                 # 一键启动的最后一步：起调度器（前端编排，后端保持单一职责）
+                self._ui_set(cid, "launch_waiting_scheduler", True)
                 self._http.post(f"/api/scheduler/start/{config_id}")
                 self._status(f"{config_id}：一键启动完成，已请求启动调度器")
                 self._begin_lifecycle(config_id, "start", "正在启动调度器…")
+            else:
+                self._finish_launch_active(config_id)
         elif phase == "error":
+            self._finish_launch_active(config_id)
             self._status(f"{config_id}：一键启动失败 —— {message}")
             self.toast(f"一键启动失败：{message}", "error", 6000)
+        elif phase == "cancelled":
+            self._finish_launch_active(config_id)
+            self._status(f"{config_id}：{message or '已停止一键启动'}")
+        elif phase == "timeout":
+            self._finish_launch_active(config_id)
 
     # ---- 配置增删改 ----
     def _card_name(self, config_id: str) -> str:

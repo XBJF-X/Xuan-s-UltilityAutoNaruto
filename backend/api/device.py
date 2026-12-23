@@ -538,10 +538,21 @@ def clean_stale_contacts(config_id: str):
 # * 一键启动链在后台线程跑，前端轮询 status（不阻塞 HTTP、也不占用事件循环）。
 
 LAUNCH_WAIT_DEVICE_SECONDS = 45.0
-_LAUNCH_LOCK = threading.Lock()
+_LAUNCH_LOCK = threading.RLock()
 _LAUNCH_STATE: dict[str, dict] = {}
 _LAUNCH_THREADS: dict[str, threading.Thread] = {}
+_LAUNCH_CANCEL: dict[str, threading.Event] = {}
 _ACTIVE_LAUNCH_PHASES = ("starting", "emulator", "adb", "game")
+
+
+def _launch_cancel_event(config_id: str) -> threading.Event | None:
+    with _LAUNCH_LOCK:
+        return _LAUNCH_CANCEL.get(str(config_id or ""))
+
+
+def _launch_cancelled(config_id: str) -> bool:
+    event = _launch_cancel_event(config_id)
+    return bool(event is not None and event.is_set())
 
 
 class _SingleFlight:
@@ -657,6 +668,32 @@ def start_emulator(config_id: str):
             "actual_serial": target.actual_serial}
 
 
+def _stop_scheduler_and_emulator_locked(manager, config_id: str, cfg, *,
+                                        reason: str,
+                                        invalidate_label: str) -> str:
+    """调用方已持 manager.config_lock：先停止并收尾调度器，再关闭模拟器。"""
+    stopped, error = manager.stop_instance_and_finalize(
+        config_id, reason, timeout=20.0)
+    if not stopped:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{reason}失败，已取消关闭模拟器：{error}")
+    target = _resolved_target(cfg)
+    if target.conflict:
+        raise HTTPException(status_code=409, detail=target.conflict)
+    # LD/MuMu 停止命令按“家族 + 实例索引”幂等执行（实例可能刚启动、监听端口
+    # 尚未出现）；其他/手动模式无实例控制器时保持跳过。
+    if (str(getattr(target, "family", "") or "") == "other"
+            and not getattr(target, "adb_online", False)):
+        _invalidate_authority(f"{invalidate_label}（调度器已停止）")
+        return f"{target.family_label} 实例 {target.index} 当前未运行"
+    ok, message = _emulator(config_id, target).stop()
+    if not ok:
+        raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
+    _invalidate_authority(invalidate_label)
+    return message
+
+
 @router.post("/{config_id}/emulator/stop")
 def stop_emulator(config_id: str):
     """先停止并收尾该配置的调度器，再关闭模拟器（调度器依赖模拟器）。"""
@@ -669,27 +706,10 @@ def stop_emulator(config_id: str):
     # 与调度器启动共用配置锁：整个“先停调度器并收尾，再关模拟器”期间，
     # 该配置的新调度器启动不会插入；模拟器真正关闭后才释放锁。
     with manager.config_lock(config_id):
-        stopped, error = manager.stop_instance_and_finalize(
-            config_id, "关闭模拟器前停止调度器", timeout=20.0)
-        if not stopped:
-            raise HTTPException(
-                status_code=500,
-                detail=f"关闭模拟器前停止调度器失败，已取消关闭模拟器：{error}")
-        target = _resolved_target(cfg)
-        if target.conflict:
-            raise HTTPException(status_code=409, detail=target.conflict)
-        # LD/MuMu 停止命令按“家族 + 实例索引”幂等执行（实例可能刚启动、监听端口
-        # 尚未出现）；其他/手动模式无实例控制器时保持跳过。
-        if (str(getattr(target, "family", "") or "") == "other"
-                and not getattr(target, "adb_online", False)):
-            _invalidate_authority("API /emulator/stop 关闭模拟器（调度器已停止）")
-            return {"ok": True, "action": "emulator.stop",
-                    "scheduler_stopped": True,
-                    "message": f"{target.family_label} 实例 {target.index} 当前未运行"}
-        ok, message = _emulator(config_id, target).stop()
-        if not ok:
-            raise HTTPException(status_code=500, detail=f"关闭模拟器失败：{message}")
-        _invalidate_authority("API /emulator/stop 关闭模拟器")
+        message = _stop_scheduler_and_emulator_locked(
+            manager, config_id, cfg,
+            reason="关闭模拟器前停止调度器",
+            invalidate_label="API /emulator/stop 关闭模拟器")
         return {"ok": True, "action": "emulator.stop",
                 "scheduler_stopped": True, "message": message}
 
@@ -820,7 +840,8 @@ def _serial_has_game(serial: str) -> bool:
 
 
 def _launch_game(cfg, serial: str = "", *,
-                 wait_deadline: float | None = None) -> tuple[bool, str]:
+                 wait_deadline: float | None = None,
+                 cancel_check=None) -> tuple[bool, str]:
     """用 adb 拉起游戏（不依赖 MiniTouch 是否初始化）。
 
     启动方式统一交给 ``backend.runtime.app_launcher.launch_app``：
@@ -838,20 +859,33 @@ def _launch_game(cfg, serial: str = "", *,
     if not serial:
         return False, (str(getattr(target, "note", "") or "")
                        or "尚未确认目标实例的实际监听串口（实例可能未运行或监听端口未就绪）")
+    def _cancelled() -> bool:
+        return bool(cancel_check is not None and cancel_check())
+
+    if _cancelled():
+        return False, "已停止一键启动"
     has_game = _serial_has_game(serial)
     # 一键启动刚拉起 MuMu/Android 时，adb 在线不代表系统包管理器已可用：
     # 启动链把同一个总 deadline 传入，短暂轮询到火影可被识别后再启动。
-    while not has_game and wait_deadline is not None and time.time() < wait_deadline:
+    while (not has_game and wait_deadline is not None
+           and time.time() < wait_deadline and not _cancelled()):
         if _global_action_pending():
             return False, "程序正在执行全局结束动作，已取消进入火影"
         time.sleep(min(0.5, max(0.0, wait_deadline - time.time())))
         has_game = _serial_has_game(serial)
+    if _cancelled():
+        return False, "已停止一键启动"
     if not has_game:
         return False, (
             f"串口 {serial} 上没有检测到火影（com.tencent.KiHan）；"
             f"请先在 {target.family_label} 实例 {target.index} 安装/更新火影，"
             f"或确认配置的模拟器类型/实例索引/串口是否一致")
-    return launch_app(serial, "com.tencent.KiHan", timeout=25.0)
+    if _cancelled():
+        return False, "已停止一键启动"
+    ok, message = launch_app(serial, "com.tencent.KiHan", timeout=25.0)
+    if _cancelled():
+        return False, "已停止一键启动"
+    return ok, message
 
 
 #: 供启动链识别 ``_launch_game`` 是否被测试/调用方替换为短签名替身。
@@ -948,6 +982,7 @@ def request_launch_chain(config_id: str, source: str = "manual") -> dict:
         thread = _LAUNCH_THREADS.get(key)
         if (phase in _ACTIVE_LAUNCH_PHASES
                 or bool(state.get("working"))
+                or bool(state.get("stopping"))
                 or (thread is not None and thread.is_alive())):
             return {"ok": True, "accepted": False, "already_running": True,
                     "message": "启动链已在执行中", "state": dict(state)}
@@ -956,10 +991,12 @@ def request_launch_chain(config_id: str, source: str = "manual") -> dict:
             return {"ok": False, "accepted": False, "already_running": False,
                     "rejected": True, "message": reason, "state": dict(state)}
         state = _LAUNCH_STATE.setdefault(key, {})
+        _LAUNCH_CANCEL[key] = threading.Event()
         state.update({
             "phase": "starting", "ok": None, "working": True,
             "message": "已开始启动链", "started_at": time.time(),
             "updated_at": time.time(), "source": str(source or "manual"),
+            "step": "preflight", "cancel_requested": False, "stopping": False,
         })
         thread = threading.Thread(
             target=_launch_worker, args=(key,),
@@ -970,6 +1007,7 @@ def request_launch_chain(config_id: str, source: str = "manual") -> dict:
     except Exception as e:
         with _LAUNCH_LOCK:
             _LAUNCH_THREADS.pop(key, None)
+            _LAUNCH_CANCEL.pop(key, None)
             st = _LAUNCH_STATE.setdefault(key, {})
             st.update({"phase": "error", "ok": False, "working": False,
                        "step": "preflight", "message": f"启动链线程创建失败: {e}",
@@ -985,21 +1023,28 @@ def _launch_worker(config_id: str) -> None:
     try:
         _run_launch_chain(config_id)
     except Exception as e:  # _run_launch_chain 自身已兜底；防御性收尾
-        try:
-            cfg = config_service.get_config(config_id)
-            _launch_fail(config_id, cfg, step="exception",
-                         message=f"启动链线程异常: {e}",
-                         started_monotonic=time.perf_counter(), exc_info=True)
-        except Exception:
-            pass
+        if not _launch_cancelled(config_id):
+            try:
+                cfg = config_service.get_config(config_id)
+                _launch_fail(config_id, cfg, step="exception",
+                             message=f"启动链线程异常: {e}",
+                             started_monotonic=time.perf_counter(), exc_info=True)
+            except Exception:
+                pass
     finally:
         with _LAUNCH_LOCK:
             _LAUNCH_THREADS.pop(config_id, None)
+            event = _LAUNCH_CANCEL.pop(config_id, None)
+            cancelled = bool(event is not None and event.is_set())
             st = _LAUNCH_STATE.get(config_id)
             if st is not None:
                 st["working"] = False
                 st["updated_at"] = time.time()
-                if st.get("phase") in ("starting", "emulator", "adb", "game", "idle"):
+                if cancelled:
+                    st.update({"phase": "cancelled", "ok": False,
+                               "step": "cancelled", "cancel_requested": True,
+                               "message": "已停止一键启动"})
+                elif st.get("phase") in ("starting", "emulator", "adb", "game", "idle"):
                     # 正常返回但实现未写终态（测试替身/未来分支）：视为已完成，
                     # 避免把正常返回误报为异常；异常路径在 except 已写 error。
                     st.update({"phase": "done", "ok": True,
@@ -1038,6 +1083,10 @@ def _write_config_action_log(cfg, config_id: str, *, tag: str, label: str,
 def _launch_fail(config_id: str, cfg, *, step: str, message: str,
                  started_monotonic: float, exc_info: bool = False) -> None:
     """记录启动链失败：内存状态供 UI 轮询；日志写配置级 Xuan.log。"""
+    if _launch_cancelled(config_id):
+        _launch_update(config_id, phase="cancelled", ok=False,
+                       step="cancelled", message="已停止一键启动")
+        return
     _launch_update(config_id, phase="error", ok=False, step=step, message=message)
     _write_config_action_log(
         cfg, config_id, tag="launch-chain", label="启动链失败",
@@ -1048,6 +1097,10 @@ def _launch_fail(config_id: str, cfg, *, step: str, message: str,
 def _launch_done(config_id: str, cfg, *, message: str,
                  started_monotonic: float) -> None:
     """记录启动链成功：内存状态供 UI 轮询；日志写配置级 Xuan.log。"""
+    if _launch_cancelled(config_id):
+        _launch_update(config_id, phase="cancelled", ok=False,
+                       step="cancelled", message="已停止一键启动")
+        return
     _launch_update(config_id, phase="done", ok=True, step="done", message=message)
     _write_config_action_log(
         cfg, config_id, tag="launch-chain", label="启动链完成",
@@ -1055,7 +1108,8 @@ def _launch_done(config_id: str, cfg, *, message: str,
         started_monotonic=started_monotonic)
 
 
-def _run_launch_chain(config_id: str) -> None:
+def _run_launch_chain(config_id: str,
+                      cancel_event: threading.Event | None = None) -> None:
     """一键启动：模拟器（未连则拉起）→ 等 adb → 启动火影。调度器由前端再调。
 
     模拟器启停走 ``EmulatorController``（只发控制台命令，不构造 Device）——
@@ -1063,6 +1117,13 @@ def _run_launch_chain(config_id: str) -> None:
     卡在那里直到超时（M3 真机验证踩过）。
     """
     started = time.perf_counter()
+    def _cancelled() -> bool:
+        if cancel_event is not None:
+            return cancel_event.is_set()
+        return _launch_cancelled(config_id)
+
+    if _cancelled():
+        return
     cfg = config_service.get_config(config_id)
     if cfg is None:
         _launch_fail(config_id, None, step="preflight", message="配置不存在",
@@ -1099,6 +1160,8 @@ def _run_launch_chain(config_id: str) -> None:
         _launch_update(config_id, phase="emulator", ok=None,
                        message=f"检查模拟器连接…（{emulator.describe()}；"
                                f"串口 {serial or '待确认监听端口'}）")
+        if _cancelled():
+            return
         if not target.running:
             if _global_action_pending():
                 _launch_fail(config_id, cfg, step="preflight",
@@ -1106,7 +1169,11 @@ def _run_launch_chain(config_id: str) -> None:
                              started_monotonic=started)
                 return
             _launch_update(config_id, phase="emulator", message="正在启动模拟器…")
+            if _cancelled():
+                return
             ok, message = emulator.start()
+            if _cancelled():
+                return
             if not ok:
                 _launch_fail(config_id, cfg, step="emulator",
                              message=f"启动模拟器失败：{message}",
@@ -1117,12 +1184,14 @@ def _run_launch_chain(config_id: str) -> None:
             _launch_update(config_id, phase="emulator",
                            message="模拟器已在运行，跳过启动")
 
+        if _cancelled():
+            return
         _launch_update(config_id, phase="adb", message="等待模拟器 adb 就绪…")
         deadline = time.time() + LAUNCH_WAIT_DEVICE_SECONDS
         ready = False
         last_connect_at = 0.0
         last_resolved = target
-        while time.time() < deadline:
+        while time.time() < deadline and not _cancelled():
             if _global_action_pending():
                 _launch_fail(config_id, cfg, step="adb",
                              message="程序正在执行全局结束动作，已取消启动链",
@@ -1165,6 +1234,8 @@ def _run_launch_chain(config_id: str) -> None:
                     if getattr(reconnected, "actual_serial", ""):
                         serial = str(reconnected.actual_serial)
             time.sleep(1.0)
+        if _cancelled():
+            return
         if not ready:
             if not serial:
                 detail = (str(getattr(last_resolved, "note", "") or "") or
@@ -1198,14 +1269,22 @@ def _run_launch_chain(config_id: str) -> None:
             return
         _launch_update(config_id, phase="game",
                        message=f"启动火影…（串口 {serial or '未配置'}）")
+        if _cancelled():
+            return
         if _launch_game is _LAUNCH_GAME_IMPL:
-            ok, message = _launch_game(cfg, serial=serial, wait_deadline=deadline)
+            ok, message = _launch_game(
+                cfg, serial=serial, wait_deadline=deadline,
+                cancel_check=_cancelled)
         else:
             # 兼容只接受 (cfg, serial=...) 的测试/旧替身
             ok, message = _launch_game(cfg, serial=serial)
+        if _cancelled():
+            return
         if not ok:
             _launch_fail(config_id, cfg, step="game", message=message,
                          started_monotonic=started)
+            return
+        if _cancelled():
             return
         _launch_done(config_id, cfg,
                      message="模拟器+火影已就绪，现在可以启动调度器",
@@ -1239,6 +1318,86 @@ def launch_chain(config_id: str):
 @router.get("/{config_id}/launch-chain/status")
 def launch_chain_status(config_id: str):
     return _launch_snapshot(config_id)
+
+
+_LAUNCH_STOP_JOIN_SECONDS = 15.0
+
+
+@router.post("/{config_id}/launch-chain/stop")
+def stop_launch_chain(config_id: str):
+    """停止进行中的一键启动：取消启动链，先停调度器再关模拟器。
+
+    一个完整的一键启动包含后端「模拟器→火影」链和前端随后受理的调度器启动，
+    所以 phase=done（调度器可能正在启动）也允许停止。同步等待清理完成后状态
+    进入终态 ``cancelled``；UI 只在请求成功后把“停止一键启动”恢复为原按钮。
+    """
+    cfg = config_service.get_config(config_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="配置不存在")
+    key = str(config_id or "")
+    with _LAUNCH_LOCK:
+        state = dict(_LAUNCH_STATE.get(key) or {})
+        phase = str(state.get("phase") or "idle")
+        thread = _LAUNCH_THREADS.get(key)
+        alive = bool(thread is not None and thread.is_alive())
+        if bool(state.get("stopping")):
+            return {"ok": True, "stopped": False, "stopping": True,
+                    "message": "正在停止一键启动…",
+                    "state": _launch_snapshot(key)}
+        stoppable = bool(
+            alive or state.get("working") or phase in _ACTIVE_LAUNCH_PHASES
+            or phase == "done")
+        if not stoppable:
+            return {"ok": True, "stopped": False,
+                    "message": "当前没有进行中的一键启动",
+                    "state": _launch_snapshot(key)}
+        event = _LAUNCH_CANCEL.get(key)
+        if event is not None:
+            event.set()
+        st = _LAUNCH_STATE.setdefault(key, {})
+        st.update({"stopping": True, "cancel_requested": True,
+                   "message": "正在停止一键启动（先停调度器，再关模拟器）…",
+                   "updated_at": time.time()})
+    if alive and thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=_LAUNCH_STOP_JOIN_SECONDS)
+    try:
+        from backend.services.scheduler_manager import get_scheduler_manager
+
+        manager = get_scheduler_manager()
+        with manager.config_lock(key):
+            message = _stop_scheduler_and_emulator_locked(
+                manager, key, cfg,
+                reason="停止一键启动前停止调度器",
+                invalidate_label="API /launch-chain/stop 停止一键启动")
+        with _LAUNCH_LOCK:
+            st = _LAUNCH_STATE.setdefault(key, {})
+            final_message = "已停止一键启动"
+            if message:
+                final_message = f"已停止一键启动（{message}）"
+            st.update({"phase": "cancelled", "ok": False, "step": "cancelled",
+                       "message": final_message, "working": False,
+                       "stopping": False, "cancel_requested": False,
+                       "updated_at": time.time()})
+        return {"ok": True, "action": "launch_chain.stop", "stopped": True,
+                "scheduler_stopped": True, "message": final_message,
+                "state": _launch_snapshot(key)}
+    except HTTPException as exc:
+        with _LAUNCH_LOCK:
+            st = _LAUNCH_STATE.setdefault(key, {})
+            st.update({"phase": "error", "ok": False, "step": "stop",
+                       "message": f"停止一键启动失败：{exc.detail}",
+                       "stopping": False, "cancel_requested": False,
+                       "updated_at": time.time()})
+        raise
+    except Exception as e:
+        with _LAUNCH_LOCK:
+            st = _LAUNCH_STATE.setdefault(key, {})
+            st.update({"phase": "error", "ok": False, "step": "stop",
+                       "message": f"停止一键启动失败：{e}",
+                       "stopping": False, "cancel_requested": False,
+                       "updated_at": time.time()})
+        raise HTTPException(
+            status_code=500, detail=f"停止一键启动失败：{e}") from e
 
 
 # ============================================================

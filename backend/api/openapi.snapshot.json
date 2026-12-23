@@ -1898,6 +1898,47 @@
         ]
       }
     },
+    "/api/device/{config_id}/launch-chain/stop": {
+      "post": {
+        "description": "停止进行中的一键启动：取消启动链，先停调度器再关模拟器。\n\n一个完整的一键启动包含后端「模拟器→火影」链和前端随后受理的调度器启动，\n所以 phase=done（调度器可能正在启动）也允许停止。同步等待清理完成后状态\n进入终态 ``cancelled``；UI 只在请求成功后把“停止一键启动”恢复为原按钮。",
+        "operationId": "stop_launch_chain_api_device__config_id__launch_chain_stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "config_id",
+            "required": true,
+            "schema": {
+              "title": "Config Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Launch Chain",
+        "tags": [
+          "设备"
+        ]
+      }
+    },
     "/api/device/{config_id}/runtime-state": {
       "get": {
         "description": "模拟器/游戏当前是否已经在跑（首页与详情启动入口共用的权威校验）。\n\n串口由 SerialAuthority 根据目标实例进程的实际监听端口确认：\n* ``instance_running`` = 已确认的进程监听端口绑定；\n* ``emulator`` = 该实际串口或其同设备在线别名在 ADB 为 ``device``；\n* 在线时仅用快照的 ``online_serial`` 执行一次 ``pidof com.tencent.KiHan``。\n\n同步路由：内含 adb 子进程调用，不能跑在事件循环线程上。任何一步失败只影响\n对应字段（不会 500），前端统一在点击启动时消耗本次新鲜结果。",

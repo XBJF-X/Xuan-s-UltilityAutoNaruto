@@ -14,6 +14,12 @@ from typing import Optional
 @dataclass
 class ConfigUiState:
     launch_phase: str = ""
+    #: 从用户点击/受理一键启动起，到调度器启动完成（或失败/停止）为止的整轮占用。
+    launch_chain_active: bool = False
+    #: 用户已点击“停止一键启动”，正在等待后端停止/关闭完成。
+    launch_stopping: bool = False
+    #: 后端 launch-chain 已 done，正在等待前端发起的调度器启动完成。
+    launch_waiting_scheduler: bool = False
     #: 最近一次接受的 launch-chain started_at 及“等待后端受理新请求”门闩
     launch_started_at: float = 0.0
     launch_await_new: bool = False

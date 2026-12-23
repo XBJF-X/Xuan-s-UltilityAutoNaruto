@@ -167,12 +167,17 @@ class CardView(QListView):
         self.customContextMenuRequested.connect(self._show_menu)
         self.doubleClicked.connect(self._on_double_clicked)
         self._action_gate = None        # (card, action) -> (enabled, reason)
+        self._launch_busy_checker = None  # (config_id) -> bool（一键启动中显示停止）
         self.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
         self._update_grid()
 
     def set_action_gate(self, gate) -> None:
         """由主窗口注入右键菜单门禁（启动前检查模拟器/火影状态）。"""
         self._action_gate = gate
+
+    def set_launch_busy_checker(self, checker) -> None:
+        """注入一键启动占用查询：进行中把菜单“一键启动”改名为“停止一键启动”。"""
+        self._launch_busy_checker = checker
 
     # ---- 卡片档位 ----
     def size_mode(self) -> str:
@@ -392,10 +397,26 @@ class CardView(QListView):
                     continue
                 if mode == "pause" and key == "start":
                     continue
+            emit_key = key
+            label = text
+            shown_icon = icon_name
+            if key == "launch_chain" and callable(self._launch_busy_checker):
+                busy = False
+                for card_item in cards:
+                    try:
+                        if self._launch_busy_checker(card_item.id):
+                            busy = True
+                            break
+                    except Exception:       # 检查失败不能挡住停止入口
+                        busy = False
+                if busy:
+                    emit_key = "stop_launch_chain"
+                    label = "停止一键启动"
+                    shown_icon = "CloseOutlined"
             action = menu.addAction(
-                icons.icon(icon_name or "", COLORS["text_secondary"], px(16)), text)
+                icons.icon(shown_icon or "", COLORS["text_secondary"], px(16)), label)
             action.triggered.connect(
-                lambda _=False, k=key: self.card_action.emit(ids, k))
+                lambda _=False, k=emit_key: self.card_action.emit(ids, k))
             if invalid_selected and key not in ("delete", "open_log"):
                 action.setEnabled(False)
                 action.setToolTip("配置损坏（只读）：请先「重置损坏配置」")
@@ -414,7 +435,7 @@ class CardView(QListView):
                 action.setEnabled(False)
                 action.setToolTip("正在停止调度器，请稍候")
                 continue
-            enabled, reason = self._aggregate_gate(cards, key)
+            enabled, reason = self._aggregate_gate(cards, emit_key)
             if not enabled:
                 action.setEnabled(False)
                 if reason:
