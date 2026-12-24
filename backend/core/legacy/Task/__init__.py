@@ -22,6 +22,7 @@ from .QingKongYouJian import QingKongYouJian
 from .RenFaTieDianZanFenXiang import RenFaTieDianZanFenXiang
 from .RenFaTieJiangLi import RenFaTieJiangLi
 from .RenWuJiHuiSuo import RenWuJiHuiSuo
+from .RenWuJiHuiSuoCustom import RenWuJiHuiSuoCustom
 from .SaiJiShengChang import SaiJiShengChang
 from .ShangChengJiangLi import ShangChengJiangLi
 from .ShengCunTiaoZhan import ShengCunTiaoZhan
@@ -51,6 +52,7 @@ TASK_TYPE_MAP = {
     '每日分享': MeiRiFenXiang,
     '丰饶之间': FengRaoZhiJian,
     '任务集会所': RenWuJiHuiSuo,
+    '任务集会所(自选)': RenWuJiHuiSuoCustom,
     "一乐外卖": YiLeWaiMai,
     "每日胜场": MeiRiShengChang,
     '生存挑战': ShengCunTiaoZhan,
