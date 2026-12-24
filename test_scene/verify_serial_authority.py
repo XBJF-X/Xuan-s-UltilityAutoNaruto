@@ -194,6 +194,52 @@ class AuthorityCacheTest(unittest.TestCase):
         self.assertFalse(state["adb_ready"])
         self.assertEqual(state["serial"], "")
 
+    def test_ld_manager_pid_fallback_requires_listener_and_caches_by_path(self):
+        now = [100.0]
+        calls = []
+        binding = EmulatorBinding(
+            KIND_LD, 0, "127.0.0.2:5555", pid=200, port=5555)
+
+        def ld_probe(path):
+            calls.append(path)
+            return [binding]
+
+        authority = SerialAuthority(
+            process_probe=lambda: [],
+            ld_process_probe=ld_probe,
+            adb_probe=lambda: {"emulator-5554": "device"},
+            clock=lambda: now[0], process_ttl=10.0, adb_ttl=10.0)
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电安装路径": r"D:\LDPlayer14",
+                      "雷电实例索引": 0, "串口": "emulator-5554"})
+        target = authority.resolve_target(cfg)
+        self.assertEqual(calls, [r"D:\LDPlayer14"])
+        self.assertEqual(target.actual_serial, "127.0.0.2:5555")
+        self.assertEqual(target.online_serial, "emulator-5554")
+        self.assertTrue(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertEqual(target.serial_source, "process")
+
+        now[0] += 1.0
+        authority.resolve_target(cfg)
+        self.assertEqual(len(calls), 1, "PID 兜底结果应使用进程事实缓存")
+        authority.invalidate("process", reason="test")
+        authority.resolve_target(cfg)
+        self.assertEqual(len(calls), 2, "进程事实失效必须清掉 PID 兜底缓存")
+
+    def test_ld_manager_pid_fallback_is_skipped_without_config_path(self):
+        calls = []
+        authority = SerialAuthority(
+            process_probe=lambda: [],
+            ld_process_probe=lambda path: calls.append(path) or [],
+            adb_probe=lambda: {})
+        cfg = _Cfg(**{"模拟器类型": 1, "截图模式": 4,
+                      "雷电实例索引": 0, "串口": ""})
+        target = authority.resolve_target(cfg)
+        self.assertEqual(calls, [])
+        self.assertFalse(target.running)
+        self.assertEqual(target.actual_serial, "")
+
     def test_ambiguous_listener_snapshot_blocks(self):
         authority = SerialAuthority(
             process_probe=lambda: [

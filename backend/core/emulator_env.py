@@ -134,11 +134,26 @@ class MumuInstanceInfo:
 
 @dataclass
 class LdInstanceInfo:
-    """`ldconsole list2` 单行（第 5 列 sysboot 表示运行/后台保活）"""
+    """`ldconsole list2` 单行（第 5 列 sysboot 表示运行/后台保活）。
+
+    ``list2`` 同时给出播放器/虚拟机进程 PID；仅用于在常规进程命令行扫描不到
+    实例身份时，把管理器 PID 映射回**真实 TCP LISTEN 事实**（不凭管理器
+    running 标记生成串口）。
+    """
 
     index: int
     sysboot: str = ""
     resolution: Optional[tuple[int, int]] = None
+    player_pid: int = 0
+    vbox_pid: int = 0
+
+    @property
+    def process_ids(self) -> tuple[int, ...]:
+        out: list[int] = []
+        for value in (self.player_pid, self.vbox_pid):
+            if value > 0 and value not in out:
+                out.append(value)
+        return tuple(out)
 
     @property
     def running(self) -> bool:
@@ -207,8 +222,19 @@ def parse_ld_list2(output: str) -> dict[int, LdInstanceInfo]:
             resolution = (int(parts[7]), int(parts[8]))
         except (TypeError, ValueError):
             resolution = None
+
+        def _pid(column: int) -> int:
+            if len(parts) <= column:
+                return 0
+            try:
+                value = int(parts[column].strip())
+            except (TypeError, ValueError):
+                return 0
+            return value if value > 0 else 0
+
         instances[int(head)] = LdInstanceInfo(
-            index=int(head), sysboot=parts[4].strip(), resolution=resolution)
+            index=int(head), sysboot=parts[4].strip(), resolution=resolution,
+            player_pid=_pid(5), vbox_pid=_pid(6))
     return instances
 
 

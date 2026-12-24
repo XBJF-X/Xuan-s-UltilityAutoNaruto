@@ -183,13 +183,26 @@ def _mumu_index_from_cmdline(cmdline: str) -> int:
     return int(match.group(1)) if match else -1
 
 
+def _is_ld_instance_process(name: str) -> bool:
+    """雷电 VM/播放器进程名。
+
+    旧版/新版分别使用 ``Ld9BoxHeadless`` / ``LdVBoxHeadless`` / ``dnplayer``；
+    同时接受 ``Ld<数字>BoxHeadless``，避免新引擎仅改前缀数字就失去识别。
+    """
+    lowered = str(name or "").strip().lower()
+    return bool(
+        lowered in ("dnplayer.exe", "ldvboxheadless.exe")
+        or re.fullmatch(r"ld\d*boxheadless\.exe", lowered)
+    )
+
+
 def _cmdline_index(name: str, cmdline: str) -> tuple[str, int]:
     """从 VM/播放器进程命令行识别 (family, index)；识别失败返回 ("", -1)。"""
     name = str(name or "").lower()
     if name in ("mumuvmmheadless.exe", "mumunxmain.exe", "mumuplayer.exe",
                 "mumunxdevice.exe"):
         return KIND_MUMU, _mumu_index_from_cmdline(cmdline)
-    if name in ("ld9boxheadless.exe", "dnplayer.exe", "ldvboxheadless.exe"):
+    if _is_ld_instance_process(name):
         return KIND_LD, _ld_index_from_cmdline(cmdline)
     return "", -1
 
@@ -341,6 +354,24 @@ def _list_tcp_connections() -> list[Any]:
         return []
 
 
+def _listener_map(connections: list[Any]) -> dict[int, list[tuple[int, str]]]:
+    """TCP LISTEN → {pid: [(port, ip), ...]}（只保留真实监听连接）。"""
+    pid_listens: dict[int, list[tuple[int, str]]] = {}
+    for conn in connections or []:
+        try:
+            laddr = getattr(conn, "laddr", None)
+            if laddr is None or str(getattr(conn, "status", "")).upper() != "LISTEN":
+                continue
+            pid = _as_int(getattr(conn, "pid", 0))
+            port = _as_int(getattr(laddr, "port", 0))
+            if pid and 0 < port <= 65535:
+                ip = str(getattr(laddr, "ip", "") or "")
+                pid_listens.setdefault(pid, []).append((port, ip))
+        except Exception:
+            continue
+    return pid_listens
+
+
 def _process_bindings(processes: list[dict],
                       connections: list[Any],
                       mumu_adb_hints: dict[int, tuple[str, int]] | None = None,
@@ -359,19 +390,7 @@ def _process_bindings(processes: list[dict],
         except (TypeError, ValueError):
             continue
     # 每个进程的全部 TCP LISTEN (port, ip)：动态 ADB 端口可能不在标准范围。
-    pid_listens: dict[int, list[tuple[int, str]]] = {}
-    for conn in connections or []:
-        try:
-            laddr = getattr(conn, "laddr", None)
-            if laddr is None or str(getattr(conn, "status", "")).upper() != "LISTEN":
-                continue
-            pid = _as_int(getattr(conn, "pid", 0))
-            port = _as_int(getattr(laddr, "port", 0))
-            if pid and 0 < port <= 65535:
-                ip = str(getattr(laddr, "ip", "") or "")
-                pid_listens.setdefault(pid, []).append((port, ip))
-        except Exception:
-            continue
+    pid_listens = _listener_map(connections)
     bindings: list[EmulatorBinding] = []
     for proc in processes or []:
         name = str(proc.get("name") or "")
@@ -436,6 +455,60 @@ def discover_process_bindings(processes: list[dict] | None = None,
     return _process_bindings(processes, connections, mumu_adb_hints)
 
 
+def discover_ld_manager_bindings(install_path: str = "", *,
+                                 connections: list[Any] | None = None,
+                                 instances: dict[int, Any] | None = None,
+                                 ) -> list[EmulatorBinding]:
+    """LD 管理器 PID 兜底发现：管理器只提供 ``实例索引 → 进程 PID``。
+
+    仅在常规进程命令行扫描没有识别到该实例时使用。管理器报告“运行中”本身
+    绝不生成串口；必须由 ``list2`` 给出的 PID 真实 LISTEN 常规模拟器端口，
+    再按与主路径相同的 ``127.0.0.2:<port>`` 规则生成绑定。
+    """
+    if instances is None:
+        if not install_path:
+            return []
+        from backend.core.emulator_env import find_ld_console, probe_ld_instances
+
+        console = find_ld_console(install_path)
+        if console is None:
+            return []
+        instances = probe_ld_instances(console)
+    if not isinstance(instances, dict):
+        return []
+    if connections is None:
+        connections = _list_tcp_connections()
+    pid_listens = _listener_map(connections)
+    bindings: list[EmulatorBinding] = []
+    seen: set[tuple[int, int, int]] = set()
+    for raw_index, info in instances.items():
+        index = _as_int(raw_index, -1)
+        if index < 0:
+            continue
+        try:
+            pids = getattr(info, "process_ids", ()) or ()
+        except Exception:
+            continue
+        for raw_pid in pids:
+            pid = _as_int(raw_pid, 0)
+            if pid <= 0:
+                continue
+            for port, ip in pid_listens.get(pid, ()):
+                if not _is_emulator_listen_port(port):
+                    continue
+                serial = _serial_for_listener(KIND_LD, port, ip)
+                if not serial:
+                    continue
+                key = (index, pid, port)
+                if key in seen:
+                    continue
+                seen.add(key)
+                bindings.append(EmulatorBinding(
+                    family=KIND_LD, index=index, serial=serial, pid=pid,
+                    port=port, source="process", running=True))
+    return bindings
+
+
 def _confirmed_bindings(bindings: Iterable[EmulatorBinding] | None
                         ) -> list[EmulatorBinding]:
     out: list[EmulatorBinding] = []
@@ -475,6 +548,43 @@ def _online_alias(serial: str, states: dict[str, str]) -> str:
 def online_alias(serial: str, states: dict[str, str]) -> str:
     """公开的同设备在线串口选择（SerialAuthority/API 统一复用）。"""
     return _online_alias(serial, states)
+
+
+def _ld_wildcard_adb_aliases(binding: EmulatorBinding,
+                             facts: list[EmulatorBinding]) -> list[str]:
+    """LD 通配监听的 ADB 展示别名（仅在不会被同索引 MuMu 串用时）。
+
+    真机 LD14 会在 ADB 中自动登记为 ``emulator-<console>``（如
+    ``0.0.0.0:5555`` → ``emulator-5554``），而 Xuan 为同索引 MuMu 共存把
+    该监听稳定解析为 ``127.0.0.2:5555``。两者指向同一实际监听；若没有
+    同索引 MuMu（其 legacy 监听也可能显示为同一 emulator 别名），可直接
+    采用 ADB 已在线别名，无需每次先额外 ``adb connect 127.0.0.2``。
+    """
+    if binding.family != KIND_LD:
+        return []
+    match = re.fullmatch(r"127\.0\.0\.2:(\d+)", str(binding.serial or ""))
+    if match is None:
+        return []
+    port = _as_int(match.group(1), 0)
+    if not _is_emulator_listen_port(port):
+        return []
+    for other in facts:
+        same_binding = (
+            other.family == binding.family and other.index == binding.index
+            and other.pid == binding.pid and other.port == binding.port
+            and other.serial == binding.serial)
+        if same_binding:
+            continue
+        # 同索引 MuMu 的 legacy 端口可能与 LD 通配端口号相同，ADB 别名归属
+        # 有歧义；此时坚持等真实端点在线（由安全 connect 建立独立 transport）。
+        if other.family == KIND_MUMU and other.index == binding.index:
+            return []
+        if other.port == port:
+            return []
+    candidate = _adb_serial_from_port(port)
+    if not candidate:
+        return []
+    return [candidate, *sorted(serial_aliases(candidate))]
 
 
 def _serials_same_device(first: str, second: str) -> bool:
@@ -592,6 +702,11 @@ def resolve_target_from_facts(config, bindings: list[EmulatorBinding],
         return target
 
     online = _online_alias(binding.serial, states)
+    if not online:
+        for alias in _ld_wildcard_adb_aliases(binding, facts):
+            if states.get(alias) == "device":
+                online = alias
+                break
     target.binding = binding
     target.actual_serial = binding.serial
     target.online_serial = online
@@ -658,6 +773,7 @@ __all__ = [
     "EMULATOR_PORT_MIN", "EMULATOR_PORT_MAX",
     "SERIAL_SOURCE_PROCESS", "SERIAL_SOURCE_MANUAL",
     "EmulatorBinding", "EmulatorTarget", "config_target_identity",
-    "discover_process_bindings", "_process_bindings", "online_alias",
+    "discover_process_bindings", "discover_ld_manager_bindings",
+    "_process_bindings", "online_alias",
     "resolve_target", "resolve_target_from_facts", "describe_target",
 ]

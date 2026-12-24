@@ -52,13 +52,17 @@ class ParserTest(unittest.TestCase):
         self.assertEqual(stopped.adb_port, 0)
 
     def test_ld_list2_parsing(self):
-        output = ("0,雷电模拟器1,1,1,1,0,0,1600,900\n"
+        output = ("0,雷电模拟器1,1,1,1,57556,57028,1600,900,240\n"
                   "1,雷电模拟器2,1,1,0,0,0,1920,1080\n"
                   "不是实例行\n"
                   "2,缺列,1,1,0\n")
         instances = env.parse_ld_list2(output)
         self.assertEqual(sorted(instances), [0, 1])
         self.assertTrue(instances[0].running)
+        self.assertEqual(instances[0].player_pid, 57556)
+        self.assertEqual(instances[0].vbox_pid, 57028)
+        self.assertEqual(instances[0].process_ids, (57556, 57028))
+        self.assertEqual(instances[1].process_ids, ())
         self.assertFalse(instances[1].running)
         self.assertEqual(instances[1].resolution, (1920, 1080))
         self.assertTrue(instances[1].is_16_9)

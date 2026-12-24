@@ -16,12 +16,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from backend.core.emulator_env import KIND_OTHER
+from backend.core.emulator_env import KIND_LD, KIND_OTHER
 from backend.core.emulator_ports import (
     EmulatorBinding,
     EmulatorTarget,
@@ -99,6 +100,13 @@ def _default_process_probe() -> list[EmulatorBinding]:
     return emulator_ports.discover_process_bindings()
 
 
+def _default_ld_process_probe(install_path: str) -> list[EmulatorBinding]:
+    """LD 常规进程扫描缺失时的 PID 兜底；仍只认 PID 的真实 LISTEN。"""
+    from backend.core import emulator_ports
+
+    return emulator_ports.discover_ld_manager_bindings(str(install_path or ""))
+
+
 def _default_adb_probe() -> dict[str, str]:
     from backend.core.legacy.Control.adb_bootstrap import adb_device_states
 
@@ -144,6 +152,7 @@ class SerialAuthority:
 
     def __init__(self, *,
                  process_probe: Optional[Callable[[], Any]] = None,
+                 ld_process_probe: Optional[Callable[[str], Any]] = None,
                  adb_probe: Optional[Callable[[], Any]] = None,
                  adb_rows_probe: Optional[Callable[[], Any]] = None,
                  process_ttl: float = DEFAULT_PROCESS_TTL,
@@ -151,6 +160,13 @@ class SerialAuthority:
                  clock: Optional[Callable[[], float]] = None,
                  logger_: Optional[logging.Logger] = None) -> None:
         self._process_probe = process_probe or _default_process_probe
+        if ld_process_probe is not None:
+            self._ld_process_probe = ld_process_probe
+        elif process_probe is None:
+            self._ld_process_probe = _default_ld_process_probe
+        else:
+            # 测试/调用方注入纯进程探针时保持无额外 I/O。
+            self._ld_process_probe = None
         self._adb_probe = adb_probe or _default_adb_probe
         self._adb_rows_probe = adb_rows_probe or _default_adb_rows_probe
         self._process_ttl = max(0.0, float(process_ttl))
@@ -176,7 +192,9 @@ class SerialAuthority:
                 entry = self._cache.get(name)
                 if entry is not None and requested_at - entry[0] < ttl:
                     return entry[1]
-        with self._probe_locks[name]:
+        with self._cache_lock:
+            lock = self._probe_locks.setdefault(name, threading.Lock())
+        with lock:
             with self._cache_lock:
                 entry = self._cache.get(name)
                 now = self._clock()
@@ -187,7 +205,7 @@ class SerialAuthority:
             except Exception as e:
                 self.logger.debug("串口事实探针 %s 失败（降级为空）: %s", name, e)
                 value = empty
-            if name == "process":
+            if name == "process" or name.startswith("ld_process:"):
                 value = list(value or [])
             elif name == "adb":
                 value = dict(value or {})
@@ -199,8 +217,10 @@ class SerialAuthority:
         """失效缓存；emulator 启停/配置保存/ADB 重置后调用。"""
         names = ("process", "adb") if scope in ("all", "") else (scope,)
         with self._cache_lock:
-            for name in names:
-                self._cache.pop(name, None)
+            for name in list(self._cache):
+                if name in names or ("process" in names
+                                     and name.startswith("ld_process:")):
+                    self._cache.pop(name, None)
         if reason:
             self.logger.debug("串口权威缓存已失效: scope=%s reason=%s", scope, reason)
 
@@ -235,6 +255,23 @@ class SerialAuthority:
             "adb", self._adb_ttl, self._adb_probe,
             force=force or force_adb, empty={})
         target = resolve_target_from_facts(config, list(process), states)
+        if (family == KIND_LD and self._ld_process_probe is not None
+                and not target.running and not target.conflict):
+            try:
+                install_path = str(
+                    config.get_config("雷电安装路径", "") or "").strip()
+            except Exception as e:
+                install_path = ""
+                self.logger.debug("读取雷电安装路径失败（跳过 PID 兜底）: %s", e)
+            if install_path:
+                key = "ld_process:" + os.path.normcase(install_path)
+                extra = self._cached(
+                    key, self._process_ttl,
+                    lambda path=install_path: self._ld_process_probe(path),
+                    force=force or force_process, empty=[])
+                if extra:
+                    target = resolve_target_from_facts(
+                        config, [*process, *extra], states)
         return self._finish(target)
 
     def resolve(self, config, **kwargs) -> EmulatorTarget:

@@ -20,8 +20,8 @@ if str(ROOT) not in sys.path:
 
 from backend.core.emulator_env import KIND_LD, KIND_MUMU, KIND_OTHER  # noqa: E402
 from backend.core.emulator_ports import (  # noqa: E402
-    EmulatorBinding, _process_bindings, discover_process_bindings,
-    online_alias, resolve_target_from_facts,
+    EmulatorBinding, _process_bindings, discover_ld_manager_bindings,
+    discover_process_bindings, online_alias, resolve_target_from_facts,
 )
 from backend.core import emulator_ports  # noqa: E402
 
@@ -136,6 +136,39 @@ class ProcessFactsTest(unittest.TestCase):
         bindings = discover_process_bindings(processes=[], connections=[])
         self.assertEqual(bindings, [])
 
+    def test_ld_manager_pid_fallback_still_requires_real_listener(self):
+        from backend.core.emulator_env import parse_ld_list2
+
+        instances = parse_ld_list2(
+            "0,雷电模拟器,1,1,1,57556,57028,1600,900,240\n"
+            "1,已停止,0,0,0,0,0,1600,900,240\n")
+        self.assertEqual(instances[0].process_ids, (57556, 57028))
+        self.assertEqual(instances[1].process_ids, ())
+        conns = [
+            _Conn(57028, 5555, ip="0.0.0.0"),
+            _Conn(57028, 2222, ip="0.0.0.0"),     # 播放器服务端口不是 ADB
+            _Conn(57556, 12345, ip="0.0.0.0"),    # 非模拟器端口不采用
+        ]
+        bindings = discover_ld_manager_bindings(
+            "", instances=instances, connections=conns)
+        self.assertEqual(
+            [(b.family, b.index, b.serial, b.pid, b.port) for b in bindings],
+            [(KIND_LD, 0, "127.0.0.2:5555", 57028, 5555)])
+        self.assertEqual(discover_ld_manager_bindings(
+            "", instances=instances, connections=[]), [])
+        self.assertEqual(discover_ld_manager_bindings(
+            "", instances=instances,
+            connections=[_Conn(57556, 12345, ip="0.0.0.0")]), [])
+
+    def test_ld14_headless_name_variant_is_recognized(self):
+        procs = [{"pid": 101, "name": "Ld14BoxHeadless.exe",
+                  "cmdline": ["Ld14BoxHeadless.exe", "--comment", "leidian0"]}]
+        bindings = _process_bindings(
+            procs, [_Conn(101, 5555, ip="0.0.0.0")])
+        self.assertEqual(
+            [(b.family, b.index, b.serial, b.port) for b in bindings],
+            [(KIND_LD, 0, "127.0.0.2:5555", 5555)])
+
 
 class ResolveTargetTest(unittest.TestCase):
     def _target(self, cfg, bindings=None, states=None):
@@ -185,6 +218,33 @@ class ResolveTargetTest(unittest.TestCase):
         self.assertFalse(target.adb_online)
         self.assertIn("尚未发现", target.note)
         self.assertIn("已忽略", target.note)
+
+    def test_ld_wildcard_uses_unambiguous_emulator_adb_alias(self):
+        """LD14 实际监听 0.0.0.0:5555，ADB 只登记 emulator-5554 时仍能判断在线。"""
+        cfg = _Cfg(模拟器类型=1, 截图模式=4, 雷电实例索引=0,
+                   串口="emulator-5554")
+        binding = EmulatorBinding(
+            KIND_LD, 0, "127.0.0.2:5555", pid=200, port=5555)
+        target = self._target(cfg, [binding], {"emulator-5554": "device"})
+        self.assertEqual(target.actual_serial, "127.0.0.2:5555")
+        self.assertEqual(target.online_serial, "emulator-5554")
+        self.assertTrue(target.running)
+        self.assertTrue(target.adb_online)
+        self.assertEqual(target.conflict, "")
+
+    def test_same_index_mumu_blocks_ambiguous_emulator_alias_fallback(self):
+        """同索引 MuMu 也可能被 ADB 显示为同端口 emulator 别名：此时只用真实端点。"""
+        cfg = _Cfg(模拟器类型=1, 截图模式=4, 雷电实例索引=3, 串口="")
+        ld = EmulatorBinding(
+            KIND_LD, 3, "127.0.0.2:5561", pid=200, port=5561)
+        mumu = EmulatorBinding(
+            KIND_MUMU, 3, "127.0.0.1:16480", pid=300, port=16480)
+        target = self._target(
+            cfg, [ld, mumu], {"emulator-5560": "device"})
+        self.assertEqual(target.actual_serial, "127.0.0.2:5561")
+        self.assertTrue(target.running)
+        self.assertFalse(target.adb_online)
+        self.assertEqual(target.online_serial, "")
 
     def test_ld_and_mumu_same_index_distinct_real_endpoints_coexist(self):
         """同实例索引 LD3 + MuMu3：LD 127.0.0.2:5561、MuMu 127.0.0.1:16480 无冲突。"""
