@@ -169,6 +169,49 @@ class ProcessFactsTest(unittest.TestCase):
             [(b.family, b.index, b.serial, b.port) for b in bindings],
             [(KIND_LD, 0, "127.0.0.2:5555", 5555)])
 
+    def test_ld14_vboxnetnat_listener_maps_to_instance_by_network_name(self):
+        """真机 LD14：5555 由 VBoxNetNAT.exe --network LdNatNetwork0 监听。"""
+        procs = [
+            {"pid": 22088, "name": "dnplayer.exe",
+             "cmdline": [r"D:\leidian\LDPlayer14\dnplayer.exe"]},
+            {"pid": 17224, "name": "Ld9BoxHeadless.exe",
+             "cmdline": ["Ld9BoxHeadless.exe", "--comment", "leidian0",
+                         "--startvm", "20160302-aaaa-aaaa-039a-000000000000"]},
+            {"pid": 17076, "name": "VBoxNetNAT.exe",
+             "cmdline": [r"C:\Program Files\ldplayer9box\VBoxNetNAT.exe",
+                         "--network", "LdNatNetwork0",
+                         "--trunk-type", "whatever",
+                         "--ip-address", "172.16.1.1",
+                         "--netmask", "255.255.255.0"]},
+        ]
+        bindings = _process_bindings(
+            procs, [_Conn(17076, 5555, ip="0.0.0.0")])
+        self.assertEqual(
+            [(b.family, b.index, b.serial, b.pid, b.port) for b in bindings],
+            [(KIND_LD, 0, "127.0.0.2:5555", 17076, 5555)])
+
+    def test_vboxnetnat_without_ld_network_name_is_ignored(self):
+        procs = [
+            {"pid": 17076, "name": "VBoxNetNAT.exe",
+             "cmdline": ["VBoxNetNAT.exe", "--network", "NatNetwork",
+                         "--trunk-type", "whatever"]},
+            {"pid": 17077, "name": "VBoxNetNAT.exe",
+             "cmdline": ["VBoxNetNAT.exe", "--network", "LdNatNetwork"]},
+        ]
+        conns = [_Conn(17076, 5555, ip="0.0.0.0"),
+                 _Conn(17077, 5557, ip="0.0.0.0")]
+        self.assertEqual(_process_bindings(procs, conns), [])
+
+    def test_vboxnetnat_index_comes_from_network_name_not_port(self):
+        procs = [{"pid": 17076, "name": "VBoxNetNAT.exe",
+                  "cmdline": ["VBoxNetNAT.exe", "--network",
+                              "LdNatNetwork5"]}]
+        bindings = _process_bindings(
+            procs, [_Conn(17076, 5555, ip="0.0.0.0")])
+        self.assertEqual(
+            [(b.family, b.index, b.serial, b.pid, b.port) for b in bindings],
+            [(KIND_LD, 5, "127.0.0.2:5555", 17076, 5555)])
+
 
 class ResolveTargetTest(unittest.TestCase):
     def _target(self, cfg, bindings=None, states=None):

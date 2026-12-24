@@ -4,7 +4,11 @@
 ## 口径（2026-12-23 重构）
 
 - 雷电 / MuMu 配置只需“模拟器类型 + 实例索引”；
-- 实际串口只来自**运行中实例 VM 进程的真实 TCP LISTEN 端口**：
+- 实际串口只来自**运行中实例的 VM / 雷电 NAT 网络进程的真实 TCP LISTEN 端口**：
+  * 雷电14 在该机处于 VBoxNetNAT 转发模式时，实例0 的 ADB 端口由
+    ``VBoxNetNAT.exe --network LdNatNetwork0`` 监听，而不是由
+    ``dnplayer.exe`` / ``Ld9BoxHeadless.exe`` 监听；NAT 网络名末尾数字
+    是该实例的索引（仍以实际 LISTEN 端口生成绑定）；
   * LD 常规通配监听（``0.0.0.0:<port>``）使用独立本机端点
     ``127.0.0.2:<port>``，避免同索引 MuMu 的 ``127.0.0.1:<port>`` 回环
     legacy 监听抢占同一地址/端口；
@@ -196,6 +200,14 @@ def _is_ld_instance_process(name: str) -> bool:
     )
 
 
+def _ld_nat_network_index(cmdline: str) -> int:
+    """``VBoxNetNAT.exe --network LdNatNetwork<index>`` → 雷电实例索引。"""
+    match = re.search(
+        r"(?:^|\s)--network(?:\s+|=)[\"']?LdNatNetwork(\d+)[\"']?(?=\s|$)",
+        str(cmdline or ""), re.IGNORECASE)
+    return int(match.group(1)) if match else -1
+
+
 def _cmdline_index(name: str, cmdline: str) -> tuple[str, int]:
     """从 VM/播放器进程命令行识别 (family, index)；识别失败返回 ("", -1)。"""
     name = str(name or "").lower()
@@ -204,6 +216,11 @@ def _cmdline_index(name: str, cmdline: str) -> tuple[str, int]:
         return KIND_MUMU, _mumu_index_from_cmdline(cmdline)
     if _is_ld_instance_process(name):
         return KIND_LD, _ld_index_from_cmdline(cmdline)
+    # 雷电14 的 VBoxNetNAT 网络组件负责转发 ADB 端口（真机实测 5555
+    # 由 VBoxNetNAT.exe --network LdNatNetwork0 监听）。它只提供实例索引
+    # 身份；端口仍必须由该 PID 真实 LISTEN，不能仅凭网络名生成串口。
+    if name == "vboxnetnat.exe":
+        return KIND_LD, _ld_nat_network_index(cmdline)
     return "", -1
 
 
