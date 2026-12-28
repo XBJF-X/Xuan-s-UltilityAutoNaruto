@@ -12,7 +12,7 @@
 * 连上后先发 ``{"type":"subscribe","protocol":1}`` 才切到 v1 信封；
 * 信封：``{v, type, seq, ts, config_id, payload}``；
 * 事件：``hello / log.batch / status / task.state / scheduler.snapshot /
-  screenshot.limit / error``；未知类型**必须忽略**（前向兼容）。
+  screenshot.limit / task.notice / error``；未知类型**必须忽略**（前向兼容）。
 
 线程模型：HTTP 用 ``QThreadPool``，WS 用 ``QThread`` 内的独立 asyncio 事件循环，
 两者都通过 Qt 信号把结果投递回 UI 线程——**UI 线程里不跑任何 asyncio**。
@@ -36,6 +36,7 @@ V1_TO_LEGACY = {
     "task.state": "task_state",
     "scheduler.snapshot": "scheduler_snapshot",
     "screenshot.limit": "screenshot_limit",
+    "task.notice": "task_notice",
 }
 
 KNOWN_TYPES = {"hello", "log.batch", "error", "log.truncated", *V1_TO_LEGACY}

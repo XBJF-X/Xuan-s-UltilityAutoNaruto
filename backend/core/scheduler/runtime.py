@@ -27,3 +27,5 @@ class RuntimeContext:
     # 调用形式：func(source_task_name, wait_for_task_name)——wait_for_task_name 为空
     # 表示立即关闭；非空表示等该任务执行结束（例如“叛忍来袭”）。
     request_task_finish_func: Callable | None = None
+    # 任务 → UI 横幅通知（可选；调度器注入）。payload 含 key/task_name/action/level/message 等。
+    notify_task_notice_func: Callable | None = None

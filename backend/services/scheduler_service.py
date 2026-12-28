@@ -166,7 +166,8 @@ class SchedulerService:
                  on_task_state_change: Optional[Callable] = None,
                  on_snapshot: Optional[Callable] = None,
                  on_screenshot_limit: Optional[Callable] = None,
-                 on_run_state_change: Optional[Callable] = None):
+                 on_run_state_change: Optional[Callable] = None,
+                 on_task_notice: Optional[Callable] = None):
         self.logger = logging.getLogger(
             f"SchedulerService_{config.config_path.stem}")
         # 全局状态事件：只上报“状态可能变化”，不携带权威 finished 集合。
@@ -193,6 +194,8 @@ class SchedulerService:
         self.on_task_state_change = on_task_state_change
         # 完整状态快照回调（WS scheduler_snapshot 推送，前端据此零轮询）
         self.on_snapshot = on_snapshot
+        # 任务主动发出的 UI 横幅通知（如每周胜场无增长提醒），可选。
+        self.on_task_notice = on_task_notice
 
         self.transition_manager = None
         self.operationer = None
@@ -1357,6 +1360,7 @@ class SchedulerService:
                 callback=self._execute_done_callback,
                 parent_logger=self.logger,
                 request_task_finish_func=self._on_task_finish_request,
+                notify_task_notice_func=self._notify_task_notice,
             ))
             self.task_queue.enqueue(task_instance)
             self._sync_task_state(task_instance)
@@ -2488,6 +2492,21 @@ class SchedulerService:
             self._emulator_close_succeeded_for_stop = bool(ok)
         if attempted:
             self._emulator_close_attempted_for_stop = True
+
+    def _notify_task_notice(self, payload: dict) -> None:
+        """转交任务发出的 UI 横幅通知（发送失败只告警，不影响任务执行）。"""
+        callback = getattr(self, "on_task_notice", None)
+        if not callable(callback):
+            return
+        try:
+            data = dict(payload or {})
+            data.setdefault("task_name", "")
+            data.setdefault("key", "task_notice")
+            path = getattr(getattr(self, "config", None), "config_path", None)
+            data["config_id"] = str(getattr(path, "stem", "") or "")
+            callback(data)
+        except Exception as e:
+            self.logger.warning("发送任务横幅通知失败（忽略）: %s", e)
 
     def _execute_done_callback(self, task):
         """任务完成回调（完成 / 停止 / 失败统一出口）。

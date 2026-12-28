@@ -45,6 +45,7 @@ from ui.widgets.cards import make_demo_cards, normalize_card_mode
 from ui.widgets.checkbox import CheckMark
 from ui.widgets.common import icon_button, set_prop, text_button
 from ui.widgets.log_view import LogRow, LogView
+from ui.widgets.task_notice import TaskNoticeBanner
 from ui.widgets.toast import ToastManager
 from ui.widgets.table import SimpleTableModel, level_color
 
@@ -357,6 +358,8 @@ class MainWindow(QMainWindow):
         self._limit_queue: list = []
         self._limit_dialog = None
         self._limit_dialog_config = ""
+        #: 全局非阻塞提醒条（按 config_id:key 去重/替换，action=clear 移除）
+        self._task_notices: dict[str, dict] = {}
         #: 隐藏 UI 状态（经 DefaultSetting/setting.ini 持久化；不在全局设置页显示）
         self._ui_prefs_loaded = False
         self._card_size_mode = "large"
@@ -374,6 +377,7 @@ class MainWindow(QMainWindow):
             "scheduler_snapshot": self._on_ws_snapshot,
             "status": self._on_ws_snapshot,
             "screenshot_limit": self._on_ws_screenshot_limit,
+            "task_notice": self._on_ws_task_notice,
         }
         self._unknown_ws_types: dict[str, int] = {}
 
@@ -489,6 +493,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.preset_detail)
         self.stack.addWidget(self.settings_page)
         self._home = home_page
+        self.task_notice_banner = TaskNoticeBanner()
+        self.task_notice_banner.dismiss_requested.connect(self._dismiss_task_notice)
+        outer.addWidget(self.task_notice_banner)
         outer.addWidget(self.stack)
         self.setCentralWidget(root)
         self.toast_mgr = ToastManager(self)
@@ -3222,6 +3229,34 @@ class MainWindow(QMainWindow):
             payload = {}
         payload.setdefault("config_id", msg.get("config_id") or "")
         self._on_screenshot_limit(payload)
+
+    def _on_ws_task_notice(self, msg: dict) -> None:
+        payload = msg.get("data") or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload.setdefault("config_id", msg.get("config_id") or "")
+        self._on_task_notice(payload)
+
+    def _on_task_notice(self, payload: dict) -> None:
+        """WS task_notice：warning/stopped 展示横幅，clear 移除旧横幅。"""
+        if not isinstance(payload, dict):
+            return
+        config_id = str(payload.get("config_id") or "")
+        key = str(payload.get("key") or "task_notice")
+        ident = f"{config_id}:{key}"
+        action = str(payload.get("action") or "warning").lower()
+        if action == "clear":
+            self._task_notices.pop(ident, None)
+        else:
+            notice = dict(payload)
+            notice["id"] = ident
+            notice["config_id"] = config_id
+            self._task_notices[ident] = notice
+        self.task_notice_banner.set_notices(list(self._task_notices.values()))
+
+    def _dismiss_task_notice(self, ident: str) -> None:
+        self._task_notices.pop(str(ident), None)
+        self.task_notice_banner.set_notices(list(self._task_notices.values()))
 
     #: 文案里出现这些词就按 WARNING 记日志（否则 INFO）
     _WARN_WORDS = ("失败", "异常", "错误", "断开", "超时", "无法", "未就绪", "取消")

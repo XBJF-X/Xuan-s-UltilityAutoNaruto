@@ -125,6 +125,14 @@ def _build_scheduler(config_id: str):
             {"type": "screenshot_limit", "data": data},
             "screenshot.limit", data, config_id=config_id)
 
+    async def on_task_notice(payload: dict):
+        """任务主动告警横幅（如每周胜场 OCR 胜场连续未增长）：v1 + legacy 双写。"""
+        data = dict(payload)
+        data["config_id"] = config_id
+        await manager.broadcast_dual(
+            {"type": "task_notice", "data": data},
+            "task.notice", data, config_id=config_id)
+
     def _submit(coro) -> None:
         """把状态推送投递到主事件循环（投递失败只告警，不影响任务执行）"""
         loop = _get_main_loop_or_none()
@@ -148,12 +156,16 @@ def _build_scheduler(config_id: str):
     def sync_on_screenshot_limit(payload: dict):
         _submit(on_screenshot_limit(payload))
 
+    def sync_on_task_notice(payload: dict):
+        _submit(on_task_notice(payload))
+
     return SchedulerService(
         cfg,
         on_status_change=sync_on_status,
         on_task_state_change=sync_on_task,
         on_snapshot=sync_on_snapshot,
         on_screenshot_limit=sync_on_screenshot_limit,
+        on_task_notice=sync_on_task_notice,
     )
 
 

@@ -277,6 +277,26 @@ class ScanPreemptIntegrationTest(unittest.TestCase):
         self.assertEqual(h.current_status, 1,
                          "普通高优先级任务应在就绪队列等待")
 
+    def test_battle_in_progress_defers_force_preempt_until_match_ends(self):
+        """战斗/整场对局中：立即执行任务也先等当前对局结束，不切走连点责任任务。"""
+        h = _FakeTask("每周胜场", priority=1)
+        h.current_status = 0
+        h.battle_in_progress = True
+        l = _FakeTask("任务L", priority=10,
+                      next_execute_time=_FakeTask._now(), force=True)
+        l.current_status = 2
+        for t in (h, l):
+            self.sched.task_queue.enqueue(t)
+
+        self.sched.scan()
+        self.assertFalse(h.stopped, "整场对局未结束时不得抢占停止正在连点的任务")
+        self.assertEqual(h.current_status, 0, "当前任务仍保持执行队列")
+
+        # 对局结束（整场结算后）→ 下一轮扫描恢复原有抢占。
+        h.battle_in_progress = False
+        self.sched.scan()
+        self.assertTrue(h.stopped, "对局结束后应立即补做原抢占")
+
     def test_force_flag_cleared_on_task_complete(self):
         """force 标记在任务完成回调中被清除（任务结束后不再保护）。"""
         l = _FakeTask("消耗体力", priority=10, force=True)
@@ -293,5 +313,4 @@ class ScanPreemptIntegrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
 

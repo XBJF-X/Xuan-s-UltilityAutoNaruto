@@ -77,6 +77,8 @@ class TaskExecutor:
         """
         token = RunToken(getattr(task, "task_name", "") or "")
         task._run_token = token
+        # 自动抢占等待当前对局结束的一次性标记（完成后下一轮重新判断）
+        task._preempt_deferred_to = ""
         if self.watchdog is not None:
             try:
                 self.watchdog.attach_task(task)

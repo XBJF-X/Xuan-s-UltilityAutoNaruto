@@ -13,6 +13,8 @@ class MeiRiShengChang(BaseTask):
 
     def run(self):
         self.checked = False
+        # 一场完整对局（含匹配/回合/整场结算）的生命周期，用于战斗收尾与抢占交接。
+        self._battle_in_progress = False
         self.operationer.clicker.update_coordinates([
             self.config.get_config("键位")[KEY_INDEX.BasicAttack],
             self.config.get_config("键位")[KEY_INDEX.FirstSkill],
@@ -44,6 +46,7 @@ class MeiRiShengChang(BaseTask):
     def _(self):
         self.operationer.clicker.stop()
         self.bool_click=True
+        self._battle_in_progress = True
         time.sleep(1)
         return False
 
@@ -110,16 +113,19 @@ class MeiRiShengChang(BaseTask):
 
     @TransitionOn("决斗场-结算")
     def _(self):
+        self._battle_in_progress = False
         self.checked = False
         self.operationer.clicker.stop()
         self.bool_click=False
         self.operationer.click_and_wait("X")
+        self._on_match_finished()
         return False
 
     @TransitionOn("决斗场-战斗中")
     def _(self):
         self.checked = False
         self.bool_click=True
+        self._battle_in_progress = True
         self.operationer.clicker.start()
         time.sleep(1)
         return False
@@ -134,9 +140,9 @@ class MeiRiShengChang(BaseTask):
 
     @TransitionOn("你的对手离开了游戏")
     def _(self):
+        self._battle_in_progress = False
         self.checked = False
         self.bool_click=False
         self.operationer.clicker.stop()
         self.operationer.click_and_wait("确定")
         return False
-

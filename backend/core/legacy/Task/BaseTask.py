@@ -173,6 +173,7 @@ def handle_task_exceptions(func):
             self.mark_execute_error(str(e))
             self._record_failure(e)
             max_duration = _format_duration(self.task_max_duration.total_seconds())
+            self._log_clicker_snapshot("执行超时")
             self._log_execute_error(
                 f"执行超时（超过最长执行时长 {max_duration}）", e,
                 self._auto_screenshot(SCREENSHOT_REASON_MAX_DURATION))
@@ -207,6 +208,8 @@ def handle_task_exceptions(func):
             self._cleanup_on_error()
         except Stop:
             reason = "被停止"
+            self._log_clicker_snapshot(
+                f"停止任务({getattr(self, 'stop_reason', '') or 'stop'})")
             if getattr(self, "stop_reason", "") in STUCK_STOP_REASONS:
                 # 过渡保护（P3 由 recovery 门闩取代）：卡死停止后避让 60s，
                 # 避免救援线程还在操作设备时任务被扫描立刻重跑。
@@ -342,6 +345,7 @@ class BaseTask(DefaultTransitionHandlers):
         callback = ctx.callback
         parent_logger = ctx.parent_logger
         request_task_finish_func = getattr(ctx, "request_task_finish_func", None)
+        notify_task_notice_func = getattr(ctx, "notify_task_notice_func", None)
 
         # 任务信息
         self.create_time = datetime.datetime.now(self.tz_info)
@@ -408,6 +412,7 @@ class BaseTask(DefaultTransitionHandlers):
         self.operationer:Operationer = operationer
         self.activate_another_task_func = activate_another_task_func
         self.request_task_finish_func = request_task_finish_func
+        self.notify_task_notice_func = notify_task_notice_func
         self.callback = callback
 
     # ---- v0.19：任务状态（唯一源） ----
@@ -437,6 +442,15 @@ class BaseTask(DefaultTransitionHandlers):
     @property
     def failed(self) -> bool:
         return self._ensure_runtime_state().status is TaskStatus.FAILED
+
+    @property
+    def battle_in_progress(self) -> bool:
+        """是否正处于一场已开始但尚未出现整场结算的决斗中。
+
+        由对局类任务的场景处理函数维护；调度器据此暂缓自动抢占，
+        避免战斗进行中切走责任任务导致无人连点。
+        """
+        return bool(getattr(self, "_battle_in_progress", False))
 
     def mark_failed(self, failure=None, error: str = "") -> None:
         """记录任务失败（调度器关闭该任务的事实源）。"""
@@ -675,6 +689,25 @@ class BaseTask(DefaultTransitionHandlers):
         if extra:
             parts.append(extra)
         self.logger.error(" | ".join(parts), exc_info=with_traceback)
+
+    def _log_clicker_snapshot(self, stage: str) -> None:
+        """在超时/停止等任务边界留下连点现场（旧测试替身无快照方法则跳过）。"""
+        clicker = getattr(getattr(self, "operationer", None), "clicker", None)
+        snapshot = getattr(clicker, "telemetry_snapshot", None)
+        if not callable(snapshot):
+            return
+        scene = getattr(getattr(self.operationer, "current_scene", None), "name", "")
+        try:
+            data = snapshot(scene=str(scene or ""))
+            self.logger.warning(
+                "连点现场[%s] | %s", stage,
+                json.dumps(data, ensure_ascii=False, sort_keys=True))
+        except Exception as e:
+            self.logger.debug("输出连点现场失败（忽略）: %s", e)
+
+    def _on_match_finished(self) -> None:
+        """整场 `决斗场-结算` 处理完后的任务钩子（默认无动作）。"""
+        return None
 
     def _record_transition_source(self, func: Callable) -> str:
         """记录场景处理函数在源码中的位置（替代旧的 sys.settrace 方案，零运行时开销）。"""

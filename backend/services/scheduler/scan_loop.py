@@ -274,7 +274,12 @@ class ScanLoop:
                 # 有正在执行的任务 → 检查抢占（更高优先级，或被选中的任务带"立即执行"标记）
                 running_task = running_tasks[0]
                 if service.planner.should_preempt(running_task, next_task):
-                    commands.append(("preempt", running_task, next_task))
+                    if getattr(running_task, "battle_in_progress", False):
+                        # 一场完整对局尚未结算：暂缓自动抢占（下一 tick 再看）。
+                        # 用户手动停止/禁用不走这里，仍立即停连点。
+                        commands.append(("defer_preempt", running_task, next_task))
+                    else:
+                        commands.append(("preempt", running_task, next_task))
 
         # ---- 3. 空闲判定：执行告一段落时通知用户（仅账号配置模式）----
         commands.append(("notify_idle", now))
@@ -318,8 +323,19 @@ class ScanLoop:
                 self.logger.info(
                     f"[{running_task.task_name}] 被 [{next_task.task_name}] 抢占"
                 )
+                running_task._preempt_deferred_to = ""
                 # 执行层停止被抢占任务（交还超时监视器 + 停止线程）
                 service.executor.stop_task(running_task)
+
+            elif kind == "defer_preempt":
+                running_task, next_task = command[1], command[2]
+                if (getattr(running_task, "_preempt_deferred_to", "")
+                        != next_task.task_name):
+                    running_task._preempt_deferred_to = next_task.task_name
+                    self.logger.info(
+                        "[%s] 当前仍在整场对局中，暂缓被 [%s] 抢占："
+                        "先完成当前对局，期间不切换任务",
+                        running_task.task_name, next_task.task_name)
 
             elif kind == "notify_idle":
                 service._notify_account_idle(command[1])

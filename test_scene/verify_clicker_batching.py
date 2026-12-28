@@ -111,13 +111,13 @@ from backend.core.legacy.Control import (  # noqa: E402
     resolve_control_mode,
 )
 from backend.core.legacy.Control import touch_batch  # noqa: E402
-from backend.core.legacy.Control import clicker_engine  # noqa: E402
 from backend.core.legacy.Control.clicker_engine import (  # noqa: E402
     ClickEngine,
     ClickerSession,
     get_click_engine,
     shutdown_all_clickers,
 )
+from backend.core.legacy.Clicker import Clicker  # noqa: E402
 
 _OUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "verify_clicker_batching.out.txt")
@@ -469,6 +469,138 @@ class TestSessionSemantics(unittest.TestCase):
         snap.append((9, 9))
         self.assertEqual(session.snapshot(), [(1, 2)])
 
+    def test_session_telemetry_counters_and_failure_throttle(self):
+        session = ClickerSession()
+        session.begin([(1, 2)])
+        first_id = session.session_id
+        self.assertGreater(first_id, 0)
+        session.note_ok(now=10.0)
+        self.assertEqual(session.batches_ok, 1)
+        self.assertEqual(session.consecutive_failures, 0)
+        self.assertTrue(session.note_failure("batch-false", now=20.0))
+        self.assertFalse(session.note_failure("batch-false", now=21.0))
+        self.assertEqual(session.batches_failed, 2)
+        self.assertEqual(session.consecutive_failures, 2)
+        self.assertTrue(session.note_failure("still-broken", now=51.0))
+        self.assertEqual(session.last_error, "still-broken")
+        session.note_ok(now=52.0)
+        self.assertEqual(session.consecutive_failures, 0)
+
+        session.begin([(3, 4)])
+        self.assertNotEqual(session.session_id, first_id)
+        self.assertEqual(session.batches_ok, 0)
+        self.assertEqual(session.batches_failed, 0)
+        self.assertEqual(session.last_error, "")
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+class TestClickerFacadeTelemetry(unittest.TestCase):
+    """门面日志与快照：记录实际坐标、重复 start 不刷屏、停止/快照可追踪。"""
+
+    def _make_clicker(self):
+        parent = logging.getLogger("verify.clicker.facade")
+        parent.setLevel(logging.DEBUG)
+        parent.propagate = False
+        handler = _ListHandler()
+        parent.addHandler(handler)
+        self.addCleanup(parent.removeHandler, handler)
+
+        class _Config:
+            def get_config(self, key, default=None):
+                if key == "控制模式":
+                    return 0
+                return default
+
+        class _Control:
+            ready = True
+
+        class _Manager:
+            def get_current_control(self):
+                return _Control()
+
+        device = types.SimpleNamespace(
+            serial="emulator-5558", control_manager=_Manager())
+        op = types.SimpleNamespace(
+            config=_Config(), device=device,
+            task_name="每周胜场",
+            current_scene=types.SimpleNamespace(name="决斗场-战斗中"))
+        clicker = Clicker(op, parent_logger=parent)
+        clicker.device_serial = "emulator-5558"
+
+        class _Engine:
+            alive = True
+            def __init__(self):
+                self.session = None
+                self.unregistered = []
+            def register(self):
+                self.session = ClickerSession()
+                return self.session
+            def promote(self, session):
+                self.session = session
+            def unregister(self, session):
+                self.unregistered.append(session)
+
+        engine = _Engine()
+        clicker._get_engine = lambda: engine
+        return clicker, engine, handler
+
+    def test_start_logs_coords_once_and_duplicate_starts_are_throttled(self):
+        clicker, engine, handler = self._make_clicker()
+        clicker.update_coordinates([(111, 222), (333, 444)])
+        clicker.start()
+        clicker.start()
+        clicker.start()
+        starts = [m for m in handler.messages if "已启动 MiniTouch 多点连点" in m]
+        ignored = [m for m in handler.messages if "忽略重复启动请求" in m]
+        self.assertEqual(len(starts), 1)
+        self.assertIn("(111,222)", starts[0])
+        self.assertIn("(333,444)", starts[0])
+        self.assertIn("task=每周胜场", starts[0])
+        self.assertEqual(len(ignored), 1, "重复 start 只允许记首次")
+
+        snap = clicker.telemetry_snapshot(scene="决斗场-战斗中")
+        self.assertTrue(snap["active"])
+        self.assertTrue(snap["session_running"])
+        self.assertEqual(snap["task"], "每周胜场")
+        self.assertEqual(snap["coords"], [[111, 222], [333, 444]])
+
+        clicker.stop()
+        first_stop = [m for m in handler.messages if "连点已停止" in m]
+        clicker.stop()
+        self.assertEqual(len(first_stop), 1)
+        self.assertEqual(len([m for m in handler.messages if "连点已停止" in m]), 1,
+                         "重复 stop 不应再刷日志")
+        self.assertFalse(clicker.telemetry_snapshot()["active"])
+
+    def test_engine_success_updates_batch_counters(self):
+        control = _FakeControl()
+        manager = _FakeControlManager(control)
+        device = _FakeDevice(manager)
+        engine = ClickEngine(device, "emulator-5558", logging.getLogger("test"))
+        try:
+            session = engine.register()
+            session.begin([(100, 200)])
+            deadline = time.perf_counter() + 2.0
+            while control.batch_count == 0 and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertGreater(control.batch_count, 0)
+            self.assertGreater(session.batches_ok, 0,
+                               "成功投递必须计入遥测，而不是只靠探针")
+            self.assertEqual(session.batches_failed, 0)
+            session.stop()
+            engine.unregister(session)
+        finally:
+            engine.shutdown(timeout=3.0)
+            shutdown_all_clickers()
+
 
 if __name__ == "__main__":
     import traceback
@@ -501,4 +633,3 @@ if __name__ == "__main__":
     except Exception:
         pass
     sys.exit(exit_code)
-

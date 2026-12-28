@@ -60,6 +60,8 @@ class Clicker:
         # 停止等待：引擎线程长驻，会话失效即视为"已停止"
         self._stopped_event = threading.Event()
         self._stopped_event.set()
+        # 同一 active 会话的重复 start 调用只记首次，防止战斗循环每秒刷屏
+        self._duplicate_start_logged = False
 
     # ------------------------- 引擎与会话 -------------------------
     def _resolve_device_serial(self) -> str:
@@ -102,6 +104,10 @@ class Clicker:
         with self._state_lock:
             return self._session
 
+    def _scene_name(self) -> str:
+        scene = getattr(getattr(self.operationer, "current_scene", None), "name", "")
+        return str(scene or "")
+
     @property
     def state(self) -> ClickerState:
         """当前连点状态（running 的枚举化只读视图）。"""
@@ -124,8 +130,10 @@ class Clicker:
         with self._state_lock:
             existing = self._session
             if existing is not None and existing.running:
-                # 文件保留全量 DEBUG；面板侧由 WS 出口过滤/限流
-                self.logger.debug("点击线程已启动，忽略重复启动请求")
+                if not self._duplicate_start_logged:
+                    self._duplicate_start_logged = True
+                    self.logger.debug(
+                        "连点会话运行中，忽略重复启动请求（本会话后续重复调用不再记录）")
                 return
             try:
                 engine = self._get_engine()
@@ -139,11 +147,18 @@ class Clicker:
             else:
                 session = existing
                 engine.promote(session)
-            session.begin(coords_copy)
+            task_name = str(getattr(self.operationer, "task_name", "") or "")
+            session.begin(coords_copy, task_name=task_name,
+                          scene_getter=self._scene_name)
             self._stopped_event.clear()
             self.running = True
+            self._duplicate_start_logged = False
+        coords_text = ", ".join(f"({x},{y})" for x, y in coords_copy)
         self.logger.debug(
-            f"已启动 MiniTouch 多点连点（共享引擎），共 {len(coords_copy)} 个坐标")
+            "已启动 MiniTouch 多点连点（共享引擎）：session=%s task=%s serial=%s "
+            "坐标数量=%d coords=[%s]",
+            session.session_id, task_name, self.device_serial,
+            len(coords_copy), coords_text)
 
     def stop(self):
         """停止连点：会话立即失效，引擎线程保留待下次复用。"""
@@ -153,13 +168,67 @@ class Clicker:
                 self.running = False
                 self._stopped_event.set()
                 return
+            was_active = bool(session.running or self.running)
             session.stop()
             engine = self._engine
             self.running = False
             self._stopped_event.set()
+            self._duplicate_start_logged = False
         if engine is not None:
             engine.unregister(session)
-        self.logger.debug("连点已停止（引擎线程保留复用）")
+        if was_active:
+            elapsed_ms = int(max(0.0, time.time() - float(
+                getattr(session, "started_at", 0.0) or 0.0)) * 1000)
+            self.logger.debug(
+                "连点已停止（引擎线程保留复用）：session=%s task=%s "
+                "batches_ok=%s batches_failed=%s elapsed_ms=%s last_error=%s",
+                session.session_id, session.task_name, session.batches_ok,
+                session.batches_failed, elapsed_ms,
+                session.last_error or "-")
+
+    def telemetry_snapshot(self, scene: str = "") -> dict:
+        """当前连点会话的只读现场快照（超时/停止/告警日志使用）。"""
+        session = self._current_session()
+        engine = self._engine
+        manager = getattr(getattr(self.operationer, "device", None),
+                          "control_manager", None)
+        control = None
+        if manager is not None:
+            try:
+                control = manager.get_current_control()
+            except Exception:
+                control = None
+        if not scene:
+            scene = self._scene_name()
+        now_mono = time.monotonic()
+        last_ok = float(getattr(session, "last_ok_mono", 0.0) or 0.0) if session else 0.0
+        started = float(getattr(session, "started_mono", 0.0) or 0.0) if session else 0.0
+        try:
+            serial = str(self.device_serial or "")
+        except Exception as e:
+            serial = f"<serial_error:{type(e).__name__}>"
+        return {
+            "session_id": int(getattr(session, "session_id", 0) or 0) if session else 0,
+            "task": str(getattr(session, "task_name", "") or
+                        getattr(self.operationer, "task_name", "") or ""),
+            "scene": str(scene or ""),
+            "serial": serial,
+            "active": bool(self.running and session is not None and session.running),
+            "session_running": bool(session is not None and session.running),
+            "engine_alive": bool(engine is not None and engine.alive),
+            "control_ready": bool(control is not None and
+                                  getattr(control, "ready", False)),
+            "elapsed_ms": (int((now_mono - started) * 1000) if started else 0),
+            "batches_ok": int(getattr(session, "batches_ok", 0) or 0) if session else 0,
+            "batches_failed": int(
+                getattr(session, "batches_failed", 0) or 0) if session else 0,
+            "consecutive_failures": int(
+                getattr(session, "consecutive_failures", 0) or 0) if session else 0,
+            "last_ok_age_ms": (
+                int((now_mono - last_ok) * 1000) if last_ok else None),
+            "last_error": str(getattr(session, "last_error", "") or "") if session else "",
+            "coords": ([list(p) for p in session.snapshot()] if session else []),
+        }
 
     def wait_stopped(self, timeout: float = 3.0) -> bool:
         """等待连点真正停下（不再发包）。
