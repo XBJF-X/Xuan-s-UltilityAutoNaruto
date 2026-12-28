@@ -2430,7 +2430,7 @@ class SchedulerService:
             if config is None:
                 self.logger.error("任务结束动作：配置不存在，无法关闭模拟器")
             else:
-                from backend.services.emulator_control import EmulatorController
+                from backend.core.emulator_control import EmulatorController
                 emulator = EmulatorController.from_config(config)
                 if not emulator.supported:
                     self.logger.warning("任务结束动作：模拟器不支持实例关闭：%s",
@@ -2476,7 +2476,7 @@ class SchedulerService:
                 if config is None:
                     self.logger.error("结束动作：配置不存在，无法关闭模拟器")
                 else:
-                    from backend.services.emulator_control import EmulatorController
+                    from backend.core.emulator_control import EmulatorController
                     emulator = EmulatorController.from_config(config)
                     if not emulator.supported:
                         self.logger.warning("结束动作：模拟器不支持实例关闭：%s",

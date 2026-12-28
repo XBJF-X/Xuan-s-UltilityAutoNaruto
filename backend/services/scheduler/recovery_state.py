@@ -342,7 +342,7 @@ class RecoveryStateMachine:
                        or getattr(getattr(self.controller, "device", None), "config", None))
                 if cfg is not None:
                     from backend.core.control_health import resolve_control_serial
-                    from backend.services.emulator_control import EmulatorController
+                    from backend.core.emulator_control import EmulatorController
                     serial = resolve_control_serial(getattr(self.controller, "device", None)) or ""
                     self._emulator_controller = EmulatorController.from_config(
                         cfg, serial=serial)

@@ -619,7 +619,7 @@ def _emulator(config_id: str, target=None):
     cfg = config_service.get_config(config_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail="配置不存在")
-    from backend.services.emulator_control import EmulatorController
+    from backend.core.emulator_control import EmulatorController
 
     serial = str(getattr(target, "actual_serial", "") or "") if target is not None else ""
     return EmulatorController.from_config(cfg, serial=serial)
@@ -1135,7 +1135,7 @@ def _run_launch_chain(config_id: str,
                      started_monotonic=started)
         return
     try:
-        from backend.services.emulator_control import EmulatorController
+        from backend.core.emulator_control import EmulatorController
 
         emulator = EmulatorController.from_config(cfg)
         target = _resolved_target(cfg)

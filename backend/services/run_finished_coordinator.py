@@ -340,7 +340,7 @@ class RunFinishedCoordinator:
             logger.warning("配置 %s 没有 config，无法关闭模拟器", config_id)
             return False
         try:
-            from backend.services.emulator_control import EmulatorController
+            from backend.core.emulator_control import EmulatorController
             emulator = EmulatorController.from_config(cfg)
             if not emulator.supported:
                 logger.warning("配置 %s 模拟器不支持实例关闭：%s",
