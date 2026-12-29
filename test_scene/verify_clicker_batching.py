@@ -111,6 +111,7 @@ from backend.core.legacy.Control import (  # noqa: E402
     resolve_control_mode,
 )
 from backend.core.legacy.Control import touch_batch  # noqa: E402
+from backend.core.legacy.Control import clicker_engine as ce  # noqa: E402
 from backend.core.legacy.Control.clicker_engine import (  # noqa: E402
     ClickEngine,
     ClickerSession,
@@ -273,13 +274,45 @@ class TestTouchBatch(unittest.TestCase):
         # 周期之间插入间隔，但最后一个周期后不追加等待
         self.assertEqual(cmd.count("w 150"), cycles - 1)
         self.assertEqual(cmd.count("w 80"), cycles)
-        self.assertEqual(delay, 80 + 150)
+        self.assertEqual(delay, 5 * 80 + 4 * 150,
+                         "返回值必须是整批显式等待，而不是一个周期的 hold+interval")
 
     def test_cycles_clamped(self):
         cmd, _ = touch_batch.build_tap_batch(
             [[1, 2]], cycles=10_000, hold_ms=10)
         self.assertEqual(
             cmd.count("d 0 1 2 100"), touch_batch.MAX_CYCLES_PER_PUBLISH)
+
+    def test_returned_delay_equals_sum_of_real_device_waits(self):
+        cmd, total = touch_batch.build_tap_batch(
+            [[1, 2]], hold_ms=80, cycles=3, interval_ms=50)
+        waits = [int(line.split()[1]) for line in cmd.splitlines()
+                 if line.startswith("w ")]
+        self.assertEqual(waits, [80, 50, 80, 50, 80])
+        self.assertEqual(total, sum(waits))
+        self.assertEqual(total, 3 * 80 + 2 * 50)
+
+    def test_batch_plan_uses_real_explicit_wait_budget(self):
+        """目标 500ms 按 N*hold+(N-1)*interval 选最大 N，不能快速间隔超发。"""
+        expected = {
+            0: (6, 480),
+            20: (5, 480),
+            50: (4, 470),
+            100: (3, 440),
+            150: (2, 310),
+            230: (2, 390),
+            500: (1, 80),
+        }
+        for interval_ms, (want_cycles, want_wait) in expected.items():
+            cycles = ce._select_batch_cycles(interval_ms)
+            wait_ms = ce._batch_explicit_wait_ms(cycles, interval_ms)
+            self.assertEqual(cycles, want_cycles, interval_ms)
+            self.assertEqual(wait_ms, want_wait, interval_ms)
+            self.assertLessEqual(wait_ms, 500, interval_ms)
+            if cycles < touch_batch.MAX_CYCLES_PER_PUBLISH:
+                self.assertGreater(
+                    ce._batch_explicit_wait_ms(cycles + 1, interval_ms), 500,
+                    f"interval={interval_ms} 时还能再多一个周期，选择不是最大")
 
     def test_empty_points_rejected(self):
         with self.assertRaises(ValueError):
@@ -312,22 +345,24 @@ class TestClickEngine(unittest.TestCase):
         return engine
 
     def test_start_stop_reuses_single_thread(self):
-        """多次 start/stop 不新建线程（"耗费线程"的核心问题）。"""
+        """多次 start/stop 仍复用长驻线程，但每次 start 必须是全新会话。"""
         engine = self._make_engine()
         thread = engine._thread
         thread_ids = set()
+        session_ids = set()
 
-        session = engine.register()
         for _ in range(20):
-            session.begin([(100, 200)])
+            session = engine.register([(100, 200)])
+            session_ids.add(session.session_id)
             thread_ids.add(engine._thread.ident)
             time.sleep(0.02)
-            session.stop()
-            time.sleep(0.01)
-        engine.unregister(session)
+            engine.unregister(session)
+            self.assertTrue(session.revoked)
+            self.assertTrue(session.done_event.wait(1.0))
 
         self.assertIs(engine._thread, thread, "工作线程被重建")
         self.assertEqual(len(thread_ids), 1, "start/stop 期间线程发生了切换")
+        self.assertEqual(len(session_ids), 20, "每次 start 都应获得全新的 session_id")
         self.assertTrue(engine.alive, "引擎线程应长驻，不随任务 stop 退出")
 
     def test_get_click_engine_is_singleton_per_serial(self):
@@ -397,25 +432,31 @@ class TestClickEngine(unittest.TestCase):
                       "更新后的坐标未被投递")
 
     def test_latest_session_takes_over(self):
-        """后注册的会话接管，同一时刻只有一份坐标在投递。"""
+        """新会话接管即永久撤销旧会话；旧会话在 B 结束后也不得复活。"""
         engine = self._make_engine()
-        first = engine.register()
-        first.begin([(10, 10)])
-        second = engine.register()
-        second.begin([(20, 20)])
+        first = engine.register([(10, 10)])
+        second = engine.register([(20, 20)])
+        self.assertTrue(first.revoked, "新会话接管时必须立即永久撤销旧 owner")
+        self.assertTrue(first.done_event.wait(2.0), "旧 owner 应退出并记完成")
 
         deadline = time.perf_counter() + 2.0
-        while self.control.batch_count == 0 and time.perf_counter() < deadline:
+        while "20 20" not in "".join(self.control.batches[-2:]) \
+                and time.perf_counter() < deadline:
             time.sleep(0.01)
-        time.sleep(0.3)
-        recent = "".join(self.control.batches[-4:])
+        settled_count = self.control.batch_count
         second.stop()
-        first.stop()
-        engine.unregister(first)
         engine.unregister(second)
+        self.assertTrue(second.done_event.wait(2.0))
+        time.sleep(0.2)
 
-        self.assertIn("20 20", recent, "接管后的会话未投递")
-        self.assertNotIn("10 10", recent, "旧会话仍在投递（坐标互相打架）")
+        self.assertIn("20 20", "".join(self.control.batches), "接管后的会话未投递")
+        self.assertEqual(self.control.batch_count, settled_count,
+                         "停止 B 后旧 A 被重新扶正并继续投递")
+        self.assertIsNone(engine.current_session())
+        with self.assertRaises(RuntimeError):
+            engine.promote(first)
+        with self.assertRaises(RuntimeError):
+            first.begin([(30, 30)])
 
     def test_unhealthy_control_is_rebuilt(self):
         """健康探测失败时重建一次 minitouch 服务，并切换到新实例。"""
@@ -434,6 +475,29 @@ class TestClickEngine(unittest.TestCase):
         self.assertGreaterEqual(self.control.released, 1, "旧实例未被释放")
         self.assertGreaterEqual(self.control.lifted, 1, "重建前未抬起触点")
 
+    def test_fast_interval_caps_actual_device_work(self):
+        """50ms 默认 hold=80 时选 4 周期/470ms，而不是旧的 10 周期/1250ms。"""
+        old_resolver = ce._resolve_tap_interval_seconds
+        ce._resolve_tap_interval_seconds = lambda: 0.05
+        try:
+            engine = self._make_engine()
+            session = engine.register([(100, 200)])
+            deadline = time.perf_counter() + 2.0
+            while self.control.batch_count == 0 and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertGreater(self.control.batch_count, 0)
+            engine.unregister(session)
+            self.assertTrue(session.done_event.wait(1.0))
+            first = self.control.batches[0]
+            waits = [int(line.split()[1]) for line in first.splitlines()
+                     if line.startswith("w ")]
+            self.assertEqual(sum(1 for line in first.splitlines()
+                                 if line.startswith("d 0 ")), 4)
+            self.assertEqual(sum(waits), 4 * 80 + 3 * 50)
+            self.assertEqual(sum(waits), 470)
+        finally:
+            ce._resolve_tap_interval_seconds = old_resolver
+
     def test_shutdown_stops_thread(self):
         """shutdown 后线程退出，引擎不再存活。"""
         engine = self._make_engine()
@@ -443,7 +507,7 @@ class TestClickEngine(unittest.TestCase):
 
 
 class TestSessionSemantics(unittest.TestCase):
-    """会话状态机：running 与 stop 语义。"""
+    """会话状态机：一次性开始、永久撤销。"""
 
     def test_begin_and_stop(self):
         session = ClickerSession()
@@ -453,14 +517,16 @@ class TestSessionSemantics(unittest.TestCase):
         self.assertFalse(session.stop_event.is_set())
         session.stop()
         self.assertFalse(session.running)
+        self.assertTrue(session.revoked)
         self.assertTrue(session.stop_event.is_set())
 
-    def test_begin_clears_stale_stop(self):
+    def test_revoked_session_cannot_be_reactivated(self):
         session = ClickerSession()
-        session.stop()
         session.begin([(1, 2)])
-        self.assertFalse(session.stop_event.is_set(),
-                         "复用会话时未清掉旧的停止信号")
+        session.revoke("lost-ownership")
+        with self.assertRaises(RuntimeError):
+            session.begin([(1, 2)])
+        self.assertEqual(session.revoke_reason, "lost-ownership")
 
     def test_snapshot_is_a_copy(self):
         session = ClickerSession()
@@ -486,11 +552,12 @@ class TestSessionSemantics(unittest.TestCase):
         session.note_ok(now=52.0)
         self.assertEqual(session.consecutive_failures, 0)
 
-        session.begin([(3, 4)])
-        self.assertNotEqual(session.session_id, first_id)
-        self.assertEqual(session.batches_ok, 0)
-        self.assertEqual(session.batches_failed, 0)
-        self.assertEqual(session.last_error, "")
+        fresh = ClickerSession()
+        fresh.begin([(3, 4)])
+        self.assertNotEqual(fresh.session_id, first_id)
+        self.assertEqual(fresh.batches_ok, 0)
+        self.assertEqual(fresh.batches_failed, 0)
+        self.assertEqual(fresh.last_error, "")
 
 
 class _ListHandler(logging.Handler):
@@ -537,15 +604,39 @@ class TestClickerFacadeTelemetry(unittest.TestCase):
 
         class _Engine:
             alive = True
+
             def __init__(self):
                 self.session = None
                 self.unregistered = []
-            def register(self):
+                self.on_exits = []
+
+            def register(self, coords=None, *, task_name="", scene_getter=None,
+                         on_exit=None):
+                if self.session is not None:
+                    self.session.revoke("被新会话取代")
                 self.session = ClickerSession()
+                self.session.on_exit = on_exit
+                if coords is not None:
+                    self.session.begin(coords, task_name=task_name,
+                                       scene_getter=scene_getter)
                 return self.session
-            def promote(self, session):
-                self.session = session
-            def unregister(self, session):
+
+            def current_session(self):
+                session = self.session
+                if (session is None or session.revoked
+                        or not session.running or session.stop_event.is_set()):
+                    return None
+                return session
+
+            def owns_session(self, session):
+                return self.session is session and self.current_session() is session
+
+            def unregister(self, session, reason="unregistered"):
+                session.revoke(reason)
+                if self.session is session:
+                    self.session = None
+                if not session.worker_active:
+                    session.done_event.set()
                 self.unregistered.append(session)
 
         engine = _Engine()
@@ -569,6 +660,11 @@ class TestClickerFacadeTelemetry(unittest.TestCase):
         snap = clicker.telemetry_snapshot(scene="决斗场-战斗中")
         self.assertTrue(snap["active"])
         self.assertTrue(snap["session_running"])
+        self.assertTrue(snap["owner"])
+        self.assertFalse(snap["session_revoked"])
+        self.assertFalse(snap["in_flight"])
+        self.assertIsNotNone(snap["last_progress_age_ms"])
+        self.assertGreater(snap["generation"], 0)
         self.assertEqual(snap["task"], "每周胜场")
         self.assertEqual(snap["coords"], [[111, 222], [333, 444]])
 
@@ -589,17 +685,341 @@ class TestClickerFacadeTelemetry(unittest.TestCase):
             session = engine.register()
             session.begin([(100, 200)])
             deadline = time.perf_counter() + 2.0
-            while control.batch_count == 0 and time.perf_counter() < deadline:
+            while (session.batches_ok == 0
+                   and time.perf_counter() < deadline):
                 time.sleep(0.01)
             self.assertGreater(control.batch_count, 0)
             self.assertGreater(session.batches_ok, 0,
                                "成功投递必须计入遥测，而不是只靠探针")
             self.assertEqual(session.batches_failed, 0)
+            snapshot = engine._telemetry_snapshot(session, event="test")
+            for key in ("session_id", "generation", "task", "scene", "serial",
+                        "session_running", "session_revoked", "owner",
+                        "engine_alive", "control_ready", "elapsed_ms",
+                        "batches_ok", "batches_failed", "consecutive_failures",
+                        "in_flight", "in_flight_ms",
+                        "last_dispatch_duration_ms", "last_progress_age_ms",
+                        "last_ok_age_ms", "watchdog_fault", "watchdog_reason",
+                        "last_error", "coords"):
+                self.assertIn(key, snapshot)
+            self.assertTrue(snapshot["owner"])
+            self.assertFalse(snapshot["in_flight"])
+            self.assertGreater(snapshot["batches_ok"], 0)
             session.stop()
             engine.unregister(session)
         finally:
             engine.shutdown(timeout=3.0)
             shutdown_all_clickers()
+
+
+class _BlockingControl(_FakeControl):
+    """可阻塞在 send 中的假控制；记录进入次数（含阻塞中的在途调用）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.block_tap = True
+        self.tap_entered = threading.Event()
+        self.release_tap = threading.Event()
+        self.invocations = 0
+
+    def tap_command_batch(self, raw_points, command):
+        with self._lock:
+            self.invocations += 1
+        self.tap_entered.set()
+        if self.block_tap and not self.release_tap.wait(5.0):
+            raise TimeoutError("test 未释放 fake tap gate")
+        with self._lock:
+            self.batches.append(command)
+        return True
+
+
+class TestClickerOwnershipAndWatchdog(unittest.TestCase):
+    """不可复活所有权、真实 stop 等待与独立 watchdog。"""
+
+    def _make_harness(self, control=None):
+        parent = logging.getLogger(
+            f"verify.clicker.ownership.{id(self)}.{time.monotonic_ns()}")
+        parent.setLevel(logging.DEBUG)
+        parent.propagate = False
+        handler = _ListHandler()
+        parent.addHandler(handler)
+        self.addCleanup(parent.removeHandler, handler)
+
+        class _Config:
+            def get_config(self, key, default=None):
+                if key == "控制模式":
+                    return 0
+                if key == "串口":
+                    return "emulator-5558"
+                return default
+
+        if control is None:
+            control = _BlockingControl()
+            control.block_tap = False
+        manager = _FakeControlManager(control)
+        device = types.SimpleNamespace(
+            serial="emulator-5558", control_manager=manager,
+            regularize_coordinate=lambda x, y: (int(x), int(y)))
+        op = types.SimpleNamespace(
+            config=_Config(), device=device, task_name="每周胜场",
+            current_scene=types.SimpleNamespace(name="决斗场-战斗中"))
+        clicker = Clicker(op, parent_logger=parent)
+        clicker.device_serial = "emulator-5558"
+        engine = ClickEngine(device, "emulator-5558", parent)
+        clicker._get_engine = lambda: engine
+        return clicker, engine, control, manager, handler
+
+    def test_facade_start_after_stop_creates_fresh_generation(self):
+        clicker, engine, control, _manager, _handler = self._make_harness()
+        try:
+            clicker.update_coordinates([(111, 222)])
+            clicker.start()
+            first = clicker._session
+            self.assertTrue(engine.owns_session(first))
+            clicker.stop()
+            self.assertTrue(clicker.wait_stopped(1.0))
+            self.assertTrue(first.revoked)
+            clicker.start()
+            second = clicker._session
+            self.assertIsNot(second, first, "重新 start 必须得到全新 session")
+            self.assertNotEqual(second.session_id, first.session_id)
+            self.assertFalse(second.revoked)
+            self.assertTrue(engine.owns_session(second))
+            with self.assertRaises(RuntimeError):
+                first.begin([(1, 1)])
+            self.assertTrue(clicker.stop(wait=True, timeout=1.0))
+            self.assertTrue(second.revoked)
+        finally:
+            control.release_tap.set()
+            clicker.stop(wait=True, timeout=1.0)
+            engine.shutdown(timeout=2.0)
+
+    def test_stop_during_in_flight_waits_and_blocks_new_send(self):
+        control = _BlockingControl()
+        clicker, engine, _control, _manager, handler = self._make_harness(control)
+        try:
+            clicker.update_coordinates([(111, 222)])
+            clicker.start()
+            self.assertTrue(control.tap_entered.wait(2.0))
+            session = clicker._session
+            self.assertTrue(session.in_flight)
+            invocations = control.invocations
+
+            t0 = time.perf_counter()
+            self.assertTrue(clicker.stop())
+            self.assertLess(time.perf_counter() - t0, 0.5,
+                            "无参 stop 必须立即返回撤销回执，不等待阻塞 send")
+            self.assertTrue(session.revoked)
+            self.assertIsNone(engine.current_session())
+
+            t0 = time.perf_counter()
+            self.assertFalse(clicker.wait_stopped(0.08),
+                             "在途 send 未退出时 wait_stopped 必须超时返回 False")
+            self.assertGreaterEqual(time.perf_counter() - t0, 0.05)
+            self.assertFalse(session.done_event.is_set())
+            self.assertEqual(control.invocations, invocations,
+                             "已进入的唯一在途 send 不能被误报成新 send")
+
+            control.release_tap.set()
+            self.assertTrue(session.done_event.wait(2.0))
+            self.assertTrue(clicker.wait_stopped(1.0))
+            time.sleep(0.12)
+            self.assertEqual(control.invocations, invocations,
+                             "stop 后旧 owner 不得再启动下一批 send")
+            self.assertFalse(session.in_flight)
+            self.assertGreaterEqual(session.batches_ok, 1)
+        finally:
+            control.release_tap.set()
+            clicker.stop(wait=True, timeout=1.0)
+            engine.shutdown(timeout=2.0)
+
+    def test_stop_wait_keyword_waits_for_inflight_exit(self):
+        control = _BlockingControl()
+        clicker, engine, _control, _manager, _handler = self._make_harness(control)
+        results = []
+        try:
+            clicker.update_coordinates([(111, 222)])
+            clicker.start()
+            self.assertTrue(control.tap_entered.wait(2.0))
+            thread = threading.Thread(
+                target=lambda: results.append(
+                    clicker.stop(wait=True, timeout=2.0)), daemon=True)
+            thread.start()
+            deadline = time.perf_counter() + 1.0
+            while not (clicker._last_session and clicker._last_session.revoked) \
+                    and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(thread.is_alive(), "wait=True 不得先于在途 send 返回")
+            self.assertFalse(results)
+            control.release_tap.set()
+            thread.join(2.0)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [True])
+        finally:
+            control.release_tap.set()
+            clicker.stop(wait=True, timeout=1.0)
+            engine.shutdown(timeout=2.0)
+
+    def test_watchdog_detects_blocked_send_while_worker_stays_blocked(self):
+        old_interval = ce.CLICKER_WATCHDOG_INTERVAL
+        old_inflight = ce.CLICKER_IN_FLIGHT_TIMEOUT_SECONDS
+        old_progress = ce.CLICKER_PROGRESS_TIMEOUT_SECONDS
+        ce.CLICKER_WATCHDOG_INTERVAL = 0.01
+        ce.CLICKER_IN_FLIGHT_TIMEOUT_SECONDS = 0.04
+        ce.CLICKER_PROGRESS_TIMEOUT_SECONDS = 1.0
+        control = _BlockingControl()
+        clicker, engine, _control, manager, handler = self._make_harness(control)
+        try:
+            clicker.update_coordinates([(111, 222)])
+            clicker.start()
+            self.assertTrue(control.tap_entered.wait(2.0))
+            session = clicker._session
+            deadline = time.perf_counter() + 2.0
+            while not session.watchdog_fault and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(session.watchdog_fault, "独立 watchdog 未发现阻塞 send")
+            self.assertEqual(session.watchdog_reason, "in_flight_timeout")
+            self.assertTrue(session.revoked)
+            self.assertTrue(session.in_flight)
+            self.assertTrue(session.worker_active)
+            self.assertTrue(engine._thread.is_alive())
+            self.assertFalse(session.done_event.is_set())
+            self.assertIsNone(engine.current_session())
+            self.assertFalse(clicker.wait_stopped(0.05),
+                             "仅撤销 owner 不等于不可中断的 send 已经结束")
+            snap = clicker.telemetry_snapshot()
+            self.assertFalse(snap["active"])
+            self.assertFalse(snap["owner"])
+            self.assertTrue(snap["session_revoked"])
+            self.assertTrue(snap["watchdog_fault"])
+            self.assertEqual(snap["watchdog_reason"], "in_flight_timeout")
+            self.assertTrue(snap["in_flight"])
+            self.assertGreater(snap["in_flight_ms"], 0)
+            self.assertTrue(snap["engine_alive"], "worker 阻塞时 is_alive 仍为真")
+            self.assertTrue(any("连点监督发现" in m for m in handler.messages))
+            self.assertEqual(manager.create_calls, 0, "watchdog 不应在 worker 持锁时重建控制")
+
+            control.release_tap.set()
+            self.assertTrue(session.done_event.wait(2.0))
+            self.assertTrue(clicker.wait_stopped(1.0))
+            self.assertFalse(session.in_flight)
+            self.assertEqual(manager.create_calls, 0)
+        finally:
+            control.release_tap.set()
+            ce.CLICKER_WATCHDOG_INTERVAL = old_interval
+            ce.CLICKER_IN_FLIGHT_TIMEOUT_SECONDS = old_inflight
+            ce.CLICKER_PROGRESS_TIMEOUT_SECONDS = old_progress
+            clicker.stop(wait=True, timeout=1.0)
+            engine.shutdown(timeout=2.0)
+
+    def test_watchdog_detects_no_progress(self):
+        old_progress = ce.CLICKER_PROGRESS_TIMEOUT_SECONDS
+        old_wd = ce.CLICKER_WATCHDOG_INTERVAL
+        ce.CLICKER_PROGRESS_TIMEOUT_SECONDS = 0.02
+        ce.CLICKER_WATCHDOG_INTERVAL = 10.0  # 本用例直接驱动 check，避免时序抖动
+        clicker, engine, _control, manager, handler = self._make_harness()
+        try:
+            clicker.update_coordinates([(111, 222)])
+            clicker.start()
+            session = clicker._session
+            deadline = time.perf_counter() + 2.0
+            while session.batches_ok == 0 and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertGreater(session.batches_ok, 0)
+            detected = False
+            for _ in range(10):
+                session.last_progress_mono = time.monotonic() - 1.0
+                if engine._watchdog_check_once():
+                    detected = True
+                    break
+                time.sleep(0.002)
+            self.assertTrue(detected)
+            self.assertEqual(session.watchdog_reason, "no_progress_timeout")
+            self.assertTrue(session.revoked)
+            self.assertTrue(clicker.wait_stopped(1.0))
+            self.assertTrue(any("连点监督发现" in m for m in handler.messages))
+            self.assertEqual(manager.create_calls, 0)
+        finally:
+            ce.CLICKER_PROGRESS_TIMEOUT_SECONDS = old_progress
+            ce.CLICKER_WATCHDOG_INTERVAL = old_wd
+            clicker.stop(wait=True, timeout=1.0)
+            engine.shutdown(timeout=2.0)
+
+    def test_concurrent_start_stop_never_revives_an_old_owner(self):
+        old_target = ce._BATCH_TARGET_SECONDS
+        old_hold = ce._TAP_HOLD_MS
+        old_resolver = ce._resolve_tap_interval_seconds
+        ce._BATCH_TARGET_SECONDS = 0.02
+        ce._TAP_HOLD_MS = 5
+        ce._resolve_tap_interval_seconds = lambda: 0.01
+        clicker, engine, control, _manager, _handler = self._make_harness()
+        created = []
+        original_register = engine.register
+
+        def tracking_register(*args, **kwargs):
+            session = original_register(*args, **kwargs)
+            created.append(session)
+            return session
+
+        engine.register = tracking_register
+        errors = []
+        barrier = threading.Barrier(3)
+
+        def starter():
+            try:
+                barrier.wait(2.0)
+                for i in range(70):
+                    clicker.update_coordinates([(100 + i % 5, 200)])
+                    clicker.start()
+                    time.sleep(0.001)
+            except BaseException as e:
+                errors.append(f"start: {type(e).__name__}: {e}")
+
+        def stopper():
+            try:
+                barrier.wait(2.0)
+                for _ in range(70):
+                    clicker.stop()
+                    time.sleep(0.0013)
+            except BaseException as e:
+                errors.append(f"stop: {type(e).__name__}: {e}")
+
+        try:
+            t1 = threading.Thread(target=starter, daemon=True)
+            t2 = threading.Thread(target=stopper, daemon=True)
+            t1.start()
+            t2.start()
+            barrier.wait(2.0)
+            t1.join(5.0)
+            t2.join(5.0)
+            self.assertFalse(t1.is_alive() or t2.is_alive(), "并发 start/stop 死锁")
+            self.assertFalse(errors, errors)
+            clicker.stop()
+            self.assertTrue(clicker.wait_stopped(2.0))
+            self.assertIsNone(engine.current_session())
+            self.assertGreater(len(created), 10, "并发用例未实际创建多代会话")
+            deadline = time.perf_counter() + 2.0
+            while (not all(s.done_event.is_set() for s in created)
+                   and time.perf_counter() < deadline):
+                time.sleep(0.01)
+            self.assertTrue(all(s.revoked for s in created), "存在未撤销的旧会话")
+            self.assertTrue(all(s.done_event.is_set() for s in created),
+                            "所有旧会话的 worker 都应已确认退出")
+            settled = control.invocations
+            time.sleep(0.15)
+            self.assertEqual(control.invocations, settled,
+                             "并发停止后旧 owner 复活并继续派发")
+        finally:
+            control.release_tap.set()
+            try:
+                clicker.stop(wait=True, timeout=2.0)
+            finally:
+                try:
+                    engine.shutdown(timeout=2.0)
+                finally:
+                    ce._BATCH_TARGET_SECONDS = old_target
+                    ce._TAP_HOLD_MS = old_hold
+                    ce._resolve_tap_interval_seconds = old_resolver
 
 
 if __name__ == "__main__":

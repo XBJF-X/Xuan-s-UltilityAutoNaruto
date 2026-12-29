@@ -60,15 +60,17 @@ def build_tap_batch(points: Sequence[Sequence[int]], pressure: int = 100,
     第 i 个周期与第 i+1 个周期之间插入 ``w interval_ms``，保持原有连点节奏；
     最后一个周期后**不**追加等待，避免停止时多等一个间隔。
 
-    注意 ``hold_ms + interval_ms`` 构成一个周期的设备端耗时，返回值 ``delay_ms``
-    给出该总值，供调用方扣除设备端已消耗的时间（见 ``Clicker`` 的主循环）。
+    设备端显式等待为 ``cycles * hold_ms + (cycles - 1) * interval_ms``：
+    每个周期都有 ``w hold_ms``，只有相邻周期之间才有 ``w interval_ms``，
+    最后一周期之后不追加间隔。返回值就是该整批显式等待总毫秒数，供调用方
+    按真实设备工作量计算批次预算，而不是只返回一个周期或末周期之间的值。
 
     :param points: 坐标列表 ``[[x, y], ...]``（需已做过坐标转换与触点数量裁剪）
     :param pressure: 按压力度
     :param hold_ms: 每周期按下保持时长（毫秒）
     :param cycles: 周期数（会被夹到 ``[1, MAX_CYCLES_PER_PUBLISH]``）
     :param interval_ms: 周期之间的额外间隔（毫秒）
-    :return: ``(命令流, 设备端总耗时毫秒)``
+    :return: ``(命令流, 整批显式等待总毫秒数)``
     """
     if not points:
         raise ValueError("坐标列表为空，无法构造连点命令")
@@ -86,4 +88,5 @@ def build_tap_batch(points: Sequence[Sequence[int]], pressure: int = 100,
         chunks.append(cycle)
         if i != cycles - 1 and interval_ms > 0:
             chunks.append(f"w {interval_ms}")
-    return "\n".join(chunks) + "\n", hold_ms + interval_ms
+    total_wait_ms = cycles * hold_ms + (cycles - 1) * interval_ms
+    return "\n".join(chunks) + "\n", total_wait_ms
