@@ -1,5 +1,7 @@
 import ctypes
+import functools
 import os
+import threading
 from ctypes import wintypes, c_char_p, c_ubyte
 
 import cv2
@@ -8,6 +10,48 @@ import numpy as np
 from backend.core.legacy.Config import Config
 from backend.core.legacy.Screen import Screen
 from backend.core.legacy.Screen.emulator_state import EmulatorRuntimeState
+
+
+# ---------------------------------------------------------------------------
+# 进程级 MuMu IPC 协调（2026-12-29 反馈：Config_10 实例5 截到 Config_7 实例3 的画面）
+# ---------------------------------------------------------------------------
+# external_renderer_ipc.dll 的 RPC 连接是进程级共享资源：
+#   * 多个配置的调度器线程同时调用 nemu_connect / nemu_capture_display /
+#     nemu_disconnect 时，DLL 的句柄/连接状态会互相影响（现场：一次
+#     nemu_disconnect 让另一实例的 nemu_get_display_id 返回 -1 并报
+#     "cannot find rpc connection"）。
+#   * 因此所有原生调用（含 load/connect/screencap/disconnect/reload 序列）
+#     必须用进程级 RLock 串行化；同时显式 release 后递增连接 epoch，让其它
+#     MuMu 实例在下一帧前主动重连，不能继续用可能已失效的 handle。
+#
+# 约束：持锁期间不做 numpy 转换/cv2 缩放/翻转；这些放到锁外。
+_NEMU_IPC_LOCK = threading.RLock()
+_NEMU_EPOCH_LOCK = threading.Lock()
+_NEMU_IPC_EPOCH = 0
+
+
+def _nemu_ipc_locked(fn):
+    """把一次 MuMu 外部渲染器原生调用（或原生调用序列）放入进程级 RLock。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _NEMU_IPC_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _current_nemu_ipc_epoch() -> int:
+    """当前进程级 MuMu IPC 连接世代（整数只读快照）。"""
+    with _NEMU_EPOCH_LOCK:
+        return _NEMU_IPC_EPOCH
+
+
+def _advance_nemu_ipc_epoch() -> tuple[int, int]:
+    """递增连接世代；调用方必须已经持有 ``_NEMU_IPC_LOCK``。"""
+    global _NEMU_IPC_EPOCH
+    with _NEMU_EPOCH_LOCK:
+        before = _NEMU_IPC_EPOCH
+        _NEMU_IPC_EPOCH = before + 1
+        return before, _NEMU_IPC_EPOCH
 
 
 class MuMu(Screen):
@@ -26,6 +70,9 @@ class MuMu(Screen):
         self.current_mumu_path = None
         self.current_inst_index = None
         self.inited = False
+        # 该对象当前 handle 建立/校验时的进程级 IPC 世代。与
+        # _current_nemu_ipc_epoch() 不一致 → 下一帧前必须重连。
+        self._ipc_epoch = None
         self.package_name = "com.tencent.KiHan"  # 默认包名
         self._ready = False
 
@@ -59,8 +106,9 @@ class MuMu(Screen):
         self.FreeLibrary.argtypes = [wintypes.HMODULE]
         self.FreeLibrary.restype = wintypes.BOOL
 
+    @_nemu_ipc_locked
     def init(self):
-        """初始化 MuMu 模拟器连接"""
+        """初始化 MuMu 模拟器连接（load→connect→init_screencap 全程在 IPC 锁内）。"""
         try:
             # 路径键统一收成字符串；空值/异常类型交给 _load_mumu_library 明确报错，
             # 不能把 {} 传进 os.path.join（V17→V18.7 迁移丢失路径时的崩溃点）。
@@ -72,20 +120,48 @@ class MuMu(Screen):
             # 尝试加载 DLL；未完成初始化时 ready 必须为 False，让 ScreenManager
             # 按既有回退流程处理，而不是假装就绪后在 screencap 里反复失败。
             self.inited = bool(
-                self._load_mumu_library() and self._connect_mumu() and self._init_screencap())
+                self._load_mumu_library() and self._connect_mumu(entry="init")
+                and self._init_screencap())
             self._ready = self.inited
+            if self.inited:
+                self._ipc_epoch = _current_nemu_ipc_epoch()
 
         except Exception as e:
             self._ready = False
             raise e
 
+    def _ipc_diag_fields(self, entry: str = "") -> str:
+        """MuMu IPC 诊断字段（不打印凭据）。取不到的项标 ``?``/缺省值。"""
+        config = getattr(self, "config", None)
+        config_id = str(getattr(config, "config_id", "") or "")
+        if not config_id:
+            config_id = str(getattr(getattr(config, "config_path", None), "stem", "") or "")
+        serial = str(getattr(self, "_effective_serial", "") or "")
+        return (f"config_id={config_id or '?'} | 实例={getattr(self, 'current_inst_index', '?')} | "
+                f"serial={serial or '?'} | handle={getattr(self, 'mumu_handle', 0)} | "
+                f"epoch={_current_nemu_ipc_epoch()} | 入口={entry or '?'}")
+
+    @_nemu_ipc_locked
     def _reload(self):
-        """重新加载库和连接"""
-        self.inited = self._load_mumu_library() and self._connect_mumu() and self._init_screencap()
+        """重新加载库并连接。
+
+        这是本实例看到旧 handle 失效后的局部修复，**不抬升进程 epoch**：否则
+        每个实例的 _reload 都会再让其它实例过期，形成无限重连阶梯。显式
+        release 才抬升 epoch（见 release()）。
+        """
+        self.inited = (self._load_mumu_library() and self._connect_mumu(entry="reload")
+                       and self._init_screencap())
+        self._ready = bool(self.inited)
+        if self.inited:
+            self._ipc_epoch = _current_nemu_ipc_epoch()
         self.logger.debug(f"重新加载库和连接模拟器: {self.inited}")
+        if self.inited:
+            self.logger.info("MuMu IPC 重连完成 | %s",
+                             self._ipc_diag_fields("reload"))
         return self.inited
 
 
+    @_nemu_ipc_locked
     def _load_mumu_library(self):
         """加载 MuMu 模拟器的 DLL 库"""
         # DLL 候选相对路径由 core/emulator_env.py 单点提供（阶段 3 去重：
@@ -209,8 +285,9 @@ class MuMu(Screen):
 
         return True
 
-    def _connect_mumu(self):
-        """连接到 MuMu 模拟器实例"""
+    @_nemu_ipc_locked
+    def _connect_mumu(self, entry: str = ""):
+        """连接到 MuMu 模拟器实例（调用方 init/_reload 已在进程级 IPC 锁内）。"""
         if not self.connect_func:
             self.logger.warning("connect_func 函数指针为空")
             return False
@@ -219,11 +296,16 @@ class MuMu(Screen):
         self.mumu_handle = self.connect_func(self.current_mumu_path, self.current_inst_index)
 
         if not self.mumu_handle:
-            self.logger.error(f"连接到MuMu模拟器失败: 安装路径={self.current_mumu_path}, 实例化序号={self.current_inst_index}")
+            self.logger.error(
+                f"连接到MuMu模拟器失败: 安装路径={self.current_mumu_path}, "
+                f"实例化序号={self.current_inst_index} | {self._ipc_diag_fields(entry)}")
             return False
-        self.logger.info(f"连接到MuMu模拟器成功: 安装路径={self.current_mumu_path}, 实例化序号={self.current_inst_index}")
+        self.logger.info(
+            f"连接到MuMu模拟器成功: 安装路径={self.current_mumu_path}, "
+            f"实例化序号={self.current_inst_index} | {self._ipc_diag_fields(entry)}")
         return True
 
+    @_nemu_ipc_locked
     def _init_screencap(self):
         """初始化屏幕捕获功能"""
         if not self.capture_display_func:
@@ -231,7 +313,7 @@ class MuMu(Screen):
             return False
 
         display_id = self._get_display_id()
-        self.logger.debug(f"获取 Display id: {display_id}")
+        self.logger.debug(f"获取 Display id: {display_id} | {self._ipc_diag_fields('init_screencap')}")
 
         # 先获取屏幕尺寸
         width = ctypes.c_int()
@@ -253,6 +335,7 @@ class MuMu(Screen):
         self.logger.debug(f"Display 初始化: width={self.display_width}, height={self.display_height}, buffer_size={buffer_size}")
         return True
 
+    @_nemu_ipc_locked
     def _get_display_id(self):
         if not self.get_display_id_func:
             self.logger.warning("get_display_id_func_ 函数指针为空，MuMu模拟器版本过低，请升级")
@@ -260,13 +343,16 @@ class MuMu(Screen):
         display_id = self.get_display_id_func(self.mumu_handle, c_char_p(self.package_name.encode('utf-8')), 0)
         # self.logger.debug(f"获取Display id : {display_id}")
         if display_id < 0:
-            self.logger.warning(f"获取Display id失败：{display_id}")
+            self.logger.warning(
+                f"获取Display id失败：{display_id} | {self._ipc_diag_fields('get_display_id')}")
             return 0
         return display_id
 
+    @_nemu_ipc_locked
     def _disconnect_mumu(self):
         """断开与模拟器的连接"""
-        self.logger.debug(f"断开MuMu模拟器连接: Handle={self.mumu_handle}")
+        self.logger.debug(
+            f"断开MuMu模拟器连接: Handle={self.mumu_handle} | {self._ipc_diag_fields('release')}")
 
         if self.mumu_handle:
             self.disconnect_func(self.mumu_handle)
@@ -356,16 +442,53 @@ class MuMu(Screen):
         time.sleep(3)
         return self.start_emulator()
 
+    @_nemu_ipc_locked
     def release(self):
-        """释放资源并断开连接"""
-        self.inited = False
-        self._disconnect_mumu()
+        """释放资源并断开连接。
 
-    def screencap(self):
-        """获取屏幕截图"""
+        显式 release 会执行 nemu_disconnect；现场证明它会打断同进程其它
+        配置正在使用的共享 RPC。因此这里递增进程级 epoch，其它 MuMu 实例
+        下一帧前会感知并有序重连。_reload 不改 epoch，避免互相触发无限重连。
+        """
+        self.inited = False
+        self._ready = False
+        had_handle = bool(getattr(self, "mumu_handle", 0))
+        self._disconnect_mumu()
+        if had_handle:
+            before, after = _advance_nemu_ipc_epoch()
+            self._ipc_epoch = after
+            self.logger.info(
+                "MuMu IPC 连接世代递增（同进程其它实例下一帧前重连）: epoch %s→%s | %s",
+                before, after, self._ipc_diag_fields("release"))
+
+    @_nemu_ipc_locked
+    def _capture_raw_locked(self):
+        """[持有进程级 IPC 锁] epoch 校验 → 原生截图 → 复制独立像素缓冲。
+
+        同一实例可能同时被识别线程与缩略图/预览线程调用；在锁内 copy 一份
+        像素，释放锁后再做 cvtColor/resize/flip，避免下一帧覆盖共享缓冲。
+        """
         if not self.capture_display_func:
             self.logger.warning("capture_display_func 函数指针为空")
             return None
+        if not getattr(self, "mumu_handle", 0):
+            self.logger.warning("MuMu 连接已释放，无法截图（需重新 init/连接） | %s",
+                                self._ipc_diag_fields("screencap"))
+            return None
+
+        current_epoch = _current_nemu_ipc_epoch()
+        seen_epoch = getattr(self, "_ipc_epoch", None)
+        if seen_epoch is None:
+            # 兼容 bare_new/旧对象：第一次只登记当前世代，不触发重连。
+            self._ipc_epoch = current_epoch
+        elif seen_epoch != current_epoch:
+            # 同进程另一 MuMu 实例 release 过：共享 RPC 可能已失效或错绑。
+            # 在下一帧前按本实例的配置重连；_reload 不改 epoch，不会来回震荡。
+            self.logger.info(
+                "MuMu IPC 连接世代变化（epoch %s→%s），下一帧前重连 | %s",
+                seen_epoch, current_epoch, self._ipc_diag_fields("screencap"))
+            if not self._reload():
+                return None
 
         display_id = self._get_display_id()
 
@@ -381,13 +504,15 @@ class MuMu(Screen):
         if ret:
             # 尝试重新加载
             if not self._reload():
-                self.logger.warning(f"获取屏幕截图失败，Reload失败. ret={ret}, handle={self.mumu_handle}, "
-                                    f"display_id={display_id}, buffer_size={len(self.display_buffer)}, "
-                                    f"width={self.display_width}, height={self.display_height}")
+                self.logger.warning(
+                    f"获取屏幕截图失败，Reload失败. ret={ret}, handle={self.mumu_handle}, "
+                    f"display_id={display_id}, buffer_size={len(self.display_buffer)}, "
+                    f"width={self.display_width}, height={self.display_height} | "
+                    f"{self._ipc_diag_fields('screencap/reload')}")
                 return None
 
-            # 重新尝试
-            # 如果返回0说明正常截图
+            # 重新尝试；重连后重新取 display id（不能沿用重连前的旧值）
+            display_id = self._get_display_id()
             ret = self.capture_display_func(
                 self.mumu_handle,
                 display_id,
@@ -398,13 +523,33 @@ class MuMu(Screen):
             )
 
             if ret:
-                self.logger.warning(f"Reload之后截图失败. ret={ret}, handle={self.mumu_handle}, "
-                                    f"display_id={display_id}, buffer_size={len(self.display_buffer)}, "
-                                    f"width={self.display_width}, height={self.display_height}")
+                self.logger.warning(
+                    f"Reload之后截图失败. ret={ret}, handle={self.mumu_handle}, "
+                    f"display_id={display_id}, buffer_size={len(self.display_buffer)}, "
+                    f"width={self.display_width}, height={self.display_height} | "
+                    f"{self._ipc_diag_fields('screencap/reload')}")
                 return None
 
-        # 转换为 OpenCV 图像
-        raw = np.frombuffer(self.display_buffer, dtype=np.uint8).reshape(self.display_height, self.display_width, 4)
+        height = int(self.display_height)
+        width = int(self.display_width)
+        try:
+            # 锁内复制，防止释放锁后其它线程的下一帧覆盖 self.display_buffer。
+            raw = np.frombuffer(self.display_buffer, dtype=np.uint8).reshape(height, width, 4).copy()
+        except (TypeError, ValueError):
+            self.logger.warning(
+                "MuMu 截图缓冲不可用: width=%s height=%s buffer=%s | %s",
+                width, height, type(self.display_buffer).__name__,
+                self._ipc_diag_fields("screencap"))
+            return None
+        return raw
+
+    def screencap(self):
+        """获取屏幕截图（原生调用在锁内；颜色转换/缩放/翻转在锁外）。"""
+        raw = self._capture_raw_locked()
+        if raw is None:
+            return None
+
+        # 纯 Python/OpenCV 计算不持全局 IPC 锁，避免阻塞其它 MuMu 实例。
         bgr = cv2.cvtColor(raw, cv2.COLOR_RGBA2BGR)
         if bgr.shape[:2] < (900, 1600):
             bgr = cv2.resize(bgr, (1600, 900), interpolation=cv2.INTER_CUBIC)
