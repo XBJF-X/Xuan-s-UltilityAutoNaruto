@@ -9,7 +9,7 @@
 
 现在 ``Clicker`` 只是**门面**：真正的执行体是按设备串口全局唯一的
 :class:`~backend.core.legacy.Control.clicker_engine.ClickEngine`（一条长驻
-线程、集中批量提交）。本类保持 ``update_coordinates`` / ``start`` / ``stop`` /
+线程、单周期主机节拍）。本类保持 ``update_coordinates`` / ``start`` / ``stop`` /
 ``running`` 的调用兼容；``wait_stopped`` 现在等待本会话 worker 真正退出
 （含在途 send），不再只等 stop 自己置的事件。每次真实 start 创建新会话，
 旧会话一经接管／停止永久撤销，不能重新激活。

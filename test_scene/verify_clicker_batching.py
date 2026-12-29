@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""验证「U2 弃用路由」与「连点器全局单例 + 集中批量提交」。
+"""验证「U2 弃用路由」与「连点器全局单例 + 单周期主机节拍」。
 
 覆盖三个改动点：
 
@@ -7,16 +7,16 @@
    - 0 → MiniTouch；1（存量 U2）→ MiniTouch（路由，不重建 U2 实例）；
    - 非法值 / 空值 / None → MiniTouch；
    - 合法值原样返回，枚举实例同样可用。
-2. ``touch_batch``：集中批量提交的命令流构造
+2. ``touch_batch``：单周期命令流构造
    - 单周期命令流结构（d…/c/w/u…/c）；
-   - N 个周期合并为**一条**命令流，且只出现一次投递（由假控制统计）；
-   - hold/interval 的组合与 ``delay_ms`` 返回值；周期数夹到上限。
+   - 每次只构造一个周期、只有一个 ``w hold``，不再有周期间 ``w interval``；
+   - hold 返回值与空坐标校验。
 3. ``ClickEngine``：全局单例 + 长驻线程 + 会话语义
    - 同一设备多次 ``start/stop`` 只创建**一条**工作线程、**一个**引擎实例；
    - 停止后线程仍存活（长驻复用），会话立即停止投递；
-   - 运行中 ``update_coordinates`` 立即生效（新坐标进入下一批）；
+   - 运行中 ``update_coordinates`` 立即生效（新坐标进入下一周期）；
    - 后注册的会话接管当前连点（同一时刻只有一份坐标在投递）；
-   - ``MINITOUCH_MAX_LIFETIME`` 到期触发一次重建。
+   - 单周期主机节拍为 ``max(interval, hold) + 20ms``，每次只发送一个周期。
 
 全部使用假设备/假控制，不触碰真实 adb 与模拟器。
 
@@ -254,79 +254,40 @@ class TestResolveControlMode(unittest.TestCase):
 
 
 class TestTouchBatch(unittest.TestCase):
-    """集中批量提交的命令流构造。"""
+    """单周期命令流构造。"""
 
     def test_single_cycle_structure(self):
         cmd, delay = touch_batch.build_tap_batch(
-            [[10, 20], [30, 40]], pressure=100, hold_ms=80, cycles=1)
+            [[10, 20], [30, 40]], pressure=100, hold_ms=80)
         self.assertEqual(
             cmd,
             "d 0 10 20 100\nd 1 30 40 100\nc\nw 80\nu 0\nu 1\nc\n")
         self.assertEqual(delay, 80)
 
-    def test_multi_cycle_is_one_command_stream(self):
-        cycles = 5
-        cmd, delay = touch_batch.build_tap_batch(
-            [[1, 2]], pressure=100, hold_ms=80, cycles=cycles, interval_ms=150)
-        # 5 个周期 → 5 组 down/up，说明"多点同时"语义按周期重复
-        self.assertEqual(cmd.count("d 0 1 2 100"), cycles)
-        self.assertEqual(cmd.count("u 0"), cycles)
-        # 周期之间插入间隔，但最后一个周期后不追加等待
-        self.assertEqual(cmd.count("w 150"), cycles - 1)
-        self.assertEqual(cmd.count("w 80"), cycles)
-        self.assertEqual(delay, 5 * 80 + 4 * 150,
-                         "返回值必须是整批显式等待，而不是一个周期的 hold+interval")
-
-    def test_cycles_clamped(self):
-        cmd, _ = touch_batch.build_tap_batch(
-            [[1, 2]], cycles=10_000, hold_ms=10)
-        self.assertEqual(
-            cmd.count("d 0 1 2 100"), touch_batch.MAX_CYCLES_PER_PUBLISH)
-
-    def test_returned_delay_equals_sum_of_real_device_waits(self):
-        cmd, total = touch_batch.build_tap_batch(
-            [[1, 2]], hold_ms=80, cycles=3, interval_ms=50)
+    def test_command_is_always_single_cycle_with_only_hold_wait(self):
+        """每次发送只能包含 1 个周期和本周期 w hold，不再有周期间等待。"""
+        cmd, wait_ms = touch_batch.build_tap_batch(
+            [[1, 2]], pressure=100, hold_ms=80)
+        self.assertEqual(cmd.count("d 0 1 2 100"), 1)
+        self.assertEqual(cmd.count("u 0"), 1)
         waits = [int(line.split()[1]) for line in cmd.splitlines()
                  if line.startswith("w ")]
-        self.assertEqual(waits, [80, 50, 80, 50, 80])
-        self.assertEqual(total, sum(waits))
-        self.assertEqual(total, 3 * 80 + 2 * 50)
-
-    def test_batch_plan_uses_real_explicit_wait_budget(self):
-        """目标 500ms 按 N*hold+(N-1)*interval 选最大 N，不能快速间隔超发。"""
-        expected = {
-            0: (6, 480),
-            20: (5, 480),
-            50: (4, 470),
-            100: (3, 440),
-            150: (2, 310),
-            230: (2, 390),
-            500: (1, 80),
-        }
-        for interval_ms, (want_cycles, want_wait) in expected.items():
-            cycles = ce._select_batch_cycles(interval_ms)
-            wait_ms = ce._batch_explicit_wait_ms(cycles, interval_ms)
-            self.assertEqual(cycles, want_cycles, interval_ms)
-            self.assertEqual(wait_ms, want_wait, interval_ms)
-            self.assertLessEqual(wait_ms, 500, interval_ms)
-            if cycles < touch_batch.MAX_CYCLES_PER_PUBLISH:
-                self.assertGreater(
-                    ce._batch_explicit_wait_ms(cycles + 1, interval_ms), 500,
-                    f"interval={interval_ms} 时还能再多一个周期，选择不是最大")
+        self.assertEqual(waits, [80])
+        self.assertEqual(wait_ms, 80)
 
     def test_empty_points_rejected(self):
         with self.assertRaises(ValueError):
-            touch_batch.build_tap_batch([], cycles=1)
+            touch_batch.build_tap_batch([])
 
     def test_hold_zero_omits_wait(self):
         cmd, delay = touch_batch.build_tap_batch(
-            [[1, 2]], hold_ms=0, cycles=1)
+            [[1, 2]], hold_ms=0)
         self.assertNotIn("w 0", cmd)
         self.assertEqual(delay, 0)
 
 
 class TestClickEngine(unittest.TestCase):
-    """连点引擎：线程/实例复用、会话语义、批量提交。"""
+    """连点引擎：线程/实例复用、会话语义、单周期主机节拍。"""
 
     def setUp(self):
         self.control = _FakeControl()
@@ -394,8 +355,8 @@ class TestClickEngine(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.control.batch_count, settled, "stop 后仍在投递点击")
 
-    def test_batch_submission_is_concentrated(self):
-        """集中批量提交：每批包含多个周期，往返次数远小于周期数。"""
+    def test_each_publish_contains_exactly_one_cycle(self):
+        """单周期发送：每次 tap_command_batch 只含一个 down/up 周期与 w hold。"""
         engine = self._make_engine()
         session = engine.register()
         session.begin([(100, 200)])
@@ -404,13 +365,17 @@ class TestClickEngine(unittest.TestCase):
             time.sleep(0.01)
         session.stop()
         engine.unregister(session)
+        self.assertTrue(session.done_event.wait(1.0))
 
         cycles = self.control.cycles_in_batches()
         batches = self.control.batch_count
         self.assertGreater(batches, 0)
-        self.assertGreaterEqual(
-            cycles, batches * 2,
-            f"批量提交未生效：{cycles} 个周期只用了 {batches} 次往返")
+        self.assertEqual(cycles, batches, "每条命令流必须恰好一个周期")
+        for batch in self.control.batches:
+            waits = [int(line.split()[1]) for line in batch.splitlines()
+                     if line.startswith("w ")]
+            self.assertEqual(waits, [80],
+                             "单周期命令流只能有本周期 w hold=80，不能再带周期间等待")
 
     def test_update_coordinates_takes_effect_live(self):
         """运行中更新坐标立即生效（旧实现需先 stop 再 start）。"""
@@ -475,8 +440,23 @@ class TestClickEngine(unittest.TestCase):
         self.assertGreaterEqual(self.control.released, 1, "旧实例未被释放")
         self.assertGreaterEqual(self.control.lifted, 1, "重建前未抬起触点")
 
-    def test_fast_interval_caps_actual_device_work(self):
-        """50ms 默认 hold=80 时选 4 周期/470ms，而不是旧的 10 周期/1250ms。"""
+    def test_single_cycle_host_pacing_plan(self):
+        """主机节拍 = max(interval, hold=80ms) + 固定20ms余量。"""
+        expected = {
+            0.02: 0.10,
+            0.05: 0.10,
+            0.10: 0.12,
+            0.15: 0.17,
+            0.23: 0.25,
+            0.50: 0.52,
+            2.00: 2.02,
+        }
+        for interval, want in expected.items():
+            self.assertAlmostEqual(ce._host_pacing_seconds(interval), want,
+                                   places=9, msg=f"interval={interval}")
+
+    def test_fast_interval_sends_single_cycle_not_multi_cycle_batch(self):
+        """50ms 设置时每次也只发 1 个周期：设备端只有 w80，主机按100ms节拍。"""
         old_resolver = ce._resolve_tap_interval_seconds
         ce._resolve_tap_interval_seconds = lambda: 0.05
         try:
@@ -491,10 +471,12 @@ class TestClickEngine(unittest.TestCase):
             first = self.control.batches[0]
             waits = [int(line.split()[1]) for line in first.splitlines()
                      if line.startswith("w ")]
-            self.assertEqual(sum(1 for line in first.splitlines()
-                                 if line.startswith("d 0 ")), 4)
-            self.assertEqual(sum(waits), 4 * 80 + 3 * 50)
-            self.assertEqual(sum(waits), 470)
+            self.assertEqual(
+                sum(1 for line in first.splitlines() if line.startswith("d 0 ")), 1,
+                "快速间隔不能重新变成多周期批次")
+            self.assertEqual(waits, [80],
+                             "命令流不能含 w50 等周期间设备等待")
+            self.assertAlmostEqual(ce._host_pacing_seconds(0.05), 0.10, places=9)
         finally:
             ce._resolve_tap_interval_seconds = old_resolver
 
@@ -946,11 +928,11 @@ class TestClickerOwnershipAndWatchdog(unittest.TestCase):
             engine.shutdown(timeout=2.0)
 
     def test_concurrent_start_stop_never_revives_an_old_owner(self):
-        old_target = ce._BATCH_TARGET_SECONDS
         old_hold = ce._TAP_HOLD_MS
+        old_margin = ce._TAP_HOST_MARGIN_SECONDS
         old_resolver = ce._resolve_tap_interval_seconds
-        ce._BATCH_TARGET_SECONDS = 0.02
         ce._TAP_HOLD_MS = 5
+        ce._TAP_HOST_MARGIN_SECONDS = 0.0
         ce._resolve_tap_interval_seconds = lambda: 0.01
         clicker, engine, control, _manager, _handler = self._make_harness()
         created = []
@@ -1017,8 +999,8 @@ class TestClickerOwnershipAndWatchdog(unittest.TestCase):
                 try:
                     engine.shutdown(timeout=2.0)
                 finally:
-                    ce._BATCH_TARGET_SECONDS = old_target
                     ce._TAP_HOLD_MS = old_hold
+                    ce._TAP_HOST_MARGIN_SECONDS = old_margin
                     ce._resolve_tap_interval_seconds = old_resolver
 
 

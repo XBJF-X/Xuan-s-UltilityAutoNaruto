@@ -1142,7 +1142,7 @@ class MiniTouch(Control):
     def core(self):
         """当前 minidevice 核心（未就绪时 None）。
 
-        供连点器的「集中批量提交」直接投递整段命令流使用：批量提交需要绕过
+        供连点器的单周期主机节拍直接投递单周期命令流使用：需要绕过
         ``multi_tap``（它一次只发一个周期），但仍必须复用**同一个**核心实例与
         **同一把** ``_core_lock``，否则会与在途的 ``multi_tap`` / ``release``
         争用同一个 socket。
@@ -1155,13 +1155,13 @@ class MiniTouch(Control):
         return int(getattr(self, "_max_contacts", 1) or 1)
 
     def tap_command_batch(self, raw_points, command: str):
-        """把一段已构造好的 minitouch 命令流批量投递给设备（集中批量提交）。
+        """把一段已构造好的 minitouch 单周期命令流投递给设备。
 
         与 ``multi_tap`` 共用 ``_core_lock`` 与同一个核心，因此不会与在途的
         ``multi_tap`` / ``release`` 争用 socket。
 
         :param raw_points: 本次批量涉及的**原始**坐标列表，仅用于连接异常时打日志
-        :param command: ``touch_batch.build_tap_batch`` 产出的完整命令流
+        :param command: ``touch_batch.build_tap_batch`` 产出的单周期命令流
         :return: True=已投递；False=未就绪/连接已断开（调用方按需重建）
         """
         if not self.ready:
@@ -1186,7 +1186,7 @@ class MiniTouch(Control):
                 raise
 
     def convert_point(self, x, y):
-        """对外暴露的坐标转换（含旋转补偿），供连点器批量提交使用。"""
+        """对外暴露的坐标转换（含旋转补偿），供连点器单周期命令提交使用。"""
         return self.__convert(x, y)
 
     @property

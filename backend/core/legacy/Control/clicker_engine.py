@@ -1,18 +1,7 @@
-"""连点器执行引擎（全局单例 + 长驻线程 + 集中批量提交）。
+"""连点器执行引擎（全局单例 + 长驻线程 + 单周期主机节拍）。
 
-旧实现的三处浪费
-----------------
-1. **每个任务一个 Clicker、每次 start 新建线程**：``Operationer`` 各持一个
-   ``Clicker``，``start()`` 起线程、``stop()`` join 线程。一个任务里
-   ``start/stop`` 会调用几十次（见 ``Task/WuChaBieYuXuanSai.py`` 等），
-   线程对象反复创建销毁，且每次都要重新进入循环、重新校验控制实例。
-2. **设备端服务被反复杀掉重启**：``MiniTouch`` 的启停都会 ``pidof minitouch``
-   + kill，一次 start/stop 就是一轮设备端进程与 socket 的建销。
-3. **每个触点周期单独发包**：``multi_tap`` 一轮一个 ``publish``，而
-   ``sendall + recv`` 每次都要一次 Python 侧往返，连点速度被往返次数限住。
-
-本模块的做法
-------------
+设计要点
+--------
 * **全局单例**：按设备串口（``serial``）维护**唯一** ``ClickEngine``，
   同一台设备上的所有任务共享同一个连点执行体与同一条设备端 minitouch 连接
   （``get_click_engine`` / ``shutdown_device_clickers``）。
@@ -21,9 +10,10 @@
 * **会话语义**：每次 ``start()`` 注册一个 :class:`ClickerSession`，同一时刻只有
   一个"当前连点会话"在投递点击（后注册者接管，先前会话自动失效），因此
   "多个任务同时连点导致坐标互相打架"不会发生。
-* **集中批量提交**：与设备端无关的构造逻辑放在
-  :mod:`backend.core.legacy.Control.touch_batch`，一次 ``publish`` 投递多个
-  点击周期，把 N 次往返压成 1 次；Python 侧按设备端实际耗时补偿，节奏更稳。
+* **单周期主机节拍**：每次 ``tap_command_batch`` 只投递一个"按下→保持→抬起"
+  周期，设备端只有该周期自身的 ``w hold`` 等待、没有周期间的 ``w interval``；
+  主机按 ``max(连点间隔, hold) + 20ms`` 等待下一次发送，避免多周期命令在
+  设备端排队积压。
 """
 import itertools
 import json
@@ -63,9 +53,9 @@ _MAX_TAP_INTERVAL_SECONDS = 2.0
 # 单周期按下保持时长（毫秒）：与旧实现 multi_tap(duration=0.08) 等价
 _TAP_HOLD_MS = 80
 
-# 每批批量提交的目标设备端工作时长（秒）：越大则往返次数越少、停止延迟越大。
-# 0.5s 是折中：往返次数比"一轮一发"少 1~2 个数量级，同时停止最多多等 0.5s。
-_BATCH_TARGET_SECONDS = 0.5
+# 单周期主机节拍余量（秒）：用户两个号实测 V2 有效（周期=max(interval,hold)+20ms）。
+# 只作为主机发送的调度/写入余量，不再在设备端堆多个周期。
+_TAP_HOST_MARGIN_SECONDS = 0.02
 
 # 全局设置项（[助手设置] 连点间隔），单位毫秒；留空/非法时用默认值
 _SETTING_SECTION = "助手设置"
@@ -83,31 +73,10 @@ def normalize_serial(serial) -> str:
     return str(serial or "").strip().replace("：", ":")
 
 
-def _select_batch_cycles(interval_ms: int) -> int:
-    """选择满足“设备端显式等待不超过批次预算”的最大周期数。
-
-    当前协议下设备端一批 N 个周期的显式等待为
-    ``N * hold + (N - 1) * interval``（最后一个周期后不加 interval）。
-    旧实现按 ``round(target / interval)`` 反推周期数，快速间隔会把设备端
-    工作量放大到数秒，而主机仍按 ``N * interval`` 发下一批，必然超发。
-    """
-    interval_ms = max(0, int(interval_ms))
-    hold_ms = max(0, int(_TAP_HOLD_MS))
-    budget_ms = max(1, int(round(_BATCH_TARGET_SECONDS * 1000.0)))
-    period_ms = hold_ms + interval_ms
-    if period_ms <= 0:
-        return touch_batch.MAX_CYCLES_PER_PUBLISH
-    # N*hold + (N-1)*interval <= budget
-    # <=> N*(hold+interval) <= budget+interval
-    cycles = (budget_ms + interval_ms) // period_ms
-    return max(1, min(int(cycles), touch_batch.MAX_CYCLES_PER_PUBLISH))
-
-
-def _batch_explicit_wait_ms(cycles: int, interval_ms: int) -> int:
-    """设备端一批 ``cycles`` 个周期的显式等待总毫秒数。"""
-    cycles = max(1, int(cycles))
-    return (cycles * max(0, int(_TAP_HOLD_MS))
-            + (cycles - 1) * max(0, int(interval_ms)))
+def _host_pacing_seconds(interval_seconds: float) -> float:
+    """单周期发送后到下一次发送的主机目标间隔（含固定余量）。"""
+    interval = max(float(interval_seconds), 0.0)
+    return max(interval, _TAP_HOLD_MS / 1000.0) + _TAP_HOST_MARGIN_SECONDS
 
 
 def _resolve_tap_interval_seconds() -> float:
@@ -604,36 +573,29 @@ class ClickEngine:
             self.logger.debug("本次连点会话结束")
 
     def _click_loop(self, session: ClickerSession, control):
-        """批量投递点击周期的主循环。
+        """单周期主机节拍的主循环。
 
-        一个批次 = ``cycles`` 个点击周期拼成的单条命令流（一次 ``send``），
-        批次内由设备端顺序执行；``cycles`` 由显式 ``w`` 总等待反推不超预算，
-        主机按批次起点保持间隔（至少目标预算／一个完整周期）。
+        每次只投递一个周期（设备端只有该周期的 ``w hold`` 等待）；下一次发送
+        由主机等待 ``max(连点间隔, hold) + 20ms``，不再把多个周期塞进一条命令。
         """
         interval = _resolve_tap_interval_seconds()
-        interval_ms = max(0, int(round(interval * 1000)))
-        # 周期数按设备端实际显式等待反推：N*hold + (N-1)*interval <= 目标预算。
-        # 不再用 round(target / interval)（快速间隔会把一批放大成数秒工作量）。
-        cycles = _select_batch_cycles(interval_ms)
-        batch_wait_ms = _batch_explicit_wait_ms(cycles, interval_ms)
-        # 主机批次间隔至少为 BATCH_TARGET，也不短于一个完整周期（慢间隔时
-        # 避免单周期批次绕开用户设置）。不能用 cycles*interval：50ms 时该值
-        # 只有 200ms，而设备显式等待已达 470ms。
-        batch_span_seconds = max(
-            _BATCH_TARGET_SECONDS, (_TAP_HOLD_MS / 1000.0) + interval)
+        batch_span_seconds = _host_pacing_seconds(interval)
         expected_control = control
         last_refresh = time.perf_counter()
-        last_tap_start = time.perf_counter()
         self.logger.debug(
-            f"连点参数：周期 {interval * 1000:.0f}ms（保持 {_TAP_HOLD_MS}ms），"
-            f"每批 {cycles} 个周期，设备显式等待约 {batch_wait_ms}ms，"
-            f"主机批次间隔约 {batch_span_seconds * 1000:.0f}ms")
+            f"连点参数：目标周期 {interval * 1000:.0f}ms（保持 {_TAP_HOLD_MS}ms），"
+            f"每批 1 个周期，设备显式等待约 {_TAP_HOLD_MS}ms，"
+            f"主机发送节拍约 {batch_span_seconds * 1000:.0f}ms"
+            f"（含余量 {_TAP_HOST_MARGIN_SECONDS * 1000:.0f}ms）")
 
         next_health_at = time.perf_counter() + HEALTH_CHECK_INTERVAL
         next_telemetry_at = time.perf_counter() + CLICKER_TELEMETRY_INTERVAL
         while self.owns_session(session):
+            # 每次尝试都重新计时：成功按本次起点补足主机节拍；失败后下一轮
+            # 也按新的起点完整等待，不沿用上一轮的时间锚。
+            last_tap_start = time.perf_counter()
             control, last_refresh, tapped = self._tap_once(
-                session, expected_control, last_refresh, cycles, interval_ms)
+                session, expected_control, last_refresh)
             expected_control = control
             if not self.owns_session(session):
                 break
@@ -677,11 +639,9 @@ class ClickEngine:
             remaining = batch_span_seconds - (time.perf_counter() - last_tap_start)
             if remaining > 0:
                 self._sleep_interruptible(remaining, session)
-            last_tap_start = time.perf_counter()
 
-    def _tap_once(self, session: ClickerSession, control, last_refresh: float,
-                  cycles: int, interval_ms: int):
-        """投递一个批次。返回 ``(control, last_refresh, 是否已投递)``。"""
+    def _tap_once(self, session: ClickerSession, control, last_refresh: float):
+        """投递一个单周期点击命令。返回 ``(control, last_refresh, 是否已投递)``。"""
         if not self.owns_session(session):
             return control, last_refresh, False
         active = self._resolve_control()
@@ -699,10 +659,10 @@ class ClickEngine:
 
         if not (hasattr(control, "tap_command_batch") and hasattr(control, "convert_point")):
             # 防御：控制实例可能被替换为非 MiniTouch（如历史遗留 U2），
-            # 其不具备批量提交/坐标转换能力，直接调用会抛 AttributeError 刷屏
+            # 其不具备单周期命令提交/坐标转换能力，直接调用会抛 AttributeError 刷屏
             self._note_failure(
                 session,
-                f"当前控制实例({type(control).__name__})不支持多点连点批量提交，结束连点",
+                f"当前控制实例({type(control).__name__})不支持单周期连点命令提交，结束连点",
                 level=logging.ERROR)
             session.running = False
             return control, last_refresh, False
@@ -716,8 +676,7 @@ class ClickEngine:
             return control, last_refresh, False
 
         command, _device_wait_ms = touch_batch.build_tap_batch(
-            points, pressure=100, hold_ms=_TAP_HOLD_MS,
-            cycles=cycles, interval_ms=interval_ms)
+            points, pressure=100, hold_ms=_TAP_HOLD_MS)
         # 真正进入 send 前在引擎锁内再次校验 owner 并登记 in-flight：
         # stop 要么在此之前撤销（本次不发送），要么之后到达（计入在途，等待其退出）。
         if not self._begin_dispatch(session):
