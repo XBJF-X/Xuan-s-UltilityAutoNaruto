@@ -14,7 +14,7 @@
   运行中则直接退出无副作用。启动链与调度器仍由本进程执行。
 * 软件运行中：本模块 1 秒 ``check_due`` 定时器执行；任务计划唤醒不重复触发。
 * 迟到补跑：保持原行为 —— once 迟到也跑一次；daily 跨多天只补一次并顺延到未来时刻。
-* 到点动作在后台线程串行执行（一次一键启动可能 60s），不会阻塞其它预约；
+* 到点动作在后台线程串行执行，轮到每条时才提交，期间可取消尚未启动的预约；
 * 重复模式：
   - ``once``：只预约启动一次（到点触发后删除条目与任务计划）；
   - ``daily``：每天该时刻启动；触发后把条目顺延到次日同时刻，任务计划保持每日触发；
@@ -145,6 +145,7 @@ class StartSchedule:
                  check_interval: float = CHECK_INTERVAL,
                  store=None, task_scheduler=None):
         self._lock = threading.RLock()
+        self._checking_due = False
         self._entries: dict[str, dict] = {}
         self._fire = fire
         self._now = now_fn or datetime.now
@@ -403,33 +404,53 @@ class StartSchedule:
 
     # ---------------------------------------------------------------- 到点检查
     def check_due(self) -> list[dict]:
-        """取出所有已到点的预约（并保留/移除），逐个交给 fire。返回已触发的条目。"""
+        """逐条提交后再启动。写盘失败的配置保留原预约，下轮重试。"""
+        # 单独限制检查重入，保持启动链串行，但允许用户同时增删预约。
         now = self.now()
-        due: list[dict] = []
-        changed_configs: set[str] = set()
         with self._lock:
-            for entry in list(self._entries.values()):
-                if entry["at"] > now:
+            if self._checking_due:
+                return []
+            candidates = [entry for entry in self.list() if entry["at"] <= now]
+            if not candidates:
+                return []
+            self._checking_due = True
+        try:
+            return self._dispatch_due(candidates, now)
+        finally:
+            with self._lock:
+                self._checking_due = False
+
+    def _dispatch_due(self, candidates: list[dict], now: datetime) -> list[dict]:
+        due: list[dict] = []
+        failed_configs: set[str] = set()
+        # list() 返回按时刻排序的副本。启动链可能耗时数十秒，不能提前
+        # 消耗后续预约，也不能在等待启动链期间持有增删预约用的锁。
+        for entry in candidates:
+            cid, eid = entry["config_id"], entry["id"]
+            with self._lock:
+                if self._stop_event.is_set():
+                    break
+                if cid in failed_configs or self._entries.get(eid) != entry:
+                    # 前一条执行期间已取消，或已由另一轮检查移除/顺延。
                     continue
-                due.append(dict(entry))       # 保留本次触发时刻（daily 随后会被顺延）
-                changed_configs.add(entry["config_id"])
                 if entry.get("mode") == MODE_DAILY:
                     # 每天定时：触发后顺延到下一个未来日期（电脑睡眠跨过多天也只补一次）
                     next_at = entry["at"] + timedelta(days=1)
                     while next_at <= now:
                         next_at += timedelta(days=1)
-                    entry["at"] = next_at
+                    self._entries[eid] = dict(entry, at=next_at)
                 else:
-                    self._entries.pop(entry["id"], None)
-            # 先落盘再执行启动链：once 触发后不因进程崩溃重复补跑；daily 已写回次日
-            for cid in sorted(changed_configs):
+                    del self._entries[eid]
                 try:
                     self._persist_config(cid)
                 except Exception as e:
+                    # 磁盘仍保留本次预约，不能执行或注销，否则重启会重复补跑。
+                    self._entries[eid] = entry
+                    failed_configs.add(cid)
                     self.logger.error(
-                        "预约启动触发后写回配置失败（%s，仍继续执行启动链）: %s",
-                        cid, e, exc_info=True)
-        for entry in sorted(due, key=lambda e: e["at"]):
+                        "预约启动写回配置失败（%s），保留预约并稍后重试: %s", cid, e)
+                    continue
+            due.append(entry)
             self.logger.info("预约启动到点：%s（%s，任务计划=%s）",
                              entry["config_id"],
                              entry["at"].strftime("%H:%M"),
