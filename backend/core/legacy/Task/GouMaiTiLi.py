@@ -12,87 +12,68 @@ class GouMaiTiLi(BaseTask):
     task_max_duration = timedelta(minutes=3)
 
     def run(self):
-        self.max_buy_times=0
-        self.target_buy_times=0
+        self._expected_remaining = None
+        self.target_buy_times = 0
         return super().run()
-
 
     @TransitionOn()
     def _(self):
-        if not self.max_buy_times:
-            self.operationer.click_and_wait("体力信息")
-            tlgmcs = self.operationer.ocr_recognize("已购体力次数")
-            if tlgmcs:
-                pattern = re.compile(r'(\d+)\s*/\s*(\d+)')
-                bought_times = None
-                max_times = None
-
-                # 遍历所有识别文本，查找第一个匹配的数字对
-                for item in tlgmcs:
-                    match = pattern.search(item.text)
-                    if match:
-                        bought_times = int(match.group(1))
-                        max_times = int(match.group(2))
-                        break
-
-                if bought_times is None or max_times is None:
-                    self.logger.error("未能从识别结果中提取到已购体力次数")
-                    raise StepFailedError("识别已购体力次数失败，退出执行")
-
-                self.logger.info(f"已购体力次数：{bought_times}/{max_times}")
-                self.max_buy_times=max_times
-                self.logger.info(f"每日最多可购买体力次数为 {self.max_buy_times} 次")
-                buy_times=self.config.get_task_exe_param("购买体力", "购买体力次数")
-                self.target_buy_times=max(0,self.max_buy_times-buy_times)
-            else:
-                raise StepFailedError("识别特权说明内容失败，将退出执行")
-            
-        if self.max_buy_times:
+        if self._expected_remaining is not None:
+            # 购买后可能返回主场景，不重置本轮的确认进度。
             return "购买体力"
-        return False
-    
+
+        limit = self.config.get_task_exe_param(self.task_name, "购买体力次数", 0)
+        if isinstance(limit, str) and limit.strip().isdecimal():
+            limit = int(limit.strip())
+        if type(limit) is not int or not 0 <= limit <= 100:
+            raise StepFailedError("购买体力次数配置无效")
+        if limit == 0:
+            self.logger.info("购买体力次数设为 0，跳过购买")
+            self._finish()
+
+        if not self.operationer.click_and_wait("体力信息"):
+            raise StepFailedError("未能打开体力信息，停止购买")
+        info = self.operationer.ocr_recognize("已购体力次数")
+        text = "，".join(item.text for item in info or [])
+        # 只接受一个完整的已购/上限，不能按 OCR 置信度挑选第一个数字对。
+        match = re.fullmatch(r"[^\d/／+＋−－-]*(\d+)\s*[/／]\s*(\d+)[^\d/／+＋−－-]*", text)
+        if not match:
+            raise StepFailedError("无法确认已购体力次数，停止购买")
+        bought, maximum = map(int, match.groups())
+        if not 0 <= bought <= maximum or maximum == 0:
+            raise StepFailedError("已购体力次数或每日上限无效，停止购买")
+        self.logger.info("已购体力次数：%s/%s", bought, maximum)
+        self.target_buy_times = max(0, maximum - limit)
+        self._expected_remaining = maximum - bought
+        if self._expected_remaining <= self.target_buy_times:
+            self._finish()
+        return "购买体力"
 
     @TransitionOn("购买体力")
     def _(self):
-        sygmcs=self.operationer.ocr_recognize("剩余购买次数")
-        remain = sygmcs.get_first_number() if sygmcs else None
-        if remain is not None:
-            if remain > self.target_buy_times:
-                self.operationer.click_and_wait("购买", wait_time=1.5)
-                self.logger.info(f"将再次购买 {remain - self.target_buy_times} 次")
-                return False
-            self.logger.info("体力购买次数已足够")
-        else:
-            # OCR 未读出数字不再直接抛异常中断任务：记 WARNING 后按"已足够"收尾
-            self.logger.warning(
-                "未识别到[剩余购买次数]数字（识别文本=%s），按已足够处理",
-                sygmcs.texts() if sygmcs else [])
+        if self._expected_remaining is None:
+            raise StepFailedError("未确认今日已购体力次数，停止购买")
+        result = self.operationer.ocr_recognize("剩余购买次数")
+        text = "，".join(result.texts()).strip() if result else ""
+        match = re.fullmatch(r"(\d+)\s*次?", text)
+        if not match or int(match[1]) != self._expected_remaining:
+            raise StepFailedError("剩余购买次数不明确或与预期不符，停止购买")
+
+        if self._expected_remaining > self.target_buy_times:
+            if not self.operationer.click_and_wait("购买", wait_time=1.5):
+                raise StepFailedError("购买体力点击失败")
+            # 要求下一帧确认这一次的扣减。即使是最后一次也不能跳过确认。
+            self._expected_remaining -= 1
+            return False
+
         self.operationer.click_and_wait("X")
-        # 参数缺省视为开启：保持"购买流程结束后激活消耗体力"的既有语义
+        self._finish()
+
+    def _finish(self):
+        # 参数缺省视为开启：保持购买流程结束后激活消耗体力的既有语义。
         if self.config.get_task_exe_param(
                 self.task_name, PARAM_CONSUME_STAMINA, True):
             self._activate_another_task("消耗体力")
         else:
             self.logger.info("已按参数设置跳过[消耗体力]任务")
         raise TaskCompleted("任务执行完成")
-    
-    # @TransitionOn("二级密码")
-    # def _(self):
-    #     self.logger.debug("出现二级密码窗口")
-    #     passward = self.config.get_config("二级密码")
-    #     if len(passward) != 6:
-    #         raise StepFailedError("请检查二级密码！")
-    #     # 输入操作
-    #     self.operationer.click_and_input(
-    #         self.operationer.get_element("输入框"),
-    #         passward
-    #     )
-    #     # 点击二级密码-确定
-    #     if not self.operationer.click_and_wait(self.operationer.get_element("确定")):
-    #         raise StepFailedError("二级密码验证失败")
-    #     self.target_buy_times+=1
-    #     time.sleep(2)
-    #     return False
-
-    # def reset_task_exe_prog(self) -> bool:
-    #     return True
