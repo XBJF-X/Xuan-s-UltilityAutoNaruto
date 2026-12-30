@@ -73,6 +73,7 @@ class DetailPage(QWidget):
         self._all_tasks: list[TaskRow] = []
         self._current_group: str | None = None
         self._switches: dict[str, LineSwitch] = {}
+        self._pending_switches: dict[str, bool] = {}
         self._alerts: list[dict] = []
 
         root = QVBoxLayout(self)
@@ -249,6 +250,8 @@ class DetailPage(QWidget):
 
     # ---------------------------------------------------------------- 数据
     def set_card(self, data: CardData) -> None:
+        if self.card is None or self.card.id != data.id:
+            self._pending_switches.clear()
         self.card = data
         self.set_config_invalid(
             bool(getattr(data, "is_invalid", False)),
@@ -486,7 +489,7 @@ class DetailPage(QWidget):
                     child.setForeground(0, QColor(COLORS["text_tertiary"]))
                 item.addChild(child)
                 switch = LineSwitch()
-                switch.setChecked(row.enabled)
+                switch.setChecked(self._pending_switches.get(row.name, row.enabled))
                 switch.setToolTip("启用/禁用该任务")
                 switch.toggled.connect(
                     lambda on, name=row.name: self._on_tree_toggle(name, on))
@@ -522,22 +525,31 @@ class DetailPage(QWidget):
             item.setExpanded(not item.isExpanded())
 
     def _on_tree_toggle(self, name: str, enabled: bool) -> None:
-        had_failure = False
+        # 拨杆先反映点击意图，队列与错误标签等后端回执确认再改。
+        if self.card is not None:
+            self._pending_switches[name] = enabled
+            self.toggle_task.emit(self.card.id, name, enabled)
+
+    def apply_task_toggle(self, name: str, enabled: bool | None, *,
+                          clear_failure: bool = False, pending: bool = False) -> None:
+        """成功后同步任务行。失败时传 None，恢复到最后一次确认的值。"""
+        if not pending:
+            self._pending_switches.pop(name, None)
         for row in self._all_tasks:
             if row.name == name:
-                had_failure = row.failed
-                row.enabled = enabled
-                row.status = "waiting" if enabled else "disabled"
-                if enabled:
+                if enabled is not None:
+                    row.enabled = enabled
+                if clear_failure:
                     row.failed = False
                     row.failure_label = ""
                     row.failure_reason = ""
-                break
-        if had_failure:
-            self._rebuild_tree()
-        self.filter_group(self._current_group)
-        if self.card is not None:
-            self.toggle_task.emit(self.card.id, name, enabled)
+                if enabled and not row.failed and row.status in ("disabled", "failed"):
+                    row.status = "waiting"
+                elif enabled is False and not row.failed and row.status != "running":
+                    row.status = "disabled"
+                self._rebuild_tree()
+                self.filter_group(self._current_group)
+                return
 
     # ---------------------------------------------------------------- 失败条幅/标签
     def set_alerts(self, alerts: list[dict] | None) -> None:

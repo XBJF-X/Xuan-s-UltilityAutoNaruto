@@ -352,6 +352,8 @@ class MainWindow(QMainWindow):
         #: M-23 / M-26 / H-06：异步动作票据（请求中状态，回执按 tag/序号去重）
         self._request_seq = 0
         self._execute_pending: dict[int, dict] = {}
+        self._toggle_pending: dict[tuple[str, str], dict] = {}
+        self._toggle_refresh: dict[str, str] = {}
         self._failure_dismiss_pending: dict[int, dict] = {}
         self._reset_pending: dict[int, dict] = {}
         #: 截图超限提醒队列（事件型，一次一条地弹）
@@ -1274,6 +1276,9 @@ class MainWindow(QMainWindow):
 
     def _on_http_failed(self, path: str, err: str) -> None:
         route = path.split("?")[0]
+        if route.endswith("/activation") and route.startswith("/api/scheduler/tasks/"):
+            self._untagged_task_toggle(path, error=err)
+            return
         if route == "/api/update/check":
             self._auto_update_pending = False
         if self._on_setting_failed(route, err):
@@ -1372,6 +1377,9 @@ class MainWindow(QMainWindow):
     def _on_json_tagged(self, path: str, tag, data) -> None:
         """M-23/M-26/H-06：MainWindow 动作票据回执（其余请求走旧路由）。"""
         kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        if kind == "task.toggle":
+            self._finish_task_toggle(tag, data=data)
+            return
         if kind == "task.execute":
             self._finish_execute_task(tag=tag, data=data)
             return
@@ -1384,6 +1392,9 @@ class MainWindow(QMainWindow):
 
     def _on_http_failed_tagged(self, path: str, tag, err: str) -> None:
         kind = tag[0] if isinstance(tag, tuple) and tag else ""
+        if kind == "task.toggle":
+            self._finish_task_toggle(tag, error=err)
+            return
         if kind == "task.execute":
             self._finish_execute_task(tag=tag, error=str(err))
             return
@@ -1395,12 +1406,19 @@ class MainWindow(QMainWindow):
             return
 
     def _on_json(self, path: str, data) -> None:
+        # 失败后的回读可能迟于下一次成功写入。按配置丢弃旧回读，避免拨杆跳回。
+        path, refresh, token = path.partition("?toggle_refresh=")
+        if refresh and self._toggle_refresh.get(path.rsplit("/", 1)[-1]) != token:
+            return
         if path.startswith("/api/configs/default-tasks"):
             # 必须放在 /api/configs/ 分支之前（它是 dict，且不是某个配置的详情）
             if isinstance(data, dict):
                 self._task_schema = data
             return
         route_early = path.split("?")[0]
+        if route_early.endswith("/activation") and route_early.startswith("/api/scheduler/tasks/"):
+            self._untagged_task_toggle(path, data=data)
+            return
         if route_early.endswith("/reset-corrupt") and "/api/configs/" in route_early:
             parts = route_early.split("/")
             cid = unquote(parts[4]) if len(parts) > 4 else ""
@@ -1658,6 +1676,8 @@ class MainWindow(QMainWindow):
                       | set(self._preset_queue_confirmed)
                       | set(self._preset_queue_latest)
                       | set(self._preset_queue_inflight)
+                      | {cid for cid, _ in self._toggle_pending}
+                      | set(self._toggle_refresh)
                       | set(self._last_config_status)
                       | {c.id for c in self._all_cards}) - set(valid_ids)
         if valid_ids is not None and removed is None:
@@ -1674,11 +1694,16 @@ class MainWindow(QMainWindow):
                         self._store.config_tasks, self._store.config_detail,
                         self._alerts, self._preset_queues,
                         self._preset_queue_confirmed, self._preset_queue_latest,
-                        self._last_config_status):
+                        self._last_config_status, self._toggle_refresh):
             for cid in pending_remove:
                 mapping.pop(cid, None)
         for cid in pending_remove:
             self._preset_queue_inflight.discard(cid)
+        for key in list(self._toggle_pending):
+            if key[0] in pending_remove:
+                self._toggle_pending.pop(key)
+                if getattr(self.account_detail.card, "id", None) == key[0]:
+                    self.account_detail.apply_task_toggle(key[1], None)
         for pending in (self._execute_pending, self._failure_dismiss_pending,
                         self._reset_pending):
             for seq in [s for s, rec in pending.items()
@@ -2934,19 +2959,85 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_task(self, config_id: str, task_name: str, enabled: bool) -> None:
         if self._http is None:
+            if self.demo:
+                self.account_detail.apply_task_toggle(task_name, enabled, clear_failure=enabled)
+            else:
+                self.account_detail.apply_task_toggle(task_name, None)
+                self._notify_config(config_id, f"{task_name} 启用状态保存失败：未连接后端",
+                                    "error", 6000)
             return
+        # 同一任务只允许一个在途写入，连续拨动时只保留最后的意图。
+        key = (config_id, task_name)
+        if key in self._toggle_pending:
+            self._toggle_pending[key]["latest"] = enabled
+            return
+        self._request_seq += 1
+        tag = ("task.toggle", config_id, task_name, self._request_seq)
         flag = "true" if enabled else "false"
-        self._http.put(
-            f"/api/scheduler/tasks/{config_id}/{task_name}/activation?state={flag}")
-        if enabled:
-            # 重新启用任务会清除该任务的错误条幅（后端同步写回配置）；
-            # 先本地移除，避免离线/停止状态下旧条幅继续显示。
-            current = self._alerts.get(config_id, [])
-            remaining = [a for a in current
-                         if not (str(a.get("scope") or "") == "task"
-                                 and str(a.get("task_name") or "") == task_name)]
-            self._apply_alerts(config_id, remaining)
-        self._status(f"{config_id}：{'启用' if enabled else '禁用'} {task_name}")
+        path = f"/api/scheduler/tasks/{config_id}/{task_name}/activation?state={flag}"
+        self._toggle_pending[key] = {
+            "tag": tag, "path": path, "sent": enabled, "latest": enabled}
+        self._status(f"{config_id}：正在保存 {task_name} 的启用状态…")
+        if self._http_can_tag():
+            self._http.put(path, tag=tag)
+        else:
+            self._http.put(path)
+
+    def _untagged_task_toggle(self, path: str, data=None, error: str = "") -> None:
+        # HttpClient 先发普通信号再发带票据信号，真实客户端只处理后者。
+        if self._http_can_tag():
+            return
+        for rec in self._toggle_pending.values():
+            if rec["path"] == path:
+                self._finish_task_toggle(rec["tag"], data, error)
+                return
+
+    def _finish_task_toggle(self, tag: tuple, data=None, error: str = "") -> None:
+        _, cid, task, seq = tag
+        key = (cid, task)
+        rec = self._toggle_pending.get(key)
+        if rec is None or rec["tag"] != tag:
+            return  # 重复回执或配置已删除/重置
+        self._toggle_pending.pop(key)
+        self._toggle_refresh.pop(cid, None)
+        result = data if isinstance(data, dict) else {}
+        current = getattr(self.account_detail.card, "id", None) == cid
+        if error or result.get("ok") is not True:
+            if current:
+                self.account_detail.apply_task_toggle(task, None)
+            reason = (error or result.get("detail") or result.get("message")
+                      or result.get("reason") or "后端未确认保存")
+            self._notify_config(cid, f"{task} 启用状态保存失败：{reason}", "error", 6000)
+            if self._http is not None:
+                self._toggle_refresh[cid] = str(seq)
+                self._http.get(f"/api/configs/{cid}?toggle_refresh={seq}")
+                self._http.get(f"/api/scheduler/tasks/{cid}?toggle_refresh={seq}")
+                self._http.get(f"/api/scheduler/task-failures/{cid}?toggle_refresh={seq}")
+            return
+
+        enabled = rec["sent"]
+        saved = self._config_tasks.get(cid, {}).get(task)
+        if saved is not None:
+            saved["是否启用"] = enabled
+        snap = self._snapshots.get(cid) or {}
+        for item in snap.get("tasks") or []:
+            if item.get("name") == task:
+                item["activated"] = enabled
+        # 有调度器时可能要等运行线程退出才能清错，以后端快照为准。
+        clear = enabled and result.get("synced") is False
+        if clear:
+            remaining = [a for a in self._alerts.get(cid, [])
+                         if not (a.get("scope") == "task" and a.get("task_name") == task)]
+            snap["alerts"] = remaining
+            self._apply_alerts(cid, remaining)
+        pending = rec["latest"] != enabled
+        if current:
+            self.account_detail.apply_task_toggle(task, enabled, clear_failure=clear,
+                                                  pending=pending)
+        if pending:
+            self._on_toggle_task(cid, task, rec["latest"])
+            return
+        self._status(f"{cid}：已{'启用' if enabled else '禁用'} {task}")
 
     # ---- 弹窗：更新 / 任务参数 / 启动引导 / 截图超限 ----
     def _open_update_dialog(self, initial_check: dict | None = None) -> None:
