@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from backend.core.legacy.Exceptions import TaskCompleted
+from backend.core.legacy.Exceptions import StepFailedError, TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 
 
@@ -15,8 +15,9 @@ class ZuZhiQiFu(BaseTask):
             if not self.operationer.click_and_wait("超影免费", wait_time=2):
                 self.logger.info("超影祈福不存在，点击焚香祈福")
                 # 点击组织祈福-焚香祈福
-                self.operationer.click_and_wait("焚香祈福")
-                self.logger.info("[焚香祈福]成功")
+                if not self.operationer.click_and_wait("焚香祈福"):
+                    raise StepFailedError("超影免费和焚香祈福均未能点击，无法确认祈福进度")
+                self.logger.info("点击焚香祈福")
             else:
                 self.logger.info("点击超影祈福")
             self.config.set_task_exe_prog(self.task_name, "祈福", True)
