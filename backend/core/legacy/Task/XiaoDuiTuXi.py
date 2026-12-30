@@ -1,7 +1,7 @@
 import time
 from datetime import timedelta
 
-from backend.core.legacy.Exceptions import TaskCompleted
+from backend.core.legacy.Exceptions import StepFailedError, TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 
 
@@ -31,9 +31,10 @@ class XiaoDuiTuXi(BaseTask):
                 "今日收益次数已达上限",
                 auto_raise=False
         ):
-            self._select_four_rewards()
+            if not self._select_four_rewards():
+                raise StepFailedError("无法确认四倍奖励状态，已取消本次出战")
             self.logger.info("出战")
-            self.operationer.click_and_wait("出战",wait_time=3)
+            self.operationer.click_and_wait("出战", wait_time=3)
             return False
         self.logger.info("小队突袭次数已用尽")
         raise TaskCompleted("小队突袭次数已用尽")
@@ -76,19 +77,16 @@ class XiaoDuiTuXi(BaseTask):
         self.operationer.click_and_wait("X")
         return False
 
-    def _select_four_rewards(self):
-        if ((self.four_reward_times == 2) or
-                (self.four_reward_times == 1 and not self.four_reward_collected_times)):
-            self.logger.info("勾选四倍奖励")
-            if not self.operationer.detect_element("四倍奖励-选中"):
-                if not self.operationer.click_and_wait("四倍奖励-未选中"):
-                    self.logger.warning("小队突袭四倍奖励选中失败")
-                    return False
-        else:
-            self.logger.info("取消勾选四倍奖励")
-            if not self.operationer.detect_element("四倍奖励-未选中"):
-                if not self.operationer.click_and_wait("四倍奖励-选中"):
-                    self.logger.warning("小队突袭四倍奖励取消选中失败")
-                    return False
-        return True
+    def _select_four_rewards(self) -> bool:
+        want_four = (self.four_reward_times in (1, 2)
+                     and self.four_reward_collected_times < self.four_reward_times)
+        wanted = "四倍奖励-选中" if want_four else "四倍奖励-未选中"
+        opposite = "四倍奖励-未选中" if want_four else "四倍奖励-选中"
+        self.logger.info("勾选四倍奖励" if want_four else "取消勾选四倍奖励")
+        if self.operationer.detect_element(wanted):
+            return True
+        # 点击成功只说明找到了原状态，必须再从画面确认目标状态才允许出战。
+        if not self.operationer.click_and_wait(opposite):
+            return False
+        return self.operationer.detect_element(wanted)
 
