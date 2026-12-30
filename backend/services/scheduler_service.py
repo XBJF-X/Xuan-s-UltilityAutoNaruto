@@ -1790,7 +1790,7 @@ class SchedulerService:
         """推送完整状态快照到前端（WS scheduler_snapshot）——实现见 TaskStateStore"""
         return self.task_state_store.push_snapshot()
 
-    def toggle_task_activation(self, task_name: str, state: bool):
+    def toggle_task_activation(self, task_name: str, state: bool) -> bool:
         """切换启用/禁用——实现见 ActivationManager.toggle"""
         return self.activation_manager.toggle(task_name, state)
 

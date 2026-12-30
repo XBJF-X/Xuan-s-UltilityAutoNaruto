@@ -569,7 +569,9 @@ def toggle_task_activation(config_id: str, task_name: str, state: bool):
             raise HTTPException(
                 status_code=400,
                 detail="任务预设模式由任务预设队列决定执行顺序与条目，不支持单独启用/禁用任务")
-        sched.toggle_task_activation(task_name, state)
+        if sched.toggle_task_activation(task_name, state) is False:
+            raise HTTPException(status_code=500,
+                                detail="保存任务启用状态失败，请检查配置写权限/磁盘")
         return {"ok": True, "synced": True}
     cfg = _config_service.get_config(config_id)
     if not cfg:

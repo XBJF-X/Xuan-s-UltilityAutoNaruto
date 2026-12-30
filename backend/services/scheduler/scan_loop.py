@@ -25,6 +25,7 @@ import logging
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -258,7 +259,8 @@ class ScanLoop:
 
         # ---- 2. 就绪队列(1) → 执行(0)：模拟迁移后的就绪集合 ----
         ready_tasks = [task for task in service.task_queue.get_tasks_by_status(1)
-                       if not self._is_failed(service, task.task_name)]
+                       if getattr(task, "is_activated", False)
+                       and not self._is_failed(service, task.task_name)]
         ready_tasks += due_tasks
         # TaskPlanner 选择：优先立即执行标记，否则按优先级取最高
         next_task = service.planner.pick_next(ready_tasks)
@@ -285,57 +287,67 @@ class ScanLoop:
         commands.append(("notify_idle", now))
         return commands
 
-    def execute(self, commands: list[tuple]) -> None:
-        """依序执行 `plan` 产出的命令（日志顺序与回调时机与原实现一致）"""
+    def _dispatch(self, command: tuple) -> bool:
+        """在开关锁内复核计划，返回是否实际启动了任务。仅用于账号模式。"""
         service = self.service
-        for command in commands:
-            kind = command[0]
-
-            if kind == "mark_ready":
-                task = command[1]
-                if service._update_task_status(task.task_name, 1):
-                    self.logger.info(
-                        f"[{task.task_name}]-[{task.base_priority}] 进入就绪队列"
-                    )
-
-            elif kind == "start":
-                task = command[1]
-                if service._update_task_status(task.task_name, 0):
-                    self.logger.info(
-                        f"[{task.task_name}]-[{task.base_priority}] 进入执行队列"
-                    )
-                    if service.on_task_state_change:
-                        service.on_task_state_change({
-                            "name": task.task_name,
-                            "status": 0,
-                            "action": "start",
-                        })
-                    # 有新任务开始执行：撤销上一轮自然结束标记
-                    mark_active = getattr(service, "_mark_active_again", None)
-                    if callable(mark_active):
-                        mark_active()
-                    # 通过执行层启动：接管超时监视器 + 开始执行线程
-                    service.executor.start_task(task)
-                    service._push_snapshot()
-
-            elif kind == "preempt":
-                running_task, next_task = command[1], command[2]
+        kind, task = command[0], command[-1]
+        expected = TaskStatus.WAITING if kind == "mark_ready" else TaskStatus.READY
+        if (status_of(task) is not expected
+                or not getattr(task, "is_activated", False)
+                or self._is_failed(service, task.task_name)):
+            return False
+        if kind == "mark_ready":
+            if service._update_task_status(task.task_name, TaskStatus.READY):
                 self.logger.info(
-                    f"[{running_task.task_name}] 被 [{next_task.task_name}] 抢占"
-                )
-                running_task._preempt_deferred_to = ""
-                # 执行层停止被抢占任务（交还超时监视器 + 停止线程）
-                service.executor.stop_task(running_task)
-
-            elif kind == "defer_preempt":
-                running_task, next_task = command[1], command[2]
-                if (getattr(running_task, "_preempt_deferred_to", "")
-                        != next_task.task_name):
-                    running_task._preempt_deferred_to = next_task.task_name
+                    f"[{task.task_name}]-[{task.base_priority}] 进入就绪队列")
+            return False
+        if kind in ("preempt", "defer_preempt"):
+            running_task = command[1]
+            if status_of(running_task) is not TaskStatus.RUNNING:
+                return False
+            # 计划生成后也可能刚进入对局。保留上游的整局保护，下一次扫描再决定。
+            if getattr(running_task, "battle_in_progress", False):
+                if getattr(running_task, "_preempt_deferred_to", "") != task.task_name:
+                    running_task._preempt_deferred_to = task.task_name
                     self.logger.info(
                         "[%s] 当前仍在整场对局中，暂缓被 [%s] 抢占："
                         "先完成当前对局，期间不切换任务",
-                        running_task.task_name, next_task.task_name)
+                        running_task.task_name, task.task_name)
+            elif kind == "preempt":
+                self.logger.info(
+                    f"[{running_task.task_name}] 被 [{task.task_name}] 抢占")
+                running_task._preempt_deferred_to = ""
+                service.executor.stop_task(running_task)
+            return False
+        if not service._update_task_status(task.task_name, TaskStatus.RUNNING):
+            return False
+        self.logger.info(f"[{task.task_name}]-[{task.base_priority}] 进入执行队列")
+        mark_active = getattr(service, "_mark_active_again", None)
+        if callable(mark_active):
+            mark_active()
+        # 直到执行器创建本轮取消令牌并启动线程，禁用才可按 RUNNING 请求停止。
+        service.executor.start_task(task)
+        return True
+
+    def execute(self, commands: list[tuple]) -> None:
+        """依序执行计划；锁外通知，避免回调阻塞开关或重复进入调度。"""
+        service = self.service
+        manager = getattr(service, "activation_manager", None)
+        dispatch_lock = getattr(manager, "dispatch_lock", nullcontext())
+        for command in commands:
+            kind = command[0]
+
+            if kind in ("mark_ready", "start", "preempt", "defer_preempt"):
+                with dispatch_lock:
+                    started = self._dispatch(command)
+                if started:
+                    if service.on_task_state_change:
+                        service.on_task_state_change({
+                            "name": command[1].task_name,
+                            "status": 0,
+                            "action": "start",
+                        })
+                    service._push_snapshot()
 
             elif kind == "notify_idle":
                 service._notify_account_idle(command[1])

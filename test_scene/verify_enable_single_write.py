@@ -94,6 +94,16 @@ class ActivationEndpointTest(unittest.TestCase):
         self.assertEqual(result, {"ok": True, "synced": True})
         self.assertEqual(calls, [("任务A", False)], "有实例时必须委托它同步队列/快照")
 
+    def test_running_instance_save_failure_is_reported(self):
+        from fastapi import HTTPException
+        scheduler = mock.Mock(run_once=False)
+        scheduler.toggle_task_activation.return_value = False
+        with mock.patch.object(self.api, "peek_scheduler", return_value=scheduler):
+            with self.assertRaises(HTTPException) as ctx:
+                self.api.toggle_task_activation("Config_x", "任务A", False)
+        self.assertEqual(ctx.exception.status_code, 500)
+        scheduler.toggle_task_activation.assert_called_once_with("任务A", False)
+
     def test_endpoint_source_uses_peek(self):
         src = (_PROJECT_ROOT / "backend" / "api" / "scheduler.py").read_text(
             encoding="utf-8")

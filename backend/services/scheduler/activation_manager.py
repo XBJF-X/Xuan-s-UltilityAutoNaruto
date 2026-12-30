@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -29,6 +30,9 @@ class ActivationManager:
 
     def __init__(self, service: Any):
         self.service = service
+        # 与账号模式的派发共用，避免“关闭开关”落在检查启用与启动线程之间。
+        # 独立于扫描/生命周期锁，不持锁等待 worker 退出。
+        self.dispatch_lock = threading.RLock()
         # 跨任务临时启用登记：{任务名: 激活前是否已启用}
         # 仅登记"原本未激活、被其他任务临时启用"的任务，执行结束后恢复其原状态
         self.temp_activated_tasks: Dict[str, bool] = {}
@@ -150,15 +154,25 @@ class ActivationManager:
 
     # ---------------- 用户手动启用/禁用 ----------------
 
-    def toggle(self, task_name: str, state: bool) -> None:
-        """切换启用/禁用（与原版 toggle_task_activation 一致）。"""
+    def toggle(self, task_name: str, state: bool) -> bool:
+        """成功写入后再改运行状态，失败时保留原任务及快照。"""
         service = self.service
         if getattr(service, "run_once", False):
             self.logger.warning(
                 "[预设模式] 不支持单独启用/禁用任务 %s（执行只由任务预设队列决定）",
                 task_name)
-            return
-        self.config.set_task_base_config(task_name, "是否启用", state)
+            return False
+        with self.dispatch_lock:
+            if self.config.set_task_base_config(task_name, "是否启用", state) is False:
+                return False
+            self._apply_toggle(task_name, state)
+        if service.on_task_state_change:
+            service.on_task_state_change({"name": task_name, "activated": state})
+        service._push_snapshot()
+        return True
+
+    def _apply_toggle(self, task_name: str, state: bool) -> None:
+        service = self.service
         temp_task = service.task_queue.get_task(task_name)
         task_state = status_of(temp_task) if temp_task is not None else None
         running = task_state is TaskStatus.RUNNING
@@ -181,6 +195,12 @@ class ActivationManager:
                     service._sync_task_state(temp_task)
         else:
             self.pending_enable_clear.discard(task_name)
+            if temp_task is not None and not running:
+                # 关闭时撤销等待中的立即执行意图；保留 FAILED 及其条幅。
+                temp_task.force_execute_now = False
+                temp_task.ignore_time_window = False
+                if task_state is TaskStatus.READY:
+                    service._update_task_status(task_name, TaskStatus.WAITING)
         # 用户手动设置优先：清除临时启用登记，避免任务结束后又被恢复为未激活
         self.temp_activated_tasks.pop(task_name, None)
         if temp_task:
@@ -190,9 +210,6 @@ class ActivationManager:
                 service.executor.stop_task(temp_task)
             self.logger.info(f"任务 {task_name} {'已启用' if state else '已禁用'}")
             service._sync_task_state(temp_task)
-        if service.on_task_state_change:
-            service.on_task_state_change({"name": task_name, "activated": state})
-        service._push_snapshot()
 
     def consume_pending_enable_clear(self, task_name: str) -> bool:
         """worker ack 时取出“运行中重新启用”的延迟条幅清理标记。"""
