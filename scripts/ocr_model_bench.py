@@ -28,6 +28,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
@@ -36,6 +37,8 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from backend.core.legacy.OnnxOcr.onnx_paddleocr import ONNXPaddleOcr  # noqa: E402
+from backend.core.legacy.Exceptions import StepFailedError  # noqa: E402
+from backend.core.legacy.fortune_progress import parse_fortune_progress  # noqa: E402
 
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp"}
 _DIGIT_PAIR_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -316,6 +319,7 @@ def _run_roi_mode(args, images, engines) -> int:
     rois = _parse_rois(args.roi)
     app_upscale = not args.no_app_upscale
     names = [e.name for e in engines]
+    by_image: dict[str, dict[str, dict[str, list]]] = {}
     rows = []
     for path in images:
         img = _read_image(path)
@@ -332,6 +336,9 @@ def _run_roi_mode(args, images, engines) -> int:
                 item = {"text": text, "score": round(score, 3), "lines": len(res)}
                 if args.digit_pair_check:
                     item["pairs"] = [list(p) for p in _DIGIT_PAIR_RE.findall(text)]
+                    # 保留分行信息，避免拼接文本制造原图不存在的数字对。
+                    fields = by_image.setdefault(str(path), {}).setdefault(e.name, {})
+                    fields[name] = [SimpleNamespace(text=x["text"]) for x in res]
                 row["variants"][e.name] = item
             rows.append(row)
 
@@ -390,24 +397,17 @@ def _run_roi_mode(args, images, engines) -> int:
                   f"{digit_loss:>18}{total:>7}")
 
     if args.digit_pair_check:
-        # 复刻 JinBiZhaoCai：合并区域正好 2 对 → 通过；否则要求两个子区域各正好 1 对
-        by_image: dict[str, dict[str, list]] = {}
-        for row in rows:
-            for n in names:
-                by_image.setdefault(row["image"], {}).setdefault(n, {})[row["roi"]] = \
-                    row["variants"][n].get("pairs") or []
         print()
         print(f"{'引擎':<38}{'任务判定通过':>12}{'总数':>6}")
         for n in names:
             ok = 0
-            for image, per_engine in by_image.items():
+            for per_engine in by_image.values():
                 got = per_engine.get(n, {})
-                combined = got.get("已招财次数", [])
-                passed = len(combined) == 2
-                if not passed:
-                    passed = (len(got.get("招财轮次", [])) == 1
-                              and len(got.get("累积投币", [])) == 1)
-                ok += 1 if passed else 0
+                try:
+                    parse_fortune_progress(lambda name: got.get(name, []))
+                except StepFailedError:
+                    continue
+                ok += 1
             total = len(by_image)
             summary[n] = {"task_pass": ok, "images": total,
                           "rate": round(ok / total, 3) if total else 0.0}

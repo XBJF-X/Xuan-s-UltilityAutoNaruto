@@ -7,7 +7,7 @@
 
 做法：读场景库里该场景的 OCR_AREA 矩形 → 按 Recognizer 的规则裁切 + 预放大
 → 用当前 ``bin/ppocrv5`` 的模型识别 → 套 **任务自己的** 解析函数
-（``extract_number_pairs`` / ``single_number_pair``），输出通过/失败。
+（``parse_fortune_progress``），输出通过/失败。
 
 用法::
 
@@ -29,10 +29,8 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from backend.core.legacy.OnnxOcr.onnx_paddleocr import ONNXPaddleOcr  # noqa: E402
-from backend.core.legacy.Task.JinBiZhaoCai import (  # noqa: E402
-    extract_number_pairs,
-    single_number_pair,
-)
+from backend.core.legacy.Exceptions import StepFailedError  # noqa: E402
+from backend.core.legacy.fortune_progress import parse_fortune_progress  # noqa: E402
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -137,20 +135,14 @@ def main(argv: list[str]) -> int:
         for name, rect in areas.items():
             texts[name] = _recognize(engine, img, rect)
 
-        # 与 JinBiZhaoCai 完全一致的两级判定
-        combined_pairs = extract_number_pairs(texts.get("已招财次数", []))
-        round_pair = coin_pair = None
-        if len(combined_pairs) == 2:
-            round_pair, coin_pair = combined_pairs
-        if round_pair is None and "招财轮次" in texts:
-            round_pair = single_number_pair(texts["招财轮次"])
-        if coin_pair is None and "累积投币" in texts:
-            coin_pair = single_number_pair(texts["累积投币"])
-        ok = round_pair is not None and coin_pair is not None
-        process_times = None
-        if ok:
+        try:
+            round_pair, coin_pair = parse_fortune_progress(lambda name: texts.get(name, []))
             process_times = coin_pair[1] * (round_pair[0] - 1) + coin_pair[0]
-        else:
+            ok = True
+        except StepFailedError as exc:
+            print(f"识别未通过：{exc}")
+            round_pair = coin_pair = process_times = None
+            ok = False
             failed += 1
 
         results.append({
