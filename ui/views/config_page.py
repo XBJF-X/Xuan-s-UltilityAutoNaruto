@@ -182,6 +182,7 @@ class ConfigSettingsPage(QWidget):
         dense_form(self)
         self._fit_serial_width()
         self._keymap_pending = False
+        self._keymap_tag = None
         self._keymap_dialog = None
         if self._http is not None:
             self._wire_http_signals(self._http)
@@ -647,8 +648,11 @@ class ConfigSettingsPage(QWidget):
             self.hint.setText("未连接后端，无法打开键位配置")
             return
         self._keymap_pending = True
+        # 通过共享客户端取图。重试或重新打开同一配置页也必须使用新票据。
+        self._keymap_tag = ("config.keymap", self.config_id, object())
         self._set_keymap_busy(True, "正在检查模拟器并获取画面…（约 3~10 秒）")
-        self._http.get(f"/api/device/{self.config_id}/screenshot", timeout=60.0)
+        self._call_http("get", f"/api/device/{self.config_id}/screenshot",
+                        timeout=60.0, tag=self._keymap_tag)
 
     def _set_keymap_busy(self, busy: bool, text: str = "") -> None:
         """键位获取期间的可见进度（进度条 + 按钮状态 + 提示文字）。"""
@@ -714,12 +718,11 @@ class ConfigSettingsPage(QWidget):
             http.json_tagged.connect(self._on_json_tagged)
             if hasattr(http, "failed_tagged"):
                 http.failed_tagged.connect(self._on_failed_tagged)
-            elif hasattr(http, "failed"):
-                http.failed.connect(
-                    lambda path, msg: self._on_failed_tagged(path, "", msg))
-        else:
-            if hasattr(http, "json_ready"):
-                http.json_ready.connect(self._on_json)
+                return
+        elif hasattr(http, "json_ready"):
+            http.json_ready.connect(self._on_json)
+        if hasattr(http, "failed"):
+            http.failed.connect(self._on_failed)
 
     def _call_http(self, method: str, path: str, *args, tag=None, **kwargs) -> None:
         if self._http is None:
@@ -731,6 +734,8 @@ class ConfigSettingsPage(QWidget):
             fn(path, *args, **kwargs)
 
     def _on_json_tagged(self, path: str, tag, data) -> None:
+        if path.split("?")[0].endswith("/screenshot") and tag != self._keymap_tag:
+            return
         if (isinstance(tag, tuple) and tag and tag[0] == "config.reload"):
             if (len(tag) > 1 and str(tag[1]) != self.config_id) or (
                     len(tag) > 2 and tag[2] != self._reload_seq):
@@ -745,6 +750,9 @@ class ConfigSettingsPage(QWidget):
         self._on_json(path, data)
 
     def _on_failed_tagged(self, path: str, tag, message: str) -> None:
+        if self._keymap_pending and tag == self._keymap_tag:
+            self._on_failed(path, message)
+            return
         if (isinstance(tag, tuple) and tag and tag[0] == "config.reload"):
             if (len(tag) > 1 and str(tag[1]) != self.config_id) or (
                     len(tag) > 2 and tag[2] != self._reload_seq):
@@ -762,10 +770,11 @@ class ConfigSettingsPage(QWidget):
         self.reload_failed.emit(str(message))
 
     def _on_failed(self, path: str, message: str) -> None:
-        """兼容镜像信号/直接调用：配置重载失败必须留在页面并阻止旧基线保存。"""
+        """HTTP 失败不走 JSON 成功回执，复用空截图的收尾和错误提示。"""
         route = path.split("?")[0]
-        if (route == f"/api/configs/{self.config_id}"
-                or self._reloading_tag is not None):
+        if route == f"/api/device/{self.config_id}/screenshot" and self._keymap_pending:
+            self._on_json(path, {"detail": message})
+        elif route == f"/api/configs/{self.config_id}":
             self._mark_reload_failed(str(message))
 
     def apply_loaded(self, data: dict) -> None:
@@ -888,7 +897,8 @@ class ConfigSettingsPage(QWidget):
             serials = [str(x) for x in (data or {}).get("serials") or []]
             self._fill_serials(serials)
             self.hint.setText(f"发现 {len(serials)} 个串口")
-        elif "/precheck" in route and getattr(self, "_keymap_pending", False):
+        elif (route == f"/api/scheduler/precheck/{self.config_id}"
+              and self._keymap_pending and self._keymap_tag is None):
             self._keymap_pending = False
             errors = [str(x) for x in (data or {}).get("errors") or []]
             if errors:
@@ -898,9 +908,10 @@ class ConfigSettingsPage(QWidget):
                 return
             self._set_keymap_busy(False, "预检通过，正在打开键位配置…")
             self._show_keymap_dialog()
-        elif route.endswith("/screenshot") and getattr(self, "_keymap_pending", False):
+        elif route == f"/api/device/{self.config_id}/screenshot" and self._keymap_pending:
             # 截图门禁：拿到了图才进窗口（并把这张图直接给对话框，不再截第二次）
             self._keymap_pending = False
+            self._keymap_tag = None
             image = (data or {}).get("image") or ""
             if not image:
                 reason = str((data or {}).get("detail") or "截图返回空数据")
