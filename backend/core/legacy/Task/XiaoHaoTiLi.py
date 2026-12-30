@@ -1,6 +1,6 @@
 from datetime import timedelta, datetime, time
 
-from backend.core.legacy.Exceptions import TaskCompleted
+from backend.core.legacy.Exceptions import StepFailedError, TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 from backend.core.legacy.Task.schedule import DAY_RESET
 
@@ -128,8 +128,9 @@ class XiaoHaoTiLi(BaseTask):
         for name in armor_switch_candidates:
             if name in self._equipment_unavailable:
                 continue
-            self.config.set_task_exe_param(
-                self.task_name, "合成目标装备", armor_coordinates.index(name))
+            if not self.config.set_task_exe_param(
+                    self.task_name, "合成目标装备", armor_coordinates.index(name)):
+                raise StepFailedError(f"无法保存目标装备[{name}]，停止使用不可用的装备")
             self.logger.info(f"当前装备不可用，改用[{name}]继续合成")
             return True
         return False
@@ -187,15 +188,17 @@ class XiaoHaoTiLi(BaseTask):
     def _(self):
         match self.current_task:
             case "装备合成":
-                # 勾选自动停止
-                if self.operationer.click_and_wait("材料足够后自动停止-未选中"):
-                    self.logger.warning("未勾选自动停止，已经勾选")
-                self.operationer.click_and_wait("开始扫荡")
+                selected, toggle = "材料足够后自动停止-选中", "材料足够后自动停止-未选中"
             case "修罗副本":
-                if not self.operationer.detect_element("扫荡10次-选中"):
-                    self.logger.warning("未选中[扫荡10次]，已自动选择")
-                    self.operationer.click_and_wait("扫荡10次")
-                self.operationer.click_and_wait("开始扫荡")
+                selected, toggle = "扫荡10次-选中", "扫荡10次"
+            case _:
+                return False
+        # 点击只代表操作已发出。自动停止或次数不明确时，不继续消耗体力。
+        if not self.operationer.detect_element(selected):
+            if (not self.operationer.click_and_wait(toggle)
+                    or not self.operationer.detect_element(selected)):
+                raise StepFailedError(f"无法确认[{selected}]，停止扫荡")
+        self.operationer.click_and_wait("开始扫荡")
         return False
 
     @TransitionOn("扫荡-继续扫荡")
