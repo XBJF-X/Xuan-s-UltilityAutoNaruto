@@ -1,7 +1,7 @@
 from datetime import timedelta
 import time
 
-from backend.core.legacy.Exceptions import TaskCompleted
+from backend.core.legacy.Exceptions import StepFailedError, TaskCompleted
 from backend.core.legacy.Task.BaseTask import BaseTask, TransitionOn
 
 
@@ -58,10 +58,12 @@ class ShangChengJiangLi(BaseTask):
                     match_text="特权商店",
                     max_attempts=3,
                 ):
-            if self.attempt_times<self.max_attempt_time:
-                self.attempt_times+=1
+            if self.attempt_times < self.max_attempt_time:
+                self.attempt_times += 1
                 return False
-        self.operationer.click_and_wait("特权积分")
+            raise StepFailedError("多次查找特权商店失败，停止领取商城奖励")
+        if not self.operationer.click_and_wait("特权积分"):
+            raise StepFailedError("未能进入特权积分页面，停止领取商城奖励")
         if self.operationer.click_and_wait("铜币领取","领取"):
             self.logger.info("特权商店15000铜币领取成功")
         else:
