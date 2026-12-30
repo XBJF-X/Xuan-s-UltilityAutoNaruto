@@ -84,8 +84,7 @@ class _FakeOperationer:
 class _FakeRemainTimes:
     """「剩余购买次数」OCR 结果替身。
 
-    与 `OcrResultList` 的实际用法对齐：GouMaiTiLi 取数字走 `get_first_number()`，
-    失败分支会打印 `texts()`（2026-09-15 健壮性改造后新增的 API）。
+    与 `OcrResultList` 的实际用法对齐，保留每条识别文字供任务核对。
     """
 
     def __init__(self, numbers):
@@ -180,6 +179,7 @@ class GouMaiTiLiFlowTest(unittest.TestCase):
     def _run(self, params, remain=0):
         ocr_map = {"剩余购买次数": _FakeRemainTimes([remain])}
         task, activated = _make_task(GouMaiTiLi, params, ocr_map=ocr_map)
+        task._expected_remaining = remain  # 模拟已从主场景确认的剩余次数
         with self.assertRaises(TaskCompleted):
             GouMaiTiLi.transition_func[self.SCENE](task)
         return task, activated
@@ -203,6 +203,7 @@ class GouMaiTiLiFlowTest(unittest.TestCase):
         ocr_map = {"剩余购买次数": _FakeRemainTimes([5])}
         task, activated = _make_task(GouMaiTiLi, {(GOUMAI_TASK, GOUMAI_PARAM): True},
                                      ocr_map=ocr_map)
+        task._expected_remaining = 5
         self.assertFalse(GouMaiTiLi.transition_func[self.SCENE](task))
         self.assertEqual(activated, [], "购买过程中不得激活消耗体力")
         self.assertEqual(task.operationer.clicks, ["购买"])
